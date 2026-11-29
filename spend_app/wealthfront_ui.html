@@ -1056,20 +1056,6 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
   min-width: 0;
 }
 
-.provider-rem {
-  font-size: 12.5px;
-  font-weight: 720;
-  letter-spacing: -0.015em;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums lining-nums;
-  font-feature-settings: "tnum" 1, "lnum" 1;
-  white-space: nowrap;
-}
-.provider-rem.tone-mint { color: var(--mint); }
-.provider-rem.tone-warn { color: var(--warn); }
-.provider-rem.tone-danger { color: var(--danger-ink); }
-.provider-rem.tone-muted { color: var(--ink-secondary); font-weight: 620; }
-
 .chevron {
   color: var(--ink-tertiary);
   transition: transform 0.26s var(--spring), color 0.18s ease;
@@ -5560,6 +5546,11 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
   white-space: nowrap;
   color: var(--ink);
 }
+.pc-head,
+.pc-bp {
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
 .pc-head.is-ok { color: var(--mint); }
 .pc-head.is-soon { color: var(--danger-ink); }
 .pc-head.is-warn { color: var(--warn); }
@@ -6493,6 +6484,7 @@ const state = {
   topmost: false,
   autoFade: true,
   glass: { enabled: false, supported: false, active: false, reason: "" },
+  glassRev: null,
   idleOpacity: 0.38,
   pillLimit: null,
   providerOrder: [],
@@ -7184,13 +7176,15 @@ function cardSummary(prov, windows) {
   const bars = infos.map(renderLimitBar);
   if (head) {
     const tone = (URGENCY_TONE[level] !== undefined ? URGENCY_TONE[level] : head.tone) || "is-ok";
-    return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "" };
+    /* A provider that also reports a dollar balance keeps it visible, in the quiet line. */
+    const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd), true, true)} left` : "";
+    return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "", extra };
   }
   if (balWin) {
     const bal = Number(balWin.remainingUsd);
     const t = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
     const runway = fundsRunwayText(prov, balWin).replace(/^runway (?=~)/, "");
-    return { head: `${fmtMoney(bal, true, true)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars: [], note: "" };
+    return { head: `${fmtMoney(bal, true, true)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars, note: "" };
   }
   if (infos.length) {
     return { head: "—", tone: "is-muted", sub: infos[0].why, bars, note: "" };
@@ -7276,7 +7270,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
 
   const summary = cardSummary(prov, windows);
   const creditWin = windows.find(w => w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined);
-  const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : ""].filter(Boolean).join(" · ");
+  const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : "", summary.extra || ""].filter(Boolean).join(" · ");
   const cols = summary.bars.length <= 3 ? Math.max(1, summary.bars.length) : (summary.bars.length === 4 ? 2 : 3);
 
   const enterStyle = doStagger ? `style="animation-delay:${Math.min(idx * 26, 220)}ms"` : "";
@@ -8106,7 +8100,8 @@ function moveProviderByKeyboard(row, dir) {
   if (!prefersReducedMotion()) animateFlipSibling(sibling, oldRect.left, oldRect.top);
   row.focus({ focusVisible: true });
   const order = commitProviderOrder();
-  const name = item.querySelector(".provider-name")?.textContent || "Provider";
+  const name = [item.querySelector(".provider-name")?.textContent, item.querySelector(".pc-nameline .acct-tag")?.textContent]
+    .map(t => (t || "").trim()).filter(Boolean).join(", ") || "Provider";
   announce(`${name} moved to position ${order.indexOf(item.dataset.key) + 1} of ${order.length}`);
 }
 
@@ -8560,7 +8555,9 @@ const GLASS_DESC = "Blur what is behind the window. Small text looks slightly so
 const GLASS_REASONS = {
   "windows-too-old": "Needs Windows 11 version 22H2 or later",
   "transparency-off": "Turn on Transparency effects in Windows settings to use this",
-  "not-windows": "Available on Windows 11"
+  "not-windows": "Available on Windows 11",
+  "apply-failed": "Could not turn glass on. Try again.",
+  "pending": "Turning on…"
 };
 function glassSwitchView() {
   const g = state.glass;
@@ -11018,16 +11015,26 @@ window.toggleAutoFade = async function() {
 };
 
 /* Glass window: html[data-glass] is "on" exactly when state.glass.active. */
+let glassApplied = { enabled: false, supported: false, active: false, reason: "" };
 function applyGlassState(raw) {
   const g = raw && typeof raw === "object" ? raw : {};
+  /* Python numbers every state it hands out (rev only grows): ignore anything older than what is applied.
+     A state without rev (an older host) is applied as before. */
+  const rev = Number.isInteger(g.rev) ? g.rev : null;
+  if (rev !== null) {
+    if (state.glassRev !== null && rev < state.glassRev) return false;
+    state.glassRev = rev;
+  }
   state.glass = {
     enabled: !!g.enabled,
     supported: !!g.supported,
     active: !!g.active,
     reason: typeof g.reason === "string" ? g.reason : ""
   };
+  glassApplied = { ...state.glass };
   document.documentElement.dataset.glass = state.glass.active ? "on" : "off";
   syncGlassSwitch();
+  return true;
 }
 
 let glassQueue = Promise.resolve();
@@ -11040,7 +11047,11 @@ window.toggleGlassWindow = function() {
     let res = null;
     try { res = await window.pywebview.api.set_glass_window(next); } catch (err) { res = null; }
     if (res && res.glass && typeof res.glass === "object") {
-      applyGlassState(res.glass);
+      /* A result older than what is already applied is dropped; show the applied state, not the optimistic flip. */
+      if (!applyGlassState(res.glass)) {
+        state.glass = { ...glassApplied };
+        syncGlassSwitch();
+      }
     } else {
       state.glass.enabled = !next;
       syncGlassSwitch();
@@ -13926,6 +13937,7 @@ function drawWeekCard(week) {
   const track = tok("--track");
   const displayFont = tok("--display");
   const bodyFont = tok("--font");
+  const onAccent = tok("--on-accent");
   if (glassWasOn) rootEl.dataset.glass = "on";
 
   const canvas = document.createElement("canvas");
@@ -13942,7 +13954,7 @@ function drawWeekCard(week) {
 
   ctx.fillStyle = accent;
   ctx.fillRect(80, 82, 34, 34);
-  ctx.fillStyle = tok("--on-accent");
+  ctx.fillStyle = onAccent;
   ctx.font = "700 20px " + displayFont;
   ctx.fillText("↗", 89, 106);
 
