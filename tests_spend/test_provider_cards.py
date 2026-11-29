@@ -722,3 +722,107 @@ def test_provider_card_expand_toggle_and_alt_arrow_reorder(tmp_path):
         ["save_provider_order", after_down],
         ["save_provider_order", before],
     ]
+
+
+BRIDGE_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-item').length >= 10);
+await wait(100);
+const css = (el) => getComputedStyle(el);
+const chev = (c) => css(c.querySelector('.chevron')).opacity;
+const cards = [...document.querySelectorAll('#providerList .provider-item')];
+report(cards.map(c => {
+  const sub = c.querySelector('.provider-sub');
+  const cs = css(c);
+  return {
+    key: c.dataset.key,
+    level: c.dataset.level,
+    calm: c.classList.contains('is-calm'),
+    quiet: sub ? sub.textContent.trim() : null,
+    quietShown: !!sub && css(sub).display !== 'none' && sub.getBoundingClientRect().height > 0,
+    borderColor: cs.borderTopColor,
+    bgImage: cs.backgroundImage,
+    chevronAtRest: chev(c),
+    srLevel: [...c.querySelectorAll('.tile-ident > .sr-only')].map(s => s.textContent),
+  };
+}));
+"""
+
+
+def _bridge_report() -> dict:
+    """The report the desktop app itself builds in demo mode (no window needed)."""
+    from spend_app.native_desktop import DemoClient
+    from spend_app.wealthfront_window import DesktopBridge
+
+    return DesktopBridge(DemoClient(), demo=True).fetch_usage("today", "all")["report"]
+
+
+@needs_chrome
+@browser
+@pytest.mark.parametrize("pref", ["light", "dark"])
+def test_every_demo_card_shows_its_plan_has_no_urgency_frame_and_hides_the_chevron(
+    tmp_path, pref
+):
+    report = _bridge_report()
+    html = build_page(
+        pref=pref, color_scheme=pref, report=report, probe=BRIDGE_PROBE, extra_css=FAST
+    )
+    cards = probe(html, 440, tmp_path, height=640)
+    plans = {
+        "claude-code": "Claude Max",
+        "claude-code-work": "Claude Max",
+        "opencode-go": "Go",
+        "opencode-go-2": "Go",
+        "opencode": "Max",
+        "codex": "ChatGPT Pro",
+        "grok": "SuperGrok",
+        "openrouter": "Pay as you go",
+        "deepseek": "Pay as you go",
+        "muse": "Power Usage",
+    }
+    assert [c["key"] for c in cards] and set(plans) == {c["key"] for c in cards}
+    # calm and urgent cards alike show the quiet line (plan first), never a hidden or missing one
+    assert any(c["calm"] for c in cards) and any(not c["calm"] for c in cards)
+    for c in cards:
+        assert c["quietShown"] is True, c
+        assert c["quiet"].startswith(plans[c["key"]]), c
+    # plain cards: the same border and no wash whatever the urgency; urgency stays in data-level
+    # and in the accessible label
+    assert len({c["borderColor"] for c in cards}) == 1, [
+        c["borderColor"] for c in cards
+    ]
+    assert all(c["bgImage"] == "none" for c in cards), [c["bgImage"] for c in cards]
+    assert {c["level"] for c in cards} >= {"soon", "warn", "ok", "balance"}
+    soon = next(c for c in cards if c["level"] == "soon")
+    assert "About to run out" in soon["srLevel"]
+    # at rest the headline is the card's right edge: no chevron until hover, focus or expand
+    assert all(float(c["chevronAtRest"]) == 0.0 for c in cards)
+
+
+CHEVRON_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-row').length >= 3);
+await wait(100);
+const op = (el) => parseFloat(getComputedStyle(el.querySelector('.chevron')).opacity);
+const item = (i) => document.querySelectorAll('#providerList .provider-item')[i];
+const out = { rest: op(item(0)) };
+const row = item(0).querySelector('.provider-row');
+row.focus();
+await wait(80);
+out.focusVisible = row.matches(':focus-visible') ? op(item(0)) : 'not-focus-visible';
+item(1).querySelector('.provider-row').click();
+await wait(300);
+out.expanded = op(item(1));
+out.expandedRest = op(item(2));
+report(out);
+"""
+
+
+@needs_chrome
+@browser
+def test_chevron_shows_when_expanded_and_stays_hidden_on_other_cards(tmp_path):
+    html = build_page(
+        pref="dark", report=_bridge_report(), probe=CHEVRON_PROBE, extra_css=FAST
+    )
+    r = probe(html, 440, tmp_path, height=640)
+    assert r["rest"] == 0.0
+    assert r["expanded"] > 0.5 and r["expandedRest"] == 0.0
+    assert r["focusVisible"] in ("not-focus-visible",) or r["focusVisible"] > 0.5

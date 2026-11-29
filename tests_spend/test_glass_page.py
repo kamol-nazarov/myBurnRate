@@ -164,7 +164,7 @@ def test_glass_css_block_isolation_and_tokens():
     )
     assert light_vars["--glass-tint-alpha"].strip() == "0.45"
     assert light_vars["--glass-plate-alpha"].strip() == "0.62"
-    assert dark_vars["--glass-tint-alpha"].strip() == "0.45"
+    assert dark_vars["--glass-tint-alpha"].strip() == "0.30"
     assert dark_vars["--glass-plate-alpha"].strip() == "0.36"
 
     rest_of_stylesheet = text[style_start:glass_start] + text[glass_end:style_end]
@@ -733,7 +733,9 @@ def test_computed_styles_with_glass_on(tmp_path, theme):
 
     expected_shell_rgb = [244, 246, 251] if theme == "light" else [16, 20, 30]
     assert [round(c) for c in r["shell"]["rgb"]] == expected_shell_rgb
-    assert r["shell"]["a"] == pytest.approx(0.45, abs=0.01)
+    assert r["shell"]["a"] == pytest.approx(
+        0.45 if theme == "light" else 0.30, abs=0.01
+    )
 
     expected_plate_alpha = 0.62 if theme == "light" else 0.36
     assert r["providerItem"]["a"] == pytest.approx(expected_plate_alpha, abs=0.01)
