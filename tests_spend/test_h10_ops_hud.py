@@ -1097,8 +1097,8 @@ def test_browser_hud_boots_saved_comfortable_ignores_stale_mini_and_shows_empty_
       isComfy: document.documentElement.classList.contains('is-comfortable'),
       emptyTitle: empty ? empty.querySelector('b').textContent : null,
       addSource: empty ? empty.querySelector('button').textContent : null,
-      lanes: document.querySelectorAll('#providerList .lane').length,
-      ticksHidden: document.getElementById('limitTicks').hidden,
+      bars: document.querySelectorAll('#providerList .pc-bar.is-muted').length,
+      noTimeAxis: !document.getElementById('limitTicks') && !document.getElementById('limitLegend'),
     });
     """
     html = build_page(
@@ -1114,8 +1114,8 @@ def test_browser_hud_boots_saved_comfortable_ignores_stale_mini_and_shows_empty_
         "isComfy": False,
         "emptyTitle": "Waiting for the first readings",
         "addSource": "Add a source",
-        "lanes": 5,  # one muted lane per idle provider, each with its reason
-        "ticksHidden": True,
+        "bars": 5,  # one muted bar per idle provider, each with its reason
+        "noTimeAxis": True,  # the time axis and its legend are gone from the cards
     }
 
 

@@ -67,24 +67,23 @@ document.querySelector('#native').addEventListener('load', async () => {
     const card = doc.getElementById('providersCard');
     const bounds = card.getBoundingClientRect();
     const box = doc.querySelector('.drawer-box');
-    const clipped = [...card.querySelectorAll('.lane-name,.lane-pct,.lane-note,.provider-name')]
+    const clipped = [...card.querySelectorAll('.pc-bn,.pc-bp,.pc-sub,.pc-head,.provider-name')]
       .filter(el => {
         const rect = el.getBoundingClientRect();
         return el.scrollWidth > el.clientWidth + 1 || rect.right > bounds.right + 1 || rect.left < bounds.left - 1;
       }).map(el => el.className);
-    const overlap = [...card.querySelectorAll('.lane')].some(lane => {
-      const name = lane.querySelector('.lane-name').getBoundingClientRect();
-      const track = lane.querySelector('.lane-track').getBoundingClientRect();
-      const pct = lane.querySelector('.lane-pct').getBoundingClientRect();
-      return name.right > track.left + 1 || track.right > pct.left + 1;
+    const overlap = [...card.querySelectorAll('.pc-bl')].some(line => {
+      const name = line.querySelector('.pc-bn').getBoundingClientRect();
+      const pct = line.querySelector('.pc-bp').getBoundingClientRect();
+      return name.right > pct.left + 1 || pct.right > bounds.right + 1;
     });
     cases.push({width, actualWidth:frame.contentWindow.innerWidth, clipped, overlap,
       drawerFits:box.getBoundingClientRect().right <= frame.contentWindow.innerWidth,
       hscroll:doc.documentElement.scrollWidth > frame.contentWindow.innerWidth});
   }
   const result = {fontLoaded:doc.fonts.check('600 11px "Inter"') && doc.fonts.check('600 11px "JetBrains Mono"'), cases,
-    titles:[...doc.querySelectorAll('.lane-name')].map(el => el.textContent.trim()),
-    values:[...doc.querySelectorAll('.lane-pct')].map(el => el.textContent.trim())};
+    titles:[...doc.querySelectorAll('.pc-bn')].map(el => el.textContent.trim()),
+    values:[...doc.querySelectorAll('.pc-bp')].map(el => el.textContent.trim())};
   document.title = 'PROBE:' + JSON.stringify(result);
 });
 </script></body></html>"""
@@ -142,12 +141,11 @@ for (const width of [304, 320, 336, 360, 364, 380, 440, 480]) {
     const key = row.dataset.rowKey;
     const rect = row.getBoundingClientRect();
     const ident = row.querySelector('.tile-ident').getBoundingClientRect();
-    const afford = row.querySelector('.tile-affordance');
-    if (afford && parseFloat(getComputedStyle(afford).opacity) > 0) {
-      const ar = afford.getBoundingClientRect();
-      if (ident.right > ar.left + 1) issues.push('row-overlap:' + key);
-      if (ar.right > rect.right + 1) issues.push('afford-overflow:' + key);
-    }
+    // the chevron and drag grip sit in the card's side gutters; the headline stays clear of them
+    const stat = row.querySelector('.pc-stat').getBoundingClientRect();
+    const chev = row.querySelector('.chevron').getBoundingClientRect();
+    if (stat.right > chev.left + 1 || ident.right > stat.left + 1) issues.push('row-overlap:' + key);
+    if (chev.right > card.right + 1) issues.push('afford-overflow:' + key);
     if (rect.right > card.right + 1) issues.push('row-overflow:' + key);
     for (const sel of ['.provider-name', '.provider-sub']) {
       const el = row.querySelector(sel);
@@ -156,13 +154,6 @@ for (const width of [304, 320, 336, 360, 364, 380, 440, 480]) {
     row.querySelectorAll('.tile-ident > *').forEach((el) => {
       if (el.getBoundingClientRect().right > ident.right + 1) issues.push('name-line:' + key);
     });
-    const tagEl = row.querySelector('.tag');
-    if (tagEl) {
-      const tr = tagEl.getBoundingClientRect();
-      if (tr.right > rect.right + 1 || tagEl.scrollWidth > tagEl.clientWidth + 1) issues.push('tag-overflow:' + key);
-      const sameLineAsIdent = tr.top < ident.bottom - 2 && tr.bottom > ident.top + 2;
-      if (sameLineAsIdent && ident.right > tr.left + 1) issues.push('tag-overlap:' + key);
-    }
     const nameBox = row.querySelector('.provider-name').getBoundingClientRect();
     const tagBox = row.querySelector('.acct-tag');
     if (tagBox) {
@@ -172,19 +163,17 @@ for (const width of [304, 320, 336, 360, 364, 380, 440, 480]) {
     }
   });
 
-  // limit lanes: name | timeline | percent never overlap, notes stay inside the card
-  document.querySelectorAll('.lane').forEach((lane, i) => {
-    const n = lane.querySelector('.lane-name').getBoundingClientRect();
-    const tr = lane.querySelector('.lane-track').getBoundingClientRect();
-    const p = lane.querySelector('.lane-pct').getBoundingClientRect();
-    if (n.right > tr.left + 1) issues.push('lane-name-overlap:' + i);
-    if (tr.right > p.left + 1) issues.push('lane-track-overlap:' + i);
-    if (p.right > card.right + 1) issues.push('lane-overflow:' + i);
-    const note = lane.querySelector('.lane-note');
-    if (note && (clipped(note) || note.getBoundingClientRect().right > card.right + 1)) issues.push('lane-note:' + i);
+  // limit bars: name and share left never overlap, stay inside the card, and the headline stays on its card
+  document.querySelectorAll('.pc-bl').forEach((line, i) => {
+    const n = line.querySelector('.pc-bn').getBoundingClientRect();
+    const p = line.querySelector('.pc-bp').getBoundingClientRect();
+    if (n.right > p.left + 1) issues.push('bar-name-overlap:' + i);
+    if (p.right > card.right + 1) issues.push('bar-overflow:' + i);
   });
-  const ticks = document.getElementById('limitTicks');
-  if (ticks.scrollWidth > ticks.clientWidth + 12) issues.push('ticks-overflow');
+  document.querySelectorAll('.pc-stat > *').forEach((el, i) => {
+    if (clipped(el)) issues.push('headline-clipped:' + i);
+    if (el.getBoundingClientRect().right > card.right + 1) issues.push('headline-overflow:' + i);
+  });
 
   // hero
   const hero = document.getElementById('heroSection').getBoundingClientRect();

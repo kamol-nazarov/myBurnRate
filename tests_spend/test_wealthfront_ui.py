@@ -513,8 +513,8 @@ await until(() => document.querySelector('.provider-row'));
 const pairs = {
   ink_on_hero: '.balance-value', ink_on_surface: '.provider-name', secondary: '.provider-sub',
   tertiary: '.summary-label', tertiary_hero: '.hero .stat-secondary', accent_on_soft: '.period-pill.active',
-  tag_accent: '.acct-tag:not(.neutral)', mint_hero: '.stat-primary', mint_rem: '.provider-rem.tone-mint',
-  warn_rem: '.provider-rem.tone-warn'
+  tag_accent: '.acct-tag:not(.neutral)', mint_hero: '.stat-primary', mint_rem: '.pc-head.is-ok',
+  warn_rem: '.pc-head.is-warn'
 };
 const out = {};
 for (const [k, sel] of Object.entries(pairs)) { const el = document.querySelector(sel); out[k] = el ? textContrast(el) : null; }
@@ -662,7 +662,7 @@ ONBOARDING_PROBE = """
 await until(() => document.querySelector('.ob-group'));
 const out = {};
 out.title = document.getElementById('providersTitle').textContent;
-out.hintHidden = document.getElementById('providersHint').hidden;
+out.hintHidden = document.getElementById('providersSub').hidden;
 out.groups = [...document.querySelectorAll('.ob-label span:first-child')].map(e => e.textContent);
 out.tools = [...document.querySelectorAll('.ob-item')].slice(0, 3).map(e => [
   e.querySelector('.source-name').textContent, e.querySelector('.state-badge').textContent.trim(),
