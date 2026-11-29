@@ -1,5 +1,7 @@
 """Auto-fade and glass: the main window holds opaque while glass is on it."""
 
+import types
+
 from spend_app.wealthfront_window import (
     DesktopBridge,
     FadeTarget,
@@ -62,9 +64,12 @@ def test_autofade_resumes_when_glass_goes_off_without_touching_the_saved_setting
     assert bridge.opacity_state()[0] is True  # autoFade preference untouched
 
 
-def test_desktop_bridge_exposes_glass_active_from_the_host_note(tmp_path):
+def test_desktop_bridge_glass_active_reads_the_controller(tmp_path):
     bridge = DesktopBridge(object(), preferences=tmp_path / "prefs.json", demo=True)
     assert bridge.glass_active is False
-    bridge._note_glass(active=True, failed=False)
+    controller = types.SimpleNamespace(active=True, failed=False)
+    bridge._attach_host(types.SimpleNamespace(glass=controller))
     assert bridge.glass_active is True
+    controller.active = False
+    assert bridge.glass_active is False
     assert bridge.opacity_state()[0] is True  # saved autoFade default is unchanged

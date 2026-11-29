@@ -925,6 +925,11 @@ def apply_glass_pref(html: str, glass: bool) -> str:
     return html.replace(GLASS_ATTRIBUTE, 'data-glass="on"', 1)
 
 
+def glass_for_first_paint(bridge) -> bool:
+    """Serve the page as glass only when it is wanted and this PC can show it."""
+    return bool(bridge.glass_enabled and native_glass.check_support()[0])
+
+
 def load_ui_html(theme_pref: str = "system", glass: bool = False) -> str:
     """Load wealthfront_ui.html with offline Inter and JetBrains Mono variable fonts embedded.
 
@@ -1338,9 +1343,9 @@ class DesktopBridge:
         self._topmost = bool(saved.get("topmost", False))
         self._auto_fade = bool(saved.get("autoFade", True))
         self._glass_enabled = bool(saved.get("glassWindow", False))
-        # Set by the host: glass is on the window now / applying it failed.
-        self._glass_active = False
-        self._glass_failed = False
+        # One lock for every change of glass state (bridge threads, the window
+        # events and the system-change handler); the controller owns the state.
+        self._glass_lock = threading.RLock()
         raw_opacity = saved.get("idleOpacity", 0.38)
         try:
             parsed_opacity = float(raw_opacity)
@@ -1823,28 +1828,39 @@ class DesktopBridge:
         return self._glass_enabled
 
     @property
+    def glass_lock(self) -> threading.RLock:
+        return self._glass_lock
+
+    def _glass_controller(self):
+        return getattr(self._host, "glass", None)
+
+    @property
     def glass_active(self) -> bool:
         """Glass is on the main window right now (the fade loop reads this)."""
-        return self._glass_active
+        controller = self._glass_controller()
+        return bool(controller is not None and controller.active)
 
     def glass_state(self) -> dict:
-        """The glass state object: preference, support, what the window shows now."""
+        """The glass state object: preference, support, what the window shows now.
+
+        ``active`` and the failure flag are the controller's own record, so the
+        page, the fade hold and the theme repaint can never disagree.
+        """
         supported, reason = native_glass.check_support()
-        active = bool(self._glass_active and supported)
-        if supported and self._glass_enabled and self._glass_failed and not active:
+        controller = self._glass_controller()
+        active = bool(supported and controller is not None and controller.active)
+        failed = bool(controller is not None and controller.failed)
+        if supported and self._glass_enabled and failed and not active:
             reason = native_glass.REASON_APPLY_FAILED
         return native_glass.state_dict(self._glass_enabled, supported, active, reason)
 
-    def _note_glass(self, *, active: bool, failed: bool) -> None:
-        self._glass_active = bool(active)
-        self._glass_failed = bool(failed)
-
     def set_glass_window(self, enabled: bool) -> dict:
-        self._glass_enabled = bool(enabled)
-        self._write_preferences()
-        if self._host is not None:
-            self._host.set_glass(self._glass_enabled)
-        return {"ok": True, "glass": self.glass_state()}
+        with self._glass_lock:
+            self._glass_enabled = bool(enabled)
+            self._write_preferences()
+            if self._host is not None:
+                self._host.set_glass(self._glass_enabled)
+            return {"ok": True, "glass": self.glass_state()}
 
     def set_idle_opacity(self, opacity: float) -> dict:
         try:
@@ -5305,7 +5321,13 @@ class WindowHost:
         self._store = store
         self._icon_path = icon_path
         self._quit_lock = threading.Lock()
-        self.glass = native_glass.GlassController(window, lambda: self.hwnd)
+        self.glass = native_glass.GlassController(
+            window,
+            lambda: self.hwnd,
+            native_backdrop=lambda: 2 if system_prefers_dark() else 1,
+            on_late_change=self.push_glass,
+        )
+        self._glass_supported: bool | None = None
         #: Set by ``run_webview`` once the tab window exists.
         self.surfaces: SurfaceController | None = None
 
@@ -5492,37 +5514,65 @@ class WindowHost:
 
     # -- glass -------------------------------------------------------------
 
+    def _current_dark(self) -> bool:
+        dark = self.bridge.effective_dark
+        return resolve_dark(self.bridge.theme) if dark is None else dark
+
     def _current_background(self) -> str:
         """The solid form colour for the theme in force right now."""
-        dark = self.bridge.effective_dark
-        if dark is None:
-            dark = resolve_dark(self.bridge.theme)
-        return background_for(dark)
+        return background_for(self._current_dark())
 
     def glass_wanted(self) -> bool:
         """The preference is on and this PC can show glass right now."""
         return self.bridge.glass_enabled and native_glass.check_support()[0]
 
-    def set_glass(self, enabled: bool) -> None:
-        """Apply or remove glass to match ``enabled``; records the outcome on the
-        bridge. Any thread except one the UI thread is waiting on."""
-        if enabled and native_glass.check_support()[0]:
-            ok = self.glass.apply(self._current_background())
-            self.bridge._note_glass(active=ok, failed=not ok)
-            if not ok:
-                LOGGER.warning(
-                    "Glass window could not be applied: %s",
-                    native_glass.REASON_APPLY_FAILED,
-                )
-            return
-        if self.glass.active:
-            self.glass.remove(self._current_background())
-        self.bridge._note_glass(active=False, failed=False)
+    def push_glass(self) -> None:
+        """Tell the page what the window really is (no request from it)."""
+        self.bridge.call_page("setGlass", self.bridge.glass_state())
 
-    def reassert_glass(self) -> None:
-        """Put glass back after the window comes back, if it should be there."""
-        if self.glass.active and self.glass_wanted():
-            self.glass.apply(self._current_background())
+    def set_glass(self, enabled: bool) -> None:
+        """Apply or remove glass to match ``enabled``. The controller records
+        the outcome; ``bridge.glass_state()`` reads it. Any thread except one the
+        UI thread is waiting on."""
+        with self.bridge.glass_lock:
+            if enabled:
+                self.glass.watch(self._on_system_change)
+                self._glass_supported = native_glass.check_support()[0]
+                if self._glass_supported:
+                    self.glass.apply(self._current_background())
+                    if self.glass.failed:
+                        LOGGER.warning(
+                            "Glass window could not be applied: %s",
+                            native_glass.REASON_APPLY_FAILED,
+                        )
+                    return
+            else:
+                self.glass.unwatch()
+            self.glass.reset_failure()
+            if self.glass.active:
+                self.glass.remove(self._current_background())
+
+    def _on_system_change(self) -> None:
+        """A Windows setting changed (runs after pywebview's own handler, which
+        has just reset the title-bar mode and backdrop from the system theme)."""
+        with self.bridge.glass_lock:
+            if not self.bridge.glass_enabled:
+                return
+            supported = native_glass.check_support()[0]
+            changed = supported != self._glass_supported
+            self._glass_supported = supported
+            if not supported and self.glass.active:
+                self.glass.remove(self._current_background())
+                changed = True
+            elif supported and not self.glass.active and not self.glass.failed:
+                self.glass.apply(self._current_background())
+                changed = True
+            elif supported and self.glass.active:
+                # Acrylic's tint follows the title-bar mode: use the app's theme.
+                self.glass.reassert_backdrop()
+                _set_theme_chrome(self.hwnd, self._current_dark())
+            if changed:
+                self.push_glass()
 
     # -- page <-> host -----------------------------------------------------
 
@@ -5565,7 +5615,7 @@ class WindowHost:
         _apply_win11_chrome(
             self.window, self._icon_path, resolve_dark(self.bridge.theme)
         )
-        if self.glass_wanted():
+        if self.bridge.glass_enabled:
             # Before the first paint, so a saved glass window never flashes solid.
             self.set_glass(True)
         if self.bridge.hide_from_taskbar:
@@ -5647,11 +5697,11 @@ class WindowHost:
             self.window, self._icon_path, resolve_dark(self.bridge.theme)
         )
         self._settle_geometry()
-        if self.glass_wanted():
-            if not self.glass.active:
+        if self.bridge.glass_enabled:
+            if self.glass_wanted() and not self.glass.active and not self.glass.failed:
                 self.set_glass(True)
             # The page was served as glass; tell it what the window really is.
-            self.bridge.call_page("setGlass", self.bridge.glass_state())
+            self.push_glass()
         if self._alerts_enabled and self.tray_ready() and self.watcher is None:
             self.watcher = QuotaWatcher(
                 self.bridge._fetch_alert_providers,
@@ -5870,9 +5920,7 @@ def run_webview(
         client, preferences=preferences, demo=demo, smoke_test=smoke_test
     )
     store = store_for(preferences)
-    html = load_ui_html(
-        bridge.theme, glass=bridge.glass_enabled and native_glass.check_support()[0]
-    )
+    html = load_ui_html(bridge.theme, glass=glass_for_first_paint(bridge))
     title = "BURNRATE" + (" · Sample data" if demo else "")
     window = webview.create_window(
         title,

@@ -208,22 +208,41 @@ class _Win32:
 
 
 class GlassController:
-    """Everything native for glass on one window.
+    """Everything native for glass on one window, and the one record of whether
+    glass is on it (``active``) or the last attempt failed (``failed``).
 
     ``apply`` and ``remove`` do their work on the form's UI thread and wait for
-    it (bounded), so they may be called from any thread. ``active`` is True from
-    the moment ``apply`` succeeds until ``remove`` or ``dispose``.
+    it (bounded), so they may be called from any thread. The work records its
+    own outcome, so a caller that stopped waiting is never left guessing:
+    ``on_late_change`` is called from the UI thread when work finishes after its
+    caller gave up.
+
+    ``native_backdrop`` returns the backdrop value pywebview would set for the
+    current system theme; "off" puts that back. ``api_factory`` is the Win32
+    wrapper (replaced in tests).
     """
 
-    def __init__(self, window, hwnd_getter: Callable[[], int]) -> None:
+    def __init__(
+        self,
+        window,
+        hwnd_getter: Callable[[], int],
+        *,
+        native_backdrop: Callable[[], int] | None = None,
+        on_late_change: Callable[[], None] | None = None,
+        api_factory: Callable[[], _Win32] | None = None,
+    ) -> None:
         self._window = window
         self._hwnd_getter = hwnd_getter
-        self._lock = threading.Lock()
+        self._native_backdrop = native_backdrop or (lambda: 0)
+        self._on_late_change = on_late_change
+        self._api_factory = api_factory or _Win32
+        self._lock = threading.RLock()
         self._active = False
+        self._failed = False
         self._api: _Win32 | None = None
-        self._callback = None  # the subclass procedure must outlive the window
+        self._callback = None  # the installed subclass procedure
+        self._retired: list = []  # thunks that may still be installed: never freed
         self._subclassed_hwnd = 0
-        self._saved_backdrop: int | None = None
         self._saved_background = None
         self._pref_handler = None
 
@@ -231,33 +250,97 @@ class GlassController:
     def active(self) -> bool:
         return self._active
 
+    @property
+    def failed(self) -> bool:
+        """The last attempt to apply glass failed (and nothing succeeded since)."""
+        return self._failed
+
+    def reset_failure(self) -> None:
+        self._failed = False
+
     # -- public ------------------------------------------------------------
 
-    def apply(self, fallback_background: str, hwnd: int | None = None) -> bool:
-        """Turn glass on (idempotent: a repeat call re-asserts it). True on success.
+    def apply(self, fallback_background: str, hwnd: int | None = None) -> bool | None:
+        """Turn glass on (idempotent: a repeat call re-asserts it).
 
-        On failure the window is put back to ``fallback_background`` (``#RRGGBB``),
-        so a half-applied glass never stays on screen.
+        True on success, False on failure, None when the UI thread did not answer
+        in time (the work still runs and ``on_late_change`` follows). On failure the
+        window is put back to ``fallback_background`` (``#RRGGBB``).
         """
 
         def work(handle: int) -> bool:
             try:
-                return self._apply(handle)
+                self._apply(handle)
             except Exception:
                 LOGGER.warning("Glass could not be applied", exc_info=True)
+                self._failed = True
                 self._remove(handle, fallback_background)
                 return False
+            self._failed = False
+            return True
 
         return self._on_ui(work, hwnd)
 
-    def remove(self, background: str, hwnd: int | None = None) -> bool:
-        """Turn glass off and give the form ``background`` (a ``#RRGGBB`` colour)."""
-        return self._on_ui(lambda handle: self._remove(handle, background), hwnd)
+    def remove(self, background: str, hwnd: int | None = None) -> bool | None:
+        """Turn glass off and give the form ``background`` (a ``#RRGGBB`` colour).
+
+        Every step is tried even if one fails. ``active`` only becomes False when
+        all of them worked, so a half-removed glass is reported as it is.
+        """
+
+        def work(handle: int) -> bool:
+            self._failed = False
+            return self._remove(handle, background)
+
+        return self._on_ui(work, hwnd)
+
+    def reassert_backdrop(self) -> bool:
+        """Set Acrylic again (pywebview resets it on system changes). Any thread."""
+        if not self._active or not self._subclassed_hwnd or self._api is None:
+            return False
+        return (
+            self._api.set_dword(
+                self._subclassed_hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_ACRYLIC
+            )
+            == 0
+        )
+
+    def watch(self, callback: Callable[[], None]) -> None:
+        """Call ``callback`` after pywebview's own handler on every Windows
+        preference change (theme, transparency effects, ...). Idempotent."""
+        if self._pref_handler is not None:
+            return
+        try:
+            from Microsoft.Win32 import SystemEvents  # type: ignore[import-not-found]
+
+            def handler(_sender, _args) -> None:
+                try:
+                    callback()
+                except Exception:
+                    LOGGER.warning("Glass system-change handler failed", exc_info=True)
+
+            self._pref_handler = handler
+            SystemEvents.UserPreferenceChanged += handler
+        except Exception:
+            self._pref_handler = None
+            LOGGER.debug("Glass could not watch system changes", exc_info=True)
+
+    def unwatch(self) -> None:
+        handler, self._pref_handler = self._pref_handler, None
+        if handler is None:
+            return
+        try:
+            from Microsoft.Win32 import SystemEvents  # type: ignore[import-not-found]
+
+            SystemEvents.UserPreferenceChanged -= handler
+        except Exception:
+            LOGGER.debug("Glass could not stop watching system changes", exc_info=True)
 
     def dispose(self) -> None:
-        """Drop the hook and the event handler. Safe when the window is gone."""
+        """Drop the event handler and the window hook. Safe when the window is gone."""
+        self.unwatch()
         try:
-            self._on_ui(lambda handle: self._unhook(handle), None, timeout=2.0)
+            self._on_ui(self._unhook, None, timeout=2.0)
         except Exception:
             LOGGER.debug("Glass dispose skipped", exc_info=True)
         self._active = False
@@ -265,41 +348,56 @@ class GlassController:
     # -- thread plumbing ---------------------------------------------------
 
     def _on_ui(
-        self, work: Callable[[int], bool], hwnd: int | None, timeout: float = UI_TIMEOUT
-    ) -> bool:
+        self,
+        work: Callable[[int], bool | None],
+        hwnd: int | None,
+        timeout: float = UI_TIMEOUT,
+    ) -> bool | None:
         if sys.platform != "win32":
             return False
         handle = int(hwnd or self._hwnd_getter() or 0)
         if not handle:
             return False
         native = getattr(self._window, "native", None)
-        outcome: list[bool] = [False]
+        gate = threading.Lock()
+        state = {"finished": False, "abandoned": False, "ok": False}
         done = threading.Event()
 
         def run() -> None:
+            ok = False
             try:
                 with self._lock:
-                    outcome[0] = bool(work(handle))
+                    ok = bool(work(handle))
             except Exception:
                 LOGGER.warning("Glass change failed", exc_info=True)
-                outcome[0] = False
-            finally:
-                done.set()
+            with gate:
+                state["ok"] = ok
+                state["finished"] = True
+                late = state["abandoned"]
+            done.set()
+            if late and self._on_late_change is not None:
+                try:
+                    self._on_late_change()
+                except Exception:
+                    LOGGER.debug("Glass late-change callback failed", exc_info=True)
 
         run_on_ui(native, run)
         if not done.wait(timeout):
-            LOGGER.warning("Glass change timed out waiting for the UI thread")
-            return False
-        return outcome[0]
+            with gate:
+                if not state["finished"]:
+                    state["abandoned"] = True
+                    LOGGER.warning("Glass change is waiting on the UI thread")
+                    return None
+        return state["ok"]
 
     # -- on the UI thread --------------------------------------------------
 
     def _win32(self) -> _Win32:
         if self._api is None:
-            self._api = _Win32()
+            self._api = self._api_factory()
         return self._api
 
-    def _apply(self, hwnd: int) -> bool:
+    def _apply(self, hwnd: int) -> None:
         api = self._win32()
         native = self._window.native
         import System.Drawing  # type: ignore[import-not-found]
@@ -307,8 +405,6 @@ class GlassController:
         webview = getattr(native, "webview", None)
         if webview is not None and not self._active:
             self._saved_background = webview.DefaultBackgroundColor
-        if self._saved_backdrop is None:
-            self._saved_backdrop = api.get_dword(hwnd, DWMWA_SYSTEMBACKDROP_TYPE)
         if webview is not None:
             webview.DefaultBackgroundColor = System.Drawing.Color.Transparent
         native.BackColor = System.Drawing.Color.Black
@@ -317,35 +413,47 @@ class GlassController:
         if api.set_dword(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_ACRYLIC) != 0:
             raise OSError("DwmSetWindowAttribute(system backdrop) failed")
         self._hook(hwnd)
-        self._watch_system_changes()
         self._active = True
         LOGGER.info("Glass window applied")
-        return True
 
     def _remove(self, hwnd: int, background: str) -> bool:
         api = self._win32()
         native = self._window.native
-        import System.Drawing  # type: ignore[import-not-found]
+        failures: list[str] = []
 
-        self._unhook(hwnd)
-        api.set_dword(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            self._saved_backdrop if self._saved_backdrop is not None else 0,
-        )
-        api.extend_frame(hwnd, SHADOW_MARGIN)
-        native.BackColor = System.Drawing.ColorTranslator.FromHtml(background)
-        webview = getattr(native, "webview", None)
-        if webview is not None and self._saved_background is not None:
-            webview.DefaultBackgroundColor = self._saved_background
-        self._saved_background = None
-        self._saved_backdrop = None
-        # Let DWM re-read the frame: SWP_NOMOVE | NOSIZE | NOZORDER | NOACTIVATE | FRAMECHANGED
-        api.user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
-        try:
+        def step(name: str, action: Callable[[], object]) -> None:
+            try:
+                action()
+            except Exception:
+                failures.append(name)
+                LOGGER.warning("Glass removal step failed: %s", name, exc_info=True)
+
+        def restore_colours() -> None:
+            import System.Drawing  # type: ignore[import-not-found]
+
+            native.BackColor = System.Drawing.ColorTranslator.FromHtml(background)
+            webview = getattr(native, "webview", None)
+            if webview is not None and self._saved_background is not None:
+                webview.DefaultBackgroundColor = self._saved_background
+
+        def repaint() -> None:
+            # Let DWM re-read the frame: SWP_NOMOVE | NOSIZE | NOZORDER | NOACTIVATE | FRAMECHANGED
+            api.user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
             native.Invalidate(True)
-        except Exception:
-            LOGGER.debug("Glass invalidate skipped", exc_info=True)
+
+        step("unhook", lambda: self._unhook(hwnd))
+        step(
+            "backdrop",
+            lambda: api.set_dword(
+                hwnd, DWMWA_SYSTEMBACKDROP_TYPE, int(self._native_backdrop())
+            ),
+        )
+        step("frame", lambda: api.extend_frame(hwnd, SHADOW_MARGIN))
+        step("colours", restore_colours)
+        step("repaint", repaint)
+        if failures:
+            return False
+        self._saved_background = None
         if self._active:
             LOGGER.info("Glass window removed")
         self._active = False
@@ -358,74 +466,54 @@ class GlassController:
             self._send_frame_state(hwnd, True)
             return
         self._unhook(hwnd)
-
-        def procedure(window, message, wparam, lparam, _subclass_id, _data):
-            try:
-                if message == WM_NCACTIVATE and (wparam & 0xFFFFFFFF) == 0:
-                    wparam = 1
-                elif message == WM_NCDESTROY:
-                    api.comctl32.RemoveWindowSubclass(
-                        window, self._callback, SUBCLASS_ID
-                    )
-                    self._subclassed_hwnd = 0
-            except Exception:  # always fall through to the original procedure
-                LOGGER.debug("Glass window procedure error", exc_info=True)
-            return api.comctl32.DefSubclassProc(window, message, wparam, lparam)
-
-        self._callback = api.SubclassProc(procedure)
-        if not api.comctl32.SetWindowSubclass(hwnd, self._callback, SUBCLASS_ID, 0):
-            self._callback = None
+        thunk = api.SubclassProc(self._frame_procedure)
+        if not api.comctl32.SetWindowSubclass(hwnd, thunk, SUBCLASS_ID, 0):
             raise OSError("SetWindowSubclass failed")
+        self._callback = thunk
         self._subclassed_hwnd = hwnd
         self._send_frame_state(hwnd, True)
 
+    def _frame_procedure(
+        self, window, message, wparam, lparam, _subclass_id, _data
+    ) -> int:
+        """The window subclass: WM_NCACTIVATE(FALSE) becomes TRUE, everything else
+        passes through, and no error ever stops the message reaching Windows."""
+        api = self._api
+        try:
+            if message == WM_NCACTIVATE and (wparam & 0xFFFFFFFF) == 0:
+                wparam = 1
+            elif message == WM_NCDESTROY and self._callback is not None:
+                if api.comctl32.RemoveWindowSubclass(
+                    window, self._callback, SUBCLASS_ID
+                ):
+                    self._callback = None
+                else:
+                    self._retired.append(self._callback)
+                self._subclassed_hwnd = 0
+        except Exception:  # always fall through to the original procedure
+            LOGGER.debug("Glass window procedure error", exc_info=True)
+        return api.comctl32.DefSubclassProc(window, message, wparam, lparam)
+
     def _unhook(self, hwnd: int) -> None:
         api = self._api
-        self._stop_watching()
         if api is None or not self._subclassed_hwnd or self._callback is None:
             return
-        target = self._subclassed_hwnd
+        target, thunk = self._subclassed_hwnd, self._callback
         self._subclassed_hwnd = 0
+        self._callback = None
         try:
-            api.comctl32.RemoveWindowSubclass(target, self._callback, SUBCLASS_ID)
+            removed = bool(
+                api.comctl32.RemoveWindowSubclass(target, thunk, SUBCLASS_ID)
+            )
         except Exception:
-            LOGGER.debug("Glass unhook skipped", exc_info=True)
+            removed = False
+            LOGGER.debug("Glass unhook failed", exc_info=True)
+        if not removed:
+            # It may still be installed: Windows keeps calling this thunk.
+            self._retired.append(thunk)
             return
         self._send_frame_state(target, api.is_foreground(target))
 
     def _send_frame_state(self, hwnd: int, active: bool) -> None:
         api = self._win32()
         api.user32.SendMessageW(hwnd, WM_NCACTIVATE, 1 if active else 0, 0)
-
-    def _watch_system_changes(self) -> None:
-        """pywebview re-sets the backdrop to Mica or none on every system
-        preference change; set ours again right after it."""
-        if self._pref_handler is not None:
-            return
-        try:
-            from Microsoft.Win32 import SystemEvents  # type: ignore[import-not-found]
-
-            def on_change(_sender, _args) -> None:
-                if self._active and self._subclassed_hwnd and self._api is not None:
-                    self._api.set_dword(
-                        self._subclassed_hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        DWMSBT_ACRYLIC,
-                    )
-
-            self._pref_handler = on_change
-            SystemEvents.UserPreferenceChanged += on_change
-        except Exception:
-            self._pref_handler = None
-            LOGGER.debug("Glass could not watch system changes", exc_info=True)
-
-    def _stop_watching(self) -> None:
-        handler, self._pref_handler = self._pref_handler, None
-        if handler is None:
-            return
-        try:
-            from Microsoft.Win32 import SystemEvents  # type: ignore[import-not-found]
-
-            SystemEvents.UserPreferenceChanged -= handler
-        except Exception:
-            LOGGER.debug("Glass could not stop watching system changes", exc_info=True)
