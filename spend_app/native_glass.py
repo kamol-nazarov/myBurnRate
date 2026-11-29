@@ -240,9 +240,13 @@ class GlassController:
         self._active = False
         self._failed = False
         self._api: _Win32 | None = None
-        self._callback = None  # the installed subclass procedure
-        self._retired: list = []  # thunks that may still be installed: never freed
+        # One thunk for the life of the controller: Windows may still be
+        # executing it while we remove it (the "off" work arrives as a posted
+        # message on the very window we subclass), so it is never freed.
+        self._thunk = None
         self._subclassed_hwnd = 0
+        self._pending = 0
+        self._pending_lock = threading.Lock()
         self._saved_background = None
         self._pref_handler = None
 
@@ -254,6 +258,11 @@ class GlassController:
     def failed(self) -> bool:
         """The last attempt to apply glass failed (and nothing succeeded since)."""
         return self._failed
+
+    @property
+    def pending(self) -> bool:
+        """An apply or remove timed out and is still queued on the UI thread."""
+        return self._pending > 0
 
     def reset_failure(self) -> None:
         self._failed = False
@@ -375,6 +384,9 @@ class GlassController:
                 state["finished"] = True
                 late = state["abandoned"]
             done.set()
+            if late:
+                with self._pending_lock:
+                    self._pending -= 1
             if late and self._on_late_change is not None:
                 try:
                     self._on_late_change()
@@ -386,6 +398,8 @@ class GlassController:
             with gate:
                 if not state["finished"]:
                     state["abandoned"] = True
+                    with self._pending_lock:
+                        self._pending += 1
                     LOGGER.warning("Glass change is waiting on the UI thread")
                     return None
         return state["ok"]
@@ -428,6 +442,10 @@ class GlassController:
                 failures.append(name)
                 LOGGER.warning("Glass removal step failed: %s", name, exc_info=True)
 
+        def dwm(name: str, result: int) -> None:
+            if result != 0:
+                raise OSError(f"{name} returned {result:#x}")
+
         def restore_colours() -> None:
             import System.Drawing  # type: ignore[import-not-found]
 
@@ -436,21 +454,25 @@ class GlassController:
             if webview is not None and self._saved_background is not None:
                 webview.DefaultBackgroundColor = self._saved_background
 
-        def repaint() -> None:
-            # Let DWM re-read the frame: SWP_NOMOVE | NOSIZE | NOZORDER | NOACTIVATE | FRAMECHANGED
-            api.user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
-            native.Invalidate(True)
-
         step("unhook", lambda: self._unhook(hwnd))
         step(
             "backdrop",
-            lambda: api.set_dword(
-                hwnd, DWMWA_SYSTEMBACKDROP_TYPE, int(self._native_backdrop())
+            lambda: dwm(
+                "backdrop",
+                api.set_dword(
+                    hwnd, DWMWA_SYSTEMBACKDROP_TYPE, int(self._native_backdrop())
+                ),
             ),
         )
-        step("frame", lambda: api.extend_frame(hwnd, SHADOW_MARGIN))
+        step("frame", lambda: dwm("frame", api.extend_frame(hwnd, SHADOW_MARGIN)))
         step("colours", restore_colours)
-        step("repaint", repaint)
+        try:
+            # Let DWM re-read the frame: SWP_NOMOVE | NOSIZE | NOZORDER | NOACTIVATE | FRAMECHANGED.
+            # Cosmetic: a form that is going away may refuse it.
+            api.user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
+            native.Invalidate(True)
+        except Exception:
+            LOGGER.debug("Glass repaint skipped", exc_info=True)
         if failures:
             return False
         self._saved_background = None
@@ -462,14 +484,14 @@ class GlassController:
     def _hook(self, hwnd: int) -> None:
         """Answer "inactive" frame notifications as "active" (see module doc)."""
         api = self._win32()
-        if self._subclassed_hwnd == hwnd and self._callback is not None:
+        if self._subclassed_hwnd == hwnd:
             self._send_frame_state(hwnd, True)
             return
         self._unhook(hwnd)
-        thunk = api.SubclassProc(self._frame_procedure)
-        if not api.comctl32.SetWindowSubclass(hwnd, thunk, SUBCLASS_ID, 0):
+        if self._thunk is None:
+            self._thunk = api.SubclassProc(self._frame_procedure)
+        if not api.comctl32.SetWindowSubclass(hwnd, self._thunk, SUBCLASS_ID, 0):
             raise OSError("SetWindowSubclass failed")
-        self._callback = thunk
         self._subclassed_hwnd = hwnd
         self._send_frame_state(hwnd, True)
 
@@ -482,13 +504,8 @@ class GlassController:
         try:
             if message == WM_NCACTIVATE and (wparam & 0xFFFFFFFF) == 0:
                 wparam = 1
-            elif message == WM_NCDESTROY and self._callback is not None:
-                if api.comctl32.RemoveWindowSubclass(
-                    window, self._callback, SUBCLASS_ID
-                ):
-                    self._callback = None
-                else:
-                    self._retired.append(self._callback)
+            elif message == WM_NCDESTROY and self._subclassed_hwnd:
+                api.comctl32.RemoveWindowSubclass(window, self._thunk, SUBCLASS_ID)
                 self._subclassed_hwnd = 0
         except Exception:  # always fall through to the original procedure
             LOGGER.debug("Glass window procedure error", exc_info=True)
@@ -496,22 +513,19 @@ class GlassController:
 
     def _unhook(self, hwnd: int) -> None:
         api = self._api
-        if api is None or not self._subclassed_hwnd or self._callback is None:
+        if api is None or not self._subclassed_hwnd or self._thunk is None:
             return
-        target, thunk = self._subclassed_hwnd, self._callback
+        target = self._subclassed_hwnd
         self._subclassed_hwnd = 0
-        self._callback = None
         try:
             removed = bool(
-                api.comctl32.RemoveWindowSubclass(target, thunk, SUBCLASS_ID)
+                api.comctl32.RemoveWindowSubclass(target, self._thunk, SUBCLASS_ID)
             )
         except Exception:
             removed = False
             LOGGER.debug("Glass unhook failed", exc_info=True)
         if not removed:
-            # It may still be installed: Windows keeps calling this thunk.
-            self._retired.append(thunk)
-            return
+            return  # the shared thunk stays alive either way
         self._send_frame_state(target, api.is_foreground(target))
 
     def _send_frame_state(self, hwnd: int, active: bool) -> None:

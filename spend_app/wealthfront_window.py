@@ -5539,6 +5539,9 @@ class WindowHost:
                 self.glass.watch(self._on_system_change)
                 self._glass_supported = native_glass.check_support()[0]
                 if self._glass_supported:
+                    # While glass was off nothing kept the title-bar mode (which
+                    # sets Acrylic's tint) in step with the app theme.
+                    _set_theme_chrome(self.hwnd, self._current_dark())
                     self.glass.apply(self._current_background())
                     if self.glass.failed:
                         LOGGER.warning(
@@ -5549,12 +5552,23 @@ class WindowHost:
             else:
                 self.glass.unwatch()
             self.glass.reset_failure()
-            if self.glass.active:
+            # A timed-out apply may still be queued: remove runs after it.
+            if self.glass.active or self.glass.pending:
                 self.glass.remove(self._current_background())
 
     def _on_system_change(self) -> None:
-        """A Windows setting changed (runs after pywebview's own handler, which
-        has just reset the title-bar mode and backdrop from the system theme)."""
+        """A Windows setting changed (this runs after pywebview's own handler,
+        which has just reset the title-bar mode and backdrop from the system
+        theme). The work goes to a worker: the event is raised on a thread the UI
+        thread may be waiting on, and the glass lock can be held by a caller
+        that waits for the UI thread."""
+        threading.Thread(
+            target=self._sync_glass_after_system_change,
+            name="burnrate-glass-sync",
+            daemon=True,
+        ).start()
+
+    def _sync_glass_after_system_change(self) -> None:
         with self.bridge.glass_lock:
             if not self.bridge.glass_enabled:
                 return
@@ -5564,7 +5578,13 @@ class WindowHost:
             if not supported and self.glass.active:
                 self.glass.remove(self._current_background())
                 changed = True
-            elif supported and not self.glass.active and not self.glass.failed:
+            elif (
+                supported
+                and not self.glass.active
+                and not self.glass.pending
+                and not self.glass.failed
+            ):
+                _set_theme_chrome(self.hwnd, self._current_dark())
                 self.glass.apply(self._current_background())
                 changed = True
             elif supported and self.glass.active:
