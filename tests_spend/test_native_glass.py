@@ -5,6 +5,7 @@ Completely hermetic: no real window, no real registry, and no real DWM calls.
 
 from __future__ import annotations
 
+import itertools
 import json
 import sys
 import threading
@@ -345,19 +346,22 @@ def test_state_dict_shapes_and_coerces_values():
         "supported": True,
         "active": False,
         "reason": "",
+        "rev": 0,
     }
     assert native_glass.state_dict(
-        True, False, False, native_glass.REASON_NOT_WINDOWS
+        True, False, False, native_glass.REASON_NOT_WINDOWS, rev=7
     ) == {
         "enabled": True,
         "supported": False,
         "active": False,
         "reason": "not-windows",
+        "rev": 7,
     }
     assert native_glass.REASON_NOT_WINDOWS == "not-windows"
     assert native_glass.REASON_TOO_OLD == "windows-too-old"
     assert native_glass.REASON_TRANSPARENCY_OFF == "transparency-off"
     assert native_glass.REASON_APPLY_FAILED == "apply-failed"
+    assert native_glass.REASON_PENDING == "pending"
 
 
 @pytest.mark.parametrize(
@@ -782,6 +786,21 @@ def test_controller_watch_unwatch_and_dispose_with_zero_hwnd(monkeypatch):
     assert controller.active is False
 
 
+def test_controller_dispose_resets_pending(monkeypatch):
+    controller, _window, _api, _html, _events, deferred = _make_controller(
+        monkeypatch, defer_ui=True
+    )
+    monkeypatch.setattr(native_glass.GlassController._on_ui, "__defaults__", (0.02,))
+
+    assert controller.apply(DARK_BACKGROUND) is None
+    assert len(deferred) == 1
+    assert controller.pending is True
+
+    controller.dispose()
+    assert controller.pending is False
+    assert controller.active is False
+
+
 def test_controller_reassert_backdrop_only_acts_while_active(monkeypatch):
     controller, _window, api, _html, _events, _deferred = _make_controller(monkeypatch)
     assert controller.reassert_backdrop() is False
@@ -826,11 +845,13 @@ def test_bridge_glass_preference_defaults_persists_and_preserves_siblings(
     bridge = DesktopBridge(DemoClient(), preferences=prefs, demo=True)
     assert bridge.glass_enabled is False
     assert bridge.glass_active is False
-    assert bridge.get_initial_state()["glass"] == {
+    initial_glass = bridge.get_initial_state()["glass"]
+    assert initial_glass == {
         "enabled": False,
         "supported": True,
         "active": False,
         "reason": "",
+        "rev": 1,
     }
 
     res = bridge.set_glass_window(True)
@@ -841,8 +862,10 @@ def test_bridge_glass_preference_defaults_persists_and_preserves_siblings(
             "supported": True,
             "active": False,
             "reason": "",
+            "rev": 2,
         },
     }
+    assert res["glass"]["rev"] > initial_glass["rev"]
     saved = json.loads(prefs.read_text(encoding="utf-8"))
     assert saved["glassWindow"] is True
     assert saved["autoFade"] is False
@@ -865,25 +888,32 @@ def test_bridge_glass_state_reads_controller_and_clamps_when_unsupported(
     fake_glass.active = False
     fake_glass.failed = True
     assert bridge.glass_active is False
-    assert bridge.glass_state() == {
+    s1 = bridge.glass_state()
+    assert s1 == {
         "enabled": True,
         "supported": True,
         "active": False,
         "reason": "apply-failed",
+        "rev": 1,
     }
 
     fake_glass.active = True
     fake_glass.failed = False
     assert bridge.glass_active is True
-    assert bridge.glass_state()["active"] is True
+    s2 = bridge.glass_state()
+    assert s2["active"] is True
+    assert s2["rev"] > s1["rev"]
 
     support[:] = [False, "transparency-off"]
-    assert bridge.glass_state() == {
+    s3 = bridge.glass_state()
+    assert s3 == {
         "enabled": True,
         "supported": False,
         "active": False,
         "reason": "transparency-off",
+        "rev": 3,
     }
+    assert s3["rev"] > s2["rev"]
     assert host.glass is fake_glass
 
 
@@ -935,13 +965,132 @@ def test_bridge_set_glass_window_serialises_concurrent_calls(tmp_path, monkeypat
 
     assert state["max_concurrent"] == 1
     assert len(state["order"]) == 2
-    last = state["order"][-1]
+    first, last = state["order"][0], state["order"][-1]
     assert bridge.glass_enabled is last
     assert controller.active is last
     final_state = bridge.glass_state()
     assert final_state["enabled"] == final_state["active"] == last
     assert json.loads(prefs.read_text(encoding="utf-8"))["glassWindow"] is last
-    assert results[last]["glass"] == final_state
+    assert (
+        results[first]["glass"]["rev"]
+        < results[last]["glass"]["rev"]
+        < final_state["rev"]
+    )
+    assert {k: v for k, v in results[last]["glass"].items() if k != "rev"} == {
+        k: v for k, v in final_state.items() if k != "rev"
+    }
+
+
+def test_bridge_glass_rev_is_strictly_increasing_and_unique_under_concurrency(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(native_glass, "check_support", lambda: (True, ""))
+    bridge, _host, _window, _glass = make_host(tmp_path)
+
+    r_init = bridge.get_initial_state()["glass"]["rev"]
+    r_toggle = bridge.set_glass_window(True)["glass"]["rev"]
+    r_after = bridge.glass_state()["rev"]
+    assert 0 < r_init < r_toggle < r_after
+
+    worker_count = 6
+    calls_per_worker = 15
+    barrier = threading.Barrier(worker_count)
+    per_thread_revs: list[list[int]] = [[] for _ in range(worker_count)]
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=2.0)
+        for step in range(calls_per_worker):
+            if step % 3 == 0:
+                rev = bridge.set_glass_window(step % 2 == 0)["glass"]["rev"]
+            else:
+                rev = bridge.glass_state()["rev"]
+            per_thread_revs[idx].append(rev)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(worker_count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    all_revs: list[int] = []
+    for revs in per_thread_revs:
+        assert len(revs) == calls_per_worker
+        assert all(a < b for a, b in itertools.pairwise(revs))
+        all_revs.extend(revs)
+
+    assert len(set(all_revs)) == worker_count * calls_per_worker
+    assert min(all_revs) > r_after
+
+    toggle_res = bridge.set_glass_window(False)
+    after_toggle = bridge.glass_state()
+    assert after_toggle["rev"] > toggle_res["glass"]["rev"] > max(all_revs)
+
+
+def test_bridge_glass_state_pending_reason_precedence_and_controller_timeout_transition(
+    tmp_path, monkeypatch
+):
+    support = [True, ""]
+    monkeypatch.setattr(native_glass, "check_support", lambda: tuple(support))
+    bridge, _host, _window, fake_glass = make_host(tmp_path / "fake")
+
+    # Enabled + supported + pending + not active + not failed -> "pending".
+    bridge._glass_enabled = True
+    fake_glass.active = False
+    fake_glass.failed = False
+    fake_glass.pending = True
+    assert bridge.glass_state()["reason"] == "pending"
+
+    # Failed wins over pending.
+    fake_glass.failed = True
+    assert bridge.glass_state()["reason"] == "apply-failed"
+
+    # Unsupported keeps its own reason even when pending is True.
+    fake_glass.failed = False
+    support[:] = [False, "transparency-off"]
+    assert bridge.glass_state()["reason"] == "transparency-off"
+
+    # Disabled keeps an empty reason even when pending is True.
+    support[:] = [True, ""]
+    bridge._glass_enabled = False
+    assert bridge.glass_state()["reason"] == ""
+
+    # End-to-end with a real GlassController timing out on UI thread, then completing.
+    bridge_r, host_r, _w_r, _fake_r = make_host(tmp_path / "real")
+    pushed: list[tuple[str, tuple]] = []
+    pushed_ev = threading.Event()
+
+    def record_push(method: str, *args) -> None:
+        pushed.append((method, args))
+        pushed_ev.set()
+
+    bridge_r.call_page = record_push
+    controller, _ctrl_win, _api, _html, _events, deferred = _make_controller(
+        monkeypatch,
+        hwnd=1234,
+        defer_ui=True,
+        on_late_change=host_r.push_glass_async,
+    )
+    host_r.glass = controller
+    monkeypatch.setattr(native_glass.GlassController._on_ui, "__defaults__", (0.02,))
+
+    res = bridge_r.set_glass_window(True)
+    assert res["glass"]["enabled"] is True
+    assert res["glass"]["supported"] is True
+    assert res["glass"]["active"] is False
+    assert res["glass"]["reason"] == "pending"
+    assert len(deferred) == 1
+
+    deferred[0]()
+    assert controller.pending is False
+    assert controller.active is True
+    assert pushed_ev.wait(timeout=2.0)
+
+    after = bridge_r.glass_state()
+    assert after["enabled"] is True
+    assert after["supported"] is True
+    assert after["active"] is True
+    assert after["reason"] == ""
+    assert after["rev"] > pushed[-1][1][0]["rev"] > res["glass"]["rev"]
 
 
 # --- WindowHost --------------------------------------------------------------
@@ -963,6 +1112,7 @@ def test_host_set_glass_supported_success_and_disable_including_pending(
         "supported": True,
         "active": True,
         "reason": "",
+        "rev": 1,
     }
 
     bridge.set_theme("light")
@@ -977,6 +1127,7 @@ def test_host_set_glass_supported_success_and_disable_including_pending(
         "supported": True,
         "active": False,
         "reason": "",
+        "rev": 2,
     }
 
     # Disabling while already inactive and not pending does not call remove again.
@@ -1019,6 +1170,7 @@ def test_host_set_glass_apply_failure_records_apply_failed_and_clears_on_off(
             "supported": True,
             "active": False,
             "reason": "apply-failed",
+            "rev": 1,
         },
     }
     assert host.bridge.glass_active is False
@@ -1026,6 +1178,7 @@ def test_host_set_glass_apply_failure_records_apply_failed_and_clears_on_off(
     res_off = bridge.set_glass_window(False)
     assert fake_glass.failed is False
     assert res_off["glass"]["reason"] == ""
+    assert res_off["glass"]["rev"] > res["glass"]["rev"]
 
 
 def test_host_set_glass_unsupported_never_calls_apply(tmp_path, monkeypatch):
@@ -1043,6 +1196,7 @@ def test_host_set_glass_unsupported_never_calls_apply(tmp_path, monkeypatch):
         "supported": False,
         "active": False,
         "reason": "windows-too-old",
+        "rev": 1,
     }
 
     # If glass was somehow active when support vanished, set_glass(True) removes it.
@@ -1136,6 +1290,7 @@ def test_host_set_glass_and_system_change_set_tint_before_apply_and_handle_trans
                     "supported": False,
                     "active": False,
                     "reason": "transparency-off",
+                    "rev": 2,
                 },
             ),
         )
@@ -1153,7 +1308,15 @@ def test_host_set_glass_and_system_change_set_tint_before_apply_and_handle_trans
     assert pushed == [
         (
             "setGlass",
-            ({"enabled": True, "supported": True, "active": True, "reason": ""},),
+            (
+                {
+                    "enabled": True,
+                    "supported": True,
+                    "active": True,
+                    "reason": "",
+                    "rev": 3,
+                },
+            ),
         )
     ]
 
@@ -1230,16 +1393,111 @@ def test_host_on_system_change_offloads_to_thread_without_blocking_on_glass_lock
     assert ("remove", DARK_BACKGROUND) in fake_glass.calls
 
 
+def test_host_sync_glass_after_system_change_returns_early_when_quitting(
+    tmp_path, monkeypatch
+):
+    def forbidden_support():
+        raise AssertionError("check_support must not run when quitting")
+
+    monkeypatch.setattr(host_module.native_glass, "check_support", forbidden_support)
+    bridge, host, _window, fake_glass = make_host(tmp_path / "already")
+    pushed: list[tuple[str, tuple]] = []
+    bridge.call_page = lambda method, *args: pushed.append((method, args))
+    bridge._glass_enabled = True
+    host.quitting = True
+
+    host._sync_glass_after_system_change()
+    assert fake_glass.calls == []
+    assert pushed == []
+
+    # Quitting becomes True while waiting on glass_lock -> inner guard exits cleanly.
+    bridge2, host2, _window2, fake_glass2 = make_host(tmp_path / "race")
+    pushed2: list[tuple[str, tuple]] = []
+    bridge2.call_page = lambda method, *args: pushed2.append((method, args))
+    bridge2._glass_enabled = True
+    host2.quitting = False
+
+    worker = threading.Thread(target=host2._sync_glass_after_system_change)
+    with bridge2.glass_lock:
+        worker.start()
+        time.sleep(0.03)
+        host2.quitting = True
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert fake_glass2.calls == []
+    assert pushed2 == []
+
+
+def test_host_push_glass_async_uses_daemon_thread_and_does_not_block_on_glass_lock(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(host_module.native_glass, "check_support", lambda: (True, ""))
+    bridge, host, _window, fake_glass = make_host(tmp_path)
+    bridge._glass_enabled = True
+    fake_glass.active = True
+
+    pushed: list[tuple[str, tuple]] = []
+    thread_meta: list[tuple[str, bool]] = []
+    pushed_ev = threading.Event()
+
+    def record_call(method: str, *args) -> None:
+        t = threading.current_thread()
+        thread_meta.append((t.name, t.daemon))
+        pushed.append((method, args))
+        pushed_ev.set()
+
+    bridge.call_page = record_call
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_lock() -> None:
+        with bridge.glass_lock:
+            lock_held.set()
+            release_lock.wait(timeout=3.0)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert lock_held.wait(timeout=2.0)
+
+    try:
+        start = time.monotonic()
+        host.push_glass_async()
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.5
+        assert pushed == []
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    assert pushed_ev.wait(timeout=2.0)
+    assert thread_meta == [("burnrate-glass-push", True)]
+    assert len(pushed) == 1
+    assert pushed[0][0] == "setGlass"
+    state = pushed[0][1][0]
+    assert state["enabled"] is True
+    assert state["supported"] is True
+    assert state["active"] is True
+    assert state["reason"] == ""
+    assert isinstance(state["rev"], int) and state["rev"] >= 1
+
+
 def test_host_wires_real_controller_callbacks_and_native_backdrop(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(host_module.native_glass, "check_support", lambda: (True, ""))
     bridge, host, _window, real_glass = make_host(tmp_path, replace_glass=False)
     pushed: list[tuple[str, tuple]] = []
-    bridge.call_page = lambda method, *args: pushed.append((method, args))
+    pushed_ev = threading.Event()
+
+    def record_push(method: str, *args) -> None:
+        pushed.append((method, args))
+        pushed_ev.set()
+
+    bridge.call_page = record_push
 
     assert isinstance(real_glass, native_glass.GlassController)
-    assert real_glass._on_late_change == host.push_glass
+    assert real_glass._on_late_change == host.push_glass_async
 
     monkeypatch.setattr(host_module, "system_prefers_dark", lambda: True)
     assert real_glass._native_backdrop() == 2
@@ -1249,10 +1507,19 @@ def test_host_wires_real_controller_callbacks_and_native_backdrop(
     bridge._glass_enabled = True
     real_glass._active = True
     real_glass._on_late_change()
+    assert pushed_ev.wait(timeout=2.0)
     assert pushed == [
         (
             "setGlass",
-            ({"enabled": True, "supported": True, "active": True, "reason": ""},),
+            (
+                {
+                    "enabled": True,
+                    "supported": True,
+                    "active": True,
+                    "reason": "",
+                    "rev": 1,
+                },
+            ),
         )
     ]
 
@@ -1317,7 +1584,15 @@ def test_host_on_before_show_and_on_shown_glass_lifecycle(tmp_path, monkeypatch)
     assert pushed_on == [
         (
             "setGlass",
-            ({"enabled": True, "supported": True, "active": True, "reason": ""},),
+            (
+                {
+                    "enabled": True,
+                    "supported": True,
+                    "active": True,
+                    "reason": "",
+                    "rev": 1,
+                },
+            ),
         )
     ]
 
@@ -1348,6 +1623,7 @@ def test_host_on_before_show_and_on_shown_glass_lifecycle(tmp_path, monkeypatch)
                     "supported": True,
                     "active": False,
                     "reason": "apply-failed",
+                    "rev": 1,
                 },
             ),
         )
