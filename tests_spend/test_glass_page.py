@@ -169,6 +169,10 @@ def test_glass_css_block_isolation_and_tokens():
 
     rest_of_stylesheet = text[style_start:glass_start] + text[glass_end:style_end]
     assert "data-glass" not in rest_of_stylesheet
+    # guard rail: no --glass-* token is read (or set) anywhere but inside the glass block
+    assert "--glass-" not in rest_of_stylesheet
+    assert "var(--glass-" not in text[:style_start] + text[style_end:]
+    assert text.count("var(--glass-") == glass_block.count("var(--glass-") > 0
 
 
 # ---- browser checks ---------------------------------------------------------------
@@ -385,7 +389,17 @@ const pushed = {
   desc: document.getElementById('sw_glassDesc').textContent,
   attr: document.documentElement.dataset.glass,
 };
-report({ initial, pushed });
+const snap = () => ({
+  checked: sw.getAttribute('aria-checked'),
+  disabled: sw.disabled,
+  desc: document.getElementById('sw_glassDesc').textContent,
+  attr: document.documentElement.dataset.glass,
+});
+burnrateHost.setGlass({ enabled: true, supported: true, active: false, reason: 'pending' });
+const pending = snap();
+burnrateHost.setGlass({ enabled: true, supported: true, active: false, reason: 'apply-failed' });
+const failed = snap();
+report({ initial, pushed, pending, failed });
 """
 
 
@@ -417,9 +431,22 @@ def test_glass_switch_enabled_but_inactive_with_reason(tmp_path):
         "checked": "true",
         "onClass": True,
         "disabled": False,
-        "desc": "Not available on this PC",
+        "desc": "Could not turn glass on. Try again.",
         "attr": "off",
         "autofadeDesc": AUTOFADE_DEFAULT_DESC,
+    }
+    # a switch still turning on says so; a failed one can be tried again (still enabled and clickable)
+    assert r["pending"] == {
+        "checked": "true",
+        "disabled": False,
+        "desc": "Turning on…",
+        "attr": "off",
+    }
+    assert r["failed"] == {
+        "checked": "true",
+        "disabled": False,
+        "desc": "Could not turn glass on. Try again.",
+        "attr": "off",
     }
     assert r["pushed"] == {
         "checked": "true",
@@ -762,3 +789,93 @@ def test_computed_styles_with_glass_off(tmp_path, theme):
     expected_rgb = [242, 245, 250] if theme == "light" else [11, 14, 20]
     assert r["html"]["rgb"] == expected_rgb and r["html"]["a"] == 1
     assert r["shell"]["rgb"] == expected_rgb and r["shell"]["a"] == 1
+
+
+REV_PROBE = """
+await until(() => document.querySelector('.provider-row'));
+await openSettings('general');
+await wait(40);
+const sw = document.getElementById('sw_glass');
+const snap = () => ({
+  enabled: state.glass.enabled,
+  active: state.glass.active,
+  attr: document.documentElement.dataset.glass,
+  checked: sw.getAttribute('aria-checked'),
+});
+const g = (enabled, active, rev) => {
+  const o = { enabled, supported: true, active, reason: '' };
+  if (rev !== undefined) o.rev = rev;
+  return o;
+};
+const out = { boot: snap() };
+
+// a push older than what boot applied (rev 5) is ignored
+burnrateHost.setGlass(g(false, false, 3));
+out.stalePush = snap();
+// a newer push applies
+burnrateHost.setGlass(g(true, true, 7));
+out.newerPush = snap();
+// an older push landing after it is ignored again
+burnrateHost.setGlass(g(false, false, 6));
+out.olderAfterNewer = snap();
+// an equal rev is the same state and applies
+burnrateHost.setGlass(g(true, true, 7));
+out.equalRev = snap();
+
+// a toggle whose result is older than what is applied: dropped, and the switch shows the applied
+// state rather than the optimistic flip
+window.__nextGlass = { ok: true, glass: g(false, false, 2) };
+await window.toggleGlassWindow();
+out.staleToggleResult = snap();
+
+// a toggle result that is newer applies
+window.__nextGlass = { ok: true, glass: g(false, false, 9) };
+await window.toggleGlassWindow();
+out.newerToggleResult = snap();
+
+// a state without rev (an older host) applies as before, and does not move the remembered rev
+burnrateHost.setGlass(g(true, true));
+out.noRev = snap();
+burnrateHost.setGlass(g(false, false, 8));
+out.afterNoRevStillGuarded = snap();
+report(out);
+"""
+
+
+@needs_chrome
+@browser
+def test_glass_states_with_a_lower_rev_are_ignored_whichever_way_they_arrive(tmp_path):
+    api_js = (
+        "api.set_glass_window = async function (v) { "
+        "window.__calls.push(['set_glass_window', v]); return window.__nextGlass; };"
+    )
+    init = {
+        "glass": {
+            "enabled": True,
+            "supported": True,
+            "active": True,
+            "reason": "",
+            "rev": 5,
+        }
+    }
+    r = probe(
+        build_page(
+            pref="light", init=init, api_js=api_js, probe=REV_PROBE, extra_css=FAST
+        ),
+        440,
+        tmp_path,
+        height=640,
+    )
+    on = {"enabled": True, "active": True, "attr": "on", "checked": "true"}
+    off = {"enabled": False, "active": False, "attr": "off", "checked": "false"}
+    assert r["boot"] == on
+    assert r["stalePush"] == on
+    assert r["newerPush"] == on
+    assert r["olderAfterNewer"] == on
+    assert r["equalRev"] == on
+    assert r["staleToggleResult"] == on
+    assert r["newerToggleResult"] == off
+    assert r["noRev"] == on
+    assert (
+        r["afterNoRevStillGuarded"] == on
+    )  # rev 8 < 9: still ignored after a rev-less state

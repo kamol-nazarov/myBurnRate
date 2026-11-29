@@ -22,22 +22,45 @@ def _quota_fixture() -> str:
     now = datetime.now(UTC)
     definitions = [
         ("gemini-5h", "Antigravity Gemini models · Five-hour remaining", 7, 26_300_000),
-        ("gemini-weekly", "Antigravity Gemini models · Weekly remaining", 56, 565_400_000),
+        (
+            "gemini-weekly",
+            "Antigravity Gemini models · Weekly remaining",
+            56,
+            565_400_000,
+        ),
         ("3p-5h", "Antigravity Claude/GPT models · Five-hour remaining", 0, 0),
-        ("3p-weekly", "Antigravity Claude/GPT models · Weekly remaining", 45, 46_000_000),
+        (
+            "3p-weekly",
+            "Antigravity Claude/GPT models · Weekly remaining",
+            45,
+            46_000_000,
+        ),
     ]
     rows = [
-        {"limitKey": key, "label": label, "pct": used, "unit": "pct",
-         "resetsAt": (now + timedelta(hours=3, minutes=34)).isoformat()}
+        {
+            "limitKey": key,
+            "label": label,
+            "pct": used,
+            "unit": "pct",
+            "resetsAt": (now + timedelta(hours=3, minutes=34)).isoformat(),
+        }
         for key, label, used, _ in definitions
     ]
     report = DemoClient().snapshot("today", "all")
     report["providers"] = merge_provider_entries(
         {"tools": []},
-        {"capacity": [{"providerKey": "antigravity", "title": "Antigravity", "rows": rows}]},
-        {"windowTokens": {"antigravity": {
-            key: {"tokens": tokens} for key, _, _, tokens in definitions
-        }}},
+        {
+            "capacity": [
+                {"providerKey": "antigravity", "title": "Antigravity", "rows": rows}
+            ]
+        },
+        {
+            "windowTokens": {
+                "antigravity": {
+                    key: {"tokens": tokens} for key, _, _, tokens in definitions
+                }
+            }
+        },
     )
     setup = """
 <style>.drawer-collapse,.drawer-box{transition:none!important;transform:none!important}</style>
@@ -107,8 +130,10 @@ document.querySelector('#native').addEventListener('load', async () => {
         report = _probe(html)
         assert report["fontLoaded"] is True
         assert report["titles"] == [
-            "Gemini · Five-hour", "Gemini · Weekly",
-            "Claude / GPT · Five-hour", "Claude / GPT · Weekly",
+            "Gemini · Five-hour",
+            "Gemini · Weekly",
+            "Claude / GPT · Five-hour",
+            "Claude / GPT · Weekly",
         ]
         assert report["values"] == ["93%", "44%", "100%", "55%"]
         for case in report["cases"]:
@@ -169,6 +194,9 @@ for (const width of [304, 320, 336, 360, 364, 380, 440, 480]) {
     const p = line.querySelector('.pc-bp').getBoundingClientRect();
     if (n.right > p.left + 1) issues.push('bar-name-overlap:' + i);
     if (p.right > card.right + 1) issues.push('bar-overflow:' + i);
+    const track = line.parentElement.querySelector('.pc-track').getBoundingClientRect();
+    if (track.right > card.right + 1 || track.left < card.left - 1) issues.push('bar-track-overflow:' + i);
+    if (track.width < 20) issues.push('bar-track-collapsed:' + i);
   });
   document.querySelectorAll('.pc-stat > *').forEach((el, i) => {
     if (clipped(el)) issues.push('headline-clipped:' + i);
@@ -233,7 +261,11 @@ report({ out, tokens: document.querySelector('#metricRate').textContent });
 def test_native_rows_hero_and_summary_fit_at_compact_widths(tmp_path, pref):
     if not CHROME.exists():
         pytest.skip("Google Chrome is needed for native layout evidence")
-    html = build_page(pref=pref, probe=FIT_PROBE, extra_css="*{animation:none!important;transition:none!important}")
+    html = build_page(
+        pref=pref,
+        probe=FIT_PROBE,
+        extra_css="*{animation:none!important;transition:none!important}",
+    )
     report = probe(html, 380, tmp_path, height=800)
     for case in report["out"]:
         assert case["actual"] == case["width"], case

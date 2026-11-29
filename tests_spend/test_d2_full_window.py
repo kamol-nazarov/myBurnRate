@@ -158,7 +158,7 @@ report({
 @needs_chrome
 @browser
 @pytest.mark.parametrize("pref", ["light", "dark"])
-def test_limits_follow_the_contract_with_real_logos_and_refill_lanes(tmp_path, pref):
+def test_limits_follow_the_contract_with_real_logos_and_level_bars(tmp_path, pref):
     html = build_page(
         pref=pref,
         color_scheme=pref,
@@ -273,6 +273,11 @@ report({
   balanceHead: g[4].querySelector('.pc-head').textContent,
   balanceSub: g[4].querySelector('.pc-sub').textContent,
   sub: document.getElementById('providersSub').textContent,
+  heads: g.map(x => x.querySelector('.pc-head').textContent),
+  barCounts: g.map(x => x.querySelectorAll('.pc-bar').length),
+  barLimits: g.map(x => [...x.querySelectorAll('.pc-bar')].map(b => b.dataset.limit)),
+  fills: g.map(x => [...x.querySelectorAll('.pc-bar .pc-fill')].map(f => f.style.width)),
+  pcts: g.map(x => [...x.querySelectorAll('.pc-bar .pc-bp')].map(b => b.textContent)),
 });
 """
 
@@ -297,6 +302,19 @@ def test_an_older_service_without_the_contract_fields_still_renders(tmp_path):
     assert r["balanceHead"] == "$23.40 left"
     assert r["balanceSub"] == "Runway ~42d at recent pace"
     assert r["sub"] == "5 providers · your order"
+    # structure, not wording: one headline per card and one bar per percent limit, widths = share left
+    report = d2_report("old-service")
+    pct = [
+        [w for w in p["windows"] if w.get("unit") != "usd"] for p in report["providers"]
+    ]
+    assert r["barCounts"] == [len(ws) for ws in pct]
+    assert r["barLimits"] == [[w["limitKey"] for w in ws] for ws in pct]
+    assert r["fills"] == [[f"{w['remainingPct']:g}%" for w in ws] for ws in pct]
+    assert r["pcts"] == [[f"{round(w['remainingPct'])}%" for w in ws] for ws in pct]
+    assert [h for h, ws in zip(r["heads"], pct) if ws] and all(
+        re.fullmatch(r"\d+% left", h) for h, ws in zip(r["heads"], pct) if ws
+    )
+    assert r["heads"][4] == "$23.40 left" and r["barCounts"][4] == 0
 
 
 PROFILES_PROBE = """
@@ -432,7 +450,7 @@ report({
 @needs_chrome
 @browser
 @pytest.mark.parametrize("pref", ["light", "dark"])
-def test_lanes_claim_no_usable_time_without_a_forecast_and_none_when_exhausted(
+def test_bars_make_no_pace_claim_without_a_forecast_and_flag_exhausted_limits(
     tmp_path, pref
 ):
     html = build_page(
@@ -519,7 +537,7 @@ report({
 
 @needs_chrome
 @browser
-def test_an_unavailable_provider_is_a_muted_lane_with_its_reason(tmp_path):
+def test_an_unavailable_provider_is_a_muted_bar_with_its_reason(tmp_path):
     html = build_page(
         pref="light",
         report=d2_report("unavailable"),
@@ -608,7 +626,7 @@ report({
 
 @needs_chrome
 @browser
-def test_an_older_service_headline_without_windows_is_a_summary_row_not_an_empty_card(
+def test_an_older_service_headline_without_windows_is_a_headline_card_not_an_empty_card(
     tmp_path,
 ):
     html = build_page(
@@ -1101,9 +1119,7 @@ report({
 @needs_chrome
 @browser
 @pytest.mark.parametrize("pref", ["light", "dark"])
-def test_the_level_bar_is_soft_but_meets_non_text_contrast_against_the_track(
-    tmp_path, pref
-):
+def test_level_bar_fills_meet_non_text_contrast_against_the_track(tmp_path, pref):
     html = build_page(
         pref=pref,
         color_scheme=pref,
@@ -1117,7 +1133,7 @@ def test_the_level_bar_is_soft_but_meets_non_text_contrast_against_the_track(
         assert r[tone]["ratio"] >= 3.0, (pref, tone, r[tone])
 
 
-def test_the_default_canvas_state_has_no_level_lanes_so_the_extra_legend_stays_hidden():
+def test_every_quota_window_in_the_canvas_fixture_carries_a_pace_forecast():
     # structural: every quota window in the canvas fixture carries a pace forecast
     from tests_spend.d2_fixtures import d2_report as build
 
@@ -1154,7 +1170,7 @@ report(out);
 
 @needs_chrome
 @browser
-def test_the_time_ruler_and_timeline_legend_only_show_while_a_lane_uses_the_time_axis(
+def test_a_bar_switches_between_no_forecast_and_tight_pace_in_place_without_a_time_axis(
     tmp_path,
 ):
     report = d2_report("level-only")

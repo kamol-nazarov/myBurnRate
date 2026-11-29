@@ -826,3 +826,131 @@ def test_chevron_shows_when_expanded_and_stays_hidden_on_other_cards(tmp_path):
     assert r["rest"] == 0.0
     assert r["expanded"] > 0.5 and r["expandedRest"] == 0.0
     assert r["focusVisible"] in ("not-focus-visible",) or r["focusVisible"] > 0.5
+
+
+ANNOUNCE_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-item').length >= 6);
+const live = () => document.getElementById('liveRegion').textContent;
+const move = async (key, k) => {
+  const row = document.querySelector('#providerList .provider-row[data-row-key="' + key + '"]');
+  row.focus();
+  row.dispatchEvent(new KeyboardEvent('keydown', { key: k, altKey: true, bubbles: true }));
+  await wait(120);
+  return live();
+};
+const out = {};
+out.work = await move('claude-code-work', 'ArrowUp');
+out.personal = await move('claude-code', 'ArrowDown');
+out.plain = await move('grok', 'ArrowDown');
+report(out);
+"""
+
+
+@needs_chrome
+@browser
+def test_alt_arrow_announcement_names_the_profile_as_well_as_the_provider(tmp_path):
+    report = d2_report("profiles")
+    keys = [p["key"] for p in report["providers"]]
+    assert len(keys) == 6
+    html = build_page(
+        pref="dark",
+        report=report,
+        probe=ANNOUNCE_PROBE,
+        extra_css=FAST,
+        motion="reduce",
+    )
+    r = probe(html, 440, tmp_path, height=640)
+    # two profiles of one provider must not both announce as "Claude Code"
+    assert r["work"] == "Claude Code, Work moved to position 3 of 6"
+    assert r["personal"].startswith("Claude Code, ")
+    assert r["personal"] != r["work"] and r["personal"].endswith(" of 6")
+    assert r["plain"] == "Grok Build moved to position 6 of 6"
+
+
+MIXED_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-item').length >= 1);
+const c = document.querySelector('#providerList .provider-item');
+report({
+  head: c.querySelector('.pc-head').textContent,
+  headCls: c.querySelector('.pc-head').className,
+  sub: c.querySelector('.pc-sub')?.textContent,
+  quiet: c.querySelector('.provider-sub')?.textContent,
+  bars: [...c.querySelectorAll('.pc-bar')].map(b => b.dataset.limit),
+  cols: c.querySelector('.pc-bars').style.gridTemplateColumns,
+});
+"""
+
+
+@needs_chrome
+@browser
+def test_a_provider_with_both_a_balance_and_percent_limits_keeps_its_balance_visible(
+    tmp_path,
+):
+    base = d2_report()
+    mixed = _provider(
+        "mixed",
+        "Mixed AI",
+        "Max",
+        [
+            _window("5h", "5-hour window", 60.0, 2.0, pace=_pace("safe", 9.0, None)),
+            _window("balance", "Balance", None, None, unit="usd", remainingUsd=23.4),
+        ],
+        level="ok",
+        text="resets in 2h",
+    )
+    mixed["displayRank"] = 0
+    base["providers"] = [mixed]
+    html = build_page(pref="light", report=base, probe=MIXED_PROBE, extra_css=FAST)
+    r = probe(html, 440, tmp_path, height=640)
+    # the limit stays the headline and gets its bar; the dollar balance rides in the quiet line
+    assert r["head"] == "60% left" and "is-ok" in r["headCls"]
+    assert r["bars"] == ["5h"]
+    assert r["quiet"] == "Max · $23.40 left"
+
+
+PINS_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-item').length >= 3);
+const cards = [...document.querySelectorAll('#providerList .provider-item')];
+const sh = document.querySelector('#providersCard > .sh');
+report({
+  titles: cards.map(c => c.querySelector('.provider-row').getAttribute('title')),
+  levels: cards.map(c => c.dataset.level),
+  labels: cards.map(c => [...c.querySelectorAll('.tile-ident > .sr-only')].map(s => s.textContent)),
+  tooltip: sh.getAttribute('title'),
+});
+"""
+
+
+@needs_chrome
+@browser
+def test_row_hover_summary_out_of_quota_label_and_header_guidance_are_pinned(tmp_path):
+    base = d2_report()
+    out = _provider(
+        "out-ai",
+        "Out AI",
+        "Max",
+        [_window("5h", "5-hour window", 0.0, 3.0, pace=None)],
+        level="out",
+        text="out · resets in 3h",
+    )
+    out["burn"] = {**out["burn"], "dayTokens": 0}
+    nodata = copy.deepcopy(out)
+    nodata.update(key="no-data-ai", name="No Data AI")
+    nodata["urgency"] = {"level": "ok", "limitKey": "5h", "text": "resets in 3h"}
+    nodata["burn"] = {**out["burn"], "dayTokens": None}
+    some = copy.deepcopy(out)
+    some.update(key="some-ai", name="Some AI")
+    some["urgency"] = {"level": "ok", "limitKey": "5h", "text": "resets in 3h"}
+    some["burn"] = {**out["burn"], "dayTokens": 2900000}
+    base["providers"] = [out, nodata, some]
+    _rank(base, ["out-ai", "no-data-ai", "some-ai"])
+    html = build_page(pref="light", report=base, probe=PINS_PROBE, extra_css=FAST)
+    r = probe(html, 440, tmp_path, height=640)
+    assert r["levels"][0] == "out" and "Out of quota" in r["labels"][0]
+    # the row's hover summary: tokens today, none recorded, or no data
+    assert r["titles"][0] == "No tokens recorded today"
+    assert r["titles"][1] == "No token data for today"
+    assert re.fullmatch(r"Today: [\d.]+[KMB]? tokens", r["titles"][2]), r["titles"][2]
+    # the header tooltip carries the guidance the hint line used to
+    assert "Alt+Up" in r["tooltip"] and "Alt+Down" in r["tooltip"]
+    assert "Drag to sort" in r["tooltip"] and "tokens and models" in r["tooltip"]
