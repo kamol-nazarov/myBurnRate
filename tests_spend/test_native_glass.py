@@ -443,6 +443,15 @@ def test_transparency_registry_values_including_none_and_missing(monkeypatch):
 # --- real GlassController ----------------------------------------------------
 
 
+class _WindowsSys:
+    """`sys` as native_glass sees it on Windows; all else is the real module."""
+
+    platform = "win32"
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
 def _make_controller(
     monkeypatch,
     *,
@@ -453,6 +462,11 @@ def _make_controller(
 ):
     seen_html, event_hook = install_fake_dotnet(monkeypatch)
     fake_api = FakeWin32()
+    # The controller is inert off Windows. These tests drive it against the fake
+    # Win32 layer, so they must behave the same on the Linux and macOS CI jobs:
+    # native_glass sees a Windows `sys`, while the real `sys.platform` (and with
+    # it pytest and every other module) is left alone.
+    monkeypatch.setattr(native_glass, "sys", _WindowsSys())
     deferred: list = []
     if defer_ui:
         monkeypatch.setattr(
