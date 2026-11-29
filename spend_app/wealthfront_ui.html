@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme-pref="system">
+<html lang="en" data-theme-pref="system" data-glass="off">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'">
@@ -123,7 +123,6 @@
   --shadow-btn-hover: 0 4px 12px rgba(37, 99, 235, 0.28);
   --shadow-drop-settle: 0 0 0 2px var(--accent), 0 10px 26px rgba(37, 99, 235, 0.22);
   --hero-glow: radial-gradient(circle, rgba(59, 130, 246, 0.16), transparent 70%);
-  --danger-card-grad: linear-gradient(95deg, rgba(225, 29, 72, 0.08), rgba(225, 29, 72, 0.01));
   --dock-bg: rgba(255, 255, 255, 0.90);
   --dock-bd: rgba(15, 23, 42, 0.11);
   --dock-sep: rgba(15, 23, 42, 0.10);
@@ -249,7 +248,6 @@ html[data-theme="dark"] {
   --shadow-btn-hover: 0 4px 14px rgba(59, 130, 246, 0.36);
   --shadow-drop-settle: 0 0 0 2px var(--accent), 0 10px 26px rgba(59, 130, 246, 0.30);
   --hero-glow: radial-gradient(circle, rgba(59, 130, 246, 0.22), transparent 70%);
-  --danger-card-grad: linear-gradient(95deg, rgba(244, 63, 94, 0.16), rgba(244, 63, 94, 0.03));
   --dock-bg: rgba(21, 26, 38, 0.88);
   --dock-bd: rgba(255, 255, 255, 0.11);
   --dock-sep: rgba(255, 255, 255, 0.10);
@@ -1057,20 +1055,6 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
   text-overflow: ellipsis;
   min-width: 0;
 }
-
-.provider-rem {
-  font-size: 12.5px;
-  font-weight: 720;
-  letter-spacing: -0.015em;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums lining-nums;
-  font-feature-settings: "tnum" 1, "lnum" 1;
-  white-space: nowrap;
-}
-.provider-rem.tone-mint { color: var(--mint); }
-.provider-rem.tone-warn { color: var(--warn); }
-.provider-rem.tone-danger { color: var(--danger-ink); }
-.provider-rem.tone-muted { color: var(--ink-secondary); font-weight: 620; }
 
 .chevron {
   color: var(--ink-tertiary);
@@ -4292,22 +4276,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 
 /* Limits */
 .providers-section { gap: 6px; }
-.ticks {
-  position: relative;
-  height: 14px;
-  margin: 4px calc(var(--lane-pct) + var(--lane-gap)) 0 calc(var(--lane-name) + var(--lane-gap));
-  font-size: 10.5px;
-  color: var(--ink-tertiary);
-}
-.ticks[hidden] { display: none; }
-.ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
-.ticks span.is-first { transform: none; }
-.ticks span.is-last { transform: translateX(-100%); }
-@media (max-width: 420px) {
-  /* on a narrow track the 6h label would sit on top of "now" */
-  .ticks span:nth-child(2) { display: none; }
-}
-
 .logo-badge {
   width: 24px;
   height: 24px;
@@ -4324,83 +4292,11 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
-.tag {
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 2px 7px;
-  border-radius: 999px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.tag.soon { color: var(--danger-ink); background: var(--danger-bg); }
-.tag.warn { color: var(--warn); background: var(--warn-bg); }
-
-.lanes { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .provider-speed {
   margin: 0 0 2px 32px;
   font-size: 10.5px;
   color: var(--ink-secondary);
 }
-.lane {
-  display: grid;
-  grid-template-columns: var(--lane-name) minmax(0, 1fr) var(--lane-pct);
-  column-gap: var(--lane-gap);
-  row-gap: 1px;
-  align-items: center;
-  min-width: 0;
-}
-.lane-name { font-size: 11.5px; font-weight: 600; line-height: 1.2; color: var(--ink-secondary); overflow-wrap: anywhere; }
-.lane-track { position: relative; height: 16px; min-width: 0; }
-.lane-base { position: absolute; left: 0; right: 0; top: 5px; height: 6px; border-radius: 3px; background: var(--track); }
-.lane-grid { position: absolute; top: 0; bottom: 0; width: 1px; margin-left: -0.5px; background: var(--divider); }
-.lane-use { position: absolute; left: 0; top: 4px; height: 8px; border-radius: 4px; background: var(--accent); }
-/* A level bar is a soft fill with an accent outline: distinct from the solid timeline fill, and 3:1 against the track */
-.lane-level { position: absolute; left: 0; top: 4px; height: 8px; border-radius: 4px; background: var(--lane-level); box-shadow: inset 0 0 0 1px var(--accent); }
-.lane-dry {
-  position: absolute;
-  top: 4px;
-  height: 8px;
-  border-radius: 4px;
-  border: 1px dashed var(--amber);
-  background: var(--surface);
-}
-.lane-dot { position: absolute; top: 4px; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%; background: var(--amber); }
-.lane-refill { position: absolute; top: 0; width: 3px; height: 16px; margin-left: -1.5px; border-radius: 2px; background: var(--mint); }
-.lane.is-soon .lane-dry { border-color: var(--danger); }
-.lane.is-soon .lane-dot { background: var(--danger); }
-.lane-pct { font-size: 13px; font-weight: 800; text-align: right; color: var(--ink); }
-.lane.is-soon .lane-pct { color: var(--danger-ink); }
-.lane-note { grid-column: 2 / 4; font-size: 10.5px; color: var(--ink-secondary); }
-.lane.is-warn .lane-note { color: var(--warn); font-weight: 700; }
-.lane.is-soon .lane-note { color: var(--danger-ink); font-weight: 700; }
-.lane.is-muted .lane-name,
-.lane.is-muted .lane-pct,
-.lane.is-muted .lane-note { color: var(--ink-tertiary); }
-.lane.is-muted .lane-base { background: transparent; border: 1px dashed var(--track-muted); height: 6px; }
-
-.balrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
-.balrow strong.provider-rem { font-size: 20px; font-weight: 800; }
-.balrow span { font-size: 11px; color: var(--ink-secondary); min-width: 0; }
-
-.leg {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  margin: 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--divider);
-  font-size: 10.5px;
-  color: var(--ink-secondary);
-}
-.leg[hidden] { display: none; }
-.leg i { display: inline-block; width: 12px; height: 6px; margin-right: 4px; border-radius: 3px; vertical-align: 1px; }
-.leg .u { background: var(--accent); }
-.leg .d { border: 1px dashed var(--amber); background: var(--surface); }
-.leg .r { width: 3px; background: var(--mint); }
-.leg .l { background: var(--lane-level); box-shadow: inset 0 0 0 1px var(--accent); }
-.leg span[hidden] { display: none; }
-.leg-time[hidden] { display: none; }
-
 .provider-item .drawer-collapse { margin-top: -2px; }
 .drawer-box { transform: none; }
 .burn-section-label.burn-first { border-top: none; padding-top: 0; }
@@ -4651,26 +4547,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .provider-name {
     font-size: 11.8px;
   }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .provider-sub {
-    display: none;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .lane {
-    --lane-name: 44px;
-    --lane-pct: 32px;
-    --lane-gap: 5px;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .lane-name {
-    font-size: 10.5px;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .lane-pct {
-    font-size: 11.5px;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .balrow {
-    gap: 2px 5px;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .balrow strong.provider-rem {
-    font-size: 16px;
-  }
 }
 
 /* Permanently docked utility bar at the bottom of the window */
@@ -4785,9 +4661,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .balance-value,
 .glance-usd,
 .glance-kpi-right b,
-.lane-pct,
-.provider-rem,
-.balrow strong.provider-rem,
 .limit-val,
 .burn-stat-val,
 .breakdown-val,
@@ -4806,7 +4679,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .view-tab-badge,
 .view-tab-meta,
 .chart-axis,
-.ticks,
 .err-banner code {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums lining-nums;
@@ -5406,18 +5278,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   font-size: 10.5px;
   color: var(--ink-tertiary);
 }
-.providers-section:not(.is-onboarding) > .sec-hint {
-  padding: 0 3px;
-  margin-top: -4px;
-  font-size: 10.5px;
-}
-.providers-section:not(.is-onboarding) > .ticks {
-  padding: 0 13px;
-}
-.providers-section:not(.is-onboarding) > .leg {
-  border-top: none;
-  padding: 2px 4px 0;
-}
 
 /* Force clean 1-column Copilot Pulse floating provider cards at all widths */
 #providerList,
@@ -5442,10 +5302,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 #providerList > .provider-item:first-child {
   padding-top: 12px !important;
   border-top: 1px solid var(--border) !important;
-}
-#providerList > .provider-item:not(.is-calm) {
-  border-color: var(--danger-border) !important;
-  background-image: var(--danger-card-grad) !important;
 }
 body:not(.dragging-active) #providerList > .provider-item:hover,
 body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open):hover {
@@ -5476,23 +5332,6 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
   font-size: 12.5px !important;
   font-weight: 700 !important;
 }
-#providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .provider-sub {
-  display: block;
-}
-#providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .lane {
-  --lane-name: 62px;
-  --lane-pct: 40px;
-  --lane-gap: 8px;
-}
-#providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .lane-name {
-  font-size: 11px;
-}
-#providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .lane-pct {
-  font-size: 12.5px;
-}
-#providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .balrow strong.provider-rem {
-  font-size: 19px;
-}
 #providerList > .provider-item .model-drawer {
   padding: 4px 0 0;
 }
@@ -5500,17 +5339,6 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
   border-radius: 12px;
   padding: 10px 11px;
 }
-.lane-base {
-  height: 6px;
-  border-radius: 999px;
-}
-.lane-use,
-.lane-level {
-  height: 7px;
-  top: 4.5px;
-  border-radius: 999px;
-}
-
 /* Plans ROI Progress Bar Gradient */
 .plan-roi-track {
   height: 7px;
@@ -5654,6 +5482,336 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
   .dock-capsule .foot .ops-pill { width: 27px; height: 27px; min-height: 27px; }
 }
 
+/* =========================================================================
+   Provider cards (Overview): one card per provider or profile.
+   Row one: logo, name and profile tag over a quiet line, then the headline limit and one short line.
+   Row two: one 6px level bar per limit (name left, share left right).
+   ========================================================================= */
+#providerList > .provider-item .provider-row {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 9px !important;
+}
+#providerList > .provider-item .tile-ident {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 1px;
+}
+#providerList > .provider-item .pc-nameline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+}
+/* A long name or profile wraps on a narrow window instead of being cut off. */
+#providerList > .provider-item .provider-name {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+#providerList > .provider-item .acct-tag {
+  font-size: 10.5px;
+  line-height: 1.3;
+  padding: 1px 6px;
+}
+#providerList > .provider-item .provider-sub {
+  display: block;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--ink-secondary);
+}
+.pc-stat {
+  flex: 0 1 auto;
+  max-width: 52%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  text-align: right;
+}
+.pc-head {
+  font-size: 14px;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.pc-head,
+.pc-bp {
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+.pc-head.is-ok { color: var(--mint); }
+.pc-head.is-soon { color: var(--danger-ink); }
+.pc-head.is-warn { color: var(--warn); }
+.pc-head.is-muted { color: var(--ink-secondary); font-weight: 650; }
+.pc-sub {
+  max-width: 100%;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+/* The drag grip and chevron sit in the card's side gutters so the headline stays flush right. */
+#providerList > .provider-item .tile-affordance {
+  display: contents;
+}
+#providerList > .provider-item .drag-grip {
+  position: absolute;
+  left: -11px;
+  top: 50%;
+  margin-top: -7.5px;
+}
+#providerList > .provider-item .chevron {
+  position: absolute;
+  right: -12px;
+  top: 50%;
+  margin-top: -6px;
+  opacity: 0;
+  transition: opacity 0.18s ease, transform 0.26s var(--spring), color 0.18s ease;
+}
+/* At rest the headline is the card's right edge; the chevron shows on hover, keyboard focus and when expanded. */
+body:not(.dragging-active) #providerList > .provider-item .provider-row:hover .chevron,
+#providerList > .provider-item .provider-row:focus-visible .chevron,
+#providerList > .provider-item.open .chevron {
+  opacity: 0.8;
+}
+.pc-bars {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px 8px;
+  min-width: 0;
+}
+.pc-bar { min-width: 0; }
+.pc-bl {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink-secondary);
+}
+.pc-bn {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pc-bp {
+  flex-shrink: 0;
+  font-weight: 700;
+  color: var(--ink);
+}
+.pc-track {
+  display: block;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+.pc-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mint);
+}
+.pc-bar.is-warn .pc-fill { background: var(--warn); }
+.pc-bar.is-soon .pc-fill { background: var(--danger); }
+.pc-bar.is-muted .pc-bn,
+.pc-bar.is-muted .pc-bp { color: var(--ink-tertiary); }
+.pc-bar.is-muted .pc-track {
+  background: transparent;
+  border: 1px dashed var(--track-muted);
+}
+@media (max-width: 360px) {
+  /* Narrow window: bars stack one per row so names and shares keep their room. */
+  .pc-bars { grid-template-columns: minmax(0, 1fr) !important; }
+}
+.pc-note {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+}
+#providerList > .provider-item .provider-speed {
+  margin: -3px 0 0 37px;
+}
+
+/* =========================================================================
+   Glass window (opt-in): html[data-glass="on"] only.
+   The native window is transparent and Windows blurs the desktop behind it.
+   One tint over the whole window (.app-shell), plates for data, and overlays that still cover.
+   With data-glass="off" none of these rules apply and the page is the solid look above.
+   ========================================================================= */
+html[data-glass="on"] {
+  /* Tuning knobs: shell tint, data plates, the settings sheet and the dock. Per theme below. */
+  --glass-tint-alpha: 0.45;
+  --glass-plate-alpha: 0.62;
+  --glass-sheet-alpha: 0.82;
+  --glass-dock-alpha: 0.72;
+  --glass-shell: 244 246 251;
+  --glass-drag-bg: #ffffff;
+  --glass-shell-bg: rgb(var(--glass-shell) / var(--glass-tint-alpha));
+  --glass-sheet-bg: rgb(var(--glass-shell) / var(--glass-sheet-alpha));
+  --glass-text-shadow: 0 1px 0 rgb(255 255 255 / 0.45);
+  --bg-hero: rgb(255 255 255 / var(--glass-plate-alpha));
+  --surface: rgb(255 255 255 / var(--glass-plate-alpha));
+  --surface-subtle: rgb(255 255 255 / 0.42);
+  --surface-raised: rgb(255 255 255 / 0.85);
+  --hero-grad: none;
+  --hero-glow: none;
+  --border: rgba(255, 255, 255, 0.78);
+  --ink-secondary: #334155;
+  --ink-tertiary: #51607a;
+  --row-hover: rgb(255 255 255 / 0.6);
+  --input-bg: rgb(255 255 255 / 0.55);
+  --tab-bg: rgba(15, 23, 42, 0.07);
+  --seg-bg: rgba(15, 23, 42, 0.07);
+  --seg-thumb: rgba(255, 255, 255, 0.9);
+  --track: rgba(15, 23, 42, 0.11);
+  --track-strong: rgba(15, 23, 42, 0.15);
+  --accent-soft: rgba(37, 99, 235, 0.10);
+  --mint-bg: rgba(4, 120, 87, 0.12);
+  --warn-bg: rgba(180, 83, 9, 0.12);
+  --danger-bg: rgba(225, 29, 72, 0.10);
+  --danger-quiet-bg: rgba(225, 29, 72, 0.08);
+  --chart-grid: rgba(15, 23, 42, 0.08);
+  --h9-heat-cell: rgba(15, 23, 42, 0.07);
+  --h9-banner-exact-bg: rgba(5, 150, 105, 0.12);
+  --h9-banner-partial-bg: rgba(180, 83, 9, 0.12);
+  --h9-banner-quiet-bg: rgb(255 255 255 / 0.42);
+  --shadow-card: none;
+  --inner-hi: none;
+  --shadow-brand: none;
+  --shadow-dock-active: none;
+  --dock-bg: rgb(255 255 255 / var(--glass-dock-alpha));
+  --dock-bd: rgba(255, 255, 255, 0.72);
+}
+html[data-glass="on"][data-theme="dark"] {
+  --glass-shell: 16 20 30;
+  --glass-drag-bg: #1e273b;
+  --glass-tint-alpha: 0.30;
+  --glass-plate-alpha: 0.36;
+  --glass-sheet-alpha: 0.82;
+  --glass-dock-alpha: 0.50;
+  --glass-text-shadow: 0 1px 2px rgb(0 0 0 / 0.38);
+  --bg-hero: rgb(6 8 14 / var(--glass-plate-alpha));
+  --surface: rgb(6 8 14 / var(--glass-plate-alpha));
+  --surface-subtle: rgb(255 255 255 / 0.06);
+  --surface-raised: rgb(255 255 255 / 0.12);
+  --border: rgba(255, 255, 255, 0.09);
+  --ink-secondary: rgba(236, 241, 250, 0.84);
+  --ink-tertiary: rgba(236, 241, 250, 0.68);
+  --row-hover: rgb(255 255 255 / 0.09);
+  --input-bg: rgb(6 8 14 / 0.34);
+  --tab-bg: rgb(6 8 14 / 0.32);
+  --seg-bg: rgb(6 8 14 / 0.32);
+  --seg-thumb: rgba(255, 255, 255, 0.18);
+  --track: rgba(255, 255, 255, 0.14);
+  --track-strong: rgba(255, 255, 255, 0.18);
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --mint-bg: rgba(52, 211, 153, 0.14);
+  --warn-bg: rgba(251, 191, 36, 0.14);
+  --danger-bg: rgba(244, 63, 94, 0.16);
+  --danger-quiet-bg: rgba(244, 63, 94, 0.12);
+  --chart-grid: rgba(255, 255, 255, 0.10);
+  --h9-heat-cell: rgba(255, 255, 255, 0.08);
+  --h9-banner-exact-bg: rgba(52, 211, 153, 0.12);
+  --h9-banner-partial-bg: rgba(251, 191, 36, 0.12);
+  --h9-banner-quiet-bg: rgb(255 255 255 / 0.06);
+  --dock-bg: rgb(6 8 14 / var(--glass-dock-alpha));
+  --dock-bd: rgba(255, 255, 255, 0.17);
+}
+
+/* The one tint: html and body paint nothing, the shell paints it once. */
+html[data-glass="on"],
+html[data-glass="on"] body {
+  background: transparent;
+}
+html[data-glass="on"] .app-shell {
+  background: var(--glass-shell-bg);
+}
+html[data-glass="on"] .scroll-body,
+html[data-glass="on"] .topbar,
+html[data-glass="on"] .dock-wrap {
+  background: transparent;
+}
+html[data-glass="on"] .hero::before {
+  display: none;
+}
+
+/* Text that sits straight on the tint (no plate under it) gets the full ink colour and a hairline shadow. */
+html[data-glass="on"] .brand-title,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .sh .sec-title,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .sh .sec-sub {
+  color: var(--ink);
+  text-shadow: var(--glass-text-shadow);
+}
+
+/* Top bar controls sit on a plate so they stay readable over any window behind. */
+html[data-glass="on"] .status-pill {
+  background-color: var(--surface);
+  background-image: linear-gradient(var(--mint-bg), var(--mint-bg));
+}
+html[data-glass="on"] .status-pill.pending {
+  background-image: none;
+}
+html[data-glass="on"] .status-pill.warn {
+  background-image: linear-gradient(var(--warn-bg), var(--warn-bg));
+}
+html[data-glass="on"] .topbar .icon-btn {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+html[data-glass="on"] .topbar .icon-btn:hover {
+  background: var(--surface-raised);
+}
+html[data-glass="on"] .topbar .icon-btn.close-btn:hover {
+  background: var(--danger-bg);
+}
+html[data-glass="on"] .brand-mark {
+  box-shadow: none;
+}
+
+/* Overlays keep covering what is under them. */
+html[data-glass="on"] .settings-sheet {
+  background: var(--glass-sheet-bg);
+  -webkit-backdrop-filter: blur(28px);
+  backdrop-filter: blur(28px);
+}
+html[data-glass="on"] .provider-item.dragging {
+  background-color: var(--glass-drag-bg) !important;
+}
+
+/* Floating dock: tint plus an in-page blur, with a light edge. */
+html[data-glass="on"] .dock-capsule {
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  backdrop-filter: blur(20px) saturate(165%);
+}
+html[data-glass="on"] .dock-capsule .view-tab.active {
+  background: var(--surface-raised);
+  color: var(--accent);
+  box-shadow: none;
+}
+html[data-glass="on"] .dock-capsule .view-tab.active:hover {
+  background: var(--surface-raised);
+  color: var(--accent);
+}
+html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
+  background: var(--dock-badge-bg);
+  color: var(--dock-badge-fg);
+}
+
 /* Reduced motion: no loops, no slides or springs; hero and chart snap */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -5743,12 +5901,10 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
 
       <!-- Limits: one group per provider or profile, most urgent first -->
       <section class="sec providers-section" id="providersCard" aria-label="Limits">
-        <div class="sh">
-          <h2 class="sec-title" id="providersTitle">Limits</h2>
-          <span class="sec-sub" id="providersSub">left now · when each refills</span>
+        <div class="sh" title="Click a provider for its tokens and models. Drag to sort, or focus a provider and press Alt+Up or Alt+Down to move it.">
+          <h2 class="sec-title" id="providersTitle">Active quotas</h2>
+          <span class="sec-sub" id="providersSub">most urgent first</span>
         </div>
-        <p class="sec-hint" id="providersHint" title="Focus a row and press Alt+Up or Alt+Down to move it">most urgent first · drag to sort · click for tokens</p>
-        <div class="ticks" id="limitTicks" aria-hidden="true" hidden></div>
         <div class="provider-list" id="providerList">
           <div class="limits-skel" role="status">
             <span class="sr-only">Loading your AI providers…</span>
@@ -5759,7 +5915,6 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
             <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
           </div>
         </div>
-        <p class="leg" id="limitLegend" hidden><span class="leg-time"><i class="u"></i>usable at this pace</span><span class="leg-time"><i class="d"></i>dry before refill</span><span class="leg-time"><i class="r"></i>refill</span><span id="limitLegendLevel" hidden><i class="l"></i>left (no pace yet)</span></p>
       </section>
 
       <!-- Today: value, tokens, chart, range -->
@@ -6328,6 +6483,8 @@ const state = {
   machine: "all",
   topmost: false,
   autoFade: true,
+  glass: { enabled: false, supported: false, active: false, reason: "" },
+  glassRev: null,
   idleOpacity: 0.38,
   pillLimit: null,
   providerOrder: [],
@@ -6873,7 +7030,7 @@ function paintHeroText(data, animate = true) {
     data.scope === "local-fallback" ? "Local copy" : "Live";
 }
 
-/* ---------- Limits: one group per provider or profile, lanes with refill timelines ---------- */
+/* ---------- Limits: one card per provider or profile, one level bar per limit ---------- */
 const LIMIT_NAMES = {
   "5h": "5-hour",
   weekly: "Weekly",
@@ -6882,9 +7039,6 @@ const LIMIT_NAMES = {
   balance: "Balance",
 };
 const LIMIT_TAGS = { out: "Out of quota", soon: "About to run out", warn: "Dry before refill" };
-const LIMIT_TICKS = [[6, "6h"], [24, "1d"], [72, "3d"]];
-const LIMIT_MIN_HORIZON_H = 96;
-
 function limitName(w) {
   const k = String(w.limitKey || "");
   if (LIMIT_NAMES[k]) return LIMIT_NAMES[k];
@@ -6908,39 +7062,6 @@ function fmtSpan(hours) {
   return `${Math.round(hours / 24)}d`;
 }
 
-/* Piecewise time scale: the first day takes 45% of the track, days 1 to 3 take 10%, the rest share 45%. */
-function limitX(hours, horizon) {
-  if (!(hours > 0)) return 0;
-  if (hours <= 24) return 0.45 * hours / 24;
-  if (hours <= 72) return 0.45 + 0.10 * (hours - 24) / 48;
-  return Math.min(1, 0.55 + 0.45 * (hours - 72) / Math.max(1, horizon - 72));
-}
-
-function limitHorizon(providers) {
-  let max = LIMIT_MIN_HORIZON_H;
-  for (const p of providers) {
-    for (const w of (p.windows || [])) {
-      const h = hoursUntil(w.resetsAt);
-      if (h !== null && h > max) max = h;
-    }
-  }
-  return max;
-}
-
-const pctStyle = (frac) => `${(Math.max(0, Math.min(1, frac)) * 100).toFixed(2)}%`;
-
-function renderLimitTicks(horizon) {
-  const marks = [[0, "now"], ...LIMIT_TICKS, [horizon, fmtSpan(horizon)]];
-  return marks.map(([h, label], i) =>
-    `<span class="${i === 0 ? "is-first" : i === marks.length - 1 ? "is-last" : ""}" style="left:${pctStyle(limitX(h, horizon))}">${esc(label)}</span>`
-  ).join("");
-}
-
-function laneGridHtml(horizon) {
-  return [...LIMIT_TICKS.map(t => t[0]), horizon]
-    .map(h => `<i class="lane-grid" style="left:${pctStyle(limitX(h, horizon))}"></i>`).join("");
-}
-
 /* The forecast's verdict, or null when there is none (no forecast, a stale one, a state we do not know). */
 function paceState(w) {
   const pace = w && w.pace && typeof w.pace === "object" ? w.pace : null;
@@ -6954,81 +7075,63 @@ function paceOf(w) {
   return Number.isFinite(Number(w.pace.hoursToDry)) ? w.pace : null;
 }
 
-function renderLane(w, horizon) {
+
+/* One limit as the card shows it: share left, tone, and the forecast and refill text.
+   Tone thresholds are the page's long-standing ones (10% left, or dry within 2h, is "about to run out"). */
+function limitInfo(w) {
   const name = limitName(w);
+  const key = String(w.limitKey || "");
   const hasPct = !w.unavailable && w.remainingPct !== null && w.remainingPct !== undefined && Number.isFinite(Number(w.remainingPct));
   if (!hasPct) {
-    const why = String(w.reason || "").trim() || "Awaiting reading";
-    return `
-      <div class="lane is-muted" data-limit="${esc(w.limitKey || "")}">
-        <span class="lane-name">${esc(name)}</span>
-        <div class="lane-track" role="img" aria-label="${esc(name)}: ${esc(why)}"><i class="lane-base"></i></div>
-        <b class="lane-pct">—</b>
-        <span class="lane-note">${esc(why)}</span>
-      </div>`;
+    return { key, name, muted: true, why: String(w.reason || "").trim() || "Awaiting reading", rem: null, tone: "", dry: "", reset: "", detail: "" };
   }
   const rem = Math.max(0, Math.min(100, Number(w.remainingPct)));
   const resetH = hoursUntil(w.resetsAt);
   const pace = paceOf(w);
   const hasClock = resetH !== null && resetH > 0;
-  const refillFrac = hasClock ? limitX(resetH, horizon) : null;
+  const cd = fmtCountdown(w.resetsAt);
+  const resetWords = !hasClock ? "" : (cd === "resets soon" ? "resets soon" : `resets in ${cd}`);
   const notes = [];
   let tone = rem <= 10 ? "is-soon" : "";
-  let track;
-  let level = false;
-  let label = "";
-
+  let dry = "";
+  let reset = resetWords;
   if (w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined) {
     notes.push(`${fmtCredits(w.remainingCredits)} cr left`);
   }
   if (!hasClock) {
-    /* No reset time to place on the clock: a level bar, the share left, off the time axis. */
-    level = true;
-    track = `<i class="lane-base"></i><i class="lane-level" style="width:${rem.toFixed(1)}%"></i>`;
     if (!pace && (w.runway || w.forecast)) notes.push(w.runway || w.forecast);
   } else if (rem <= 0) {
-    /* Nothing left: no usable time before the refill, whatever any forecast says. */
     tone = "is-soon";
+    reset = `out · ${resetWords}`;
     notes.push(`Out · refills in ${fmtSpan(resetH)}`);
-    track = `<i class="lane-base"></i>
-      <i class="lane-dry" style="left:0;width:${pctStyle(refillFrac)}"></i>
-      <i class="lane-dot" style="left:0"></i>
-      <i class="lane-refill" style="left:${pctStyle(refillFrac)}"></i>`;
   } else if (pace) {
     const hd = Number(pace.hoursToDry);
-    const dryAt = Math.min(hd, resetH);
-    const dryFrac = limitX(dryAt, horizon);
     tone = (hd <= 2 || rem <= 10) ? "is-soon" : "is-warn";
+    dry = `dry in ~${fmtSpan(hd)}`;
     notes.push(`Dry in ~${fmtSpan(hd)}`, `refills in ${fmtSpan(resetH)}`);
-    track = `<i class="lane-base"></i>
-      <i class="lane-use" style="width:${pctStyle(Math.max(dryFrac, 0.012))}"></i>
-      <i class="lane-dry" style="left:${pctStyle(dryFrac)};width:${pctStyle(Math.max(0, refillFrac - dryFrac))}"></i>
-      <i class="lane-dot" style="left:${pctStyle(dryFrac)}"></i>
-      <i class="lane-refill" style="left:${pctStyle(refillFrac)}"></i>`;
-  } else if (paceState(w) === "safe") {
-    /* The forecast says it lasts until the refill. */
-    notes.push(`Refills in ${fmtSpan(resetH)}`);
-    if (w.runway || w.forecast) notes.push(w.runway || w.forecast);
-    track = `<i class="lane-base"></i>
-      <i class="lane-use" style="width:${pctStyle(Math.max(refillFrac, 0.012))}"></i>
-      <i class="lane-refill" style="left:${pctStyle(refillFrac)}"></i>`;
   } else {
-    /* No forecast (absent, stale or unknown): a level bar, never a claim about usable time.
-       An older service's text forecast is shown as it is. */
-    level = true;
     notes.push(`Refills in ${fmtSpan(resetH)}`);
     if (w.runway || w.forecast) notes.push(w.runway || w.forecast);
-    track = `<i class="lane-base"></i><i class="lane-level" style="width:${rem.toFixed(1)}%"></i>`;
-    label = `${name}: ${Math.round(rem)}% left, refills in ${fmtSpan(resetH)}${w.runway || w.forecast ? ", " + (w.runway || w.forecast) : ", no pace forecast yet"}`;
+    else if (paceState(w) !== "safe") notes.push("no pace forecast yet");
   }
-  const note = notes.join(" · ");
-  if (!label) label = `${name}: ${Math.round(rem)}% left${note ? ". " + note : ""}`;
+  return { key, name, muted: false, why: "", rem, tone, dry, reset, detail: notes.join(" · ") };
+}
+
+/* One bar: the limit's short name and share left above a 6px level bar. The forecast stays in the hover title and accessible label. */
+function renderLimitBar(info) {
+  if (info.muted) {
+    const label = `${info.name}: ${info.why}`;
+    return `
+      <div class="pc-bar is-muted" data-limit="${esc(info.key)}" role="img" aria-label="${esc(label)}" title="${esc(label)}">
+        <span class="pc-bl"><span class="pc-bn">${esc(info.name)}</span><b class="pc-bp">—</b></span>
+        <span class="pc-track"></span>
+      </div>`;
+  }
+  const label = `${info.name}: ${Math.round(info.rem)}% left${info.detail ? ". " + info.detail : ""}`;
   return `
-    <div class="lane ${tone}" data-limit="${esc(w.limitKey || "")}">
-      <span class="lane-name">${esc(name)}</span>
-      <div class="lane-track${level ? " is-level" : ""}" role="img" aria-label="${esc(label)}">${hasClock && !level ? laneGridHtml(horizon) : ""}${track}</div>
-      <b class="lane-pct">${Math.round(rem)}%</b>
-      ${note ? `<span class="lane-note">${esc(note)}</span>` : ""}
+    <div class="pc-bar ${info.tone}" data-limit="${esc(info.key)}" role="img" aria-label="${esc(label)}" title="${esc(label)}">
+      <span class="pc-bl"><span class="pc-bn">${esc(info.name)}</span><b class="pc-bp">${Math.round(info.rem)}%</b></span>
+      <span class="pc-track"><i class="pc-fill" style="width:${info.rem.toFixed(1)}%"></i></span>
     </div>`;
 }
 
@@ -7042,30 +7145,6 @@ function fundsRunwayText(prov, w) {
   return (w && (w.runway || w.forecast)) || (prov.remaining && prov.remaining.summary) || "";
 }
 
-function renderBalanceRow(prov, w) {
-  const bal = Number(w.remainingUsd);
-  const tone = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
-  const runway = fundsRunwayText(prov, w);
-  return `
-    <div class="balrow" data-limit="${esc(w.limitKey || "balance")}">
-      <strong class="provider-rem tone-${tone}">${esc(fmtMoney(bal, true, true))}</strong>
-      <span>balance left${runway ? ` · ${esc(runway)}` : ""}</span>
-    </div>`;
-}
-
-/* An idle or unavailable provider: a muted lane that says why. */
-function renderIdleRow(prov) {
-  const rem = prov.remaining || {};
-  const why = String(rem.summary || rem.headline || "").trim() || "Awaiting reading";
-  return `
-    <div class="lane is-muted">
-      <span class="lane-name">${esc(rem.headline || "Idle")}</span>
-      <div class="lane-track" role="img" aria-label="${esc(why)}"><i class="lane-base"></i></div>
-      <b class="lane-pct">—</b>
-      <span class="lane-note">${esc(why)}</span>
-    </div>`;
-}
-
 /* Anything to read a limit or a balance from: a measured window, funds, or an older service's headline. */
 function hasReading(prov) {
   const measured = (prov.windows || []).some(w => !w.unavailable && (finiteOrNull(w.remainingPct) !== null || (w.unit === "usd" && finiteOrNull(w.remainingUsd) !== null)));
@@ -7073,19 +7152,56 @@ function hasReading(prov) {
   return measured || finiteOrNull(prov.fundsRemainingUsd) !== null || kind === "quota" || kind === "balance";
 }
 
-function renderUsageRow(prov) {
+/* The provider's headline limit: the one the service ranked most urgent (urgency.limitKey, the same
+   limit that orders the list and the edge tab); the least left when an older service names none. */
+function headlineLimit(infos, prov) {
+  const measured = infos.filter(i => !i.muted);
+  if (!measured.length) return null;
+  const key = prov.urgency && prov.urgency.limitKey ? String(prov.urgency.limitKey) : "";
+  const named = key ? measured.find(i => i.key === key) : null;
+  return named || measured.reduce((a, b) => (b.rem < a.rem ? b : a));
+}
+
+const URGENCY_TONE = { out: "is-soon", soon: "is-soon", warn: "is-warn", ok: "is-ok" };
+const BALANCE_TONE = { danger: "is-soon", warn: "is-warn", mint: "" };
+
+/* The card's right-hand headline and the line under it, plus its bars and an optional quiet note. */
+function cardSummary(prov, windows) {
+  const level = prov.urgency && prov.urgency.level ? String(prov.urgency.level) : "";
   const rem = prov.remaining || {};
+  const isBalance = (w) => w.unit === "usd" && w.remainingUsd !== null && w.remainingUsd !== undefined;
+  const balWin = windows.find(isBalance);
+  const infos = windows.filter(w => !isBalance(w)).map(limitInfo);
+  const head = headlineLimit(infos, prov);
+  const bars = infos.map(renderLimitBar);
+  if (head) {
+    const tone = (URGENCY_TONE[level] !== undefined ? URGENCY_TONE[level] : head.tone) || "is-ok";
+    /* A provider that also reports a dollar balance keeps it visible, in the quiet line. */
+    const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd), true, true)} left` : "";
+    return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "", extra };
+  }
+  if (balWin) {
+    const bal = Number(balWin.remainingUsd);
+    const t = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
+    const runway = fundsRunwayText(prov, balWin).replace(/^runway (?=~)/, "");
+    return { head: `${fmtMoney(bal, true, true)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars, note: "" };
+  }
+  if (infos.length) {
+    return { head: "—", tone: "is-muted", sub: infos[0].why, bars, note: "" };
+  }
+  if (rem.kind === "idle") {
+    const why = String(rem.summary || rem.headline || "").trim() || "Awaiting reading";
+    const dashed = renderLimitBar({ muted: true, key: "", name: rem.headline || "Idle", why });
+    return { head: "—", tone: "is-muted", sub: why, bars: [dashed], note: "" };
+  }
+  /* Usage-only provider: its own headline, and the explanation as a quiet note. */
   const cd = fmtCountdown(rem.resetsAt);
   const sub = cd ? `${rem.sub || ""} · ${cd}` : (rem.sub || "");
-  const tone = rem.tone || "accent";
   const text = String(prov.key || "").startsWith("opencode-provider:")
     ? "Usage recorded by OpenCode. No provider allowance is connected."
     : (rem.summary || "Pay-as-you-go telemetry feed — no fixed subscription cap.");
-  return `
-    <div class="balrow">
-      <strong class="provider-rem tone-${esc(tone)}">${esc(rem.headline || "—")}</strong>
-      <span>${esc([sub, text].filter(Boolean).join(" · "))}</span>
-    </div>`;
+  const t = rem.tone === "danger" ? "is-soon" : rem.tone === "warn" ? "is-warn" : rem.tone === "muted" ? "is-muted" : "";
+  return { head: rem.headline || "—", tone: t, sub: sub.replace(/^ · /, ""), bars: [], note: text };
 }
 
 const finiteOrNull = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))) ? Number(v) : null;
@@ -7115,7 +7231,7 @@ function isCalmProvider(prov) {
   return true;
 }
 
-function renderLimitGroup(prov, idx, horizon, doStagger, allowCalm = false) {
+function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
   const key = String(prov.key || "");
   const isOpen = state.expandedTools.has(key);
   const burn = prov.burn || {};
@@ -7124,14 +7240,14 @@ function renderLimitGroup(prov, idx, horizon, doStagger, allowCalm = false) {
   const windows = Array.isArray(prov.windows) ? prov.windows : [];
   const models = Array.isArray(prov.models) ? prov.models : [];
   const profile = prov.profile ? String(prov.profile) : "";
-  const title = profile ? `${prov.name || "Unknown provider"} · ${profile}` : (prov.name || "Unknown provider");
+  const title = prov.name || "Unknown provider";
   /* An older service names the profile only through the badge; keep showing it as a tag. */
   const badge = prov.badge && prov.badge !== profile ? String(prov.badge) : "";
   const badgeCls = (badge === "Primary" || badge === "Org API") ? "acct-tag neutral" : "acct-tag";
   const plan = prov.plan === "PAYG" ? "Pay as you go" : String(prov.plan || "");
   const speedLabels = { standard: "Standard", fast: "Fast", ultrafast: "Ultrafast" };
   const configuredSpeed = prov.key === "codex" && Object.hasOwn(speedLabels, prov.configuredSpeed) ? speedLabels[prov.configuredSpeed] : "";
-  const tag = LIMIT_TAGS[level] ? `<span class="tag ${level === "warn" ? "warn" : "soon"}">${LIMIT_TAGS[level]}</span>` : "";
+  const urgencyLabel = LIMIT_TAGS[level] || "";
 
   const dayValue = burn.dayTokens;
   const hoverSummary = dayValue === null || dayValue === undefined
@@ -7152,12 +7268,10 @@ function renderLimitGroup(prov, idx, horizon, doStagger, allowCalm = false) {
     if (prov.reasoning !== null && prov.reasoning !== undefined) chips.push(["Reasoning", prov.reasoning, "Reasoning tokens (included in output)"]);
   }
 
-  const lanes = [];
-  for (const w of windows) {
-    if (w.unit === "usd" && w.remainingUsd !== null && w.remainingUsd !== undefined) lanes.push(renderBalanceRow(prov, w));
-    else lanes.push(renderLane(w, horizon));
-  }
-  if (!windows.length) lanes.push((prov.remaining && prov.remaining.kind === "idle") ? renderIdleRow(prov) : renderUsageRow(prov));
+  const summary = cardSummary(prov, windows);
+  const creditWin = windows.find(w => w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined);
+  const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : "", summary.extra || ""].filter(Boolean).join(" · ");
+  const cols = summary.bars.length <= 3 ? Math.max(1, summary.bars.length) : (summary.bars.length === 4 ? 2 : 3);
 
   const enterStyle = doStagger ? `style="animation-delay:${Math.min(idx * 26, 220)}ms"` : "";
   return `
@@ -7165,12 +7279,19 @@ function renderLimitGroup(prov, idx, horizon, doStagger, allowCalm = false) {
       <button class="provider-row" type="button" data-row-key="${esc(key)}" aria-expanded="${isOpen}" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" title="${esc(hoverSummary)}">
         ${logoHtml(key, "logo-badge", !!prov.inUse)}
         <span class="tile-ident">
-          <span class="provider-name">${esc(title)}</span>
+          <span class="pc-nameline">
+            <span class="provider-name">${esc(title)}</span>
+            ${profile ? `<span class="acct-tag neutral">${esc(profile)}</span>` : ""}
+            ${badge ? `<span class="${badgeCls}">${esc(badge)}</span>` : ""}
+          </span>
           ${prov.inUse ? '<span class="sr-only">Active now</span>' : ""}
-          ${plan ? `<span class="provider-sub">${esc(plan)}</span>` : ""}
-          ${badge ? `<span class="${badgeCls}">${esc(badge)}</span>` : ""}
+          ${urgencyLabel ? `<span class="sr-only">${esc(urgencyLabel)}</span>` : ""}
+          ${quiet ? `<span class="provider-sub">${esc(quiet)}</span>` : ""}
         </span>
-        ${tag}
+        <span class="pc-stat">
+          <span class="pc-head ${summary.tone}">${esc(summary.head)}</span>
+          ${summary.sub ? `<span class="pc-sub" title="${esc(summary.sub)}">${esc(summary.sub)}</span>` : ""}
+        </span>
         <span class="tile-affordance" aria-hidden="true">
           <span class="drag-grip" title="Drag to reorder">
             <svg width="8" height="12" viewBox="0 0 10 16" fill="currentColor">
@@ -7185,7 +7306,8 @@ function renderLimitGroup(prov, idx, horizon, doStagger, allowCalm = false) {
         </span>
       </button>
       ${configuredSpeed ? `<div class="provider-speed" title="Saved Codex default. Individual chats or turns can select another speed.">${configuredSpeed} · configured on this PC</div>` : ""}
-      <div class="lanes">${lanes.join("")}</div>
+      ${summary.bars.length ? `<div class="pc-bars" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${summary.bars.join("")}</div>` : ""}
+      ${summary.note ? `<div class="pc-note">${esc(summary.note)}</div>` : ""}
       <div class="drawer-collapse">
         <div class="drawer-inner">
           <div class="model-drawer">
@@ -7271,11 +7393,8 @@ function renderLimits(providers) {
   state.firstRender = false;
   const focusedKey = list.contains(document.activeElement) ? document.activeElement.dataset.rowKey : null;
   const { list: ordered, byUrgency } = orderProviders(providers);
-  const horizon = limitHorizon(ordered);
-  const ticks = document.getElementById("limitTicks");
-  ticks.innerHTML = renderLimitTicks(horizon);
-  document.getElementById("providersHint").textContent =
-    `${byUrgency ? "most urgent first" : "your order"} · drag to sort · click for tokens`;
+  document.getElementById("providersSub").textContent =
+    `${ordered.length} ${ordered.length === 1 ? "provider" : "providers"} \u00b7 ${byUrgency ? "most urgent first" : "your order"}`;
   const emptyCard = !ordered.some(hasReading) ? `
     <div class="limits-empty">
       <b>Waiting for the first readings</b>
@@ -7283,14 +7402,7 @@ function renderLimits(providers) {
       <button class="limits-empty-link" type="button" onclick="openSettings('sources')">Add a source</button>
     </div>` : "";
   list.classList.toggle("is-custom-order", !byUrgency);
-  list.innerHTML = emptyCard + ordered.map((prov, idx) => renderLimitGroup(prov, idx, horizon, doStagger, byUrgency)).join("");
-  /* The time ruler and the timeline legend only appear while a lane is drawn on the time axis; level bars have none. */
-  const hasTimeline = !!list.querySelector(".lane:not(.is-muted) .lane-track:not(.is-level)");
-  const hasLevel = !!list.querySelector(".lane-track.is-level");
-  ticks.hidden = !hasTimeline;
-  document.querySelectorAll("#limitLegend .leg-time").forEach(el => { el.hidden = !hasTimeline; });
-  document.getElementById("limitLegendLevel").hidden = !hasLevel;
-  document.getElementById("limitLegend").hidden = !(hasTimeline || hasLevel);
+  list.innerHTML = emptyCard + ordered.map((prov, idx) => renderLimitGroup(prov, idx, doStagger, byUrgency)).join("");
   if (focusedKey) {
     const again = Array.from(list.querySelectorAll(".provider-row")).find(el => el.dataset.rowKey === focusedKey);
     if (again) again.focus();
@@ -7622,16 +7734,11 @@ state.onboarding = { status: "idle", data: null, fetching: false, fetchedAt: 0, 
 
 function setOnboardingChrome(on) {
   document.getElementById("providersCard").classList.toggle("is-onboarding", on);
-  document.getElementById("providersTitle").textContent = on ? "Get started" : "Limits";
-  document.getElementById("providersHint").hidden = on;
+  document.getElementById("providersTitle").textContent = on ? "Get started" : "Active quotas";
   document.getElementById("providersSub").hidden = on;
   document.getElementById("footerStatus").hidden = on;
   const gb = document.getElementById("glanceBar");
   if (gb) gb.hidden = on;
-  if (on) {
-    document.getElementById("limitTicks").hidden = true;
-    document.getElementById("limitLegend").hidden = true;
-  }
 }
 
 async function loadOnboarding() {
@@ -7993,7 +8100,8 @@ function moveProviderByKeyboard(row, dir) {
   if (!prefersReducedMotion()) animateFlipSibling(sibling, oldRect.left, oldRect.top);
   row.focus({ focusVisible: true });
   const order = commitProviderOrder();
-  const name = item.querySelector(".provider-name")?.textContent || "Provider";
+  const name = [item.querySelector(".provider-name")?.textContent, item.querySelector(".pc-nameline .acct-tag")?.textContent]
+    .map(t => (t || "").trim()).filter(Boolean).join(", ") || "Provider";
   announce(`${name} moved to position ${order.indexOf(item.dataset.key) + 1} of ${order.length}`);
 }
 
@@ -8429,15 +8537,52 @@ function renderSettingsBody() {
   if (target && state.settingsOpen) target.focus({ preventScroll: true });
 }
 
-function switchRow(id, title, desc, on, action) {
+function switchRow(id, title, desc, on, action, disabled) {
   return `
     <div class="toggle-row">
       <div>
         <div class="source-name" id="${id}Label">${title}</div>
         <div class="source-meta" id="${id}Desc">${desc}</div>
       </div>
-      <button class="switch ${on ? "on" : ""}" id="${id}" type="button" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="${id}Label" aria-describedby="${id}Desc" data-switch-action="${esc(action)}"></button>
+      <button class="switch ${on ? "on" : ""}" id="${id}" type="button" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="${id}Label" aria-describedby="${id}Desc" data-switch-action="${esc(action)}"${disabled ? " disabled" : ""}></button>
     </div>`;
+}
+
+/* Glass window: what the switch shows for the current glass state.
+   Unsupported (or no bridge method): off and disabled with the reason.
+   Enabled but not active on a supported PC with a reason: on, with the reason text (never pretend glass is on). */
+const GLASS_DESC = "Blur what is behind the window. Small text looks slightly softer.";
+const GLASS_REASONS = {
+  "windows-too-old": "Needs Windows 11 version 22H2 or later",
+  "transparency-off": "Turn on Transparency effects in Windows settings to use this",
+  "not-windows": "Available on Windows 11",
+  "apply-failed": "Could not turn glass on. Try again.",
+  "pending": "Turning on…"
+};
+function glassSwitchView() {
+  const g = state.glass;
+  const reasonText = GLASS_REASONS[g.reason] || "Not available on this PC";
+  if (!apiHas("set_glass_window") || !g.supported) {
+    return { on: false, disabled: true, desc: apiHas("set_glass_window") ? reasonText : "Not available on this PC" };
+  }
+  if (g.enabled && !g.active && g.reason) return { on: true, disabled: false, desc: reasonText };
+  return { on: !!g.enabled, disabled: false, desc: GLASS_DESC };
+}
+/* Auto-fade is paused by the host while glass is active; the saved setting is untouched. */
+function autoFadeDesc() {
+  return state.glass.active ? "Paused while Glass window is on" : "Fade when the pointer leaves, including while pinned";
+}
+function syncGlassSwitch() {
+  const fadeDesc = document.getElementById("sw_autofadeDesc");
+  if (fadeDesc) fadeDesc.textContent = autoFadeDesc();
+  const el = document.getElementById("sw_glass");
+  if (!el) return;
+  const v = glassSwitchView();
+  el.classList.toggle("on", v.on);
+  el.setAttribute("aria-checked", v.on ? "true" : "false");
+  el.disabled = v.disabled;
+  const desc = document.getElementById("sw_glassDesc");
+  if (desc) desc.textContent = v.desc;
 }
 
 function updateProgressHtml(progress) {
@@ -8776,8 +8921,9 @@ function paintSettingsBody() {
           `).join("")}
         </div>
       </div>
+      ${(() => { const gv = glassSwitchView(); return switchRow("sw_glass", "Glass window", gv.desc, gv.on, "toggleGlassWindow", gv.disabled); })()}
       ${switchRow("sw_topmost", "Keep window on top", "Pin BURNRATE above your editor and terminal windows", state.topmost, "toggleTopmost")}
-      ${switchRow("sw_autofade", "Transparent when not hovered", "Fade when the pointer leaves, including while pinned", state.autoFade, "toggleAutoFade")}
+      ${switchRow("sw_autofade", "Transparent when not hovered", autoFadeDesc(), state.autoFade, "toggleAutoFade")}
       <div class="cloud-drawer ${state.autoFade ? "open" : ""}" id="idleOpacityDrawer">
         <div class="cloud-drawer-inner">
           <div class="opacity-presets">
@@ -8868,6 +9014,7 @@ function patchGeneralSettingsInPlace() {
     btn.tabIndex = on ? 0 : -1;
   });
 
+  syncGlassSwitch();
   setSw("sw_topmost", state.topmost);
   setSw("sw_autofade", state.autoFade);
   setSw("sw_tray", state.closeToTray);
@@ -10865,6 +11012,52 @@ window.toggleAutoFade = async function() {
   if (apiAvailable() && window.pywebview.api.set_auto_fade) {
     await window.pywebview.api.set_auto_fade(state.autoFade);
   }
+};
+
+/* Glass window: html[data-glass] is "on" exactly when state.glass.active. */
+let glassApplied = { enabled: false, supported: false, active: false, reason: "" };
+function applyGlassState(raw) {
+  const g = raw && typeof raw === "object" ? raw : {};
+  /* Python numbers every state it hands out (rev only grows): ignore anything older than what is applied.
+     A state without rev (an older host) is applied as before. */
+  const rev = Number.isInteger(g.rev) ? g.rev : null;
+  if (rev !== null) {
+    if (state.glassRev !== null && rev < state.glassRev) return false;
+    state.glassRev = rev;
+  }
+  state.glass = {
+    enabled: !!g.enabled,
+    supported: !!g.supported,
+    active: !!g.active,
+    reason: typeof g.reason === "string" ? g.reason : ""
+  };
+  glassApplied = { ...state.glass };
+  document.documentElement.dataset.glass = state.glass.active ? "on" : "off";
+  syncGlassSwitch();
+  return true;
+}
+
+let glassQueue = Promise.resolve();
+window.toggleGlassWindow = function() {
+  if (!apiHas("set_glass_window") || !state.glass.supported) return glassQueue;
+  const next = !state.glass.enabled;
+  state.glass.enabled = next;
+  syncGlassSwitch();
+  glassQueue = glassQueue.then(async () => {
+    let res = null;
+    try { res = await window.pywebview.api.set_glass_window(next); } catch (err) { res = null; }
+    if (res && res.glass && typeof res.glass === "object") {
+      /* A result older than what is already applied is dropped; show the applied state, not the optimistic flip. */
+      if (!applyGlassState(res.glass)) {
+        state.glass = { ...glassApplied };
+        syncGlassSwitch();
+      }
+    } else {
+      state.glass.enabled = !next;
+      syncGlassSwitch();
+    }
+  });
+  return glassQueue;
 };
 
 window.selectIdleOpacity = async function(val) {
@@ -13284,6 +13477,7 @@ window.burnrateHost = {
   refresh() { return loadUsage(true, false); },
   openSettings(tab) { return window.openSettings(["sources", "computers", "general"].includes(tab) ? tab : "sources"); },
   notify(message) { if (message) showToast(String(message)); },
+  setGlass(glass) { if (glass && typeof glass === "object") applyGlassState(glass); },
   setUpdate(info) {
     if (!info || typeof info !== "object") return;
     state.updateInfo = normalizeUpdate(info);
@@ -13305,6 +13499,7 @@ async function boot() {
     state.pillLimit = init.pillLimit ? String(init.pillLimit) : null;
     state.providerOrder = Array.isArray(init.providerOrder) ? init.providerOrder : [];
     state.demo = !!init.demo;
+    if (init.glass && typeof init.glass === "object") applyGlassState(init.glass);
     if (init.theme === "system" || init.theme === "light" || init.theme === "dark") {
       state.theme = init.theme;
       window.burnrateTheme.apply(init.theme);
@@ -13727,7 +13922,11 @@ window.closeDiagnostics = function(returnFocus = true) {
 };
 
 function drawWeekCard(week) {
-  const cs = getComputedStyle(document.documentElement);
+  /* The exported PNG must use the solid theme colours, not the translucent glass ones. */
+  const rootEl = document.documentElement;
+  const glassWasOn = rootEl.dataset.glass === "on";
+  if (glassWasOn) rootEl.dataset.glass = "off";
+  const cs = getComputedStyle(rootEl);
   const tok = (name) => cs.getPropertyValue(name).trim();
   const bgCanvas = tok("--bg-canvas");
   const surface = tok("--surface");
@@ -13738,6 +13937,8 @@ function drawWeekCard(week) {
   const track = tok("--track");
   const displayFont = tok("--display");
   const bodyFont = tok("--font");
+  const onAccent = tok("--on-accent");
+  if (glassWasOn) rootEl.dataset.glass = "on";
 
   const canvas = document.createElement("canvas");
   canvas.width = 1200;
@@ -13753,7 +13954,7 @@ function drawWeekCard(week) {
 
   ctx.fillStyle = accent;
   ctx.fillRect(80, 82, 34, 34);
-  ctx.fillStyle = tok("--on-accent");
+  ctx.fillStyle = onAccent;
   ctx.font = "700 20px " + displayFont;
   ctx.fillText("↗", 89, 106);
 

@@ -9,6 +9,16 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.14] - 2026-11-28
+
+### Added
+
+- **Glass window (Settings → General, off by default).** Turns on real Windows Acrylic blur behind the main 440 × 640 window, in dark and light themes, and keeps it when another window has the focus. The edge tab is unchanged. While glass is on, Auto-fade does not fade the main window (it would wash the blur out); Auto-fade resumes when glass is turned off. Needs Windows 11 22H2 or later with transparency effects on; otherwise the window keeps today's solid look.
+
+### Changed
+
+- **Provider cards on the Overview.** Each provider is now one card: logo, name, profile tag and plan on the left; on the right the most urgent limit's share left and when it runs dry or resets; one bar per limit. Pay-as-you-go providers show their balance. The shared time axis and the forecast text under each bar are gone; each limit's forecast stays in the bar's hover text and accessible label, and click-to-expand, drag-to-sort and Alt+Up/Down are unchanged.
+
 ## [0.6.13] - 2026-11-28
 
 ### Added
