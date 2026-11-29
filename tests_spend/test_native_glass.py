@@ -29,6 +29,13 @@ from spend_app.wealthfront_window import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_host_win32(monkeypatch):
+    """Keep all WindowHost/DesktopBridge tests free of real DWM and registry calls."""
+    monkeypatch.setattr(host_module, "_set_theme_chrome", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_module, "system_prefers_dark", lambda: False)
+
+
 class FakeGlass:
     """In-memory replacement for native_glass.GlassController."""
 
@@ -38,11 +45,15 @@ class FakeGlass:
         apply_ok: bool = True,
         active: bool = False,
         failed: bool = False,
+        pending: bool = False,
+        event_log: list[tuple[str, object]] | None = None,
     ) -> None:
         self.apply_ok = apply_ok
         self.active = active
         self.failed = failed
+        self.pending = pending
         self.calls: list[tuple[str, object]] = []
+        self.event_log = event_log
         self.watched_callback = None
 
     def reset_failure(self) -> None:
@@ -51,6 +62,8 @@ class FakeGlass:
 
     def apply(self, background: str, hwnd: int | None = None) -> bool:
         self.calls.append(("apply", background))
+        if self.event_log is not None:
+            self.event_log.append(("apply", background))
         if self.apply_ok:
             self.active = True
             self.failed = False
@@ -61,12 +74,16 @@ class FakeGlass:
 
     def remove(self, background: str, hwnd: int | None = None) -> bool:
         self.calls.append(("remove", background))
+        if self.event_log is not None:
+            self.event_log.append(("remove", background))
         self.active = False
         self.failed = False
         return True
 
     def reassert_backdrop(self) -> bool:
         self.calls.append(("reassert_backdrop", None))
+        if self.event_log is not None:
+            self.event_log.append(("reassert_backdrop", None))
         return self.active
 
     def watch(self, callback) -> None:
@@ -155,6 +172,14 @@ class FakeOpacity:
         pass
 
 
+class FakeThunk:
+    def __init__(self, fn) -> None:
+        self.fn = fn
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
 class FakeWin32:
     """Recording fake for native_glass._Win32."""
 
@@ -165,6 +190,7 @@ class FakeWin32:
         self.dword_gets: list[tuple[int, int]] = []
         self.extend_calls: list[tuple[int, int]] = []
         self.foreground_calls: list[int] = []
+        self.thunk_creations = 0
 
         self.set_subclass_ok = True
         self.remove_subclass_ok = True
@@ -208,7 +234,10 @@ class FakeWin32:
 
         self.user32 = User32()
         self.comctl32 = Comctl32()
-        self.SubclassProc = staticmethod(lambda fn: fn)
+
+    def SubclassProc(self, fn) -> FakeThunk:
+        self.thunk_creations += 1
+        return FakeThunk(fn)
 
     def set_dword(self, hwnd: int, attribute: int, value: int) -> int:
         self.dword_sets.append((hwnd, attribute, value))
@@ -438,7 +467,9 @@ def _make_controller(
     return controller, window, fake_api, seen_html, event_hook, deferred
 
 
-def test_controller_apply_and_repeat_apply_preserve_original_webview_bg(monkeypatch):
+def test_controller_apply_and_repeat_apply_preserve_original_webview_bg_and_reuse_thunk(
+    monkeypatch,
+):
     late_calls: list[str] = []
     controller, window, api, _html, _events, _deferred = _make_controller(
         monkeypatch, on_late_change=lambda: late_calls.append("late")
@@ -447,6 +478,8 @@ def test_controller_apply_and_repeat_apply_preserve_original_webview_bg(monkeypa
     assert controller.apply(DARK_BACKGROUND) is True
     assert controller.active is True
     assert controller.failed is False
+    assert controller._thunk is not None
+    first_thunk = controller._thunk
     assert window.native.webview.DefaultBackgroundColor == "color:Transparent"
     assert window.native.BackColor == "color:Black"
     assert api.extend_calls == [(777, -1)]
@@ -454,7 +487,7 @@ def test_controller_apply_and_repeat_apply_preserve_original_webview_bg(monkeypa
         (777, native_glass.DWMWA_SYSTEMBACKDROP_TYPE, native_glass.DWMSBT_ACRYLIC)
     ]
     assert api.comctl32_calls == [
-        ("SetWindowSubclass", (777, controller._callback, native_glass.SUBCLASS_ID, 0))
+        ("SetWindowSubclass", (777, first_thunk, native_glass.SUBCLASS_ID, 0))
     ]
     assert api.user32_calls == [
         ("SendMessageW", (777, native_glass.WM_NCACTIVATE, 1, 0))
@@ -468,6 +501,16 @@ def test_controller_apply_and_repeat_apply_preserve_original_webview_bg(monkeypa
 
     assert controller.remove(LIGHT_BACKGROUND) is True
     assert window.native.webview.DefaultBackgroundColor == "orig-webview-bg"
+    assert controller._thunk is first_thunk
+
+    # Second apply after remove reuses the exact same lifetime thunk object.
+    api.comctl32_calls.clear()
+    assert controller.apply(DARK_BACKGROUND) is True
+    assert api.thunk_creations == 1
+    assert api.comctl32_calls == [
+        ("SetWindowSubclass", (777, first_thunk, native_glass.SUBCLASS_ID, 0))
+    ]
+    assert api.comctl32_calls[0][1][1] is first_thunk
 
 
 def test_controller_remove_undoes_all_steps_and_uses_native_backdrop(monkeypatch):
@@ -475,6 +518,7 @@ def test_controller_remove_undoes_all_steps_and_uses_native_backdrop(monkeypatch
         monkeypatch, native_backdrop=lambda: 2
     )
     assert controller.apply(DARK_BACKGROUND) is True
+    thunk = controller._thunk
     api.user32_calls.clear()
     api.comctl32_calls.clear()
     api.dword_sets.clear()
@@ -484,6 +528,7 @@ def test_controller_remove_undoes_all_steps_and_uses_native_backdrop(monkeypatch
     assert controller.remove(LIGHT_BACKGROUND) is True
     assert controller.active is False
     assert controller.failed is False
+    assert controller._thunk is thunk
     assert api.comctl32_calls[0][0] == "RemoveWindowSubclass"
     assert api.dword_sets == [(777, native_glass.DWMWA_SYSTEMBACKDROP_TYPE, 2)]
     assert api.extend_calls == [(777, native_glass.SHADOW_MARGIN)]
@@ -513,7 +558,7 @@ def test_controller_apply_failure_rolls_back_and_sets_failed(monkeypatch):
     assert api.extend_calls == [(777, -1), (777, native_glass.SHADOW_MARGIN)]
 
 
-def test_controller_remove_partial_failure_keeps_active_true_and_runs_other_steps(
+def test_controller_remove_partial_dwm_failure_keeps_active_true_and_runs_other_steps(
     monkeypatch,
 ):
     controller, window, api, seen_html, _events, _deferred = _make_controller(
@@ -525,7 +570,9 @@ def test_controller_remove_partial_failure_keeps_active_true_and_runs_other_step
     api.extend_calls.clear()
     api.user32_calls.clear()
 
-    window.native.invalidate_error = RuntimeError("repaint boom")
+    # Failing extend_frame return code fails the frame step, keeping active=True,
+    # while unhook, backdrop, colours, and repaint still execute.
+    api.extend_frame_rc = {native_glass.SHADOW_MARGIN: 1}
     assert controller.remove(LIGHT_BACKGROUND) is False
     assert controller.active is True
     assert any(name == "RemoveWindowSubclass" for name, _ in api.comctl32_calls)
@@ -533,6 +580,33 @@ def test_controller_remove_partial_failure_keeps_active_true_and_runs_other_step
     assert api.extend_calls == [(777, native_glass.SHADOW_MARGIN)]
     assert seen_html == [LIGHT_BACKGROUND]
     assert ("SetWindowPos", (777, None, 0, 0, 0, 0, 0x0037)) in api.user32_calls
+    assert window.native.invalidated == [True]
+
+    # Failing set_dword return code during remove also counts as failure.
+    assert controller.apply(DARK_BACKGROUND) is True
+    api.extend_frame_rc = 0
+    api.set_dword_rc = 1
+    assert controller.remove(LIGHT_BACKGROUND) is False
+    assert controller.active is True
+
+
+def test_controller_remove_repaint_is_best_effort(monkeypatch):
+    controller, window, api, seen_html, _events, _deferred = _make_controller(
+        monkeypatch, native_backdrop=lambda: 1
+    )
+    assert controller.apply(DARK_BACKGROUND) is True
+    api.comctl32_calls.clear()
+    api.dword_sets.clear()
+    api.extend_calls.clear()
+
+    window.native.invalidate_error = RuntimeError("repaint boom")
+    assert controller.remove(LIGHT_BACKGROUND) is True
+    assert controller.active is False
+    assert seen_html == [LIGHT_BACKGROUND]
+    assert window.native.BackColor == f"color:{LIGHT_BACKGROUND}"
+    assert window.native.webview.DefaultBackgroundColor == "orig-webview-bg"
+    assert api.dword_sets == [(777, native_glass.DWMWA_SYSTEMBACKDROP_TYPE, 1)]
+    assert api.extend_calls == [(777, native_glass.SHADOW_MARGIN)]
 
 
 def test_controller_frame_procedure_rewrites_ncactivate_and_handles_ncdestroy_and_errors(
@@ -540,6 +614,8 @@ def test_controller_frame_procedure_rewrites_ncactivate_and_handles_ncdestroy_an
 ):
     controller, _window, api, _html, _events, _deferred = _make_controller(monkeypatch)
     assert controller.apply(DARK_BACKGROUND) is True
+    thunk = controller._thunk
+    assert thunk is not None
     api.comctl32_calls.clear()
 
     # WM_NCACTIVATE with wparam=0 becomes 1
@@ -573,49 +649,52 @@ def test_controller_frame_procedure_rewrites_ncactivate_and_handles_ncdestroy_an
         "DefSubclassProc",
         (777, native_glass.WM_NCDESTROY, 0, 0),
     )
+    assert controller._thunk is thunk
 
-    # WM_NCDESTROY when RemoveWindowSubclass succeeds clears hook
+    # WM_NCDESTROY removes subclass with shared thunk and clears _subclassed_hwnd
+    # without dropping _thunk.
     api.remove_subclass_error = None
     api.remove_subclass_ok = True
-    thunk = controller._callback
     controller._frame_procedure(
         777, native_glass.WM_NCDESTROY, 0, 0, native_glass.SUBCLASS_ID, 0
     )
-    assert controller._callback is None
+    assert controller._thunk is thunk
     assert controller._subclassed_hwnd == 0
-    assert controller._retired == []
     assert any(
         name == "RemoveWindowSubclass"
         and args == (777, thunk, native_glass.SUBCLASS_ID)
         for name, args in api.comctl32_calls
     )
 
-    # Re-hook and test WM_NCDESTROY when RemoveWindowSubclass returns False
+    # Re-hook reuses thunk and WM_NCDESTROY keeps thunk even if RemoveWindowSubclass returns False.
     controller._hook(777)
-    thunk2 = controller._callback
+    assert controller._thunk is thunk
     api.remove_subclass_ok = False
     controller._frame_procedure(
         777, native_glass.WM_NCDESTROY, 0, 0, native_glass.SUBCLASS_ID, 0
     )
     assert controller._subclassed_hwnd == 0
-    assert thunk2 in controller._retired
+    assert controller._thunk is thunk
 
 
-def test_controller_unhook_failure_keeps_thunk_retired(monkeypatch):
+def test_controller_unhook_failure_keeps_shared_thunk_and_skips_frame_state(
+    monkeypatch,
+):
     controller, _window, api, _html, _events, _deferred = _make_controller(monkeypatch)
     assert controller.apply(DARK_BACKGROUND) is True
-    thunk = controller._callback
+    thunk = controller._thunk
     api.remove_subclass_ok = False
     api.user32_calls.clear()
 
     controller._unhook(777)
-    assert controller._callback is None
+    assert controller._thunk is thunk
     assert controller._subclassed_hwnd == 0
-    assert thunk in controller._retired
     assert api.user32_calls == []  # did not send frame state when unhook failed
 
 
-def test_controller_timeout_returns_none_and_notifies_on_late_completion(monkeypatch):
+def test_controller_timeout_sets_pending_and_notifies_once_on_late_completion(
+    monkeypatch,
+):
     late_calls: list[bool] = []
     controller, _window, _api, _html, _events, deferred = _make_controller(
         monkeypatch,
@@ -624,16 +703,52 @@ def test_controller_timeout_returns_none_and_notifies_on_late_completion(monkeyp
     )
     monkeypatch.setattr(native_glass.GlassController._on_ui, "__defaults__", (0.02,))
 
+    assert controller.pending is False
     assert controller.apply(DARK_BACKGROUND) is None
     assert len(deferred) == 1
+    assert controller.pending is True
     assert controller.active is False
     assert late_calls == []
 
-    # Running the deferred work later updates controller state and triggers on_late_change once.
+    # Running the deferred work later clears pending, updates state, and triggers on_late_change once.
     deferred[0]()
+    assert controller.pending is False
     assert controller.active is True
     assert controller.failed is False
     assert late_calls == [True]
+
+
+def test_controller_deferred_apply_then_queued_remove_ends_removed_in_fifo_order(
+    monkeypatch,
+):
+    late_calls: list[tuple[bool, bool]] = []
+    controller, window, _api, _html, _events, deferred = _make_controller(
+        monkeypatch,
+        defer_ui=True,
+        on_late_change=lambda: late_calls.append(
+            (controller.active, controller.pending)
+        ),
+    )
+    monkeypatch.setattr(native_glass.GlassController._on_ui, "__defaults__", (0.02,))
+
+    assert controller.apply(DARK_BACKGROUND) is None
+    assert controller.pending is True
+    assert controller.remove(LIGHT_BACKGROUND) is None
+    assert controller.pending is True
+    assert len(deferred) == 2
+
+    # Run deferred work in FIFO order: apply then remove.
+    deferred[0]()
+    assert controller.active is True
+    assert controller.pending is True
+
+    deferred[1]()
+    assert controller.active is False
+    assert controller.pending is False
+    assert controller.failed is False
+    assert window.native.BackColor == f"color:{LIGHT_BACKGROUND}"
+    assert window.native.webview.DefaultBackgroundColor == "orig-webview-bg"
+    assert len(late_calls) == 2
 
 
 def test_controller_watch_unwatch_and_dispose_with_zero_hwnd(monkeypatch):
@@ -687,6 +802,7 @@ def test_glass_controller_without_handle_is_inert():
     controller = native_glass.GlassController(FakeWindow(), lambda: 0)
     assert controller.active is False
     assert controller.failed is False
+    assert controller.pending is False
     assert controller.apply(DARK_BACKGROUND) is False
     assert controller.remove(LIGHT_BACKGROUND) is False
     controller.dispose()
@@ -831,7 +947,9 @@ def test_bridge_set_glass_window_serialises_concurrent_calls(tmp_path, monkeypat
 # --- WindowHost --------------------------------------------------------------
 
 
-def test_host_set_glass_supported_success_and_disable(tmp_path, monkeypatch):
+def test_host_set_glass_supported_success_and_disable_including_pending(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(host_module.native_glass, "check_support", lambda: (True, ""))
     bridge, host, _window, fake_glass = make_host(tmp_path)
     bridge.set_theme("dark")
@@ -861,12 +979,23 @@ def test_host_set_glass_supported_success_and_disable(tmp_path, monkeypatch):
         "reason": "",
     }
 
-    # Disabling while already inactive does not call remove again.
+    # Disabling while already inactive and not pending does not call remove again.
     call_count = len(fake_glass.calls)
     host.set_glass(False)
     assert fake_glass.calls[call_count:] == [
         ("unwatch", None),
         ("reset_failure", None),
+    ]
+
+    # Disabling while pending=True and active=False must still call remove.
+    fake_glass.pending = True
+    fake_glass.active = False
+    call_count = len(fake_glass.calls)
+    host.set_glass(False)
+    assert fake_glass.calls[call_count:] == [
+        ("unwatch", None),
+        ("reset_failure", None),
+        ("remove", LIGHT_BACKGROUND),
     ]
 
 
@@ -924,7 +1053,7 @@ def test_host_set_glass_unsupported_never_calls_apply(tmp_path, monkeypatch):
     assert fake_glass.active is False
 
 
-def test_host_on_system_change_reasserts_backdrop_and_chrome_using_app_theme(
+def test_host_sync_glass_after_system_change_reasserts_backdrop_and_chrome_using_app_theme(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(host_module.native_glass, "check_support", lambda: (True, ""))
@@ -945,7 +1074,7 @@ def test_host_on_system_change_reasserts_backdrop_and_chrome_using_app_theme(
     chrome_calls.clear()
 
     # App theme is light even though system_prefers_dark() is True -> dark=False.
-    host._on_system_change()
+    host._sync_glass_after_system_change()
     assert fake_glass.calls == [("reassert_backdrop", None)]
     assert chrome_calls == [(1234, False)]
     assert pushed == []
@@ -953,37 +1082,50 @@ def test_host_on_system_change_reasserts_backdrop_and_chrome_using_app_theme(
     # effective_dark overrides bridge.theme.
     bridge.publish_effective_theme(True)
     chrome_calls.clear()
-    host._on_system_change()
+    host._sync_glass_after_system_change()
     assert chrome_calls == [(1234, True)]
 
 
-def test_host_on_system_change_handles_support_transitions_and_failed_guard(
+def test_host_set_glass_and_system_change_set_tint_before_apply_and_handle_transitions(
     tmp_path, monkeypatch
 ):
     support = [True, ""]
     monkeypatch.setattr(
         host_module.native_glass, "check_support", lambda: tuple(support)
     )
-    monkeypatch.setattr(host_module, "_set_theme_chrome", lambda *_a: None)
-    bridge, host, _window, fake_glass = make_host(tmp_path)
+    monkeypatch.setattr(host_module, "system_prefers_dark", lambda: True)
+
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        host_module,
+        "_set_theme_chrome",
+        lambda hwnd, dark: events.append(("chrome", (hwnd, dark))),
+    )
+    bridge, host, _window, fake_glass = make_host(
+        tmp_path, glass=FakeGlass(event_log=events)
+    )
     pushed: list[tuple[str, tuple]] = []
     bridge.call_page = lambda method, *args: pushed.append((method, args))
-    bridge.set_theme("dark")
+    # App is explicitly Light while Windows system theme is Dark.
+    bridge.set_theme("light")
+    events.clear()
 
-    # Pref disabled -> _on_system_change is a no-op.
-    host._on_system_change()
-    assert fake_glass.calls == [] and pushed == []
+    # Pref disabled -> _sync_glass_after_system_change is a no-op.
+    host._sync_glass_after_system_change()
+    assert events == [] and fake_glass.calls == [] and pushed == []
 
-    # Enable while supported -> active.
+    # 1. set_glass(True) sets chrome with app theme (dark=False) BEFORE apply().
     bridge.set_glass_window(True)
+    assert events == [("chrome", (1234, False)), ("apply", LIGHT_BACKGROUND)]
     assert fake_glass.active is True
+    events.clear()
     fake_glass.calls.clear()
     pushed.clear()
 
     # Support lost while active -> remove with theme background and push setGlass.
     support[:] = [False, "transparency-off"]
-    host._on_system_change()
-    assert fake_glass.calls == [("remove", DARK_BACKGROUND)]
+    host._sync_glass_after_system_change()
+    assert fake_glass.calls == [("remove", LIGHT_BACKGROUND)]
     assert fake_glass.active is False
     assert pushed == [
         (
@@ -999,12 +1141,14 @@ def test_host_on_system_change_handles_support_transitions_and_failed_guard(
         )
     ]
 
-    # Support returns while enabled and not active and not failed -> apply and push.
+    # 2. Support returns while enabled, not active, not pending, not failed ->
+    # chrome with app theme (dark=False) BEFORE apply(), then push setGlass.
+    events.clear()
     fake_glass.calls.clear()
     pushed.clear()
     support[:] = [True, ""]
-    host._on_system_change()
-    assert fake_glass.calls == [("apply", DARK_BACKGROUND)]
+    host._sync_glass_after_system_change()
+    assert events == [("chrome", (1234, False)), ("apply", LIGHT_BACKGROUND)]
     assert fake_glass.active is True
     assert pushed == [
         (
@@ -1013,16 +1157,82 @@ def test_host_on_system_change_handles_support_transitions_and_failed_guard(
         )
     ]
 
+    # 3. Active + supported -> reassert_backdrop and _set_theme_chrome(1234, False).
+    events.clear()
+    fake_glass.calls.clear()
+    pushed.clear()
+    host._sync_glass_after_system_change()
+    assert events == [("reassert_backdrop", None), ("chrome", (1234, False))]
+    assert pushed == []
+
     # Failed -> no re-apply loop on subsequent system changes.
     fake_glass.active = False
     fake_glass.failed = True
+    events.clear()
     fake_glass.calls.clear()
     pushed.clear()
-    host._on_system_change()
-    assert fake_glass.calls == [] and pushed == []
+    host._sync_glass_after_system_change()
+    assert events == [] and fake_glass.calls == [] and pushed == []
 
 
-def test_host_wires_real_controller_on_late_change_to_push_glass(tmp_path, monkeypatch):
+def test_host_on_system_change_offloads_to_thread_without_blocking_on_glass_lock(
+    tmp_path, monkeypatch
+):
+    support = [True, ""]
+    monkeypatch.setattr(
+        host_module.native_glass, "check_support", lambda: tuple(support)
+    )
+    bridge, host, _window, fake_glass = make_host(tmp_path)
+    bridge.set_theme("dark")
+    bridge.set_glass_window(True)
+    fake_glass.calls.clear()
+
+    # Transition support so _sync_glass_after_system_change visibly calls remove().
+    support[:] = [False, "transparency-off"]
+    synced = threading.Event()
+    worker_names: list[str] = []
+    orig_sync = host._sync_glass_after_system_change
+
+    def wrapped_sync() -> None:
+        worker_names.append(threading.current_thread().name)
+        try:
+            orig_sync()
+        finally:
+            synced.set()
+
+    monkeypatch.setattr(host, "_sync_glass_after_system_change", wrapped_sync)
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_glass_lock() -> None:
+        with bridge.glass_lock:
+            lock_held.set()
+            release_lock.wait(timeout=3.0)
+
+    holder = threading.Thread(target=hold_glass_lock)
+    holder.start()
+    assert lock_held.wait(timeout=2.0)
+
+    try:
+        start = time.monotonic()
+        host._on_system_change()
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.5
+        # Worker cannot run the body while the lock is held.
+        assert fake_glass.calls == []
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    assert synced.wait(timeout=2.0)
+    assert worker_names == ["burnrate-glass-sync"]
+    assert ("remove", DARK_BACKGROUND) in fake_glass.calls
+
+
+def test_host_wires_real_controller_callbacks_and_native_backdrop(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(host_module.native_glass, "check_support", lambda: (True, ""))
     bridge, host, _window, real_glass = make_host(tmp_path, replace_glass=False)
     pushed: list[tuple[str, tuple]] = []
@@ -1030,6 +1240,11 @@ def test_host_wires_real_controller_on_late_change_to_push_glass(tmp_path, monke
 
     assert isinstance(real_glass, native_glass.GlassController)
     assert real_glass._on_late_change == host.push_glass
+
+    monkeypatch.setattr(host_module, "system_prefers_dark", lambda: True)
+    assert real_glass._native_backdrop() == 2
+    monkeypatch.setattr(host_module, "system_prefers_dark", lambda: False)
+    assert real_glass._native_backdrop() == 1
 
     bridge._glass_enabled = True
     real_glass._active = True
