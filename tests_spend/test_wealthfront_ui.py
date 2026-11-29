@@ -388,7 +388,13 @@ def _block(text: str, start: str) -> tuple[int, int]:
 
 def _outside_token_blocks(text: str) -> str:
     """The page with the two token tables and the brand palette table removed."""
-    for start in (":root {", 'html[data-theme="dark"] {'):
+    # The glass token tables (opt-in, html[data-glass="on"]) hold their own literal colours.
+    for start in (
+        ":root {",
+        'html[data-theme="dark"] {',
+        'html[data-glass="on"] {',
+        'html[data-glass="on"][data-theme="dark"] {',
+    ):
         a, b = _block(text, start)
         text = text[:a] + text[b:]
     a = text.index("const MONO_DARK")
@@ -402,7 +408,7 @@ def _outside_token_blocks(text: str) -> str:
 def test_theme_attribute_is_unique_and_scripts_parse(tmp_path):
     text = _source()
     assert text.count(THEME_ATTR) == 1
-    assert re.search(r'<html lang="en" data-theme-pref="system">', text)
+    assert re.search(r'<html lang="en" data-theme-pref="system" data-glass="off">', text)
     # The pre-paint theme script must run before the stylesheet is parsed.
     assert text.index("burnrateTheme") < text.index("<style>")
     node = shutil.which("node")
@@ -468,7 +474,15 @@ def test_dark_tokens_override_only_defined_tokens_and_cover_surfaces():
     )  # the host paints its native window with this hex
     assert root["--bg-canvas"].strip() == "#f2f5fa"
     used = set(re.findall(r"var\((--[\w-]+)", text))
-    assert used <= set(root) | {
+    # Glass-only tokens live in the opt-in html[data-glass="on"] tables, not in :root.
+    glass = set(
+        re.findall(
+            r"(--glass-[\w-]+):",
+            text[slice(*_block(text, 'html[data-glass="on"] {'))]
+            + text[slice(*_block(text, 'html[data-glass="on"][data-theme="dark"] {'))],
+        )
+    )
+    assert used <= set(root) | glass | {
         "--bl-bg",
         "--bl-fg",
         "--bl-ring",
@@ -885,6 +899,7 @@ def test_controls_expose_roles_names_and_focus_rings(tmp_path):
     html = build_page(pref="light", probe=SEMANTICS_PROBE, extra_css=FAST)
     r = probe(html, 380, tmp_path, height=700)
     assert [s[0] for s in r["switches"]] == [
+        "sw_glass",
         "sw_topmost",
         "sw_autofade",
         "sw_tray",
@@ -1087,7 +1102,7 @@ def test_host_entry_points(tmp_path):
     """
     html = build_page(pref="light", probe=HOST_PROBE, api_js=api_js, extra_css=FAST)
     r = probe(html, 380, tmp_path, height=700)
-    assert r["hostKeys"] == ["notify", "openSettings", "refresh", "setUpdate"]
+    assert r["hostKeys"] == ["notify", "openSettings", "refresh", "setGlass", "setUpdate"]
     assert (
         r["nullTab"] == ["sources", True]
         and r["bogusTab"] == "sources"
@@ -1167,6 +1182,7 @@ ABSENT_PROBE = """
 await until(() => document.querySelector('.provider-row'));
 await openSettings('general'); await wait(60);
 report({ ids: [...document.querySelectorAll('.switch')].map(s => s.id),
+         glass: [document.getElementById('sw_glass').disabled, document.getElementById('sw_glassDesc').textContent],
          update: document.getElementById('sheetBody').textContent.replace(/\\s+/g, ' ').includes('This copy updates through pip or git'),
          check: !!document.getElementById('updCheckBtn'), quit: !!document.getElementById('quitBtn'),
          heroOk: document.getElementById('heroValue').textContent.startsWith('$') });
@@ -1188,7 +1204,9 @@ def test_general_tab_degrades_when_host_methods_are_absent(tmp_path):
         pref="light", probe=ABSENT_PROBE, api_js=api_js, init=init, extra_css=FAST
     )
     r = probe(html, 380, tmp_path, height=700)
-    assert r["ids"] == ["sw_topmost", "sw_autofade"]
+    # No set_glass_window on this host: the Glass switch is shown, off and disabled.
+    assert r["ids"] == ["sw_glass", "sw_topmost", "sw_autofade"]
+    assert r["glass"] == [True, "Not available on this PC"]
     assert (
         r["update"] is True
         and r["check"] is False

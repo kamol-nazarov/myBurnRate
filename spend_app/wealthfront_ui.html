@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme-pref="system">
+<html lang="en" data-theme-pref="system" data-glass="off">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'">
@@ -5654,6 +5654,181 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
   .dock-capsule .foot .ops-pill { width: 27px; height: 27px; min-height: 27px; }
 }
 
+/* =========================================================================
+   Glass window (opt-in): html[data-glass="on"] only.
+   The native window is transparent and Windows blurs the desktop behind it.
+   One tint over the whole window (.app-shell), plates for data, and overlays that still cover.
+   With data-glass="off" none of these rules apply and the page is the solid look above.
+   ========================================================================= */
+html[data-glass="on"] {
+  /* Tuning knobs: shell tint, data plates, the settings sheet and the dock. Per theme below. */
+  --glass-tint-alpha: 0.45;
+  --glass-plate-alpha: 0.62;
+  --glass-sheet-alpha: 0.82;
+  --glass-dock-alpha: 0.72;
+  --glass-shell: 244 246 251;
+  --glass-drag-bg: #ffffff;
+  --glass-shell-bg: rgb(var(--glass-shell) / var(--glass-tint-alpha));
+  --glass-sheet-bg: rgb(var(--glass-shell) / var(--glass-sheet-alpha));
+  --glass-text-shadow: 0 1px 0 rgb(255 255 255 / 0.45);
+  --bg-hero: rgb(255 255 255 / var(--glass-plate-alpha));
+  --surface: rgb(255 255 255 / var(--glass-plate-alpha));
+  --surface-subtle: rgb(255 255 255 / 0.42);
+  --surface-raised: rgb(255 255 255 / 0.85);
+  --hero-grad: none;
+  --hero-glow: none;
+  --danger-card-grad: none;
+  --border: rgba(255, 255, 255, 0.78);
+  --ink-secondary: #334155;
+  --ink-tertiary: #51607a;
+  --row-hover: rgb(255 255 255 / 0.6);
+  --input-bg: rgb(255 255 255 / 0.55);
+  --tab-bg: rgba(15, 23, 42, 0.07);
+  --seg-bg: rgba(15, 23, 42, 0.07);
+  --seg-thumb: rgba(255, 255, 255, 0.9);
+  --track: rgba(15, 23, 42, 0.11);
+  --track-strong: rgba(15, 23, 42, 0.15);
+  --accent-soft: rgba(37, 99, 235, 0.10);
+  --mint-bg: rgba(4, 120, 87, 0.12);
+  --warn-bg: rgba(180, 83, 9, 0.12);
+  --danger-bg: rgba(225, 29, 72, 0.10);
+  --danger-quiet-bg: rgba(225, 29, 72, 0.08);
+  --chart-grid: rgba(15, 23, 42, 0.08);
+  --h9-heat-cell: rgba(15, 23, 42, 0.07);
+  --h9-banner-exact-bg: rgba(5, 150, 105, 0.12);
+  --h9-banner-partial-bg: rgba(180, 83, 9, 0.12);
+  --h9-banner-quiet-bg: rgb(255 255 255 / 0.42);
+  --shadow-card: none;
+  --inner-hi: none;
+  --shadow-brand: none;
+  --shadow-dock-active: none;
+  --dock-bg: rgb(255 255 255 / var(--glass-dock-alpha));
+  --dock-bd: rgba(255, 255, 255, 0.72);
+}
+html[data-glass="on"][data-theme="dark"] {
+  --glass-shell: 16 20 30;
+  --glass-drag-bg: #1e273b;
+  --glass-tint-alpha: 0.45;
+  --glass-plate-alpha: 0.36;
+  --glass-sheet-alpha: 0.82;
+  --glass-dock-alpha: 0.50;
+  --glass-text-shadow: 0 1px 2px rgb(0 0 0 / 0.38);
+  --bg-hero: rgb(6 8 14 / var(--glass-plate-alpha));
+  --surface: rgb(6 8 14 / var(--glass-plate-alpha));
+  --surface-subtle: rgb(255 255 255 / 0.06);
+  --surface-raised: rgb(255 255 255 / 0.12);
+  --border: rgba(255, 255, 255, 0.09);
+  --ink-secondary: rgba(236, 241, 250, 0.84);
+  --ink-tertiary: rgba(236, 241, 250, 0.68);
+  --row-hover: rgb(255 255 255 / 0.09);
+  --input-bg: rgb(6 8 14 / 0.34);
+  --tab-bg: rgb(6 8 14 / 0.32);
+  --seg-bg: rgb(6 8 14 / 0.32);
+  --seg-thumb: rgba(255, 255, 255, 0.18);
+  --track: rgba(255, 255, 255, 0.14);
+  --track-strong: rgba(255, 255, 255, 0.18);
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --mint-bg: rgba(52, 211, 153, 0.14);
+  --warn-bg: rgba(251, 191, 36, 0.14);
+  --danger-bg: rgba(244, 63, 94, 0.16);
+  --danger-quiet-bg: rgba(244, 63, 94, 0.12);
+  --chart-grid: rgba(255, 255, 255, 0.10);
+  --h9-heat-cell: rgba(255, 255, 255, 0.08);
+  --h9-banner-exact-bg: rgba(52, 211, 153, 0.12);
+  --h9-banner-partial-bg: rgba(251, 191, 36, 0.12);
+  --h9-banner-quiet-bg: rgb(255 255 255 / 0.06);
+  --dock-bg: rgb(6 8 14 / var(--glass-dock-alpha));
+  --dock-bd: rgba(255, 255, 255, 0.17);
+}
+
+/* The one tint: html and body paint nothing, the shell paints it once. */
+html[data-glass="on"],
+html[data-glass="on"] body {
+  background: transparent;
+}
+html[data-glass="on"] .app-shell {
+  background: var(--glass-shell-bg);
+}
+html[data-glass="on"] .scroll-body,
+html[data-glass="on"] .topbar,
+html[data-glass="on"] .dock-wrap {
+  background: transparent;
+}
+html[data-glass="on"] .hero::before {
+  display: none;
+}
+
+/* Text that sits straight on the tint (no plate under it) gets the full ink colour and a hairline shadow. */
+html[data-glass="on"] .brand-title,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .sh .sec-title,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .sh .sec-sub,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .sec-hint,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .ticks,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .ticks span,
+html[data-glass="on"] .providers-section:not(.is-onboarding) > .leg {
+  color: var(--ink);
+  text-shadow: var(--glass-text-shadow);
+}
+
+/* Top bar controls sit on a plate so they stay readable over any window behind. */
+html[data-glass="on"] .status-pill {
+  background-color: var(--surface);
+  background-image: linear-gradient(var(--mint-bg), var(--mint-bg));
+}
+html[data-glass="on"] .status-pill.pending {
+  background-image: none;
+}
+html[data-glass="on"] .status-pill.warn {
+  background-image: linear-gradient(var(--warn-bg), var(--warn-bg));
+}
+html[data-glass="on"] .topbar .icon-btn {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+html[data-glass="on"] .topbar .icon-btn:hover {
+  background: var(--surface-raised);
+}
+html[data-glass="on"] .topbar .icon-btn.close-btn:hover {
+  background: var(--danger-bg);
+}
+html[data-glass="on"] .brand-mark {
+  box-shadow: none;
+}
+
+/* Danger provider cards: a flat tint layer over the plate instead of the gradient wash. */
+html[data-glass="on"] #providerList > .provider-item:not(.is-calm) {
+  background-image: linear-gradient(var(--danger-quiet-bg), var(--danger-quiet-bg)) !important;
+}
+
+/* Overlays keep covering what is under them. */
+html[data-glass="on"] .settings-sheet {
+  background: var(--glass-sheet-bg);
+  -webkit-backdrop-filter: blur(28px);
+  backdrop-filter: blur(28px);
+}
+html[data-glass="on"] .provider-item.dragging {
+  background-color: var(--glass-drag-bg) !important;
+}
+
+/* Floating dock: tint plus an in-page blur, with a light edge. */
+html[data-glass="on"] .dock-capsule {
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  backdrop-filter: blur(20px) saturate(165%);
+}
+html[data-glass="on"] .dock-capsule .view-tab.active {
+  background: var(--surface-raised);
+  color: var(--accent);
+  box-shadow: none;
+}
+html[data-glass="on"] .dock-capsule .view-tab.active:hover {
+  background: var(--surface-raised);
+  color: var(--accent);
+}
+html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
+  background: var(--dock-badge-bg);
+  color: var(--dock-badge-fg);
+}
+
 /* Reduced motion: no loops, no slides or springs; hero and chart snap */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -6328,6 +6503,7 @@ const state = {
   machine: "all",
   topmost: false,
   autoFade: true,
+  glass: { enabled: false, supported: false, active: false, reason: "" },
   idleOpacity: 0.38,
   pillLimit: null,
   providerOrder: [],
@@ -8429,15 +8605,50 @@ function renderSettingsBody() {
   if (target && state.settingsOpen) target.focus({ preventScroll: true });
 }
 
-function switchRow(id, title, desc, on, action) {
+function switchRow(id, title, desc, on, action, disabled) {
   return `
     <div class="toggle-row">
       <div>
         <div class="source-name" id="${id}Label">${title}</div>
         <div class="source-meta" id="${id}Desc">${desc}</div>
       </div>
-      <button class="switch ${on ? "on" : ""}" id="${id}" type="button" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="${id}Label" aria-describedby="${id}Desc" data-switch-action="${esc(action)}"></button>
+      <button class="switch ${on ? "on" : ""}" id="${id}" type="button" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="${id}Label" aria-describedby="${id}Desc" data-switch-action="${esc(action)}"${disabled ? " disabled" : ""}></button>
     </div>`;
+}
+
+/* Glass window: what the switch shows for the current glass state.
+   Unsupported (or no bridge method): off and disabled with the reason.
+   Enabled but not active on a supported PC with a reason: on, with the reason text (never pretend glass is on). */
+const GLASS_DESC = "Blur what is behind the window. Small text looks slightly softer.";
+const GLASS_REASONS = {
+  "windows-too-old": "Needs Windows 11 version 22H2 or later",
+  "transparency-off": "Turn on Transparency effects in Windows settings to use this",
+  "not-windows": "Available on Windows 11"
+};
+function glassSwitchView() {
+  const g = state.glass;
+  const reasonText = GLASS_REASONS[g.reason] || "Not available on this PC";
+  if (!apiHas("set_glass_window") || !g.supported) {
+    return { on: false, disabled: true, desc: apiHas("set_glass_window") ? reasonText : "Not available on this PC" };
+  }
+  if (g.enabled && !g.active && g.reason) return { on: true, disabled: false, desc: reasonText };
+  return { on: !!g.enabled, disabled: false, desc: GLASS_DESC };
+}
+/* Auto-fade is paused by the host while glass is active; the saved setting is untouched. */
+function autoFadeDesc() {
+  return state.glass.active ? "Paused while Glass window is on" : "Fade when the pointer leaves, including while pinned";
+}
+function syncGlassSwitch() {
+  const fadeDesc = document.getElementById("sw_autofadeDesc");
+  if (fadeDesc) fadeDesc.textContent = autoFadeDesc();
+  const el = document.getElementById("sw_glass");
+  if (!el) return;
+  const v = glassSwitchView();
+  el.classList.toggle("on", v.on);
+  el.setAttribute("aria-checked", v.on ? "true" : "false");
+  el.disabled = v.disabled;
+  const desc = document.getElementById("sw_glassDesc");
+  if (desc) desc.textContent = v.desc;
 }
 
 function updateProgressHtml(progress) {
@@ -8776,8 +8987,9 @@ function paintSettingsBody() {
           `).join("")}
         </div>
       </div>
+      ${(() => { const gv = glassSwitchView(); return switchRow("sw_glass", "Glass window", gv.desc, gv.on, "toggleGlassWindow", gv.disabled); })()}
       ${switchRow("sw_topmost", "Keep window on top", "Pin BURNRATE above your editor and terminal windows", state.topmost, "toggleTopmost")}
-      ${switchRow("sw_autofade", "Transparent when not hovered", "Fade when the pointer leaves, including while pinned", state.autoFade, "toggleAutoFade")}
+      ${switchRow("sw_autofade", "Transparent when not hovered", autoFadeDesc(), state.autoFade, "toggleAutoFade")}
       <div class="cloud-drawer ${state.autoFade ? "open" : ""}" id="idleOpacityDrawer">
         <div class="cloud-drawer-inner">
           <div class="opacity-presets">
@@ -8868,6 +9080,7 @@ function patchGeneralSettingsInPlace() {
     btn.tabIndex = on ? 0 : -1;
   });
 
+  syncGlassSwitch();
   setSw("sw_topmost", state.topmost);
   setSw("sw_autofade", state.autoFade);
   setSw("sw_tray", state.closeToTray);
@@ -10865,6 +11078,38 @@ window.toggleAutoFade = async function() {
   if (apiAvailable() && window.pywebview.api.set_auto_fade) {
     await window.pywebview.api.set_auto_fade(state.autoFade);
   }
+};
+
+/* Glass window: html[data-glass] is "on" exactly when state.glass.active. */
+function applyGlassState(raw) {
+  const g = raw && typeof raw === "object" ? raw : {};
+  state.glass = {
+    enabled: !!g.enabled,
+    supported: !!g.supported,
+    active: !!g.active,
+    reason: typeof g.reason === "string" ? g.reason : ""
+  };
+  document.documentElement.dataset.glass = state.glass.active ? "on" : "off";
+  syncGlassSwitch();
+}
+
+let glassQueue = Promise.resolve();
+window.toggleGlassWindow = function() {
+  if (!apiHas("set_glass_window") || !state.glass.supported) return glassQueue;
+  const next = !state.glass.enabled;
+  state.glass.enabled = next;
+  syncGlassSwitch();
+  glassQueue = glassQueue.then(async () => {
+    let res = null;
+    try { res = await window.pywebview.api.set_glass_window(next); } catch (err) { res = null; }
+    if (res && res.glass && typeof res.glass === "object") {
+      applyGlassState(res.glass);
+    } else {
+      state.glass.enabled = !next;
+      syncGlassSwitch();
+    }
+  });
+  return glassQueue;
 };
 
 window.selectIdleOpacity = async function(val) {
@@ -13284,6 +13529,7 @@ window.burnrateHost = {
   refresh() { return loadUsage(true, false); },
   openSettings(tab) { return window.openSettings(["sources", "computers", "general"].includes(tab) ? tab : "sources"); },
   notify(message) { if (message) showToast(String(message)); },
+  setGlass(glass) { if (glass && typeof glass === "object") applyGlassState(glass); },
   setUpdate(info) {
     if (!info || typeof info !== "object") return;
     state.updateInfo = normalizeUpdate(info);
@@ -13305,6 +13551,7 @@ async function boot() {
     state.pillLimit = init.pillLimit ? String(init.pillLimit) : null;
     state.providerOrder = Array.isArray(init.providerOrder) ? init.providerOrder : [];
     state.demo = !!init.demo;
+    if (init.glass && typeof init.glass === "object") applyGlassState(init.glass);
     if (init.theme === "system" || init.theme === "light" || init.theme === "dark") {
       state.theme = init.theme;
       window.burnrateTheme.apply(init.theme);
@@ -13727,7 +13974,11 @@ window.closeDiagnostics = function(returnFocus = true) {
 };
 
 function drawWeekCard(week) {
-  const cs = getComputedStyle(document.documentElement);
+  /* The exported PNG must use the solid theme colours, not the translucent glass ones. */
+  const rootEl = document.documentElement;
+  const glassWasOn = rootEl.dataset.glass === "on";
+  if (glassWasOn) rootEl.dataset.glass = "off";
+  const cs = getComputedStyle(rootEl);
   const tok = (name) => cs.getPropertyValue(name).trim();
   const bgCanvas = tok("--bg-canvas");
   const surface = tok("--surface");
@@ -13738,6 +13989,7 @@ function drawWeekCard(week) {
   const track = tok("--track");
   const displayFont = tok("--display");
   const bodyFont = tok("--font");
+  if (glassWasOn) rootEl.dataset.glass = "on";
 
   const canvas = document.createElement("canvas");
   canvas.width = 1200;
