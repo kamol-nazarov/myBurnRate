@@ -1132,7 +1132,15 @@ class WindowOpacityController:
         self._api = api
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._targets: list[FadeTarget] = [FadeTarget(hwnd_getter)]
+        # The main window stays opaque while glass is on it: fading the whole
+        # window to the idle opacity would wash the blur out. The tab is
+        # unaffected, and Auto-fade resumes the moment glass is off.
+        self._targets: list[FadeTarget] = [
+            FadeTarget(hwnd_getter, hold=self._glass_holds_opaque)
+        ]
+
+    def _glass_holds_opaque(self) -> bool:
+        return bool(getattr(self._bridge, "glass_active", False))
 
     @property
     def main(self) -> FadeTarget:
@@ -1813,6 +1821,11 @@ class DesktopBridge:
     @property
     def glass_enabled(self) -> bool:
         return self._glass_enabled
+
+    @property
+    def glass_active(self) -> bool:
+        """Glass is on the main window right now (the fade loop reads this)."""
+        return self._glass_active
 
     def glass_state(self) -> dict:
         """The glass state object: preference, support, what the window shows now."""
