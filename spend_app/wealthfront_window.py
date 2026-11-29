@@ -1346,6 +1346,7 @@ class DesktopBridge:
         # One lock for every change of glass state (bridge threads, the window
         # events and the system-change handler); the controller owns the state.
         self._glass_lock = threading.RLock()
+        self._glass_rev = 0
         raw_opacity = saved.get("idleOpacity", 0.38)
         try:
             parsed_opacity = float(raw_opacity)
@@ -1846,13 +1847,23 @@ class DesktopBridge:
         ``active`` and the failure flag are the controller's own record, so the
         page, the fade hold and the theme repaint can never disagree.
         """
-        supported, reason = native_glass.check_support()
-        controller = self._glass_controller()
-        active = bool(supported and controller is not None and controller.active)
-        failed = bool(controller is not None and controller.failed)
-        if supported and self._glass_enabled and failed and not active:
-            reason = native_glass.REASON_APPLY_FAILED
-        return native_glass.state_dict(self._glass_enabled, supported, active, reason)
+        # ``rev`` is taken under the lock that serialises glass changes, so a
+        # state computed later always has a higher one (the page drops stale ones).
+        with self._glass_lock:
+            self._glass_rev += 1
+            supported, reason = native_glass.check_support()
+            controller = self._glass_controller()
+            active = bool(supported and controller is not None and controller.active)
+            failed = bool(controller is not None and controller.failed)
+            pending = bool(controller is not None and controller.pending)
+            if supported and self._glass_enabled and not active:
+                if failed:
+                    reason = native_glass.REASON_APPLY_FAILED
+                elif pending:
+                    reason = native_glass.REASON_PENDING
+            return native_glass.state_dict(
+                self._glass_enabled, supported, active, reason, self._glass_rev
+            )
 
     def set_glass_window(self, enabled: bool) -> dict:
         with self._glass_lock:
@@ -5325,7 +5336,7 @@ class WindowHost:
             window,
             lambda: self.hwnd,
             native_backdrop=lambda: 2 if system_prefers_dark() else 1,
-            on_late_change=self.push_glass,
+            on_late_change=self.push_glass_async,
         )
         self._glass_supported: bool | None = None
         #: Set by ``run_webview`` once the tab window exists.
@@ -5530,6 +5541,13 @@ class WindowHost:
         """Tell the page what the window really is (no request from it)."""
         self.bridge.call_page("setGlass", self.bridge.glass_state())
 
+    def push_glass_async(self) -> None:
+        """``push_glass`` from a thread that must not wait for the glass lock
+        (the UI thread, after late work)."""
+        threading.Thread(
+            target=self.push_glass, name="burnrate-glass-push", daemon=True
+        ).start()
+
     def set_glass(self, enabled: bool) -> None:
         """Apply or remove glass to match ``enabled``. The controller records
         the outcome; ``bridge.glass_state()`` reads it. Any thread except one the
@@ -5569,8 +5587,10 @@ class WindowHost:
         ).start()
 
     def _sync_glass_after_system_change(self) -> None:
+        if self.quitting:
+            return  # the form may already be disposed
         with self.bridge.glass_lock:
-            if not self.bridge.glass_enabled:
+            if self.quitting or not self.bridge.glass_enabled:
                 return
             supported = native_glass.check_support()[0]
             changed = supported != self._glass_supported

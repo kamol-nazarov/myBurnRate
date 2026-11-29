@@ -36,6 +36,8 @@ REASON_NOT_WINDOWS = "not-windows"
 REASON_TOO_OLD = "windows-too-old"
 REASON_TRANSPARENCY_OFF = "transparency-off"
 REASON_APPLY_FAILED = "apply-failed"
+#: Enabled and supported, but the change is still queued on the UI thread.
+REASON_PENDING = "pending"
 
 DWMWA_SYSTEMBACKDROP_TYPE = 38
 DWMSBT_ACRYLIC = 3
@@ -48,13 +50,22 @@ SHADOW_MARGIN = 1
 UI_TIMEOUT = 5.0
 
 
-def state_dict(enabled: bool, supported: bool, active: bool, reason: str = "") -> dict:
-    """The glass state object shared by Python and the page."""
+def state_dict(
+    enabled: bool,
+    supported: bool,
+    active: bool,
+    reason: str = "",
+    rev: int = 0,
+) -> dict:
+    """The glass state object shared by Python and the page. ``rev`` only grows
+    for the life of the process, so the page can drop an older state that
+    arrives after a newer one."""
     return {
         "enabled": bool(enabled),
         "supported": bool(supported),
         "active": bool(active),
         "reason": reason,
+        "rev": int(rev),
     }
 
 
@@ -353,6 +364,10 @@ class GlassController:
         except Exception:
             LOGGER.debug("Glass dispose skipped", exc_info=True)
         self._active = False
+        # Queued work that will never run (the form is going away) must not
+        # leave the controller "pending" for ever.
+        with self._pending_lock:
+            self._pending = 0
 
     # -- thread plumbing ---------------------------------------------------
 
