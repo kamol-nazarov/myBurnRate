@@ -1173,8 +1173,8 @@ def _grok_from_traycer_result(data: dict, *, now: datetime | None = None) -> dic
             "detail": "Experimental Traycer CLI profile-rate-limits did not expose a Grok Build provider quota.",
         }
     period = rate_limits.get("period") or {}
-    used = period.get("usedPercent")
-    if not isinstance(used, (int, float)):
+    used = _finite_number(period.get("usedPercent"))
+    if used is None:
         return {
             "key": "grok",
             "name": "Grok Build",
@@ -1215,9 +1215,10 @@ def _grok_from_traycer_result(data: dict, *, now: datetime | None = None) -> dic
             "windows": [],
             "detail": "Experimental Traycer CLI Grok Build percentage is older than 15 minutes and is not reused.",
         }
-    on_demand_cap = float(rate_limits.get("onDemandCap") or 0)
-    on_demand_used = float(rate_limits.get("onDemandUsed") or 0)
-    used = max(0.0, float(used))
+    on_demand_cap = _finite_number(rate_limits.get("onDemandCap")) or 0.0
+    on_demand_used = _finite_number(rate_limits.get("onDemandUsed")) or 0.0
+    prepaid_balance = _finite_number(rate_limits.get("prepaidBalance")) or 0.0
+    used = max(0.0, used)
     return {
         "key": "grok",
         "name": "Grok Build",
@@ -1238,7 +1239,7 @@ def _grok_from_traycer_result(data: dict, *, now: datetime | None = None) -> dic
             "usedUsd": on_demand_used,
             "limitUsd": on_demand_cap if on_demand_cap > 0 else None,
         },
-        "prepaidBalanceUsd": float(rate_limits.get("prepaidBalance") or 0),
+        "prepaidBalanceUsd": prepaid_balance,
         "detail": "Experimental Traycer CLI profile-rate-limits; read-only Grok Build provider quota.",
     }
 
@@ -1253,9 +1254,10 @@ def _claude_from_traycer_result(data: dict) -> dict:
         ("weekly", "Weekly · all models", "sevenDay"),
     ):
         source = rate_limits.get(source_key)
-        if not isinstance(source, dict) or not isinstance(source.get("usedPercent"), (int, float)):
+        used_num = _finite_number(source.get("usedPercent")) if isinstance(source, dict) else None
+        if used_num is None:
             continue
-        used = max(0.0, float(source["usedPercent"]))
+        used = max(0.0, used_num)
         windows.append(
             {
                 "key": key,
@@ -1266,9 +1268,10 @@ def _claude_from_traycer_result(data: dict) -> dict:
             }
         )
     for index, source in enumerate(rate_limits.get("modelScoped") or []):
-        if not isinstance(source, dict) or not isinstance(source.get("usedPercent"), (int, float)):
+        used_num = _finite_number(source.get("usedPercent")) if isinstance(source, dict) else None
+        if used_num is None:
             continue
-        used = max(0.0, float(source["usedPercent"]))
+        used = max(0.0, used_num)
         display_name = str(source.get("displayName") or "").strip()
         windows.append(
             {
@@ -1488,15 +1491,17 @@ def _grok_limits_from_log(path: Path = GROK_LOG_PATH, *, now: datetime | None = 
             f"The last local Grok Build billing snapshot ({observed}) is older than 15 minutes and is not reused.",
             plan,
         )
-    used = config.get("creditUsagePercent")
+    raw_used = config.get("creditUsagePercent")
+    used = _finite_number(raw_used)
     period = config.get("currentPeriod") if isinstance(config.get("currentPeriod"), dict) else {}
-    if isinstance(used, bool) or not isinstance(used, (int, float)):
+    if used is None:
         # A newly reset, untouched weekly period is encoded without
         # creditUsagePercent and with an empty provider history. Grok's own
         # /usage surface renders this state as 0%, so it is an exact zero—not
         # missing telemetry.
         empty_new_period = (
-            config.get("historyLen") == 0
+            raw_used is None
+            and config.get("historyLen") == 0
             and period.get("type") == "USAGE_PERIOD_TYPE_WEEKLY"
             and bool(period.get("start"))
             and bool(period.get("end"))

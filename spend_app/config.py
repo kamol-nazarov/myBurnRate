@@ -165,11 +165,18 @@ def builtin_hub_url() -> str:
     if not raw:
         return ""
     parsed = urlsplit(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Built-in hub address must be an https:// origin.") from None
     if (
         parsed.scheme.lower() != "https"
         or not parsed.hostname
-        or parsed.username
-        or parsed.password
+        or "@" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or port == 0
+        or parsed.username is not None
+        or parsed.password is not None
         or parsed.path not in ("", "/")
         or parsed.query
         or parsed.fragment

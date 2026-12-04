@@ -11,6 +11,7 @@ import json
 import sqlite3
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -190,8 +191,8 @@ def coverage_by_source(
 
 def audit(database: Path, pricing: PricingEngine, *, now: datetime) -> dict:
     # mode=ro refuses absent files, rather than silently creating a new DB.
-    with sqlite3.connect(
-        database.resolve().as_uri() + "?mode=ro", uri=True
+    with closing(
+        sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
     ) as connection:
         connection.execute("PRAGMA query_only=ON")
         by_source = coverage_by_source(connection, pricing, now=now)

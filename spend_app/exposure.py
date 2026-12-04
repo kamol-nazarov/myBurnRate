@@ -405,11 +405,11 @@ class TrustedProxyHeadersMiddleware:
                     proto_values = _header_values(raw_headers, "x-forwarded-proto")
                     if proto_values:
                         proto = proto_values[-1].split(",")[-1].strip().lower()
-                        if proto in {"http", "https", "ws", "wss"}:
-                            if scope["type"] == "websocket":
+                        if scope["type"] == "websocket":
+                            if proto in {"http", "https", "ws", "wss"}:
                                 scope["scheme"] = proto.replace("http", "ws")
-                            else:
-                                scope["scheme"] = proto
+                        elif proto in {"http", "https"}:
+                            scope["scheme"] = proto
                     xff_values = _header_values(raw_headers, "x-forwarded-for")
                     if xff_values:
                         resolved = _resolve_forwarded_client_ip(

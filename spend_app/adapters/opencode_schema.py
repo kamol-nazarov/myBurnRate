@@ -7,6 +7,7 @@ distinct message identities must survive equal timestamps/token counts.
 import json
 import math
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, replace
 
 from spend_app.adapters.common import UsageRow, stable_id
@@ -238,7 +239,7 @@ def inspect_source(path):
                 formats.add("json")
                 usable |= parse_message(payload, row_id=file.stem, session_id=file.parent.name) is not None
             else:
-                with sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=1) as db:
+                with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
                     db.execute("PRAGMA query_only=ON")
                     db.set_progress_handler(lambda: 1, 10000)
                     columns = schema_columns(db)

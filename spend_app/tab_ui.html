@@ -1219,8 +1219,11 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
     return head + errBanner + body + pickerHtml + foot;
   }
 
+  var fillSeq = 0;
+
   function fillCard(animateEnter) {
-    if (!state || !canShowCard(state)) return;
+    if (!cardOpen || !state || !canShowCard(state)) return;
+    var seq = ++fillSeq;
     var card = $("card");
     var html = cardHtml(state);
     if (card.dataset.html !== html) {
@@ -1256,12 +1259,14 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
       enterTimer = setTimeout(function () { card.classList.remove("is-entering"); }, 420);
     };
     call("expand", width, height, cardLeft, cardW, cardH).then(function (res) {
+      if (seq !== fillSeq || !cardOpen || $("cardWrap").hidden) return;
       document.body.classList.toggle("up", !!(res && res.up));
       $("tab").style.marginLeft = (res && res.stripX ? Number(res.stripX) : 0) + "px";
       triggerEnter();
+      if (rafMeasure) { cancelAnimationFrame(rafMeasure); rafMeasure = 0; }
       rafMeasure = requestAnimationFrame(function () {
         rafMeasure = 0;
-        if (!cardOpen || $("cardWrap").hidden) return;
+        if (seq !== fillSeq || !cardOpen || $("cardWrap").hidden) return;
         var settledH = measureH();
         if (Math.abs(settledH - cardH) >= 1) {
           var nextH = (layout.height || 40) + (layout.cardGap || 6) + settledH;
@@ -1297,6 +1302,7 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
     clearTimeout(showTimer);
     clearTimeout(hideTimer);
     if (!cardOpen && $("cardWrap").hidden) return;
+    ++fillSeq;
     cardOpen = false;
     $("pillMain").classList.remove("on");
     if (instant !== false) {
@@ -1314,8 +1320,8 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
   function scheduleShow() {
     clearTimeout(hideTimer);
     clearTimeout(showTimer);
-    clearTimeout(closeTimer);
     if (press || dragging || !canShowCard(state)) return;
+    clearTimeout(closeTimer);
     if (cardOpen && !$("card").classList.contains("is-closing")) return;
     showTimer = setTimeout(showCard, $("card").classList.contains("is-closing") ? 0 : SHOW_DELAY);
   }
@@ -1383,7 +1389,7 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
       pickerExpanded = false;
       call("set_pill_limit", val || null).then(function (res) {
         if (res && res.state) applyUpdate(res.state);
-        else fillCard(false);
+        else if (cardOpen) fillCard(false);
       });
     }
   });
@@ -1398,6 +1404,7 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
 
   /* Drag from anywhere on the pill (> 4px starts native drag, closes hover card,
      and swallows trailing click so a drag never triggers open_full or refresh). */
+  document.addEventListener("mousedown", function () { swallowClick = false; }, true);
   $("tab").addEventListener("mousedown", function (e) {
     if (e.button !== 0) return;
     press = { x: e.clientX, y: e.clientY };
@@ -1419,8 +1426,9 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
   });
   document.addEventListener("mouseup", function () { press = null; dragging = false; });
   document.addEventListener("click", function (e) {
-    if (swallowClick && e.detail > 0) {
-      swallowClick = false;
+    if (!swallowClick) return;
+    swallowClick = false;
+    if (e.detail > 0 && e.target && e.target.closest && e.target.closest("#tab")) {
       e.preventDefault();
       e.stopPropagation();
     }

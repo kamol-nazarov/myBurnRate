@@ -247,18 +247,24 @@ def combine_results(results, *, issues=(), formats=()):
 SESSION_RECORD = "opencode_local:sessions:v1"
 SESSION_WATERMARK_RECORD = "opencode_local:session-wm:v1"
 WATERMARK_MIN_ROWS = 2000
-_PRICING_DIGESTS: dict[int, str] = {}
 
 
 def _pricing_digest(pricing) -> str:
-    import hashlib
+    from spend_app.adapters.unchanged import pricing_digest
 
-    digest = _PRICING_DIGESTS.get(id(pricing))
-    if digest is None:
-        digest = hashlib.blake2b(repr(getattr(pricing, "prices", ())).encode("utf-8"), digest_size=8).hexdigest()
-        _PRICING_DIGESTS.clear()
-        _PRICING_DIGESTS[id(pricing)] = digest
-    return digest
+    return pricing_digest(pricing)
+
+
+def _session_scope(database_path, path) -> str:
+    import hashlib
+    from spend_app.connection_paths import cache_identity
+
+    identity = str(cache_identity(database_path, Path(path), "opencode-session-v1"))
+    return hashlib.blake2b(identity.encode("utf-8"), digest_size=12).hexdigest()
+
+
+def _scoped_session_key(scope: str, sid: str) -> str:
+    return f"{scope}:{sid}" if scope else sid
 
 
 def _watermark_digest(file_identity: str, table_marks: dict, pricing, snapshots_for_session=()) -> str:
@@ -368,6 +374,7 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
         if snapshots is None and legacy_wrote:
             return None
         file_ident = str(cache_identity(database_path, db_file, "opencode-wm-v1"))
+        scope = _session_scope(database_path, path)
         prior_wms = _load_watermark_records(database_path)
         current_wms = {
             sid: _watermark_digest(file_ident, marks, pricing, (snapshots or {}).get(sid, ()))
@@ -376,7 +383,7 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
         unchanged_wm = {
             sid
             for sid, digest in current_wms.items()
-            if sid not in force_full and prior_wms.get(sid, (None,))[0] == digest
+            if sid not in force_full and prior_wms.get(_scoped_session_key(scope, sid), (None,))[0] == digest
         }
         dirty_sessions = sorted(sid for sid in watermarks if sid not in unchanged_wm)
         raw_messages, bad = read_messages(db, columns, session_ids=dirty_sessions) if dirty_sessions else ([], 0)
@@ -391,22 +398,22 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
     if ambiguous:
         issues.append("opencode_equal_revision_conflict")
 
-    skipped_messages = sum(prior_wms[sid][2] for sid in unchanged_wm)
+    skipped_messages = sum(prior_wms[_scoped_session_key(scope, sid)][2] for sid in unchanged_wm)
     for sid in unchanged_wm:
-        issues.extend(prior_wms[sid][1])
+        issues.extend(prior_wms[_scoped_session_key(scope, sid)][1])
 
     # Run standard fingerprint check on the dirty subset too (handles identical
     # content with a bumped time_updated cleanly without rewriting rows).
-    fingerprints = _session_fingerprints(chosen, pricing, snapshots) if chosen else {}
+    fingerprints = _session_fingerprints(chosen, pricing, snapshots, scope=scope) if chosen else {}
     records = _load_session_records(database_path) if fingerprints else {}
     unchanged_fp = {
         sid
         for sid, (fp, _cnt) in fingerprints.items()
-        if records.get(sid, (None,))[0] == fp
+        if records.get(_scoped_session_key(scope, sid), (None,))[0] == fp
     }
     skipped_messages += sum(fingerprints[sid][1] for sid in unchanged_fp)
     for sid in unchanged_fp:
-        issues.extend(records[sid][1])
+        issues.extend(records[_scoped_session_key(scope, sid)][1])
     changed = [m for m in chosen if m.row.session_id not in unchanged_fp]
     session_issues: dict = {}
     historical: dict = {}
@@ -438,7 +445,7 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
         from spend_app.adapters import file_cache
         from spend_app.adapters.traycer_local import reconcile_opencode_mirrors
 
-        connection.executescript(file_cache.TABLE_SQL)
+        connection.execute(file_cache.TABLE_SQL)
         sessions_written = {m.row.session_id for m in changed}
         if sessions_written:
             connection.executemany(
@@ -446,7 +453,7 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
                 [
                     (
                         SESSION_RECORD,
-                        sid,
+                        _scoped_session_key(scope, sid),
                         json.dumps([fingerprints[sid][0], sorted(set(session_issues.get(sid, [])))]),
                         fingerprints[sid][1],
                     )
@@ -463,13 +470,13 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
                 if sid in force_full:
                     continue
                 if sid in unchanged_fp:
-                    sid_issues = sorted(set(records[sid][1]))
+                    sid_issues = sorted(set(records[_scoped_session_key(scope, sid)][1]))
                 else:
                     sid_issues = sorted(set(session_issues.get(sid, [])))
                 wm_rows.append(
                     (
                         SESSION_WATERMARK_RECORD,
-                        sid,
+                        _scoped_session_key(scope, sid),
                         json.dumps([current_wms[sid], sid_issues]),
                         counts_by_sid.get(sid, 0),
                     )
@@ -502,7 +509,7 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
     return combine_results([*legacy_results, result], issues=issues, formats=formats)
 
 
-def _session_fingerprints(messages, pricing, snapshots: dict | None = None) -> dict:
+def _session_fingerprints(messages, pricing, snapshots: dict | None = None, *, scope: str = "") -> dict:
     """Per session: its messages, the prices, and its cumulative totals.
 
     A session's messages reconcile against the coarse rows the cumulative
@@ -515,7 +522,8 @@ def _session_fingerprints(messages, pricing, snapshots: dict | None = None) -> d
     for message in messages:
         grouped.setdefault(message.row.session_id, []).append(message)
     from spend_app.adapters.opencode_schema import PARSER_VERSION
-    prices = _pricing_digest(pricing) + ":" + PARSER_VERSION
+    overrides = json.dumps(sorted((TOOL_KEY_OVERRIDES.get() or {}).items()), separators=(",", ":"))
+    prices = _pricing_digest(pricing) + ":" + PARSER_VERSION + ":" + scope + ":" + overrides
     fingerprints = {}
     for session, group in grouped.items():
         digest = hashlib.blake2b(prices.encode("utf-8"), digest_size=16)
@@ -602,7 +610,8 @@ def _collect(*, database_path, pricing, path):
         raise ValueError("OpenCode cumulative source could not be read.")
     if not messages and cumulative:
         return combine_results(legacy_results, issues=issues, formats=formats)
-    fingerprints = _session_fingerprints(messages, pricing, snapshots)
+    scope = _session_scope(database_path, path)
+    fingerprints = _session_fingerprints(messages, pricing, snapshots, scope=scope)
     records = _load_session_records(database_path)
     # Without the totals a fingerprint cannot see a cumulative change, so a
     # cumulative step that wrote rows keeps every session in.
@@ -611,10 +620,10 @@ def _collect(*, database_path, pricing, path):
     if snapshots is None and legacy_wrote:
         records = {}
     unchanged = {session for session, (fingerprint, _count) in fingerprints.items()
-                 if records.get(session, (None,))[0] == fingerprint}
+                 if records.get(_scoped_session_key(scope, session), (None,))[0] == fingerprint}
     skipped_messages = sum(fingerprints[session][1] for session in unchanged)
     for session in unchanged:
-        issues.extend(records[session][1])
+        issues.extend(records[_scoped_session_key(scope, session)][1])
     changed = [message for message in messages if message.row.session_id not in unchanged]
     session_issues: dict = {}
     historical = {}
@@ -648,11 +657,11 @@ def _collect(*, database_path, pricing, path):
         from spend_app.adapters import file_cache
         from spend_app.adapters.traycer_local import reconcile_opencode_mirrors
 
-        connection.executescript(file_cache.TABLE_SQL)
+        connection.execute(file_cache.TABLE_SQL)
         sessions = {message.row.session_id for message in changed}
         connection.executemany(
             "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)",
-            [(SESSION_RECORD, session, json.dumps([fingerprints[session][0], sorted(set(session_issues.get(session, [])))]),
+            [(SESSION_RECORD, _scoped_session_key(scope, session), json.dumps([fingerprints[session][0], sorted(set(session_issues.get(session, [])))]),
               fingerprints[session][1]) for session in sessions])
         if sessions or repaired_sessions:
             reconcile_opencode_mirrors(connection, sessions | repaired_sessions)

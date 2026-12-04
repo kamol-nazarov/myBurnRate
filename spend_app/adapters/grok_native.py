@@ -261,8 +261,10 @@ def _read_file(file, parse_log, issues, models):
         row = signal_row(payload, file.parent.name, datetime.fromtimestamp(file.stat().st_mtime, UTC))
         return [row] if row is not None else []
     records = []
-    with confined(file).open("r", encoding="utf-8") as stream:
+    with confined(file).open("r", encoding="utf-8", errors="replace") as stream:
         for line in stream:
+            if not line.strip():
+                continue
             try:
                 records.append(json.loads(line))
             except ValueError:

@@ -6509,7 +6509,7 @@ const state = {
   /* H10 ops/hud */
   hudDensity: "compact",
   diagnosticsOpen: false,
-  diagnostics: null,
+  diagnosticsData: null,
   savedOverviewScrollTop: 0,
   lastPlanCheckAt: 0,
   updateInfo: null,
@@ -7388,6 +7388,10 @@ function clearLoadError() {
 }
 
 function renderLimits(providers) {
+  if (dragState.active || dragState.pointerId !== null) {
+    dragState.pendingRender = true;
+    return;
+  }
   const list = document.getElementById("providerList");
   const doStagger = state.firstRender;
   state.firstRender = false;
@@ -7712,8 +7716,12 @@ function renderReport(data, animateChart = false) {
   }
   document.getElementById("scopeLabel").textContent = scopeName;
 
-  // Skip rebuilding DOM while actively dragging so pointer capture stays intact
-  if (dragState.active) return;
+  // Skip rebuilding DOM while holding or actively dragging so pointer state stays intact
+  if (dragState.active || dragState.pointerId !== null) {
+    dragState.pendingRender = true;
+    return;
+  }
+  dragState.pendingRender = false;
 
   setOnboardingChrome(!providers.length);
   renderPlans(data, ordinary);
@@ -8068,6 +8076,7 @@ const dragState = {
   lastClientY: 0,
   scrollStart: 0,
   active: false,
+  pendingRender: false,
   autoScrollRaf: 0
 };
 
@@ -8152,6 +8161,10 @@ function bindProviderInteractions() {
 
   window.addEventListener("pointermove", (e) => {
     if (dragState.pointerId === null || e.pointerId !== dragState.pointerId || !dragState.item) return;
+    if (!dragState.item.isConnected) {
+      finishDrag();
+      return;
+    }
     const dyRaw = e.clientY - dragState.startY;
     const dxRaw = e.clientX - dragState.startX;
 
@@ -8182,15 +8195,40 @@ function bindProviderInteractions() {
     cancelAnimationFrame(dragState.autoScrollRaf);
     const item = dragState.item;
     const wasActive = dragState.active;
+    const hadPendingRender = dragState.pendingRender;
 
     dragState.pointerId = null;
     dragState.item = null;
     dragState.row = null;
     dragState.active = false;
+    dragState.pendingRender = false;
 
-    if (!wasActive || !item) return;
+    function flushPendingRender() {
+      if (!hadPendingRender || !state.report) return;
+      if (dragState.active || dragState.pointerId !== null) {
+        dragState.pendingRender = true;
+        return;
+      }
+      renderReport(state.report, false);
+    }
+
+    if (!wasActive || !item) {
+      if (hadPendingRender) {
+        setTimeout(flushPendingRender, 0);
+      }
+      return;
+    }
 
     document.body.classList.remove("dragging-active");
+    if (!item.isConnected) {
+      syncUiBusy();
+      setTimeout(() => { state.suppressNextClick = false; }, 60);
+      if (hadPendingRender) {
+        setTimeout(flushPendingRender, 0);
+      }
+      return;
+    }
+
     const reduced = prefersReducedMotion();
     item.style.transition = reduced ? "none" : "transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease";
     item.style.transform = "translate3d(0, 0, 0) scale(1) rotate(0deg)";
@@ -8198,6 +8236,10 @@ function bindProviderInteractions() {
       item.classList.remove("dragging");
       item.style.transition = "";
       item.style.transform = "";
+      if (hadPendingRender) {
+        flushPendingRender();
+        return;
+      }
       if (!reduced) {
         item.classList.remove("just-dropped");
         void item.offsetWidth;
@@ -8829,7 +8871,7 @@ async function submitPlanEdit(form) {
     if (state.h9Summary && state.report && settings.data) {
       const subscriptions = settings.data.plans.flatMap(plan => plan.terms
         .filter(item => item.status === "active")
-        .map(item => ({ name: item.name, amountUsd: Number(item.amount_usd) || null, cadence: item.cadence })));
+        .map(item => ({ toolKey: item.tool_key, name: item.name, amountUsd: Number(item.amount_usd) || null, cadence: item.cadence })));
       state.h9Summary = { ...state.h9Summary, subscriptions };
       renderPlans(state.report, getNormalizedProviders(state.report).filter(p => !p.organization));
     }
@@ -9923,26 +9965,26 @@ function h5SignedOutStageHtml(ctx) {
 
   if (isCloud && state.cloudResetOpen) {
     return `
-      <form class="h5-form cloud-stage" autocomplete="off" novalidate onsubmit="event.preventDefault();cloudSubmitPasswordReset()">
+      <form class="h5-form cloud-stage" autocomplete="off" novalidate onsubmit="event.preventDefault();cloudSubmitPasswordReset('${esc(ctx)}')">
         <div data-drawer-err="reset">${state.cloudResetError ? h5RenderErrBanner(state.cloudResetError) : ""}</div>
         ${state.cloudResetStep === "confirm" ? `
           <div class="h5-hint">Enter the 6-digit code sent to ${esc(state.cloudResetEmail)} and choose a new password.</div>
           <div class="h5-field">
-            <label for="cloudResetCode">6-digit reset code</label>
-            <input class="text-input cloud-code-input" id="cloudResetCode" type="text" inputmode="numeric" maxlength="6" placeholder="123456"/>
+            <label for="${prefix}cloudResetCode">6-digit reset code</label>
+            <input class="text-input cloud-code-input" id="${prefix}cloudResetCode" type="text" inputmode="numeric" maxlength="6" placeholder="123456"/>
           </div>
           <div class="h5-field">
-            <label for="cloudResetNewPass">New password</label>
-            <input class="text-input" id="cloudResetNewPass" type="password" autocomplete="new-password" placeholder="At least 12 characters"/>
+            <label for="${prefix}cloudResetNewPass">New password</label>
+            <input class="text-input" id="${prefix}cloudResetNewPass" type="password" autocomplete="new-password" placeholder="At least 12 characters"/>
           </div>
           <label class="h5-hint" style="display:flex;align-items:center;gap:6px;margin:4px 0 8px;cursor:pointer">
-            <input type="checkbox" id="cloudResetDisconnect"/> Also disconnect all paired computers
+            <input type="checkbox" id="${prefix}cloudResetDisconnect"/> Also disconnect all paired computers
           </label>
         ` : `
           <div class="h5-hint">We'll email a 6-digit password reset code to your account address.</div>
           <div class="h5-field">
-            <label for="cloudResetEmailInput">Email</label>
-            <input class="text-input" id="cloudResetEmailInput" type="email" autocomplete="email" placeholder="you@example.com" value="${esc(emailVal)}"/>
+            <label for="${prefix}cloudResetEmailInput">Email</label>
+            <input class="text-input" id="${prefix}cloudResetEmailInput" type="email" autocomplete="email" placeholder="you@example.com" value="${esc(emailVal)}"/>
           </div>
         `}
         <div class="h5-actions">
@@ -10354,11 +10396,12 @@ window.cloudTogglePasswordReset = function(open) {
   h5RenderAccountSurfaces({ stageChanged: true });
 };
 
-window.cloudSubmitPasswordReset = async function() {
+window.cloudSubmitPasswordReset = async function(ctx) {
   if (state.cloudResetBusy) return;
+  const prefix = ctx === "onboarding" ? "ob_" : "";
   state.cloudResetError = null;
   if (state.cloudResetStep === "request") {
-    const email = (document.getElementById("cloudResetEmailInput")?.value || "").trim();
+    const email = (document.getElementById(`${prefix}cloudResetEmailInput`)?.value || "").trim();
     if (!email) {
       state.cloudResetError = { code: "AUTH-106", message: "Enter your email address." };
       h5RenderAccountSurfaces({ stageChanged: false });
@@ -10385,9 +10428,9 @@ window.cloudSubmitPasswordReset = async function() {
     h5RenderAccountSurfaces({ stageChanged: false });
     return;
   }
-  const code = (document.getElementById("cloudResetCode")?.value || "").trim();
-  const newPass = document.getElementById("cloudResetNewPass")?.value || "";
-  const disconnect = !!document.getElementById("cloudResetDisconnect")?.checked;
+  const code = (document.getElementById(`${prefix}cloudResetCode`)?.value || "").trim();
+  const newPass = document.getElementById(`${prefix}cloudResetNewPass`)?.value || "";
+  const disconnect = !!document.getElementById(`${prefix}cloudResetDisconnect`)?.checked;
   state.cloudResetBusy = true;
   h5RenderAccountSurfaces({ stageChanged: false });
   try {
@@ -11304,7 +11347,7 @@ window.selectPillLimit = async function(val) {
 
 window.syncPillLimitFromHost = function(val) {
   state.pillLimit = val ? String(val) : null;
-  if (state.settingsOpen && state.settingsTab === "app") renderSettingsBody();
+  if (state.settingsOpen && state.settingsTab === "general") renderSettingsBody();
 };
 
 window.resetProviderOrder = async function() {
@@ -13482,7 +13525,9 @@ window.burnrateHost = {
     if (!info || typeof info !== "object") return;
     state.updateInfo = normalizeUpdate(info);
     updateGearDot();
-    if (state.settingsOpen && state.settingsTab === "general") renderSettingsBody();
+    if (state.settingsOpen && state.settingsTab === "general" && !patchGeneralSettingsInPlace()) {
+      renderSettingsBody();
+    }
   }
 };
 
@@ -13720,7 +13765,7 @@ function pricingGuidanceRows(data) {
 }
 
 function renderDiagnosticsView() {
-  const payload = state.diagnostics;
+  const payload = state.diagnosticsData;
   const fresh = payload?.freshness || null;
   const health = payload?.health || null;
 
@@ -13867,7 +13912,7 @@ async function loadDiagnostics(background = false) {
   try {
     const res = await window.pywebview.api.get_diagnostics_data();
     if (res && res.ok) {
-      state.diagnostics = { health: res.health || null, freshness: res.freshness || null };
+      state.diagnosticsData = { health: res.health || null, freshness: res.freshness || null };
       renderDiagnosticsView();
     } else if (!background) {
       showToast((res && res.error) || "Diagnostics unavailable");

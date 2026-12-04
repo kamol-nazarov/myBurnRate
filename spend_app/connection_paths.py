@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 import stat
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -492,13 +492,77 @@ def opencode_files(root, budget=100000):
     return source_files(root, patterns, budget)
 
 
+def _split_posix_parts(text: str) -> tuple[bool, tuple[str, ...]]:
+    norm = str(text or "").replace("\\", "/")
+    if not norm:
+        return False, ()
+    is_drive = len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":"
+    if is_drive:
+        drive = norm[:2].lower()
+        rest = [p for p in norm[2:].split("/") if p and p != "."]
+        return True, (drive, *rest)
+    if norm.startswith("/"):
+        rest = [p for p in norm.split("/") if p and p != "."]
+        return True, ("/", *rest)
+    rest = [p for p in norm.split("/") if p and p != "."]
+    return False, tuple(rest)
+
+
+def _relative_pattern(pattern, root) -> str | None:
+    raw = str(pattern or "").replace("\\", "/")
+    if not raw:
+        return "*"
+    pat_abs, pat_parts = _split_posix_parts(raw)
+    _root_abs, root_parts = _split_posix_parts(str(root or ""))
+
+    if root_parts and len(pat_parts) >= len(root_parts):
+        lhs = tuple(p.lower() for p in pat_parts[: len(root_parts)]) if os.name == "nt" else pat_parts[: len(root_parts)]
+        rhs = tuple(p.lower() for p in root_parts) if os.name == "nt" else root_parts
+        if lhs == rhs:
+            tail = pat_parts[len(root_parts) :]
+            if ".." not in tail:
+                return "/".join(tail) or "*"
+
+    if not pat_abs:
+        if ".." in pat_parts:
+            return None
+        return "/".join(pat_parts) or "*"
+
+    root_path = Path(str(root or "").replace("\\", "/"))
+    pattern_path = Path(raw)
+    if not pattern_path.is_absolute():
+        return None
+    parts = pattern_path.parts
+    wildcard_idx = next(
+        (i for i, part in enumerate(parts) if any(ch in part for ch in "*?[")),
+        len(parts),
+    )
+    prefix = Path(*parts[:wildcard_idx]) if wildcard_idx > 0 else None
+    suffix_parts = tuple(p for p in parts[wildcard_idx:] if p and p != ".")
+    if prefix is None or ".." in suffix_parts:
+        return None
+    try:
+        rel_prefix = prefix.resolve(strict=False).relative_to(root_path.resolve(strict=False))
+    except (OSError, ValueError):
+        return None
+    if ".." in rel_prefix.parts:
+        return None
+    combined = (*rel_prefix.parts, *suffix_parts)
+    return "/".join(combined) or "*"
+
+
 def adapter_files(pattern):
     root = APPROVED_ROOT.get()
     if not root:
         import glob
         return glob.glob(pattern, recursive=True)
-    relative = str(pattern).replace("\\", "/")[len(str(root).replace("\\", "/")):].lstrip("/")
-    return [str(p) for p in source_files(root, APPROVED_PATTERNS.get() or relative or "*")]
+    patterns = APPROVED_PATTERNS.get()
+    if not patterns:
+        relative = _relative_pattern(pattern, root)
+        if relative is None:
+            return []
+        patterns = relative
+    return [str(p) for p in source_files(root, patterns)]
 
 
 def transcript_patterns(source, root, fallback="**/*.jsonl"):
@@ -521,7 +585,7 @@ class Inspector:
     def inspect(self, source, path, meta):
         if source == "traycer_local":
             from spend_app.adapters.traycer_local import inspect_source
-            return inspect_source(path)
+            return inspect_source(Path(path))
         if source == "opencode_local":
             from spend_app.adapters.opencode_schema import inspect_source
             return inspect_source(path)
@@ -560,7 +624,7 @@ class Inspector:
                     break
                 found += 1
                 if meta.shape == "sqlite" or source == "zcode_local" and file.suffix.lower() != ".jsonl":
-                    with sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=1) as db:
+                    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
                         db.execute("PRAGMA query_only=ON")
                         db.set_progress_handler(lambda: 1, 10000)
                         columns = {r[1] for r in db.execute(f'PRAGMA table_info("{meta.table}")')}

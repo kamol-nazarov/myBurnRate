@@ -350,21 +350,22 @@ def utc_now() -> str:
 def connect(path: Path) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=30)
-    if os.name != "nt" and str(path) != ":memory:":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.execute("PRAGMA foreign_keys=ON")
     try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
+        if os.name != "nt" and str(path) != ":memory:":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA foreign_keys=ON")
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
     finally:
         connection.close()
 
@@ -770,6 +771,10 @@ def prune_retention_tables(
     """
     stamp = now or utc_now()
     now_dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    else:
+        now_dt = now_dt.astimezone(UTC)
     balance_cutoff = (now_dt - timedelta(days=balance_retention_days)).isoformat().replace("+00:00", "Z")
     session_cutoff = (now_dt - timedelta(days=session_retention_days)).isoformat().replace("+00:00", "Z")
     request_cutoff = now_dt - timedelta(days=request_retention_days)
@@ -828,6 +833,8 @@ def prune_retention_tables(
             if isinstance(parsed, dict) and isinstance(parsed.get("at"), str):
                 try:
                     recorded_dt = datetime.fromisoformat(parsed["at"].replace("Z", "+00:00"))
+                    if recorded_dt.tzinfo is None:
+                        recorded_dt = recorded_dt.replace(tzinfo=UTC)
                     if recorded_dt < request_cutoff:
                         expired_keys.append(k)
                 except ValueError:
@@ -2142,7 +2149,7 @@ def upsert_session(
             tool_key={tool_key_update},
             project=COALESCE(excluded.project, sessions.project),
             started_at=MIN(sessions.started_at, excluded.started_at),
-            ended_at=MAX(COALESCE(sessions.ended_at, excluded.ended_at), excluded.ended_at),
+            ended_at=MAX(COALESCE(sessions.ended_at, excluded.ended_at), COALESCE(excluded.ended_at, sessions.ended_at)),
             model_key=excluded.model_key
         """,
         (session_id, tool_key, project, started_at, ended_at, model_key),

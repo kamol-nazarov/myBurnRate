@@ -165,8 +165,11 @@ def ingest(*, database_path: Path, pricing: PricingEngine, log_path: Path) -> di
         return failed_result(database_path=database_path, source=SOURCE, reason="Grok usage log is missing or moved. Recheck the configured path.")
     usage_rows, next_state = parse_log(log_path, _STATE.get(key))
     issues = list(next_state.get("issues", []))
+    native_models: dict[str, set[str]] = {}
     if log_path.name == "unified.jsonl" and log_path.parent.name == "logs":
-        native_rows, native_issues, native_files = _session_updates(log_path.parent.parent)
+        native_rows, native_issues, native_files = _session_updates(
+            log_path.parent.parent, models=native_models
+        )
         usage_rows.extend(native_rows)
         issues.extend(native_issues)
     else:
@@ -174,7 +177,7 @@ def ingest(*, database_path: Path, pricing: PricingEngine, log_path: Path) -> di
     result = persist_rows(
         database_path=database_path, pricing=pricing, source=SOURCE,
         usage_rows=usage_rows, issues=issues,
-        prepare=lambda connection, rows: reconcile(connection, rows, issues),
+        prepare=lambda connection, rows: reconcile(connection, rows, issues, models=native_models),
     )
     if not issues:
         _STATE[key] = next_state
@@ -183,9 +186,11 @@ def ingest(*, database_path: Path, pricing: PricingEngine, log_path: Path) -> di
     return {**result, "files": 1 + native_files, "rows": len(usage_rows)}
 
 
-def _session_updates(root: Path) -> tuple[list[UsageRow], list[str], int]:
+def _session_updates(
+    root: Path, *, models: dict[str, set[str]] | None = None
+) -> tuple[list[UsageRow], list[str], int]:
     """Per-turn totals in sessions/*/updates.jsonl. unified.jsonl is a smaller sample."""
-    from spend_app.adapters.grok_native import reduce_updates
+    from spend_app.adapters.grok_native import recorded_models, reduce_updates
     from spend_app.connection_paths import source_files
 
     rows: list[UsageRow] = []
@@ -209,15 +214,20 @@ def _session_updates(root: Path) -> tuple[list[UsageRow], list[str], int]:
         except OSError:
             signature = None
         cached = _UPDATES.get(key)
-        if signature is not None and cached and cached[0] == signature:
+        if signature is not None and cached and len(cached) == 4 and cached[0] == signature:
             rows.extend(cached[1])
             issues.extend(cached[2])
+            if models is not None:
+                for sid, names in cached[3].items():
+                    models.setdefault(sid, set()).update(names)
             continue
         records = []
         file_issues = []
         try:
-            with confined(file).open("r", encoding="utf-8") as stream:
+            with confined(file).open("r", encoding="utf-8", errors="replace") as stream:
                 for line in stream:
+                    if not line.strip():
+                        continue
                     try:
                         records.append(json.loads(line))
                     except ValueError:
@@ -226,11 +236,20 @@ def _session_updates(root: Path) -> tuple[list[UsageRow], list[str], int]:
             issues.append("grok_native_source_unavailable")
             continue
         parsed, errors = reduce_updates(records)
+        file_models = recorded_models(records)
         file_issues.extend(errors)
         rows.extend(parsed)
         issues.extend(file_issues)
+        if models is not None:
+            for sid, names in file_models.items():
+                models.setdefault(sid, set()).update(names)
         if signature is not None:
-            _UPDATES[key] = (signature, tuple(parsed), tuple(file_issues))
+            _UPDATES[key] = (
+                signature,
+                tuple(parsed),
+                tuple(file_issues),
+                {sid: frozenset(names) for sid, names in file_models.items()},
+            )
     for key in [key for key in _UPDATES if key not in seen]:
         _UPDATES.pop(key, None)
     return rows, issues, found

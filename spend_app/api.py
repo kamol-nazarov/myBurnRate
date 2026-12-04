@@ -234,13 +234,22 @@ def create_app(
     # Compress JSON payloads for clients that accept it.
     app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
 
+    def _security_header_map(*, include_no_store: bool = False) -> dict[str, str]:
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": _content_security_policy(),
+        }
+        if include_no_store:
+            headers["Cache-Control"] = "no-store"
+        return headers
+
     @app.middleware("http")
     async def security_headers(request, call_next):
         response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = _content_security_policy()
+        for name, value in _security_header_map().items():
+            response.headers[name] = value
         if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -253,13 +262,7 @@ def create_app(
         code: str | None = None,
     ) -> JSONResponse:
         """Boundary rejections still carry the security headers."""
-        headers = {
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
-            "Content-Security-Policy": _content_security_policy(),
-            "Cache-Control": "no-store",
-        }
+        headers = _security_header_map(include_no_store=True)
         if retry_after is not None:
             headers["Retry-After"] = retry_after
         payload = error_payload(code) if code is not None else {"error": message}
@@ -409,7 +412,7 @@ def create_app(
             ))
         if principal.kind == "machine" and request.method in {"GET", "HEAD"} and request.url.path in _MACHINE_READ_PATHS:
             data = await asyncio.to_thread(scoped_machine_read, settings, pricing, principal, request)
-            return JSONResponse(data, headers={"Cache-Control": "no-store"})
+            return JSONResponse(data, headers=_security_header_map(include_no_store=True))
         response = await call_next(request)
         return await recorded(response, routed=True)
 
@@ -432,22 +435,10 @@ def create_app(
         return canonicalize_window(window)
 
     def _spend_summary_sync(
-        request: Request,
-        window: str = Query(default="1d"),
-        tool: str = Query(default="all"),
-        machine: str = Query(default="all"),
+        resolved: str,
+        tool: str,
+        machine: str,
     ) -> dict:
-        resolved = _window_or_400(window)
-        request_history(request)
-        record_summary_request(resolved, tool)
-        from spend_app.sync import fetch_from_configured_hub
-        hub_data = fetch_from_configured_hub(
-            settings,
-            "/api/spend/summary",
-            {"window": resolved, "tool": tool, "machine": machine},
-        )
-        if hub_data is not None:
-            return hub_data
         local_machine, scope, _own = _spoke_fallback_scope(machine)
         report = aggregate_summary_cached(
             database_path=settings.database_path,
@@ -480,7 +471,19 @@ def create_app(
         tool: str = Query(default="all"),
         machine: str = Query(default="all"),
     ) -> dict:
-        return await _run_bounded_read(_spend_summary_sync, request, window, tool, machine)
+        resolved = _window_or_400(window)
+        request_history(request)
+        record_summary_request(resolved, tool)
+        from spend_app.sync import fetch_from_configured_hub
+        hub_data = await asyncio.to_thread(
+            fetch_from_configured_hub,
+            settings,
+            "/api/spend/summary",
+            {"window": resolved, "tool": tool, "machine": machine},
+        )
+        if hub_data is not None:
+            return hub_data
+        return await _run_bounded_read(_spend_summary_sync, resolved, tool, machine)
 
     @app.get("/api/spend/nav")
     def spend_nav(request: Request) -> dict:
@@ -499,18 +502,8 @@ def create_app(
 
     def _native_usage_sync(period: str, machine: str) -> dict:
         from spend_app.native_usage import usage_report
-        from spend_app.sync import fetch_from_configured_hub
 
-        request_collection()
-        hub = fetch_from_configured_hub(settings, "/api/spend/usage",
-                                        {"period": period, "machine": machine}, read_timeout=20.0)
         local_machine, scope, own_id = _spoke_fallback_scope(machine)
-        if hub is not None and isinstance(hub.get("total"), dict):
-            return {
-                **hub,
-                "scope": "all-computers" if machine == "all" else "computer",
-                "localMachineId": own_id or "local",
-            }
         report = usage_report(settings, pricing, now=slot_now(), period=period, machine=local_machine)
         if scope:
             own = next((row for row in report["machines"] if row["id"] == "local"), None)
@@ -521,6 +514,23 @@ def create_app(
     @app.get("/api/spend/usage")
     async def native_usage(period: str = Query(default="today", pattern="^(today|week|month|all)$"),
                            machine: str = Query(default="all")) -> dict:
+        from spend_app.sync import fetch_from_configured_hub
+
+        request_collection()
+        hub = await asyncio.to_thread(
+            fetch_from_configured_hub,
+            settings,
+            "/api/spend/usage",
+            {"period": period, "machine": machine},
+            read_timeout=20.0,
+        )
+        if hub is not None and isinstance(hub.get("total"), dict):
+            _local_machine, _scope, own_id = await asyncio.to_thread(_spoke_fallback_scope, machine)
+            return {
+                **hub,
+                "scope": "all-computers" if machine == "all" else "computer",
+                "localMachineId": own_id or "local",
+            }
         return await _run_bounded_read(_native_usage_sync, period, machine)
 
     @app.get("/api/spend/entity")
@@ -617,15 +627,7 @@ def create_app(
 
     def _spend_hud_live_sync(machine: str = Query(default="all")) -> dict:
         from spend_app.hud_data import live_snapshot
-        from spend_app.sync import fetch_from_configured_hub
 
-        # The HUD polls every few seconds: serve the last Hub copy at once
-        # and renew it in the background rather than wait on the network.
-        hub = fetch_from_configured_hub(settings, "/api/spend/hud", {"machine": machine},
-                                        stale_seconds=HUD_HUB_STALE_SECONDS)
-        if hub is not None:
-            scoped = {"scope": "all-computers" if machine == "all" else "computer", **hub}
-            return _stamp_hub_age(scoped, now=current_now())
         local_machine, scope, _own = _spoke_fallback_scope(machine)
         report = live_snapshot(settings, now=current_now(), machine=local_machine)
         if scope.get("scope") == "unavailable":
@@ -635,20 +637,25 @@ def create_app(
 
     @app.get("/api/spend/hud")
     async def spend_hud_live(machine: str = Query(default="all")) -> dict:
+        from spend_app.sync import fetch_from_configured_hub
+
+        # The HUD polls every few seconds: serve the last Hub copy at once
+        # and renew it in the background rather than wait on the network.
+        hub = await asyncio.to_thread(
+            fetch_from_configured_hub,
+            settings,
+            "/api/spend/hud",
+            {"machine": machine},
+            stale_seconds=HUD_HUB_STALE_SECONDS,
+        )
+        if hub is not None:
+            scoped = {"scope": "all-computers" if machine == "all" else "computer", **hub}
+            return _stamp_hub_age(scoped, now=current_now())
         return await _run_bounded_read(_spend_hud_live_sync, machine)
 
     def _spend_hud_usage_sync(machine: str = Query(default="all")) -> dict:
         from spend_app.hud_data import recorded_usage
-        from spend_app.sync import fetch_from_configured_hub
 
-        # Renew on every poll, including on paired spokes before the hub
-        # read. The collector runs asynchronously; return recorded data now.
-        request_collection()
-        hub = fetch_from_configured_hub(settings, "/api/spend/hud/usage", {"machine": machine},
-                                        stale_seconds=HUD_HUB_STALE_SECONDS,
-                                        read_timeout=HUD_USAGE_HUB_READ_TIMEOUT)
-        if hub is not None:
-            return _stamp_hub_age(hub, now=current_now(), stamp=hub.get("historyUpdatedAt"))
         local_machine, scope, _own = _spoke_fallback_scope(machine)
         report = recorded_usage(settings, pricing, now=current_now(), machine=local_machine)
         if scope.get("scope") == "unavailable":
@@ -658,6 +665,21 @@ def create_app(
 
     @app.get("/api/spend/hud/usage")
     async def spend_hud_usage(machine: str = Query(default="all")) -> dict:
+        from spend_app.sync import fetch_from_configured_hub
+
+        # Renew on every poll, including on paired spokes before the hub
+        # read. The collector runs asynchronously; return recorded data now.
+        request_collection()
+        hub = await asyncio.to_thread(
+            fetch_from_configured_hub,
+            settings,
+            "/api/spend/hud/usage",
+            {"machine": machine},
+            stale_seconds=HUD_HUB_STALE_SECONDS,
+            read_timeout=HUD_USAGE_HUB_READ_TIMEOUT,
+        )
+        if hub is not None:
+            return _stamp_hub_age(hub, now=current_now(), stamp=hub.get("historyUpdatedAt"))
         return await _run_bounded_read(_spend_hud_usage_sync, machine)
 
     @app.get("/api/spend/share/week")

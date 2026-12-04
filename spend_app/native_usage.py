@@ -169,9 +169,11 @@ def usage_report(
     with connect(settings.database_path) as connection:
         fingerprint = aggregate._range_fingerprint(connection, start, now, "all")
         machines = list_machines(connection, now=now)
+        from spend_app.adapters.unchanged import pricing_digest
+
         key = (
             str(settings.database_path.resolve()),
-            id(pricing),
+            pricing_digest(pricing),
             period,
             machine,
             settings.timezone,
