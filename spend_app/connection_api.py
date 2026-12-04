@@ -51,6 +51,21 @@ def allowed_hosts() -> set[str]:
     return hosts
 
 
+def _authority_valid(parsed) -> bool:
+    if (
+        "@" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port != 0
+
+
 def host_allowed(host: str) -> bool:
     """Exact Host allowlist, shared by reads, writes and the cookie path."""
     try:
@@ -59,8 +74,7 @@ def host_allowed(host: str) -> bool:
         return False
     return bool(
         parsed.hostname in allowed_hosts()
-        and not parsed.username
-        and not parsed.password
+        and _authority_valid(parsed)
         and not parsed.path
         and not parsed.query
         and not parsed.fragment
@@ -140,8 +154,9 @@ def csrf_mutation_allowed(request, *, bearer_ok: bool = False) -> bool:
         origin = urlsplit(origin_text)
         return (
             origin.scheme in {"http", "https"}
+            and _authority_valid(origin)
             and (origin.netloc == host or origin_text in allowed_origins)
-            and not any((origin.username, origin.password, origin.path, origin.query, origin.fragment))
+            and not any((origin.path, origin.query, origin.fragment))
         )
     except ValueError:
         return False
@@ -157,9 +172,9 @@ def trusted(request, mutation=True):
         if not origin_text and not mutation:
             return request.headers.get("sec-fetch-site", "same-origin") in {"same-origin", "none"}
         origin = urlsplit(origin_text)
-        return (origin.scheme in {"http", "https"} and origin.netloc == host and
+        return (origin.scheme in {"http", "https"} and _authority_valid(origin) and origin.netloc == host and
                 (origin.scheme == request.url.scheme or origin_text in origins) and
-                not any((origin.username, origin.password, origin.path, origin.query, origin.fragment)))
+                not any((origin.path, origin.query, origin.fragment)))
     except ValueError:
         return False
 

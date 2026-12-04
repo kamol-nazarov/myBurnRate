@@ -7,6 +7,7 @@ rewrites polled_at, so it cannot reconstruct a burn rate.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,7 @@ from spend_app.timeutil import parse_utc
 
 KEY = "capacity_forecast.v1"
 STALE_FLOOR_SECONDS = 300
+MAX_PROJECTION_HOURS = 3650 * 24
 TIGHT_HOURS = 12
 URGENT_HOURS = 2
 PRIMARY_TIER = "primary"
@@ -62,11 +64,29 @@ def _table_exists(connection, name: str) -> bool:
 
 
 def stale_after_seconds(provider_key: str, *, active: bool) -> int:
-    from spend_app.quotas import LANE_CADENCE
+    from spend_app.quotas import lane_cadence
 
-    active_seconds, idle_seconds = LANE_CADENCE.get(provider_key, (15, 15))
+    active_seconds, idle_seconds = lane_cadence(provider_key)
     cadence = active_seconds if active else idle_seconds
     return max(STALE_FLOOR_SECONDS, 2 * int(cadence))
+
+
+def _finite_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _projected_end(now: datetime, reset: datetime, hours_remaining: float) -> datetime:
+    reset_hours = (reset - now).total_seconds() / 3600
+    capped = now + timedelta(hours=min(hours_remaining, MAX_PROJECTION_HOURS))
+    if hours_remaining >= reset_hours and capped < reset:
+        return reset
+    return capped
 
 
 def _points(samples, *, resets_at: str, now: datetime) -> list[tuple[datetime, float]]:
@@ -84,9 +104,8 @@ def _points(samples, *, resets_at: str, now: datetime) -> list[tuple[datetime, f
         stamp = parse_utc(sample.get("sampled_at"))
         if stamp is None or stamp > now:
             continue
-        try:
-            pct = float(sample["pct"])
-        except (KeyError, TypeError, ValueError):
+        pct = _finite_float(sample.get("pct"))
+        if pct is None:
             continue
         points.append((stamp, pct))
     points.sort(key=lambda item: item[0])
@@ -101,7 +120,8 @@ def _rate(points, *, now: datetime, window: timedelta) -> float | None:
     span = chosen[-1][0] - chosen[0][0]
     if span < MIN_SPAN:
         return None
-    return (chosen[-1][1] - chosen[0][1]) / (span.total_seconds() / 3600)
+    rate = (chosen[-1][1] - chosen[0][1]) / (span.total_seconds() / 3600)
+    return rate if math.isfinite(rate) else None
 
 
 def _forecast(
@@ -191,7 +211,9 @@ def project_pace(
             burn=None,
             line=None,
         )
-    used = float(pct)
+    used = _finite_float(pct)
+    if used is None:
+        return None
     if used >= 100:
         return _compared(now, reset, hours_remaining=0.0, burn=None)
     hour_rate = _rate(points, now=now, window=HOUR)
@@ -205,7 +227,10 @@ def project_pace(
     else:
         return None
     hours_remaining = max(0.0, 100 - used) / burn
-    return _compared(now + timedelta(hours=hours_remaining), reset, hours_remaining=hours_remaining, burn=burn)
+    if not math.isfinite(hours_remaining):
+        return _comfortable()
+    projected = _projected_end(now, reset, hours_remaining)
+    return _compared(projected, reset, hours_remaining=hours_remaining, burn=burn)
 
 
 def _sort_key(card: dict) -> tuple:
@@ -228,29 +253,38 @@ def usage_forecast(*, tokens: int, tokens_per_hour: float, pct, allowance, unit,
     while a quota lane is held or failing. The result is labelled with
     ``basis: "usage"`` so the display can name its provenance.
     """
-    if tokens_per_hour <= 0:
+    tph = _finite_float(tokens_per_hour)
+    tok = _finite_float(tokens)
+    if tph is None or tph <= 0 or tok is None or tok < 0:
         return None
     reset = parse_utc(resets_at)
     if reset is None or reset <= now:
         return None
     limit = None
-    try:
-        if str(unit or "").lower().startswith("token") and allowance:
-            limit = float(allowance)
-        elif pct is not None and float(pct) > 0 and tokens > 0:
-            limit = tokens / (float(pct) / 100.0)
-    except (TypeError, ValueError):
-        limit = None
-    if limit is None or limit <= 0:
+    allow_num = _finite_float(allowance)
+    pct_num = _finite_float(pct)
+    if str(unit or "").lower().startswith("token") and allow_num is not None and allow_num > 0:
+        limit = allow_num
+    elif pct_num is not None and pct_num > 0 and tok > 0:
+        frac = pct_num / 100.0
+        if frac > 0:
+            limit = tok / frac
+    if limit is None or not math.isfinite(limit) or limit <= 0:
         return None
-    remaining = max(0.0, limit - tokens)
-    hours_remaining = remaining / tokens_per_hour
+    remaining = max(0.0, limit - tok)
+    hours_remaining = remaining / tph
+    if not math.isfinite(hours_remaining):
+        return None
+    burn = tph / limit * 100
+    if not math.isfinite(burn):
+        burn = None
+    projected = _projected_end(now, reset, hours_remaining)
     forecast = _compared(
-        now + timedelta(hours=hours_remaining), reset,
-        hours_remaining=hours_remaining, burn=tokens_per_hour / limit * 100,
+        projected, reset,
+        hours_remaining=hours_remaining, burn=burn,
     )
     forecast["basis"] = "usage"
-    forecast["tokensPerHour"] = tokens_per_hour
+    forecast["tokensPerHour"] = tph
     return forecast
 
 
@@ -306,7 +340,8 @@ BALANCE_SAMPLE_RETENTION = timedelta(days=30)
 
 def record_balance_sample(connection, *, provider_key: str, source: str, usd, sampled_at: str) -> bool:
     moment = parse_utc(sampled_at)
-    if moment is None or usd is None or not _table_exists(connection, "balance_samples"):
+    amount = _finite_float(usd)
+    if moment is None or amount is None or not _table_exists(connection, "balance_samples"):
         return False
     latest = connection.execute(
         "SELECT sampled_at FROM balance_samples WHERE provider_key=? AND source=? ORDER BY sampled_at DESC, id DESC LIMIT 1",
@@ -321,7 +356,7 @@ def record_balance_sample(connection, *, provider_key: str, source: str, usd, sa
     )
     connection.execute(
         "INSERT INTO balance_samples(provider_key, source, usd, sampled_at) VALUES (?, ?, ?, ?)",
-        (provider_key, source, float(usd), _iso(moment)),
+        (provider_key, source, amount, _iso(moment)),
     )
     return True
 
@@ -347,24 +382,37 @@ def balance_runway(points: list[tuple[datetime, float]], *, remaining: float) ->
     spend; a rise is a top-up. The span runs to the newest confirmation, so a
     quiet stretch after the last purchase lowers the daily figure.
     """
-    span = points[-1][0] - points[0][0] if points else timedelta(0)
-    if span < RUNWAY_MIN_SPAN:
+    clean_points = [
+        (ts, val)
+        for ts, raw in points
+        if (val := _finite_float(raw)) is not None
+    ]
+    rem = _finite_float(remaining)
+    span = clean_points[-1][0] - clean_points[0][0] if clean_points else timedelta(0)
+    if rem is None or span < RUNWAY_MIN_SPAN:
         return {"state": "learning", "days": None, "dailyUsd": None, "basisDays": None, "runsOutAt": None,
                 "line": "Runway shows after a day of balance readings."}
     basis_days = span / DAY
-    spent = sum(max(0.0, before - after) for (_, before), (_, after) in zip(points, points[1:]))
-    if spent < 0.01:
+    spent = sum(max(0.0, before - after) for (_, before), (_, after) in zip(clean_points, clean_points[1:]))
+    if not math.isfinite(spent) or spent < 0.01:
         whole = max(1, int(round(basis_days)))
         return {"state": "idle", "days": None, "dailyUsd": 0.0, "basisDays": round(basis_days, 1), "runsOutAt": None,
                 "line": f"No spend in the last {whole} day{'s' if whole != 1 else ''}."}
     daily = spent / basis_days
-    days = max(0.0, remaining) / daily
+    if not math.isfinite(daily) or daily <= 0:
+        return {"state": "learning", "days": None, "dailyUsd": None, "basisDays": round(basis_days, 1), "runsOutAt": None,
+                "line": "Runway shows after a day of balance readings."}
+    days = max(0.0, rem) / daily
+    if not math.isfinite(days):
+        whole = max(1, int(round(basis_days)))
+        return {"state": "idle", "days": None, "dailyUsd": round(daily, 2), "basisDays": round(basis_days, 1), "runsOutAt": None,
+                "line": f"No spend in the last {whole} day{'s' if whole != 1 else ''}."}
     return {
         "state": "estimate",
         "days": round(days, 1),
         "dailyUsd": round(daily, 2),
         "basisDays": round(basis_days, 1),
-        "runsOutAt": _iso(points[-1][0] + timedelta(days=min(days, 3650))),
+        "runsOutAt": _iso(clean_points[-1][0] + timedelta(days=min(days, 3650))),
         "line": f"{_days_text(days)} at your current spend ({_usd(daily)}/day)",
     }
 
@@ -407,10 +455,13 @@ def balance_points(connection, provider_key: str, *, now: datetime, local_only: 
             "SELECT sampled_at, usd FROM balance_samples WHERE provider_key=? AND source=? AND sampled_at>=?", params
         ).fetchall()]
     points = sorted(
-        (moment, float(used)) for moment, used in ((parse_utc(at), used) for at, used in rows) if moment is not None
+        (moment, val)
+        for moment, val in ((parse_utc(at), _finite_float(used)) for at, used in rows)
+        if moment is not None and val is not None
     )
-    if baseline is not None and (not points or points[0][0] > cutoff):
-        points.insert(0, (cutoff, float(baseline[1])))
+    baseline_val = _finite_float(baseline[1]) if baseline is not None else None
+    if baseline_val is not None and (not points or points[0][0] > cutoff):
+        points.insert(0, (cutoff, baseline_val))
     return points
 
 
@@ -495,7 +546,8 @@ def record_pace_samples(connection, samples, polled_at: str) -> int:
     written = 0
     stamp = _iso(moment)
     for sample in samples:
-        if getattr(sample, "pct", None) is None or getattr(sample, "is_payg", None):
+        pct_val = _finite_float(getattr(sample, "pct", None))
+        if pct_val is None or getattr(sample, "is_payg", None):
             continue
         latest = connection.execute(
             """
@@ -514,7 +566,7 @@ def record_pace_samples(connection, samples, polled_at: str) -> int:
             INSERT INTO quota_pace_samples(provider_key, limit_key, pct, resets_at, sampled_at)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (sample.provider_key, sample.limit_key, float(sample.pct), sample.resets_at, stamp),
+            (sample.provider_key, sample.limit_key, pct_val, sample.resets_at, stamp),
         )
         written += 1
     return written

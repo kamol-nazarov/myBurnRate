@@ -15,7 +15,7 @@ is insufficient.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -244,24 +244,65 @@ def forecast(
     month_seconds = sum(day.duration.total_seconds() for day in month_days)
     if month_seconds <= 0 or elapsed_seconds <= 0:
         return {"value": None, "planCost": None, "available": False, "reason": "no elapsed window"}
+    scheduled = list(scheduled_changes or ())
+    scheduled_by_key: dict[tuple[str, str | None], list[tuple[date, PlanTerms]]] = {}
+    for change_date, terms in scheduled:
+        key = (terms.tool_key, terms.account_key)
+        scheduled_by_key.setdefault(key, []).append((change_date, terms))
+    for entries in scheduled_by_key.values():
+        entries.sort(key=lambda item: item[0])
+
+    adjusted_plans: list[PlanTerms] = []
+    for plan in plans:
+        entries = scheduled_by_key.get((plan.tool_key, plan.account_key))
+        if not entries:
+            adjusted_plans.append(plan)
+            continue
+        cut = entries[0][0]
+        if plan.start_date >= cut:
+            continue
+        truncated_end = date.fromordinal(cut.toordinal() - 1)
+        effective_end = (
+            min(plan.end_date, truncated_end) if plan.end_date is not None else truncated_end
+        )
+        adjusted_plans.append(replace(plan, end_date=effective_end))
+
+    projected_cost = accrue(adjusted_plans, month_days)
+    for entries in scheduled_by_key.values():
+        for idx, (change_date, terms) in enumerate(entries):
+            next_change = entries[idx + 1][0] if idx + 1 < len(entries) else None
+            limit_end = (
+                date.fromordinal(next_change.toordinal() - 1) if next_change is not None else None
+            )
+            effective_end = (
+                min(terms.end_date, limit_end)
+                if terms.end_date is not None and limit_end is not None
+                else (terms.end_date if terms.end_date is not None else limit_end)
+            )
+            remaining: list[CalendarDay] = []
+            for day in month_days:
+                if day.local_date >= change_date and (
+                    effective_end is None or day.local_date <= effective_end
+                ):
+                    overlap, _total = overlap_seconds(day.start, day.end, day)
+                    if overlap > 0:
+                        remaining.append(day)
+            projected_cost += accrue([terms], remaining)
+
     coverage = elapsed_seconds / month_seconds
     if coverage < 0.1 or mtd_usage_value is None:
+        reason = (
+            f"only {coverage:.0%} of the month observed; forecast withheld"
+            if coverage < 0.1
+            else "month-to-date usage value unavailable; forecast withheld"
+        )
         return {
             "value": None,
-            "planCost": float(accrue(plans, month_days)),
+            "planCost": float(projected_cost),
             "available": False,
-            "reason": f"only {coverage:.0%} of the month observed; forecast withheld",
+            "reason": reason,
         }
     pace_value = mtd_usage_value * Decimal(str(month_seconds / elapsed_seconds))
-    projected_cost = accrue(plans, month_days)
-    for change_date, terms in scheduled_changes or ():
-        remaining: list[CalendarDay] = []
-        for day in month_days:
-            if day.local_date >= change_date and (terms.end_date is None or day.local_date <= terms.end_date):
-                overlap, total = overlap_seconds(day.start, day.end, day)
-                if overlap > 0:
-                    remaining.append(day)
-        projected_cost += accrue([terms], remaining)
     if not mtd_usage_complete:
         pace_value_label = "lower-bound forecast"
     else:

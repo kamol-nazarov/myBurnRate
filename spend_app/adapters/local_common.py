@@ -139,7 +139,11 @@ def store_read_only(path: Path) -> sqlite3.Connection:
 def _read_only_connection(path: Path) -> sqlite3.Connection:
     uri_path = quote(path.resolve().as_posix(), safe="/:.")
     connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=5)
-    connection.execute("PRAGMA query_only=ON")
+    try:
+        connection.execute("PRAGMA query_only=ON")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

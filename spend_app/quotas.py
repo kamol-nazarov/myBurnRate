@@ -184,6 +184,20 @@ THROTTLED_STATUS = 429
 RETRY_AFTER_FAILED_SAVE_SECONDS = 60
 
 
+def lane_cadence(provider_key: str, cadence: dict[str, tuple[int, int]] | None = None) -> tuple[int, int]:
+    from spend_app import claude_accounts, opencode_profiles
+
+    table = LANE_CADENCE if cadence is None else cadence
+    if provider_key not in table:
+        if claude_accounts.is_account_key(provider_key):
+            return table.get(claude_accounts.PRIMARY_KEY, (90, 300))
+        if opencode_profiles.is_profile_key(provider_key):
+            return table.get(opencode_profiles.PRIMARY_KEY, (30, 300))
+        if _is_codex_profile_key(provider_key):
+            return table.get("codex", (15, 15))
+    return table.get(provider_key, (15, 15))
+
+
 class QuotaLaneScheduler:
     """Decides per lane whether a tick should poll it, with 429 back-off."""
 
@@ -196,16 +210,7 @@ class QuotaLaneScheduler:
         self._lock = threading.Lock()
 
     def lane_cadence(self, provider_key: str) -> tuple[int, int]:
-        from spend_app import claude_accounts, opencode_profiles
-
-        if provider_key not in self.cadence:
-            if claude_accounts.is_account_key(provider_key):
-                return self.cadence.get(claude_accounts.PRIMARY_KEY, (90, 300))
-            if opencode_profiles.is_profile_key(provider_key):
-                return self.cadence.get(opencode_profiles.PRIMARY_KEY, (30, 300))
-            if _is_codex_profile_key(provider_key):
-                return self.cadence.get("codex", (15, 15))
-        return self.cadence.get(provider_key, (15, 15))
+        return lane_cadence(provider_key, self.cadence)
 
     def due(self, provider_key: str, *, active: bool = False) -> bool:
         with self._lock:
@@ -767,7 +772,7 @@ def openrouter_quota_samples(
     balance = windows.get("balance") if payload.get("status") == "exact" else None
     remaining = _number(balance.get("remainingUsd")) if balance else None
     if remaining is None:
-        return [
+        samples = [
             QuotaSample(
                 provider_key="openrouter",
                 limit_key="balance",
@@ -778,17 +783,19 @@ def openrouter_quota_samples(
                 reason=str(payload.get("detail") or "OpenRouter account balance is unavailable."),
             )
         ]
-    return [
-        QuotaSample(
-            provider_key="openrouter",
-            limit_key="balance",
-            label="OpenRouter funds remaining",
-            unit="usd",
-            source="openrouter_credits_api",
-            used=remaining,
-            is_payg=True,
-        )
-    ]
+    else:
+        samples = [
+            QuotaSample(
+                provider_key="openrouter",
+                limit_key="balance",
+                label="OpenRouter funds remaining",
+                unit="usd",
+                source="openrouter_credits_api",
+                used=remaining,
+                is_payg=True,
+            )
+        ]
+    return _apply_throttle(samples, payload)
 
 
 DEEPSEEK_BALANCE_LABEL = "DeepSeek funds remaining"
@@ -1463,7 +1470,6 @@ def poll_quotas(
                         )
                     for sample in samples:
                         from spend_app.codex_quota import save_metadata
-                        save_metadata(connection, sample, polled_at)
                         fields = _persist_fields(sample)
                         if sample.limit_key == "balance" and sample.unit == "usd" and sample.used is not None:
                             record_balance_sample(connection, provider_key=sample.provider_key, source=sample.source,
@@ -1471,7 +1477,7 @@ def poll_quotas(
                         same_origin = " AND source=?" if sample.limit_key == "balance" else ""
                         origin_arg = (sample.source,) if same_origin else ()
                         latest = connection.execute(
-                            "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg "
+                            "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg, polled_at "
                             f"FROM quotas WHERE provider_key=? AND limit_key=?{same_origin} "
                             "ORDER BY polled_at DESC, id DESC LIMIT 1",
                             (sample.provider_key, sample.limit_key, *origin_arg),
@@ -1493,16 +1499,26 @@ def poll_quotas(
                         ):
                             skipped += 1
                             continue
-                        if latest is not None and tuple(latest)[1:] == fields:
+                        if latest is not None and tuple(latest)[1 : 1 + len(fields)] == fields:
                             # Same observation: no new history row, but the row now
                             # states the most recent poll that confirmed the value so
                             # "last poll" stays truthful.
+                            latest_polled = (
+                                str(latest["polled_at"] or "")
+                                if "polled_at" in latest.keys()
+                                else ""
+                            )
+                            effective_polled = (
+                                polled_at if not latest_polled or polled_at >= latest_polled else latest_polled
+                            )
+                            save_metadata(connection, sample, effective_polled)
                             connection.execute(
                                 "UPDATE quotas SET polled_at=? WHERE id=? AND polled_at<?",
                                 (polled_at, latest["id"], polled_at),
                             )
                             skipped += 1
                             continue
+                        save_metadata(connection, sample, polled_at)
                         upsert_quota(
                             connection,
                             provider_key=sample.provider_key,

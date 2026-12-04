@@ -120,6 +120,8 @@ def product_router(settings, pricing=None):
         # JSON + a non-simple header prevent HTML form CSRF; exact Origin and
         # Host checks also reject DNS rebinding and cross-origin fetches.
         host = request.headers.get("host", "")
+        from spend_app.connection_api import _authority_valid
+
         try:
             parsed = urlsplit("//" + host)
             origin = urlsplit(request.headers.get("origin", ""))
@@ -129,17 +131,14 @@ def product_router(settings, pricing=None):
             )
             trusted = (
                 parsed.hostname in allowed
+                and _authority_valid(parsed)
+                and _authority_valid(origin)
                 and origin.scheme in {"http", "https"}
                 and same_scheme
                 and origin.netloc == host
             )
             trusted = (
-                trusted
-                and not parsed.username
-                and not parsed.password
-                and not origin.path
-                and not origin.query
-                and not origin.fragment
+                trusted and not origin.path and not origin.query and not origin.fragment
             )
         except ValueError:
             trusted = False

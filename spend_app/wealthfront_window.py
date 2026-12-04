@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import struct
@@ -1389,6 +1390,10 @@ class DesktopBridge:
         self._usage_request = 0
         self._refresh_idle = threading.Event()
         self._refresh_idle.set()
+        self._page_call_lock = threading.Lock()
+        self._page_call_queue: queue.Queue[tuple[str, str] | None] | None = None
+        self._page_call_worker: threading.Thread | None = None
+        self._page_call_stopped = False
         raw_density = str(saved.get("hudDensity") or "compact").strip().lower()
         self._hud_density = raw_density if raw_density in {"compact", "comfortable"} else "compact"
         if not self._demo:
@@ -1609,12 +1614,82 @@ class DesktopBridge:
 
     # -- host -> page ------------------------------------------------------
 
+    _PAGE_CALL_INIT_LOCK = threading.Lock()
+
+    def _page_call_state_lock(self) -> threading.Lock:
+        lock = getattr(self, "_page_call_lock", None)
+        if lock is not None:
+            return lock
+        with DesktopBridge._PAGE_CALL_INIT_LOCK:
+            lock = getattr(self, "_page_call_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._page_call_lock = lock
+                self._page_call_queue = None
+                self._page_call_worker = None
+                self._page_call_stopped = False
+            return lock
+
+    def _stop_page_worker(self) -> None:
+        """Stop the serialized host->page worker and drop any queued scripts."""
+        lock = self._page_call_state_lock()
+        with lock:
+            self._page_call_stopped = True
+            work = self._page_call_queue
+            if work is not None:
+                while True:
+                    try:
+                        work.get_nowait()
+                        work.task_done()
+                    except queue.Empty:
+                        break
+                work.put(None)
+
+    def _enqueue_page_call(self, method: str, script: str) -> None:
+        lock = self._page_call_state_lock()
+        with lock:
+            if getattr(self, "_page_call_stopped", False):
+                return
+            if self._page_call_queue is None:
+                self._page_call_queue = queue.Queue()
+            work = self._page_call_queue
+            work.put((method, script))
+            if self._page_call_worker is None or not self._page_call_worker.is_alive():
+
+                def drain() -> None:
+                    while True:
+                        try:
+                            item = work.get(timeout=2.0)
+                        except queue.Empty:
+                            with lock:
+                                if work.empty():
+                                    if self._page_call_worker is threading.current_thread():
+                                        self._page_call_worker = None
+                                    return
+                            continue
+                        try:
+                            if item is None or getattr(self, "_page_call_stopped", False):
+                                return
+                            call_method, call_script = item
+                            win = self._window
+                            if win is not None:
+                                win.evaluate_js(call_script)
+                        except Exception as exc:  # noqa: BLE001 -- the page may be gone already
+                            LOGGER.debug("Host call %s skipped: %s", call_method, exc)
+                        finally:
+                            work.task_done()
+
+                worker = threading.Thread(target=drain, name="burnrate-host-call", daemon=True)
+                worker.start()
+                self._page_call_worker = worker
+
     def call_page(self, method: str, *args) -> None:
-        """Fire-and-forget ``window.burnrateHost.<method>(...)`` on a worker.
+        """Fire-and-forget ``window.burnrateHost.<method>(...)`` in FIFO order.
 
         Guarded so a page without the hook (or still loading) is a no-op.
         ``evaluate_js`` must not run on the WinForms UI thread, so this never
-        blocks the caller.
+        blocks the caller and serializes calls through one worker thread to
+        preserve ordering without spawning a thread per chunk.
         """
         if method not in HOST_PAGE_METHODS or self._window is None:
             return
@@ -1623,14 +1698,7 @@ class DesktopBridge:
             f"window.burnrateHost && window.burnrateHost.{method} && "
             f"window.burnrateHost.{method}({call})"
         )
-
-        def run() -> None:
-            try:
-                self._window.evaluate_js(script)
-            except Exception as exc:  # noqa: BLE001 -- the page may be gone already
-                LOGGER.debug("Host call %s skipped: %s", method, exc)
-
-        threading.Thread(target=run, name="burnrate-host-call", daemon=True).start()
+        self._enqueue_page_call(method, script)
 
     # -- updates -----------------------------------------------------------
 
@@ -1888,12 +1956,10 @@ class DesktopBridge:
         self._write_preferences()
         self._tab_model.set_pill_limit(self._pill_limit)
         if self._window is not None:
-            try:
-                self._window.evaluate_js(
-                    f"window.syncPillLimitFromHost && window.syncPillLimitFromHost({json.dumps(self._pill_limit)})"
-                )
-            except Exception:
-                pass
+            self._enqueue_page_call(
+                "syncPillLimitFromHost",
+                f"window.syncPillLimitFromHost && window.syncPillLimitFromHost({json.dumps(self._pill_limit)})",
+            )
         return {"ok": True, "pillLimit": self._pill_limit}
 
     def set_ui_busy(self, busy: bool) -> dict:
@@ -5513,6 +5579,7 @@ class WindowHost:
             self.watcher.stop()
         if self.updater is not None:
             self.updater.stop()
+        self.bridge._stop_page_worker()
 
     def shutdown(self) -> None:
         """Idempotent final cleanup, also reached when the window died early."""

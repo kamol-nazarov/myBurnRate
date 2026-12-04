@@ -29,6 +29,7 @@ from spend_app.quotas import REQUIRED_LIMITS, split_quota_label
 from spend_app.subscriptions import daily_cost
 from spend_app.plan_service import effective_terms, plan_has_ended
 from spend_app.opencode_providers import provider_tool_color, provider_tool_name
+from spend_app.adapters.unchanged import pricing_digest
 
 
 CENTS = Decimal("0.01")
@@ -217,7 +218,7 @@ def aggregate_summary_cached(
         machines = list_machines(connection, now=now)
     key = (
         str(database_path),
-        id(pricing),
+        pricing_digest(pricing),
         window.key,
         tool,
         machine,
@@ -890,6 +891,23 @@ def _cost_buckets(
             conflicts.append(row["source"])
         totals[row["source"]] += Decimal(str(row["cost_usd"])) * Decimal(str(overlap / span))
     return dict(totals)
+
+
+def _reported_charges_for_tool(authority: dict[str, Decimal], tool: str) -> float | None:
+    if not authority:
+        return None
+    if tool == "all":
+        return float(sum(authority.values(), Decimal(0)))
+    if tool in authority:
+        return float(authority[tool])
+    from spend_app.providers import REGISTRY
+
+    matched = [
+        amount
+        for source, amount in authority.items()
+        if (spec := REGISTRY.get(source)) is not None and tool in spec.tool_keys
+    ]
+    return float(sum(matched, Decimal(0))) if matched else None
 
 
 def _load_events(connection, start: datetime, end: datetime, tool: str, machine: str = "all") -> list[dict]:
@@ -2111,7 +2129,7 @@ def _seven_day_pace(
     range_start = (today_start - timedelta(days=7)).astimezone(UTC)
     key = (
         _connection_identity(connection),
-        id(pricing),
+        pricing_digest(pricing),
         timezone,
         local_now.date().isoformat(),
         machine,
@@ -2426,7 +2444,7 @@ def _month_usage(
 
     key = (
         _connection_identity(connection),
-        id(pricing),
+        pricing_digest(pricing),
         tool,
         machine,
         _iso(start),
@@ -2459,7 +2477,7 @@ def _heatmap_cells(
 
     key = (
         _connection_identity(connection),
-        id(pricing),
+        pricing_digest(pricing),
         tool,
         machine,
         str(zone),
@@ -2711,7 +2729,7 @@ def aggregate_summary(
             if tool != "all":
                 add_bucket_value(index, event["spend"])
             mix.add_event(event)
-            if _event_is_exact(event):
+            if event["spend"] is not None and _event_is_exact(event):
                 model["exactEvents"] += 1
                 tool_stat["exactEvents"] += 1
             else:
@@ -2763,6 +2781,12 @@ def aggregate_summary(
             if tool != "all":
                 add_bucket_value(index, event["spend"])
             mix.add_event(event)
+            if event["spend"] is not None and _event_is_exact(event):
+                model["exactEvents"] += 1
+                tool_stat["exactEvents"] += 1
+            else:
+                model["derivedEvents"] += 1
+                tool_stat["derivedEvents"] += 1
 
         for tool_key, amount in subscription_by_tool.items():
             ensure_tool(tool_key)
@@ -2779,6 +2803,10 @@ def aggregate_summary(
         month_usage["opencode"] = month_usage.get("opencode", Decimal(0)) + month_usage.get(
             "zcode", Decimal(0)
         )
+        month_usage_complete = dict(month_usage_complete)
+        month_usage_complete["opencode"] = month_usage_complete.get(
+            "opencode", True
+        ) and month_usage_complete.get("zcode", True)
         monthly_plans: dict[str, tuple[str, Decimal]] = {}
         subscription_rows = []
         plan_terms = effective_terms(connection, include_plan_end=True) if account_view else ()
@@ -3048,7 +3076,7 @@ def aggregate_summary(
                 # proration is subscriptionUsd, never this field.
                 "publishedRate": float(parts.published),
                 "subscriptionUsd": float(parts.subscriptions) if account_view else None,
-                "reportedChargesUsd": float(sum(authority.values(), Decimal(0))) if authority and tool == "all" else (float(authority[tool]) if tool in authority else None),
+                "reportedChargesUsd": _reported_charges_for_tool(authority, tool),
                 "reportedChargeConflictBuckets": len(charge_conflicts),
                 "unpricedTokens": parts.unpriced_tokens,
                 "effectiveCostPerMillionTokens": (
@@ -3128,6 +3156,7 @@ def aggregate_entity(
             unpriced_events = [event for event in unpriced_events if event["model_key"] in model_keys]
         authority = _cost_buckets(connection, window.start, window.end, machine)
         enriched = _enrich(events, pricing, authority)
+        enriched_unpriced = _enrich(unpriced_events, pricing)
         cap_date = now.astimezone(zone).date()
         subscriptions = Decimal(0)
         if kind == "tool":
@@ -3142,6 +3171,7 @@ def aggregate_entity(
             enriched=enriched,
             subscriptions=subscriptions,
             pricing=pricing,
+            enriched_unpriced=enriched_unpriced,
         )
         scope_parts = _tracked_value(
             connection,
@@ -3221,10 +3251,17 @@ def aggregate_entity(
             for index, (_start, _end, start_iso, label, key) in enumerate(buckets)
         ]
         quota_rows = quotas if quotas is not None else _load_quota_rows(connection, now=now)
+        local_now = now.astimezone(zone)
+        month_start = datetime(local_now.year, local_now.month, 1, tzinfo=zone).astimezone(UTC)
+        _month_parts, entity_month_usage, _entity_month_complete = _month_usage(
+            connection, pricing, month_start, now, entity_tool or "all", machine
+        )
         capacity = _capacity_from_rows(
             quota_rows,
             now=now,
-            month_to_date={entity_tool or "": parts.published + parts.priced},
+            month_to_date={
+                entity_tool or "": entity_month_usage.get(entity_tool or "", Decimal(0))
+            },
         )
         provider_key = entity_tool or key
         provider_card = next((card for card in capacity if card["providerKey"] == provider_key), None)
@@ -3253,6 +3290,11 @@ def aggregate_entity(
         share_of_tokens = (
             parts.tokens / scope_parts.tokens * 100 if scope_parts.tokens else None
         )
+        all_entity_events = (*enriched, *enriched_unpriced)
+        entity_exact = bool(all_entity_events) and all(
+            event["spend"] is not None and _event_is_exact(event)
+            for event in all_entity_events
+        )
         return {
             "window": _window_payload(window, len(buckets)),
             "generatedAt": _iso(now),
@@ -3262,15 +3304,8 @@ def aggregate_entity(
             "providerKey": provider_key,
             "providerName": provider_name,
             "plan": plan,
-            "isExact": bool(enriched)
-            and not unpriced_events
-            and all(_event_is_exact(event) for event in enriched),
-            "valueMarker": _value_marker(
-                bool(enriched)
-                and not unpriced_events
-                and all(_event_is_exact(event) for event in enriched),
-                value_float,
-            ),
+            "isExact": entity_exact,
+            "valueMarker": _value_marker(entity_exact, value_float),
             "color": tool_color(provider_key),
             "value": value_float,
             "shareOfTrackedValue": share_of_tracked,
@@ -3443,7 +3478,9 @@ def aggregate_health(
         quotas = []
         seen_providers = set(latest_quota)
         for provider_key, row in sorted(latest_quota.items()):
-            unavailable = row["used"] is None and row["pct"] is None and not row["is_payg"]
+            unavailable = row.get("unit") == "unavailable" or (
+                row["used"] is None and row["pct"] is None and not row["is_payg"]
+            )
             _name, label_reason = split_quota_label(str(row["label"] or ""))
             quotas.append(
                 {

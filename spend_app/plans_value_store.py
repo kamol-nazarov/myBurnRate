@@ -848,12 +848,14 @@ def fetch_plans_value_report(
     else:
         start_utc, end_utc, _, _ = resolve_period_bounds(period, as_of_utc, zone)
         fingerprint = _usage_fingerprint(connection, start_utc, end_utc)
+    from spend_app.adapters.unchanged import pricing_digest
+
     key = (
         _connection_identity(connection),
         period,
         _as_of_slot(as_of_utc),
         settings.timezone,
-        id(pricing),
+        pricing_digest(pricing),
         _plan_revision(connection),
         fingerprint,
     )

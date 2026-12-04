@@ -1113,12 +1113,19 @@ class Updater:
     ) -> None:
         digest = hashlib.sha256()
         seen = 0
+        last_reported_pct = 0.0
+        last_reported_at = time.monotonic()
 
         def on_chunk(chunk: bytes) -> None:
-            nonlocal seen
+            nonlocal seen, last_reported_pct, last_reported_at
             digest.update(chunk)
             seen += len(chunk)
-            self._report(progress, "downloading", min(100.0, seen * 100.0 / asset.size))
+            pct = min(100.0, seen * 100.0 / asset.size)
+            now = time.monotonic()
+            if (pct >= 100.0 and last_reported_pct < 100.0) or pct - last_reported_pct >= 1.0 or now - last_reported_at >= 0.1:
+                last_reported_pct = pct
+                last_reported_at = now
+                self._report(progress, "downloading", pct)
 
         self._report(progress, "downloading", 0.0)
         with open(destination, "wb") as sink:
@@ -1132,6 +1139,8 @@ class Updater:
             )
         if total != asset.size:
             raise UpdateError("The downloaded update is not the expected size.")
+        if last_reported_pct < 100.0:
+            self._report(progress, "downloading", 100.0)
         if digest.hexdigest() != asset.sha256:
             raise UpdateError("The downloaded update's checksum does not match.")
 

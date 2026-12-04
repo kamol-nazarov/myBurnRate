@@ -411,9 +411,10 @@ def iter_databases(database_glob: str) -> list[Path]:
     return matches
 
 
-def inspect_source(path: Path) -> dict:
+def inspect_source(path: Path | str) -> dict:
     from spend_app.connection_paths import LocationError
 
+    path = Path(path)
     root = path if path.is_dir() else path.parent
     facts = root / "app-assets" / "app-assets.db"
     if path.is_file():
@@ -426,6 +427,7 @@ def inspect_source(path: Path) -> dict:
     if not candidates:
         raise LocationError("Traycer usage ledger was not found. Install Traycer or connect its host folder.")
     usable = False
+    readable = False
     for candidate in candidates:
         try:
             connection = sqlite_read_only(candidate)
@@ -437,16 +439,17 @@ def inspect_source(path: Path) -> dict:
                 usable = connection.execute(
                     "SELECT 1 FROM usage_analytics_facts WHERE usage_completeness != 'absent' LIMIT 1"
                 ).fetchone() is not None
-                if usable:
-                    break
             elif "chat_projection" in names:
                 usable = connection.execute("SELECT 1 FROM chat_projection LIMIT 1").fetchone() is not None
-                if usable:
-                    break
+            readable = True
+            if usable:
+                break
+        except (OSError, sqlite3.Error):
+            continue
         finally:
             connection.close()
-    if not usable and not any(item.is_file() for item in candidates):
-        raise LocationError("Traycer usage ledger was not found. Install Traycer or connect its host folder.")
+    if not readable:
+        raise LocationError("Traycer usage ledger is unreadable or corrupted.")
     return {
         "state": "readable",
         "usableSample": usable,
@@ -554,11 +557,11 @@ def parse_database(path: Path, *, database_path=None, observations=False, issues
     if facts is not None:
         return facts if observations else [item.row for item in facts]
     connection = sqlite_read_only(path)
-    stat = path.stat()
-    cache_prefix = (cache_identity(database_path or path, path, "traycer-identity-v1"),
-                    (stat.st_dev, stat.st_ino, getattr(stat, "st_birthtime_ns", None)))
     seen: set[tuple[str, str]] = set()
     try:
+        stat = path.stat()
+        cache_prefix = (cache_identity(database_path or path, path, "traycer-identity-v1"),
+                        (stat.st_dev, stat.st_ino, getattr(stat, "st_birthtime_ns", None)))
         index = projection_index(connection)
         if index is None:
             raise ValueError("incompatible_traycer_schema")

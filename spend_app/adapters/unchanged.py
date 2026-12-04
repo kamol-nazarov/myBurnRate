@@ -42,15 +42,34 @@ def _fingerprint(path: Path) -> tuple:
         return (str(path), "unreadable", type(exc).__name__)
 
 
+def pricing_digest(pricing) -> str:
+    import hashlib
+
+    prices = getattr(pricing, "prices", ())
+    cached = getattr(pricing, "_content_digest_cache", None)
+    if cached is not None and isinstance(prices, tuple) and cached[0] is prices:
+        return cached[1]
+    digest = hashlib.blake2b(repr(prices).encode("utf-8"), digest_size=8).hexdigest()
+    if isinstance(prices, tuple):
+        try:
+            setattr(pricing, "_content_digest_cache", (prices, digest))
+        except (AttributeError, TypeError):
+            pass
+    return digest
+
+
 def signature(files: Iterable[Path], pricing) -> tuple:
     """Fingerprint of every input file (and its SQLite WAL) plus the pricing identity."""
+    from spend_app.db import TOOL_KEY_OVERRIDES
+
     entries = []
     for file in files:
         entries.append(_fingerprint(Path(file)))
         wal = Path(f"{file}-wal")
         if wal.exists():
             entries.append(_fingerprint(wal))
-    return (tuple(sorted(entries)), id(pricing), len(getattr(pricing, "prices", ()) or ()))
+    overrides = tuple(sorted((TOOL_KEY_OVERRIDES.get() or {}).items()))
+    return (tuple(sorted(entries)), pricing_digest(pricing), len(getattr(pricing, "prices", ()) or ()), overrides)
 
 
 def key(database_path: Path, location: Path, source: str) -> tuple:

@@ -72,8 +72,8 @@ from spend_app.sync_continuity import (
 )
 from spend_app.sync_privacy import synced_activity_name
 from spend_app.sync_validation import (
-    MAX_COST, clean_quota_numbers, clean_usage_cost, finite_amount, reject_json_constant,
-    validate_push,
+    MAX_COST, clean_quota_numbers, clean_usage_cost, finite_amount, read_timestamp,
+    reject_json_constant, validate_push,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -273,6 +273,7 @@ def _parse_iso(value: str | None) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+_MACHINE_LAST_SEEN_LOCK = threading.Lock()
 _MACHINE_LAST_SEEN_MEM: OrderedDict[str, str] = OrderedDict()
 _MACHINE_LAST_SEEN_MAX = 4096
 
@@ -312,7 +313,11 @@ def list_machines(
             continue
         raw_seen = rec.get("last_seen_at")
         is_realtime = abs((datetime.now(UTC) - moment).total_seconds()) < 300
-        mem_seen = _MACHINE_LAST_SEEN_MEM.get(machine_id) if is_realtime else None
+        if is_realtime:
+            with _MACHINE_LAST_SEEN_LOCK:
+                mem_seen = _MACHINE_LAST_SEEN_MEM.get(machine_id)
+        else:
+            mem_seen = None
         db_dt = _parse_iso(raw_seen)
         mem_dt = _parse_iso(mem_seen)
         if mem_dt and (db_dt is None or mem_dt > db_dt):
@@ -604,10 +609,11 @@ def authenticate_machine_token(database_path: Path, token: str, *, now=None) -> 
             if usage_due(record):
                 record["last_used_at"] = stamp(current_time)
                 _write_state(connection, state)
-    _MACHINE_LAST_SEEN_MEM[machine_id] = stamp(current_time)
-    _MACHINE_LAST_SEEN_MEM.move_to_end(machine_id)
-    while len(_MACHINE_LAST_SEEN_MEM) > _MACHINE_LAST_SEEN_MAX:
-        _MACHINE_LAST_SEEN_MEM.popitem(last=False)
+    with _MACHINE_LAST_SEEN_LOCK:
+        _MACHINE_LAST_SEEN_MEM[machine_id] = stamp(current_time)
+        _MACHINE_LAST_SEEN_MEM.move_to_end(machine_id)
+        while len(_MACHINE_LAST_SEEN_MEM) > _MACHINE_LAST_SEEN_MAX:
+            _MACHINE_LAST_SEEN_MEM.popitem(last=False)
     return machine_id
 
 
@@ -1242,15 +1248,40 @@ def apply_sync_push(
     }
 
 
+def _row_timestamps_valid(
+    row: dict,
+    now: datetime,
+    *,
+    required: tuple[str, ...] = (),
+    optional: tuple[str, ...] = (),
+    upper: timedelta | None = timedelta(days=1),
+) -> bool:
+    try:
+        for key in required:
+            read_timestamp(row.get(key), now, upper=upper)
+        for key in optional:
+            if row.get(key) is not None:
+                read_timestamp(row[key], now, upper=upper)
+        return True
+    except ValueError:
+        return False
+
+
+def _usage_row_timestamps_valid(row: dict, now: datetime) -> bool:
+    return _row_timestamps_valid(row, now, required=("occurred_at",), optional=("ingested_at",))
+
+
 def export_sync_batch(
     database_path: Path,
     *,
     cursor: dict | None = None,
     limit: int = 500,
     pricing: PricingEngine | None = None,
+    now: datetime | None = None,
 ) -> tuple[dict, dict]:
     """Read local-only incremental rows from ``database_path`` for pushing to a hub."""
     cursor = cursor or {}
+    moment = (now or datetime.now(UTC)).astimezone(UTC)
     last_usage_id = int(cursor.get("usage_id") or 0)
     last_unpriced_id = int(cursor.get("unpriced_id") or 0)
     last_change_seq = int(cursor.get("change_seq") or 0)
@@ -1297,7 +1328,7 @@ def export_sync_batch(
                 row = connection.execute(f"SELECT * FROM {table} WHERE raw_id=?", (raw_id,)).fetchone()
                 if row is not None:
                     event = clean_usage_cost(dict(row))
-                    if _parse_iso(str(event.get("occurred_at") or "")) is None:
+                    if not _usage_row_timestamps_valid(event, moment):
                         change.update(kind="skip", reason="invalid_timestamp")
                         break
                     rows.append(event.copy())  # Upserts also work with legacy hubs.
@@ -1321,9 +1352,9 @@ def export_sync_batch(
         if cursor.get("usage_rebase"):
             usage_proof["rebase"] = cursor["usage_rebase"]
         usage_rows = list({row["raw_id"]: row for row in usage_rows
-                           if _parse_iso(str(row.get("occurred_at") or "")) is not None}.values())
+                           if _usage_row_timestamps_valid(row, moment)}.values())
         unpriced_rows = list({row["raw_id"]: row for row in unpriced_rows
-                              if _parse_iso(str(row.get("occurred_at") or "")) is not None}.values())
+                              if _usage_row_timestamps_valid(row, moment)}.values())
         for row in (*usage_rows, *unpriced_rows):
             clean_usage_cost(row)
         uncertain_admin_ids: set[str] = set()
@@ -1353,16 +1384,27 @@ def export_sync_batch(
         if session_ids:
             placeholders = ",".join("?" for _ in session_ids)
             sessions = [
-                dict(row)
+                row_dict
                 for row in connection.execute(
                     f"SELECT * FROM sessions WHERE session_id IN ({placeholders})",
                     tuple(session_ids),
                 )
+                if _row_timestamps_valid(
+                    (row_dict := dict(row)),
+                    moment,
+                    required=("started_at",),
+                    optional=("ended_at",),
+                )
             ]
         agent_runs = [
-            {**dict(row), "name": synced_activity_name(row["id"])}
+            run_row
             for row in connection.execute(
                 "SELECT id,model_key,state,started_at,last_seen_at FROM agent_runs WHERE id NOT GLOB 'm:*'"
+            )
+            if _row_timestamps_valid(
+                (run_row := {**dict(row), "name": synced_activity_name(row["id"])}),
+                moment,
+                optional=("started_at", "last_seen_at", "startedAt", "lastSeenAt"),
             )
         ]
         raw_quotas = [
@@ -1404,6 +1446,7 @@ def export_sync_batch(
             })
             for r in verified_quotas
             if r.get("provider_key") != "cursor"
+            and _row_timestamps_valid(r, moment, optional=("polled_at", "resets_at"), upper=None)
         ]
         state = _read_state(connection)
         hub_name = state.get("hub_name") or _default_hub_name()
@@ -1745,7 +1788,8 @@ def sync_once(
 _HUB_PROXY_LOCK = threading.Lock()
 # (hub, path, params) -> (monotonic read time, Hub payload, fresh). A payload
 # marked stale is read again on next use but still serves while that read runs.
-_HUB_PROXY_CACHE: dict[tuple, tuple[float, dict, bool]] = {}
+_HUB_PROXY_CACHE: OrderedDict[tuple, tuple[float, dict, bool]] = OrderedDict()
+_HUB_PROXY_CACHE_MAX = 128
 _HUB_PROXY_RENEWING: set[tuple] = set()
 _HUB_TEST_CLIENTS: dict[str, object] = {}
 
@@ -2670,6 +2714,8 @@ def fetch_from_configured_hub(
             return None
         start_gen = _HUB_CREDENTIAL_GENERATIONS.get(token_digest, 0)
         cached = _HUB_PROXY_CACHE.get(cache_key)
+        if cached is not None:
+            _HUB_PROXY_CACHE.move_to_end(cache_key)
 
     def _fenced_display(payload: dict) -> dict | None:
         display = _hub_copy_for_display(settings, payload)
@@ -2757,6 +2803,9 @@ def _read_hub_copy(cache_key: tuple, hub_url: str, token: str, path: str, params
         if cred_key in _HUB_REJECTED_CREDENTIALS or _HUB_CREDENTIAL_GENERATIONS.get(cred_key, 0) != start_gen:
             return None
         _HUB_PROXY_CACHE[cache_key] = (time.monotonic(), data, True)
+        _HUB_PROXY_CACHE.move_to_end(cache_key)
+        while len(_HUB_PROXY_CACHE) > _HUB_PROXY_CACHE_MAX:
+            _HUB_PROXY_CACHE.popitem(last=False)
     return data
 
 
@@ -2831,9 +2880,13 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
                 if action not in {"rename", "revoke"} or str(body.get("id") or "") != str(own_id):
                     return error_response("AUTH-107", status_code=403)
             if action in {"revoke", "rename"}:
-                hub_res = post_to_configured_hub(settings, "/api/machines", body)
-                if isinstance(hub_res, dict) and isinstance(hub_res.get("machines"), list):
-                    return JSONResponse(hub_res, headers={"Cache-Control": "no-store"})
+                hub_res = await run_in_threadpool(
+                    post_to_configured_hub, settings, "/api/machines", body, strict=True
+                )
+                if hub_res is not None:
+                    if isinstance(hub_res, dict) and isinstance(hub_res.get("machines"), list):
+                        return JSONResponse(hub_res, headers={"Cache-Control": "no-store"})
+                    return error_response("HUB-501", status_code=502)
             if action == "register":
                 raw_device_id = body.get("deviceId")
                 device_id = str(raw_device_id).strip() if raw_device_id is not None else None
@@ -2880,6 +2933,12 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
                 request.state.audit_recorded = True
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
             return error_response("APP-901", status_code=422)
+        except HubMutationError as exc:
+            return error_response(
+                exc.code or "HUB-501",
+                status_code=exc.status_code,
+                retry_after=exc.retry_after,
+            )
         except RequestTooLargeError:
             return error_response("REQ-401", status_code=422)
         except HTTPException as exc:

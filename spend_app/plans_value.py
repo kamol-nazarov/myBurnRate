@@ -86,14 +86,15 @@ def _get(obj: Any, *keys: str, default: Any = None) -> Any:
 
 
 def _decimal(value: Any) -> Decimal | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        return value
+        return value if value.is_finite() else None
     try:
-        return Decimal(str(value))
+        parsed = Decimal(str(value))
     except Exception:
         return None
+    return parsed if parsed.is_finite() else None
 
 
 def _money_str(value: Decimal | None) -> str | None:
@@ -258,6 +259,11 @@ def _plan_payload(plans: Any) -> list[dict]:
             if mapping.get("amount_usd") is not None
             else mapping.get("configuredCostUsd")
         )
+        raw_amount = (
+            mapping.get("amount_usd")
+            if mapping.get("amount_usd") is not None
+            else mapping.get("amountUsd")
+        )
         rows.append(
             {
                 "planId": mapping.get("plan_id") or mapping.get("planId") or mapping.get("id"),
@@ -266,8 +272,8 @@ def _plan_payload(plans: Any) -> list[dict]:
                 "accruedCostUsd": _money_str(amount) if amount is not None else None,
                 "cadence": mapping.get("cadence"),
                 "amountUsd": (
-                    _money_str(_decimal(mapping.get("amount_usd") or mapping.get("amountUsd")))
-                    if (mapping.get("amount_usd") is not None or mapping.get("amountUsd") is not None)
+                    _money_str(_decimal(raw_amount))
+                    if raw_amount is not None
                     else None
                 ),
             }
@@ -496,7 +502,7 @@ def _accumulate_events(
                 "API-only admin/invoice traffic is not subscription reference value",
             )
             reported = _decimal(event.get("cost_usd"))
-            if reported is not None:
+            if reported is not None and reported >= ZERO:
                 summary.add_reported_charge(reported)
             continue
 
@@ -517,7 +523,7 @@ def _accumulate_events(
                 "Provider-reported charge without measured reference components",
             )
             reported = _decimal(event.get("cost_usd"))
-            if reported is not None:
+            if reported is not None and reported >= ZERO:
                 summary.add_reported_charge(reported)
             continue
 
@@ -992,28 +998,14 @@ def assemble_plans_value_report(
     to_utc: datetime,
 ) -> dict:
     """Assemble the Plans & Value JSON response envelope."""
-    if as_of.tzinfo is None:
-        as_of = as_of.replace(tzinfo=UTC)
-    if from_utc.tzinfo is None:
-        from_utc = from_utc.replace(tzinfo=UTC)
-    if to_utc.tzinfo is None:
-        to_utc = to_utc.replace(tzinfo=UTC)
+    as_of = as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
+    from_utc = from_utc.replace(tzinfo=UTC) if from_utc.tzinfo is None else from_utc.astimezone(UTC)
+    to_utc = to_utc.replace(tzinfo=UTC) if to_utc.tzinfo is None else to_utc.astimezone(UTC)
+
+    from spend_app.plans_value_periods import _inclusive_local_end
 
     local_from = from_utc.astimezone(zone).date()
-    local_to_exclusive = to_utc.astimezone(zone).date()
-    # Half-open local end: last included local calendar date is the day before
-    # end when end is local midnight; otherwise the end's local date.
-    if (
-        to_utc.astimezone(zone).timetz().hour == 0
-        and to_utc.astimezone(zone).timetz().minute == 0
-        and to_utc.astimezone(zone).timetz().second == 0
-        and to_utc.astimezone(zone).timetz().microsecond == 0
-    ):
-        from datetime import timedelta
-
-        local_end = local_to_exclusive - timedelta(days=1)
-    else:
-        local_end = local_to_exclusive
+    local_end = _inclusive_local_end(from_utc, to_utc, zone)
 
     return {
         "schemaVersion": SCHEMA_VERSION,

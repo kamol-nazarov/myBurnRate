@@ -7,11 +7,20 @@ from urllib.parse import urlsplit
 
 def hub_origin(url: object) -> str:
     parsed = urlsplit(str(url or "").strip())
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError(
+            "Use a hub HTTP(S) origin without a path, credentials, query or fragment."
+        ) from None
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.hostname
-        or parsed.username
-        or parsed.password
+        or "@" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or port == 0
+        or parsed.username is not None
+        or parsed.password is not None
         or parsed.path not in {"", "/"}
         or parsed.query
         or parsed.fragment

@@ -337,13 +337,13 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     duplicates_removed = 0
     skipped_files = 0
     quarantined = 0
-    batch: dict[str, list] = {"usage_rows": [], "observations": [], "session_rows": [], "pending": [], "empty": [], "tails": []}
+    batch: dict[str, list] = {"usage_rows": [], "observations": [], "session_rows": [], "pending": [], "tails": []}
     attributed: dict[str, str] = {}
     results: list[dict] = []
 
     def flush() -> None:
         usage_rows, observations, session_rows = batch["usage_rows"], batch["observations"], batch["session_rows"]
-        pending, empty, tails = batch["pending"], batch["empty"], batch["tails"]
+        pending, tails = batch["pending"], batch["tails"]
         moved = dict(attributed)
         attributed.clear()
         for name in batch:
@@ -388,7 +388,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
                     model_key=model_key,
                 )
             remember(connection, moved)
-            file_cache.save(connection, SOURCE, [*pending, *((key, signature, 0, 0) for key, signature in empty)])
+            file_cache.save(connection, SOURCE, pending)
 
         results.append(persist_rows(
             database_path=database_path, pricing=pricing, source=SOURCE, usage_rows=usage_rows,
@@ -454,8 +454,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
             issues.append("claude_partial_source_metadata")
         quarantined += unusable
         if not session:
-            _FILE_SIGNATURES[cache_key] = signature
-            batch["empty"].append((cache_key, signature))
+            batch["pending"].append((cache_key, signature, 0, unusable))
             batch["tails"].append((cache_key, next_tail))
             continue
         parsed_files += 1

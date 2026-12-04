@@ -1586,6 +1586,8 @@ def execute(settings, pricing, spec, ingest, window=None, profile="default"):
     # while independent sources and quota/activity readers are not starved by
     # one slow local transcript scan.
     with source_lock_for(settings.database_path, spec.key, profile):
+        service = None
+        binding = None
         try:
             with lock_for(settings.database_path):
                 service = Service(settings)
@@ -1600,7 +1602,7 @@ def execute(settings, pricing, spec, ingest, window=None, profile="default"):
             with approved(root, binding["revision"] if binding else 0, binding.get("patterns") if binding else None):
                 result = ingest(**kwargs)
         except _LocationChanged:
-            if binding:
+            if binding and service:
                 with lock_for(settings.database_path):
                     service.completion(spec.key, binding["revision"], {"status": "failed"}, profile=profile)
             from spend_app.adapters.common import failed_result
@@ -1616,17 +1618,22 @@ def execute(settings, pricing, spec, ingest, window=None, profile="default"):
                 from spend_app.adapters.common import skipped_result
                 return skipped_result(database_path=settings.database_path, source=spec.key,
                     reason="Default local source was not detected. Install or connect this optional harness when needed.")
-            if binding:
+            if binding and service:
                 with lock_for(settings.database_path):
-                    service.completion(spec.key, binding["revision"], {"status": "failed"}, profile=profile)
+                    service.completion(
+                        spec.key,
+                        binding["revision"],
+                        {"status": "failed", "reason": "location_missing"},
+                        profile=profile,
+                    )
             raise LocationError("Configured source is missing or moved. Recheck its saved location or explicit environment path.") from None
         except Exception:
-            if binding:
+            if binding and service:
                 with lock_for(settings.database_path):
                     service.completion(spec.key, binding["revision"], {"status": "failed"}, profile=profile)
                 raise LocationError("Connected source import failed. Recheck its location, permissions or provider access.") from None
             raise
-        if binding:
+        if binding and service:
             with lock_for(settings.database_path):
                 service.completion(spec.key, binding["revision"], result, profile=profile)
         return result
