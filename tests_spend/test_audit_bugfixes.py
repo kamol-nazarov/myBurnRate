@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -63,12 +65,24 @@ def test_02_adapter_files_resolves_symlinked_root(tmp_path: Path, monkeypatch: p
     transcript.write_text('{"ok": true}\n', encoding="utf-8")
 
     short_link = tmp_path / "c"
-    short_link.symlink_to(real_root)
+    linked = False
+    try:
+        short_link.symlink_to(real_root, target_is_directory=True)
+        linked = True
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            done = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(short_link), str(real_root)],
+                check=False,
+                capture_output=True,
+            )
+            linked = done.returncode == 0
 
-    pattern = str(short_link / "projects" / "**" / "*.jsonl")
-    with approved(str(real_root.resolve()), 1, None):
-        found = adapter_files(pattern)
-    assert [Path(p).resolve() for p in found] == [transcript.resolve()]
+    if linked:
+        pattern = str(short_link / "projects" / "**" / "*.jsonl")
+        with approved(str(real_root.resolve()), 1, None):
+            found = adapter_files(pattern)
+        assert [Path(p).resolve() for p in found] == [transcript.resolve()]
 
     # Relative path must not be corrupted when CWD sits inside root
     monkeypatch.chdir(proj)
@@ -1001,7 +1015,8 @@ def test_09_10_27_28_29_30_frontend_and_desktop_bugfixes(tmp_path: Path) -> None
     assert 'id="${prefix}cloudResetCode"' in ui
     assert 'id="${prefix}cloudResetNewPass"' in ui
     assert 'id="${prefix}cloudResetDisconnect"' in ui
-    assert "cloudSubmitPasswordReset('${esc(ctx)}')" in ui
+    assert 'data-cloud-ctx="${esc(ctx)}"' in ui
+    assert "cloudSubmitPasswordReset(this.dataset.cloudCtx)" in ui
     assert 'document.getElementById(`${prefix}cloudResetEmailInput`)' in ui
 
     # #27: syncPillLimitFromHost checks 'general', not 'app'

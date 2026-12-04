@@ -9965,7 +9965,7 @@ function h5SignedOutStageHtml(ctx) {
 
   if (isCloud && state.cloudResetOpen) {
     return `
-      <form class="h5-form cloud-stage" autocomplete="off" novalidate onsubmit="event.preventDefault();cloudSubmitPasswordReset('${esc(ctx)}')">
+      <form class="h5-form cloud-stage" data-cloud-ctx="${esc(ctx)}" autocomplete="off" novalidate onsubmit="event.preventDefault();cloudSubmitPasswordReset(this.dataset.cloudCtx)">
         <div data-drawer-err="reset">${state.cloudResetError ? h5RenderErrBanner(state.cloudResetError) : ""}</div>
         ${state.cloudResetStep === "confirm" ? `
           <div class="h5-hint">Enter the 6-digit code sent to ${esc(state.cloudResetEmail)} and choose a new password.</div>
