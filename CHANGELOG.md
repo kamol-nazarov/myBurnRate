@@ -9,6 +9,15 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.15] - Unreleased
+
+### Fixed
+
+- **Local adapters, connections & storage.** Fixed Traycer source inspection crashing on string paths or misreporting corrupt SQLite ledgers, symlinked path slicing in `adapter_files()`, OpenCode multi-profile session cache collisions and mid-transaction `executescript()` commits, connection error handling (`UnboundLocalError` and missing `location_missing` reason), Grok `updates.jsonl` blank-line/UTF-8 tolerance and single-file model recovery, Claude empty-session quarantine cache persistence, SQLite connection cleanup across local readers/audits, and content-based pricing cache digests replacing `id(pricing)`.
+- **Quotas, forecasts, plans & aggregation.** Preserved Codex quota verification across transient unavailable polls and backward clock steps; clamped and validated non-finite values in pace/runway forecasts, Plans & Value valuation, and Grok/Claude quota parsers; resolved single-tool `reportedChargesUsd`, unavailable PAYG balance `/health` status, OpenRouter 429 backoff, `zcode` MTD completeness, profile-aware stale cadences, DST-safe Plans & Value date ranges, `$0` plan payloads, scheduled tier change forecasts, and entity-level MTD capacity spend and exactness markers.
+- **API, database, exposure & sync.** Preserved `sessions.ended_at` in `upsert_session()`, closed DB handles on PRAGMA errors, normalized naive timestamps during retention pruning, forwarded paired spoke `POST /api/machines` strictly to the Hub, prevented slow Hub reads from starving `BoundedReadExecutor`, filtered out-of-range timestamps on exported usage/sessions/agent runs/quotas, synchronized `_MACHINE_LAST_SEEN_MEM` and bounded `_HUB_PROXY_CACHE`, rejected empty userinfo and invalid ports in origin/Host validation, added security headers to machine-scoped reads, and ignored `ws`/`wss` `X-Forwarded-Proto` values on HTTP scopes.
+- **Desktop UI & native window.** Resolved duplicate `state.diagnostics` corruption between H10 Diagnostics and H11 Settings, prefixed Cloud password reset input IDs per context, fixed `syncPillLimitFromHost` tab matching and `submitPlanEdit` `toolKey` preservation, guarded floating tab async expand/show/drag-click races, deferred provider list re-renders during card drag, serialized host-to-page JS calls (including `set_pill_limit`) on one worker thread, and throttled installer download progress updates.
+
 ## [0.6.14] - 2026-11-28
 
 ### Added
