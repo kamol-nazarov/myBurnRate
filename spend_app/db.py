@@ -385,6 +385,7 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA cache_size=-2000")
         try:
             yield connection
             connection.commit()
@@ -422,6 +423,7 @@ def connect_readonly(
         connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA cache_size=-2000")
         yield connection
     finally:
         connection.close()
@@ -464,6 +466,7 @@ def maintenance_checkpoint_and_optimize(
         )
         connection.execute("PRAGMA analysis_limit=400")
         connection.execute("PRAGMA optimize")
+        connection.execute("PRAGMA shrink_memory")
     finally:
         connection.close()
     return {
@@ -1659,14 +1662,13 @@ def usage_cache_revision(
 
 
 INGEST_ERROR_REDACT_KEY = "repair.ingest_error_redaction.v1"
+SETUP_META_KEY = "app_setup.v1"
 SPOKE_SYNC_ERROR_REDACT_KEY = "repair.spoke_sync_error_redaction.v1"
 INGEST_ERROR_REDACT_BATCH_SIZE = 500
 
 
 def _redact_legacy_sync_error_in_tx(connection) -> bool:
     """Rewrite any non-fixed spokeConfig.lastSyncError in app_setup.v1 to 'sync_failed'."""
-    from spend_app.setup_wizard import SETUP_META_KEY, normalize_spoke_sync_error
-
     row = connection.execute(
         "SELECT value FROM app_meta WHERE key=?", (SETUP_META_KEY,)
     ).fetchone()
@@ -1681,7 +1683,12 @@ def _redact_legacy_sync_error_in_tx(connection) -> bool:
     spoke = data.get("spokeConfig")
     if isinstance(spoke, dict) and "lastSyncError" in spoke:
         current = spoke.get("lastSyncError")
-        normalized = normalize_spoke_sync_error(current)
+        if current not in (None, ""):
+            from spend_app.setup_wizard import normalize_spoke_sync_error
+
+            normalized = normalize_spoke_sync_error(current)
+        else:
+            normalized = None
         if normalized != current:
             spoke["lastSyncError"] = normalized
             connection.execute(
@@ -1701,7 +1708,6 @@ def redact_legacy_ingest_errors(
 ) -> int:
     """Scrub pre-existing ingest_runs.error rows and legacy lastSyncError once per database."""
     from spend_app.redact import redact
-    from spend_app.setup_wizard import SETUP_META_KEY
 
     db_path = Path(path)
     with connect(db_path) as connection:
@@ -1779,7 +1785,6 @@ def migrate_setup_hub_url(path: Path) -> bool:
         MACHINE_TOKEN_VAULT_REF, OWNER_SESSION_VAULT_REF, db_secret_lock, get_vault,
     )
     from spend_app.hub_origin import hub_origin
-    from spend_app.setup_wizard import SETUP_META_KEY
 
     try:
         resolved = resolve_hub_url()

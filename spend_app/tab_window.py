@@ -21,6 +21,7 @@ from pathlib import Path
 
 from spend_app import native_geometry
 from spend_app.error_codes import ERROR_CATALOG
+from spend_app.native_memory import WebViewMemoryManager
 from spend_app.native_recovery import WebViewCrashGuard
 from spend_app.native_tray import run_on_ui
 from spend_app.provider_urgency import (
@@ -1183,6 +1184,12 @@ class TabHost:
             on_recover=self._recover_webview,
             run_on_ui_fn=run_on_ui,
         )
+        self._deferred_payload = False
+        self.memory_manager = WebViewMemoryManager(
+            label="tab",
+            run_on_ui_fn=run_on_ui,
+            is_hidden_fn=lambda: not self.quitting and not self.visible,
+        )
         self.visible = False
         self.quitting = False
         self._lock = threading.RLock()
@@ -1874,6 +1881,7 @@ class TabHost:
         if self.quitting:
             return
         try:
+            self.memory_manager.resume(getattr(self.window, "native", None))
             self.hide_taskbar_button()
             with self._lock:
                 self.fit()
@@ -1884,6 +1892,13 @@ class TabHost:
             else:
                 self.window.show()
             self.visible = True
+            pending_payload = None
+            with self._lock:
+                if self._deferred_payload and self._last_payload is not None:
+                    self._deferred_payload = False
+                    pending_payload = dict(self._last_payload)
+            if pending_payload is not None:
+                self.push(pending_payload)
             if self.on_shown is not None:
                 self.on_shown()
         except Exception:  # noqa: BLE001
@@ -1903,6 +1918,7 @@ class TabHost:
             self.window.hide()
         except Exception:  # noqa: BLE001
             LOGGER.warning("Tab hide failed", exc_info=True)
+        self.memory_manager.schedule_suspend(getattr(self.window, "native", None))
 
     def dispose(self) -> None:
         """Release timers and WebView2 crash-recovery subscriptions (idempotent)."""
@@ -1918,6 +1934,7 @@ class TabHost:
             except Exception:  # noqa: BLE001
                 pass
         self.crash_guard.dispose()
+        self.memory_manager.dispose()
 
     def shutdown(self) -> None:
         """Dispose native hooks and destroy the tab window."""
@@ -1940,6 +1957,10 @@ class TabHost:
                 self._last_payload = dict(payload)
                 if "dark" in payload:
                     self._dark_theme = bool(payload["dark"])
+            if not self.visible and self.memory_manager.is_suspended:
+                self._deferred_payload = True
+                return
+            self._deferred_payload = False
         script = (
             "window.burnrateTab && window.burnrateTab.update && "
             f"window.burnrateTab.update({json.dumps(payload)})"
@@ -1989,7 +2010,9 @@ class TabHost:
                     return
             if self.quitting:
                 return
-            self.crash_guard.attach(getattr(self.window, "native", None))
+            native = getattr(self.window, "native", None)
+            self.crash_guard.attach(native)
+            self.memory_manager.attach(native)
             if self.on_reflow is not None:
                 try:
                     self.on_reflow()
@@ -2009,7 +2032,11 @@ class TabHost:
         """Attach WebView2 crash recovery once the tab page finishes loading."""
         if self.quitting:
             return
-        self.crash_guard.attach(getattr(self.window, "native", None))
+        native = getattr(self.window, "native", None)
+        self.crash_guard.attach(native)
+        self.memory_manager.attach(native)
+        if not self.visible:
+            self.memory_manager.schedule_suspend(native)
 
     # -- form events (UI thread) ---------------------------------------------
 
@@ -2019,6 +2046,7 @@ class TabHost:
         self._dark_theme = bool(dark)
         native = getattr(self.window, "native", None)
         self.crash_guard.attach(native)
+        self.memory_manager.attach(native)
         try:
             self.hwnd_box[0] = int(native.Handle.ToInt64())
         except (AttributeError, OSError, RuntimeError):
@@ -2069,8 +2097,17 @@ class SurfaceController:
     """
 
     ABSOLUTE = ("tab", "full")
+    TAB_POLL_INTERVAL_SECONDS = 15.0
 
-    def __init__(self, main_host, tab: TabHost, bridge, store) -> None:
+    def __init__(
+        self,
+        main_host,
+        tab: TabHost,
+        bridge,
+        store,
+        *,
+        tab_poll_interval: float = TAB_POLL_INTERVAL_SECONDS,
+    ) -> None:
         self.main = main_host
         self.tab = tab
         self.bridge = bridge
@@ -2081,6 +2118,9 @@ class SurfaceController:
         self._closing = False
         self._idle = threading.Event()
         self._idle.set()
+        self._tab_poll_interval = max(0.0, float(tab_poll_interval))
+        self._tab_poll_stop: threading.Event | None = None
+        self._tab_poll_thread: threading.Thread | None = None
 
     @property
     def surface(self) -> str:
@@ -2116,7 +2156,56 @@ class SurfaceController:
         with self._lock:
             self._closing = True
             self._pending.clear()
+            stop = self._tab_poll_stop
+            self._tab_poll_stop = None
+        if stop is not None:
+            stop.set()
         self.tab.destroy()
+
+    def _sync_tab_poller(self) -> None:
+        """Keep the corner pill fresh in Python while the hidden main WebView2 is suspended."""
+        want_poll = (
+            not self._closing
+            and self._tab_poll_interval > 0
+            and self.tab.visible
+            and not self._safe(self.main.is_visible)
+            and callable(getattr(self.bridge, "fetch_usage", None))
+        )
+        with self._lock:
+            if not want_poll:
+                stop = self._tab_poll_stop
+                self._tab_poll_stop = None
+                if stop is not None:
+                    stop.set()
+                return
+            if (
+                self._tab_poll_stop is not None
+                and not self._tab_poll_stop.is_set()
+                and self._tab_poll_thread is not None
+                and self._tab_poll_thread.is_alive()
+            ):
+                return
+            stop = threading.Event()
+            self._tab_poll_stop = stop
+            thread = threading.Thread(
+                target=self._tab_poll_loop,
+                args=(stop,),
+                name="burnrate-tab-refresh",
+                daemon=True,
+            )
+            self._tab_poll_thread = thread
+        thread.start()
+
+    def _tab_poll_loop(self, stop: threading.Event) -> None:
+        while not stop.wait(self._tab_poll_interval):
+            if self._closing or not self.tab.visible or self._safe(self.main.is_visible):
+                return
+            try:
+                period = getattr(self.bridge, "_period", "today") or "today"
+                machine = getattr(self.bridge, "_published_usage_machine", None) or "all"
+                self.bridge.fetch_usage(period, machine, False)
+            except Exception:
+                LOGGER.debug("Background tab usage refresh skipped", exc_info=True)
 
     # -- the queue --------------------------------------------------------------
 
@@ -2176,6 +2265,7 @@ class SurfaceController:
                 self.tab.hide()
             else:
                 self.main.quit()
+        self._sync_tab_poller()
         LOGGER.info(
             "Surface %s -> surface=%s main_visible=%s tab_visible=%s",
             action, self.surface, self._safe(self.main.is_visible), self.tab.visible,
@@ -2203,6 +2293,9 @@ class SurfaceController:
     def _restore_tab_on_launch(self) -> None:
         try:
             self._show_tab_verified(activate=False)
+            mem = getattr(self.main, "memory_manager", None)
+            if mem is not None and not self._safe(self.main.is_visible):
+                mem.schedule_suspend(getattr(getattr(self.main, "window", None), "native", None))
         except Exception:  # noqa: BLE001 -- native show or visibility check failed
             LOGGER.warning("Saved tab could not be restored; opening the full window", exc_info=True)
             try:

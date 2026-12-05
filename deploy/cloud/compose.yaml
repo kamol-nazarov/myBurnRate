@@ -30,6 +30,8 @@ services:
       BURNRATE_RESEND_API_KEY: "${BURNRATE_RESEND_API_KEY:?Set BURNRATE_RESEND_API_KEY in .env}"
       BURNRATE_EMAIL_FROM: "${BURNRATE_EMAIL_FROM:-myBurnRate <no-reply@myburnrate.io>}"
       SPEND_TIMEZONE: "${SPEND_TIMEZONE:-UTC}"
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      MALLOC_TRIM_THRESHOLD_: "${MALLOC_TRIM_THRESHOLD_:-65536}"
     command:
       - python
       - -m

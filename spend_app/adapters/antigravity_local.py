@@ -11,18 +11,14 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
+from collections import OrderedDict
 from datetime import UTC
 from pathlib import Path
 
-import httpx
-
 from spend_app.adapters.common import UsageRow, failed_result, persist_rows, skipped_result, stable_id
 from spend_app.adapters.local_common import parse_iso_time, project_name
-from spend_app.limits import (
-    _antigravity_local_connection,
-    _antigravity_loopback_client,
-    _grpc_web_json_payload,
-)
+from spend_app.platform_paths import app_support_dir
 from spend_app.pricing import PricingEngine
 
 
@@ -32,7 +28,42 @@ MODEL_PREFIX = "antigravity:"
 PROD_UI_VERBOSITY = 2
 REPORTING_TIMEOUT_SECONDS = 20
 MAX_TRAJECTORIES_PER_PASS = 100
-_TRAJECTORY_SIGNATURES: dict[tuple[str, str, str], tuple[object, ...]] = {}
+MAX_TRAJECTORY_SIGNATURES = 4096
+_TRAJECTORY_SIGNATURES: OrderedDict[tuple[str, str, str], tuple[object, ...]] = OrderedDict()
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        import httpx as _httpx
+
+        globals()["httpx"] = _httpx
+        return _httpx
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _antigravity_local_connection(log_path: Path | None = None) -> tuple[str, str]:
+    """Resolve Antigravity's local RPC endpoint without importing httpx when absent."""
+    limits_mod = sys.modules.get("spend_app.limits")
+    if limits_mod is not None:
+        return limits_mod._antigravity_local_connection(log_path)
+    path = log_path or (app_support_dir() / "Antigravity" / "logs" / "main.log")
+    if not path.is_file():
+        raise RuntimeError("Antigravity local runtime log is unavailable")
+    from spend_app.limits import _antigravity_local_connection as limits_connection
+
+    return limits_connection(log_path)
+
+
+def _antigravity_loopback_client(base_url: str, *, timeout: float = 15):
+    from spend_app.limits import _antigravity_loopback_client as limits_client
+
+    return limits_client(base_url, timeout=timeout)
+
+
+def _grpc_web_json_payload(content: bytes) -> dict:
+    from spend_app.limits import _grpc_web_json_payload as decode_payload
+
+    return decode_payload(content)
 
 
 def reset_state() -> None:
@@ -54,7 +85,7 @@ def canonical_model(value: object) -> str:
 
 
 def _rpc_json(
-    client: httpx.Client,
+    client,
     *,
     base_url: str,
     csrf_token: str,
@@ -199,6 +230,7 @@ def ingest(*, database_path: Path, pricing: PricingEngine, import_path: Path | N
             source=SOURCE,
             reason="Experimental Antigravity localhost gRPC-Web: desktop is not running or the RPC is unavailable.",
         )
+    httpx_mod = globals().get("httpx") or __getattr__("httpx")
     import time
     deadline = time.monotonic() + REPORTING_TIMEOUT_SECONDS
     usage_rows: list[UsageRow] = []
@@ -234,6 +266,8 @@ def ingest(*, database_path: Path, pricing: PricingEngine, import_path: Path | N
                 from spend_app.connection_paths import cache_identity
                 state_key = (cache_identity(database_path, database_path, "antigravity-response-v1"), base_url, cascade_id)
                 if _TRAJECTORY_SIGNATURES.get(state_key) == signature:
+                    _TRAJECTORY_SIGNATURES.pop(state_key, None)
+                    _TRAJECTORY_SIGNATURES[state_key] = signature
                     continue
                 # Count RPCs, not cached histories. Save each completed batch so
                 # the next pass can skip it and reach the remaining histories.
@@ -250,7 +284,7 @@ def ingest(*, database_path: Path, pricing: PricingEngine, import_path: Path | N
                 fetched += 1
                 usage_rows.extend(parse_trajectory(trajectory, summary=summary))
                 pending_signatures.append((state_key, signature))
-    except (httpx.HTTPError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+    except (httpx_mod.HTTPError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
         reason = f"Experimental Antigravity localhost gRPC-Web usage lookup failed ({type(exc).__name__})."
         if not pending_signatures:
             return failed_result(database_path=database_path, source=SOURCE, reason=reason)
@@ -264,5 +298,8 @@ def ingest(*, database_path: Path, pricing: PricingEngine, import_path: Path | N
         issues=issues,
     )
     for state_key, signature in pending_signatures:
+        _TRAJECTORY_SIGNATURES.pop(state_key, None)
         _TRAJECTORY_SIGNATURES[state_key] = signature
+        while len(_TRAJECTORY_SIGNATURES) > MAX_TRAJECTORY_SIGNATURES:
+            _TRAJECTORY_SIGNATURES.pop(next(iter(_TRAJECTORY_SIGNATURES)), None)
     return {**result, "trajectoriesSeen": seen, "trajectoriesFetched": fetched}

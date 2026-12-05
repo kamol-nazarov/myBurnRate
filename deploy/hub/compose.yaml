@@ -42,6 +42,8 @@ services:
       # Trust X-Forwarded-For / X-Forwarded-Proto only from Caddy on loopback so
       # login and registration throttling uses the real client IP behind Caddy.
       BURNRATE_TRUSTED_PROXIES: ${BURNRATE_TRUSTED_PROXIES:-127.0.0.1,::1}
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      MALLOC_TRIM_THRESHOLD_: "${MALLOC_TRIM_THRESHOLD_:-65536}"
     volumes:
       - hub-data:/data
     # Caddy shares this container's network, so the hub stays bound to 127.0.0.1

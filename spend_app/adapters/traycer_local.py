@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -38,7 +38,8 @@ INGESTED_HARNESSES = {"grok", "openrouter"}
 # through_seq is stored before the JSON column, so listing it is a few
 # milliseconds; updated_at sits after the JSON and would walk every overflow
 # page (about 0.1 s per scan on a 1 GB store).
-_PROJECTION_CACHE: dict[tuple[str, str], tuple[object, tuple[UsageRow, ...]]] = {}
+MAX_PROJECTION_CACHE_ENTRIES = 512
+_PROJECTION_CACHE: OrderedDict[tuple[object, str], tuple[object, tuple[UsageRow, ...]]] = OrderedDict()
 _VERSION_COLUMNS = ("through_seq", "updated_at")
 
 
@@ -570,6 +571,8 @@ def parse_database(path: Path, *, database_path=None, observations=False, issues
             seen.add(key)
             cached = _PROJECTION_CACHE.get(key) if version is not None else None
             if cached is not None and cached[0] == version:
+                _PROJECTION_CACHE.pop(key, None)
+                _PROJECTION_CACHE[key] = cached
                 rows.extend(cached[1])
                 continue
             fetched = connection.execute(
@@ -589,7 +592,10 @@ def parse_database(path: Path, *, database_path=None, observations=False, issues
                 continue
             rows.extend(parsed)
             if version is not None:
+                _PROJECTION_CACHE.pop(key, None)
                 _PROJECTION_CACHE[key] = (version, tuple(parsed))
+                while len(_PROJECTION_CACHE) > MAX_PROJECTION_CACHE_ENTRIES:
+                    _PROJECTION_CACHE.pop(next(iter(_PROJECTION_CACHE)), None)
     finally:
         connection.close()
     for key in [key for key in _PROJECTION_CACHE if key[0] == cache_prefix and key not in seen]:
