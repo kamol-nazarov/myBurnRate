@@ -14,7 +14,11 @@ window.burnrateHost = {
   setGlass(glass) { if (glass && typeof glass === "object") applyGlassState(glass); },
   setUpdate(info) {
     if (!info || typeof info !== "object") return;
-    state.updateInfo = normalizeUpdate(info);
+    const normalized = normalizeUpdate(info);
+    if ((state.updateCheck.status === "done" && state.updateCheck.error) || state.updateCheck.status === "restarting") {
+      normalized.progress = null;
+    }
+    state.updateInfo = normalized;
     updateGearDot();
     if (state.settingsOpen && state.settingsTab === "general" && !patchGeneralSettingsInPlace()) {
       renderSettingsBody();

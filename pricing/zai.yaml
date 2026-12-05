@@ -35,6 +35,17 @@ prices:
     output_per_mtok: 0.50
     effective_from: 2026-09-09T16:00:00Z
     source_url: https://docs.z.ai/guides/overview/pricing.md
+  # GLM-5.4 launched on GLM Coding Plan 2026-11-23 and opened on the Z.AI API
+  # 2026-12-02 at the same list rates as GLM-5.3 ($1.40 / $0.26 / $4.40 per MTok;
+  # cached input storage is Limited-time Free).
+  - model_key: zcode:glm-5.4
+    aliases: [opencode:glm-5.4, opencode:z-ai/glm-5.4, opencode:zhipuai/glm-5.4, zai:glm-5.4, glm-5.4]
+    input_per_mtok: 1.40
+    cached_input_per_mtok: 0.26
+    cache_write_per_mtok: 0.00
+    output_per_mtok: 4.40
+    effective_from: 2026-11-23T00:00:00Z
+    source_url: https://docs.z.ai/guides/overview/pricing.md
   - model_key: zcode:glm-5.3
     aliases: [opencode:glm-5.3, opencode:z-ai/glm-5.3]
     input_per_mtok: 1.40

@@ -1610,3 +1610,53 @@ def test_expanded_drawer_truncates_long_model_names_without_overflow(tmp_path):
         "hasTitles": True,
         "longNameTruncated": True,
     }
+
+
+UPDATE_FAILURE_PROGRESS_PROBE = """
+await until(() => document.querySelector('.provider-row'));
+await openSettings('general'); await wait(40);
+await checkForUpdates(); await wait(30);
+document.getElementById('updInstallBtn').click();
+await wait(60);
+const afterFailProgress = !!document.querySelector('.update-progress');
+const afterFailError = (document.querySelector('#generalUpdatesSlot .setting-note.err') || {}).textContent || '';
+burnrateHost.setUpdate({
+  ok: true, current: '0.6.16', available: true, version: '0.6.17',
+  notes: '', pageUrl: '', canInstall: true,
+  progress: { phase: 'preparing restart', percent: null }
+});
+await wait(30);
+const afterLateProgress = !!document.querySelector('.update-progress');
+const btnDisabled = !!document.getElementById('updInstallBtn')?.disabled;
+report({ afterFailProgress, afterFailError, afterLateProgress, btnDisabled });
+"""
+
+
+@needs_chrome
+@browser
+def test_install_update_failure_clears_progress_and_ignores_late_progress(tmp_path):
+    api_js = """
+    api.install_update = async function () {
+      window.burnrateHost.setUpdate({
+        ok: true, current: '0.6.16', available: true, version: '0.6.17',
+        notes: '', pageUrl: '', canInstall: true,
+        progress: { phase: 'preparing restart', percent: null }
+      });
+      return { ok: false, error: 'Update stopped while preparing.' };
+    };
+    """
+    html = build_page(
+        pref="dark",
+        probe=UPDATE_FAILURE_PROGRESS_PROBE,
+        api_js=api_js,
+        extra_css=FAST,
+        init={"theme": "dark", "update": {"kind": "wheel", "current": "0.6.16", "canAutoUpdate": True}},
+    )
+    r = probe(html, 380, tmp_path, height=800)
+    assert r == {
+        "afterFailProgress": False,
+        "afterFailError": "Update stopped while preparing.",
+        "afterLateProgress": False,
+        "btnDisabled": False,
+    }
+

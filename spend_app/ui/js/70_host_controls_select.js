@@ -94,7 +94,8 @@ function updateGearDot() {
 }
 
 window.checkForUpdates = async function() {
-  if (!apiHas("check_for_update") || state.updateCheck.status === "checking") return;
+  const st = state.updateCheck.status;
+  if (!apiHas("check_for_update") || st === "checking" || st === "installing" || st === "restarting") return;
   state.updateCheck = { status: "checking", error: "" };
   if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   try {
@@ -102,6 +103,7 @@ window.checkForUpdates = async function() {
     if (res && res.ok) {
       state.updateInfo = normalizeUpdate(res);
       state.updateCheck = { status: "done", error: "" };
+      if (state.update && state.update.lastError) state.update = { ...state.update, lastError: "" };
     } else {
       state.updateCheck = { status: "done", error: (res && res.error) || "Could not check for updates." };
     }
@@ -113,14 +115,22 @@ window.checkForUpdates = async function() {
 };
 
 window.installUpdate = async function() {
-  if (!apiHas("install_update") || state.updateCheck.status === "installing") return;
+  const st = state.updateCheck.status;
+  if (!apiHas("install_update") || st === "installing" || st === "restarting") return;
   state.updateCheck = { status: "installing", error: "" };
+  if (state.update && state.update.lastError) state.update = { ...state.update, lastError: "" };
+  if (state.updateInfo && state.updateInfo.progress) {
+    state.updateInfo = { ...state.updateInfo, progress: null };
+  }
   if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   let res = null;
   try { res = await window.pywebview.api.install_update(); } catch (err) { res = null; }
   if (res && res.ok) {
     state.updateCheck = { status: "restarting", error: "" };
   } else {
+    if (state.updateInfo && state.updateInfo.progress) {
+      state.updateInfo = { ...state.updateInfo, progress: null };
+    }
     state.updateCheck = { status: "done", error: (res && res.error) || "The update could not be installed." };
   }
   if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();

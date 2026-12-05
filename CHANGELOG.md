@@ -9,6 +9,17 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.17] - Unreleased
+
+### Added
+
+- **GLM 5.4 pricing.** Added official derived pricing cards and display labels for GLM 5.4 across Z.AI / ZCode / OpenCode (`zcode:glm-5.4`, `opencode:glm-5.4`, `opencode:z-ai/glm-5.4`, `opencode:zhipuai/glm-5.4`, `zai:glm-5.4`, `glm-5.4` at $1.40 / $0.26 / $4.40 per MTok), OpenCode Go (`opencode-go:glm-5.4` at $1.40 / $0.26 / $4.40 per MTok), and OpenRouter (`openrouter:z-ai/glm-5.4`, `openrouter:glm-5.4` at $1.20 / $0.22 / $4.00 per MTok).
+
+### Fixed
+
+- **Managed Python (`wheel`) in-app updater reliability.** Fixed Windows PowerShell 5.1 terminating `wheel_update.ps1` on benign `pip` stderr warnings (such as PATH notices) under `$ErrorActionPreference = 'Stop'`, added `--no-warn-script-location`, moved the `opentelemetry-api` cap to `[tool.uv] constraint-dependencies`, bundled the hash-pinned `requirements-runtime.txt` inside the signed wheel with a `--require-hashes` fallback when `pip check` detects updated runtime dependencies, broadened verified collector matching to include scheduled-task launches (`--host`/`--app`) and fallback ports (`run/burnrate.port`), paused the watchdog via `run/stopped` during replacement, retried rollback moves, and preserved failure logs in `updates/last-wheel-update.log`.
+- **NSIS installed-app updater & UI polish.** Added post-stop executable unlock settling in `native-install-guard.ps1`, retried `_internal` cleanup with `ClearErrors`/`IfErrors` verification in `burnrate-native.nsi`, hardened `powershell_authenticode` with explicit PS5 `PSModulePath`, `-InputFormat None`, and preamble-tolerant JSON parsing, and cleared stale update progress indicators (including late async progress callbacks) after failed installs.
+
 ## [0.6.16] - 2026-12-05
 
 ### Added

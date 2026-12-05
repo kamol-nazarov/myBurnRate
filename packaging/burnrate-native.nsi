@@ -153,9 +153,26 @@ Section "Install"
   SetOutPath "$INSTDIR"
   ${If} $GuardResult == 2
     ; Replace the runtime only after verifying this registered installation.
-    RMDir /r "$INSTDIR\_internal"
+    StrCpy $R4 0
+    ${Do}
+      RMDir /r "$INSTDIR\_internal"
+      ${IfNot} ${FileExists} "$INSTDIR\_internal\*.*"
+        ${Break}
+      ${EndIf}
+      IntOp $R4 $R4 + 1
+      ${If} $R4 >= 8
+        ${Break}
+      ${EndIf}
+      Sleep 500
+    ${Loop}
   ${EndIf}
+  ClearErrors
   File /r "${SOURCE_DIR}\*.*"
+  ${If} ${Errors}
+    MessageBox MB_ICONSTOP|MB_OK "Could not replace ${APP_NAME} files because another process is using them. Close ${APP_NAME} and try again." /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
 
   ; Tells the app it was installed by this installer, so it may update itself.
   FileOpen $0 "$INSTDIR\${MARKER_NAME}" w
