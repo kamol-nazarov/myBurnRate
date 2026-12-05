@@ -760,7 +760,16 @@ def test_onboarding_probe_uses_existence_only_and_honours_env_overrides(
     found = native_onboarding.probe_tools(
         which=lambda _name: None, env={"CLAUDE_CONFIG_DIR": str(custom)}, home=tmp_path
     )
-    assert found == {"claude_local": True, "codex_local": False, "opencode_local": True}
+    assert found == {
+        "claude_local": True,
+        "codex_local": False,
+        "opencode_local": True,
+        "zcode_local": False,
+        "grok_local": False,
+        "traycer_local": False,
+        "muse_local": False,
+        "antigravity_local": False,
+    }
 
 
 def test_onboarding_reports_hub_only_when_enabled_with_a_url():
@@ -790,7 +799,16 @@ def test_onboarding_error_path_still_returns_the_local_probe_and_never_raises(tm
     )
     assert data["ok"] is False and "unavailable" in data["error"]
     assert data["apiSources"] == [] and data["hubConnected"] is False
-    assert [t["detected"] for t in data["tools"]] == [True, False, False]
+    assert [t["detected"] for t in data["tools"]] == [
+        True,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+    ]
 
     class Exploding:
         def request(self, path, body=None):
@@ -809,7 +827,16 @@ def test_onboarding_demo_returns_sample_data_without_probing(monkeypatch):
     )
     data = DesktopBridge(DemoClient(), demo=True).get_onboarding_data()
     assert data["ok"] is True and data["hubConnected"] is True
-    assert {t["brand"] for t in data["tools"]} == {"claude", "codex", "opencode-go"}
+    assert {t["brand"] for t in data["tools"]} == {
+        "claude",
+        "codex",
+        "opencode-go",
+        "zcode",
+        "grok",
+        "traycer",
+        "muse",
+        "antigravity",
+    }
     assert any(a["connected"] for a in data["apiSources"])
     assert any(not a["connected"] for a in data["apiSources"])
 
@@ -2344,3 +2371,507 @@ def test_close_to_tab_keeps_desktop_pill_visible_and_hide_from_taskbar_persists(
     assert taskbar_calls == [False]
     assert bridge.get_initial_state()["hideFromTaskbar"] is True
     assert bridge.get_initial_state()["closeToTab"] is False
+
+
+def test_desktop_bridge_releases_lock_during_blocking_ensure_and_requests(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock_states: list[tuple[str, bool]] = []
+    block_ensure = threading.Event()
+    ensure_entered = threading.Event()
+    block_request = threading.Event()
+    request_entered = threading.Event()
+    mode = {"block_ensure": False, "block_request_path": None}
+
+    class _ConcurrentClient:
+        port = 17331
+        settings = None
+
+        def ensure_service(self):
+            lock_states.append(("ensure_service", bridge._lock.locked()))
+            if mode["block_ensure"]:
+                ensure_entered.set()
+                assert block_ensure.wait(timeout=5.0), "ensure_service unblock timed out"
+
+        def restart_service(self):
+            lock_states.append(("restart_service", bridge._lock.locked()))
+            return {"ok": True, "port": self.port}
+
+        def snapshot(self, period="today", machine="all"):
+            lock_states.append(("snapshot", bridge._lock.locked()))
+            return {
+                "period": period,
+                "machine": machine,
+                "scope": "local",
+                "localMachineId": "local",
+                "total": {"costUsd": 0.0, "tokens": 0},
+                "tools": [],
+                "machines": [{"id": "local", "name": "This PC"}],
+            }
+
+        def request(self, path, body=None):
+            lock_states.append((path, bridge._lock.locked()))
+            if mode["block_request_path"] and path.startswith(mode["block_request_path"]):
+                request_entered.set()
+                assert block_request.wait(timeout=5.0), "request unblock timed out"
+            if path == "/api/connections":
+                return {"connections": []}
+            if path == "/api/machines":
+                return {"machines": [{"id": "local", "name": "This PC"}]}
+            if path == "/api/setup/state":
+                return {"setup": {"role": "local"}, "hubAvailable": False}
+            if path.startswith("/api/spend/summary"):
+                return {"total": {"costUsd": 1.0}}
+            if path.startswith("/api/spend/entity"):
+                return {"kind": "tool", "key": "codex"}
+            if path.startswith("/api/spend/health"):
+                return {"ok": True}
+            if path.startswith("/api/spend/freshness"):
+                return {"issues": []}
+            if path.startswith("/api/spend/share/week"):
+                return {"days": []}
+            if path.startswith("/api/setup/check"):
+                return {"plans": {"active": [], "suggestions": []}}
+            if path.startswith("/api/subscriptions"):
+                return {
+                    "plans": [],
+                    "tools": [],
+                    "cadences": ["monthly"],
+                    "today": "2026-11-13",
+                    "authority": "local",
+                }
+            if path.startswith("/api/spend/hud"):
+                return {"capacity": [], "activity": []}
+            return {"ok": True}
+
+    bridge = DesktopBridge(_ConcurrentClient(), preferences=tmp_path / "prefs.json", demo=False)
+
+    # 1. Verify restart_service() and fetch_usage() are NOT blocked while
+    #    get_diagnostics_data() is blocked inside ensure_service().
+    mode["block_ensure"] = True
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        diag_fut = pool.submit(bridge.get_diagnostics_data)
+        assert ensure_entered.wait(timeout=2.0), "get_diagnostics_data did not enter ensure_service"
+        restart_res = pool.submit(bridge.restart_service).result(timeout=2.0)
+        assert restart_res["ok"] is True
+        usage_res = pool.submit(bridge.fetch_usage, "today", "all", False).result(timeout=2.0)
+        assert usage_res["ok"] is True
+        block_ensure.set()
+        diag_res = diag_fut.result(timeout=2.0)
+        assert diag_res["ok"] is True
+
+    # 2. Verify restart_service() and fetch_usage() are NOT blocked while
+    #    get_settings_data() is blocked inside client.request().
+    mode["block_ensure"] = False
+    mode["block_request_path"] = "/api/connections"
+    request_entered.clear()
+    block_request.clear()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        settings_fut = pool.submit(bridge.get_settings_data)
+        assert request_entered.wait(timeout=2.0), "get_settings_data did not enter /api/connections"
+        restart_res2 = pool.submit(bridge.restart_service).result(timeout=2.0)
+        assert restart_res2["ok"] is True
+        # Ensure fetch_usage runs concurrently without deadlocking on self._lock
+        mode["block_request_path"] = None
+        usage_res2 = pool.submit(bridge.fetch_usage, "today", "all", False).result(timeout=2.0)
+        assert usage_res2["ok"] is True
+        block_request.set()
+        settings_res = settings_fut.result(timeout=2.0)
+        assert settings_res["ok"] is True
+
+    # 3. Verify ALL 7 methods release self._lock across ensure_service() and request().
+    lock_states.clear()
+    for call in (
+        lambda: bridge.fetch_analytics_summary("1d", "all", "all"),
+        lambda: bridge.fetch_entity_detail("tool", "codex", "1d", "all"),
+        lambda: bridge.get_settings_data(),
+        lambda: bridge.get_diagnostics_data(),
+        lambda: bridge.get_week_share_data("all"),
+        lambda: bridge.get_setup_check(),
+        lambda: bridge.get_plan_settings(),
+    ):
+        bridge._service_ready = False
+        res = call()
+        assert res["ok"] is True
+
+    assert lock_states, "expected client calls to be recorded"
+    assert all(not held for _, held in lock_states), (
+        f"self._lock was held during blocking client I/O: {lock_states}"
+    )
+
+
+def test_begin_resize_uses_typed_64bit_hwnd_windll_and_preserves_windll_monkeypatch(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    from spend_app.wealthfront import ops_bridge as ops_mod
+
+    bridge = DesktopBridge(DemoClient(), demo=True)
+    hwnd64 = 0x1_2345_6789  # > 32-bit unsigned max to catch HWND truncation
+    bridge._attach(None, lambda: hwnd64)
+
+    monkeypatch.setattr(ops_mod.sys, "platform", "win32")
+
+    # 1. Default WinDLL path sets explicit 64-bit prototypes and passes full 64-bit HWND.
+    created: list[tuple[str, bool]] = []
+    calls: list[tuple] = []
+
+    class _FakeFunc:
+        def __init__(self, name):
+            self.name = name
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            calls.append((self.name, args))
+            return 1
+
+    class _FakeUser32:
+        def __init__(self):
+            self.ReleaseCapture = _FakeFunc("ReleaseCapture")
+            self.PostMessageW = _FakeFunc("PostMessageW")
+
+    fake_user32 = _FakeUser32()
+
+    def _fake_windll(name, use_last_error=False):
+        created.append((name, use_last_error))
+        return fake_user32
+
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.delattr(ctypes, "windll", raising=False)
+
+    bridge.begin_resize("bottomright")
+    assert created == [("user32", True)]
+    assert fake_user32.ReleaseCapture.argtypes == []
+    assert fake_user32.ReleaseCapture.restype is wintypes.BOOL
+    assert fake_user32.PostMessageW.argtypes == [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    assert fake_user32.PostMessageW.restype is wintypes.BOOL
+    assert calls == [
+        ("ReleaseCapture", ()),
+        ("PostMessageW", (hwnd64, 0xA1, host_module.EDGE_HITS["bottomright"], 0)),
+    ]
+
+    # 2. Monkeypatched ctypes.windll (non-LibraryLoader) is still respected by tests.
+    patched_calls: list[tuple] = []
+
+    class _PatchedUser32:
+        def ReleaseCapture(self):
+            patched_calls.append(("ReleaseCapture", ()))
+            return 1
+
+        def PostMessageW(self, *args):
+            patched_calls.append(("PostMessageW", args))
+            return 1
+
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        type("_FakeWinDLLLoader", (), {"user32": _PatchedUser32()})(),
+        raising=False,
+    )
+    bridge.begin_resize("topleft")
+    assert patched_calls == [
+        ("ReleaseCapture", ()),
+        ("PostMessageW", (hwnd64, 0xA1, host_module.EDGE_HITS["topleft"], 0)),
+    ]
+
+
+def test_trigger_sync_omits_empty_setup_and_preserves_remote_machines_in_spoke_mode(
+    tmp_path, monkeypatch
+):
+    class _TriggerClient:
+        settings = None
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def ensure_service(self):
+            return None
+
+        def request(self, path, body=None):
+            if path == "/api/sync/trigger":
+                return self.payload
+            raise DesktopError(f"unexpected {path}")
+
+    remote_machines = [
+        {"id": "pc-desk", "name": "Desk PC", "isCurrent": True, "online": True},
+        {"id": "pc-laptop", "name": "Laptop", "isCurrent": False, "online": True},
+    ]
+
+    # 1. Spoke mode with empty setup {} and local-only machines refreshes via list_computers().
+    client1 = _TriggerClient(
+        {
+            "ok": True,
+            "triggeredAt": "2026-11-16T12:15:00Z",
+            "setup": {},
+            "machines": [{"id": "local", "name": "This PC"}],
+            "syncResult": {"ok": True},
+        }
+    )
+    bridge1 = DesktopBridge(client1, preferences=tmp_path / "p1.json", demo=False)
+    monkeypatch.setattr(
+        bridge1, "_owner_session_status", lambda: {"ok": True, "hasOwnerSession": True, "expiresAt": None}
+    )
+    monkeypatch.setattr(
+        bridge1, "list_computers", lambda: {"ok": True, "machines": remote_machines}
+    )
+    res1 = bridge1.trigger_sync()
+    assert res1["ok"] is True
+    assert "setup" not in res1
+    assert res1["machines"] == remote_machines
+
+    # 2. Spoke mode when list_computers() fails omits "machines" instead of returning [{"id": "local"}].
+    client2 = _TriggerClient(
+        {
+            "ok": True,
+            "triggeredAt": "2026-11-16T12:16:00Z",
+            "setup": {"role": "spoke", "spokeConfig": {"enabled": True}},
+            "machines": [{"id": "local", "name": "This PC"}],
+            "syncResult": {"ok": True},
+        }
+    )
+    bridge2 = DesktopBridge(client2, preferences=tmp_path / "p2.json", demo=False)
+    monkeypatch.setattr(
+        bridge2, "_owner_session_status", lambda: {"ok": True, "hasOwnerSession": True, "expiresAt": None}
+    )
+    monkeypatch.setattr(
+        bridge2, "list_computers", lambda: {"ok": False, "code": "NET-001", "message": "Offline"}
+    )
+    res2 = bridge2.trigger_sync()
+    assert res2["ok"] is True
+    assert res2["setup"] == {"role": "spoke", "spokeConfig": {"enabled": True}}
+    assert "machines" not in res2
+
+    # 3. Spoke mode failure with missing setup & local-only machines omits both and skips list_computers().
+    list_calls = []
+    client3 = _TriggerClient(
+        {
+            "ok": False,
+            "triggeredAt": "2026-11-16T12:17:00Z",
+            "machines": [{"id": "local", "name": "This PC"}],
+            "syncResult": {"ok": False, "error": "hub_unreachable"},
+        }
+    )
+    bridge3 = DesktopBridge(client3, preferences=tmp_path / "p3.json", demo=False)
+    monkeypatch.setattr(
+        bridge3, "_owner_session_status", lambda: {"ok": True, "hasOwnerSession": True, "expiresAt": None}
+    )
+    monkeypatch.setattr(
+        bridge3,
+        "list_computers",
+        lambda: (list_calls.append(1), {"ok": True, "machines": remote_machines})[1],
+    )
+    res3 = bridge3.trigger_sync()
+    assert res3["ok"] is False
+    assert res3["code"] == "NET-001"
+    assert "setup" not in res3
+    assert "machines" not in res3
+    assert list_calls == []
+
+    # 4. Standalone mode keeps non-empty setup and local machine entry.
+    client4 = _TriggerClient(
+        {
+            "ok": True,
+            "triggeredAt": "2026-11-16T12:18:00Z",
+            "setup": {"role": "local", "spokeConfig": {"enabled": False}},
+            "machines": [{"id": "local", "name": "This PC"}],
+            "syncResult": None,
+        }
+    )
+    bridge4 = DesktopBridge(client4, preferences=tmp_path / "p4.json", demo=False)
+    monkeypatch.setattr(
+        bridge4, "_owner_session_status", lambda: {"ok": True, "hasOwnerSession": False, "expiresAt": None}
+    )
+    monkeypatch.setattr(bridge4, "_get_machine_token", lambda: None)
+    res4 = bridge4.trigger_sync()
+    assert res4["ok"] is True
+    assert res4["setup"] == {"role": "local", "spokeConfig": {"enabled": False}}
+    assert res4["machines"] == [{"id": "local", "name": "This PC"}]
+
+
+def test_connect_all_detected_adds_detected_profile_without_failing_missing_default_folder(
+    tmp_path, monkeypatch
+):
+    class _StubClient:
+        settings = None
+
+        def __init__(self, responses=None):
+            self.responses = responses or {}
+
+        def ensure_service(self):
+            return None
+
+        def request(self, path, body=None):
+            return self.responses.get(path, {})
+
+    bridge = DesktopBridge(_StubClient(), preferences=tmp_path / "prefs.json", demo=False)
+    monkeypatch.setattr(
+        bridge,
+        "get_onboarding_data",
+        lambda: {
+            "ok": True,
+            "tools": [
+                {
+                    "source": "claude_local",
+                    "name": "Claude Code",
+                    "detected": True,
+                    "active": False,
+                    "manualOnly": False,
+                    "canConnect": False,
+                    "location": "~/.claude",
+                    "revision": 0,
+                    "detectedProfiles": [
+                        {
+                            "candidateId": "cand-work",
+                            "folder": "~/.claude-work",
+                            "plan": "Max",
+                            "sameAccountAs": None,
+                        },
+                        {
+                            "candidateId": "cand-already",
+                            "folder": "~/.claude-already",
+                            "plan": "Pro",
+                            "connected": True,
+                            "sameAccountAs": None,
+                        },
+                        {
+                            "candidateId": "cand-dup",
+                            "folder": "~/.claude-dup",
+                            "plan": "Max",
+                            "sameAccountAs": "default",
+                        },
+                    ],
+                }
+            ],
+        },
+    )
+
+    connect_calls: list[tuple] = []
+    profile_calls: list[tuple] = []
+    monkeypatch.setattr(
+        bridge,
+        "connect_source",
+        lambda *args, **kwargs: (connect_calls.append((args, kwargs)), {"ok": False, "error": "missing default"})[1],
+    )
+    monkeypatch.setattr(
+        bridge,
+        "add_profile",
+        lambda source, candidate_id="", location="", name="": (
+            profile_calls.append((source, candidate_id, location, name)),
+            {"ok": True, "connection": {"key": "work"}},
+        )[1],
+    )
+
+    res = bridge.connect_all_detected()
+    assert res["ok"] is True
+    assert res["error"] is None
+    assert connect_calls == []
+    assert profile_calls == [("claude_local", "cand-work", "~/.claude-work", "")]
+    assert len(res["connected"]) == 1
+    assert res["connected"][0]["candidateId"] == "cand-work"
+    assert res["failed"] == []
+    skip_reasons = {(item["source"], item["reason"]) for item in res["skipped"]}
+    assert ("claude_local", "no_default_location") in skip_reasons
+    assert ("claude_local", "already_connected") in skip_reasons
+    assert ("claude_local", "duplicate_account") in skip_reasons
+
+    # Fallback path (no canConnect key) also skips connect_source when /api/connections reports state="not_found".
+    fb_client = _StubClient(
+        {
+            "/api/connections": {
+                "connections": [
+                    {
+                        "source": "claude_local",
+                        "state": "not_found",
+                        "location": "~/.claude",
+                        "revision": 0,
+                        "detected": [
+                            {
+                                "candidateId": "cand-alt",
+                                "folder": "~/.claude-alt",
+                                "sameAccountAs": None,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    fb_bridge = DesktopBridge(fb_client, preferences=tmp_path / "prefs2.json", demo=False)
+    monkeypatch.setattr(
+        fb_bridge,
+        "get_onboarding_data",
+        lambda: {
+            "ok": True,
+            "tools": [
+                {
+                    "source": "claude_local",
+                    "name": "Claude Code",
+                    "detected": True,
+                    "active": False,
+                }
+            ],
+        },
+    )
+    fb_connect: list[tuple] = []
+    fb_profiles: list[tuple] = []
+    monkeypatch.setattr(
+        fb_bridge,
+        "connect_source",
+        lambda *args, **kwargs: (fb_connect.append(args), {"ok": False, "error": "missing"})[1],
+    )
+    monkeypatch.setattr(
+        fb_bridge,
+        "add_profile",
+        lambda source, candidate_id="", location="", name="": (
+            fb_profiles.append((source, candidate_id, location)),
+            {"ok": True, "connection": {}},
+        )[1],
+    )
+    fb_res = fb_bridge.connect_all_detected()
+    assert fb_res["ok"] is True
+    assert fb_connect == []
+    assert fb_profiles == [("claude_local", "cand-alt", "~/.claude-alt")]
+    assert len(fb_res["connected"]) == 1
+    assert fb_res["failed"] == []
+
+
+def test_ops_bridge_forwards_demo_helpers_and_setup_scan_through_wealthfront_window(monkeypatch):
+    bridge = DesktopBridge(DemoClient(), demo=True)
+    scan_calls: list[bool] = []
+
+    monkeypatch.setattr(
+        host_module,
+        "build_setup_scan_data",
+        lambda _client, *, demo=False: (
+            scan_calls.append(demo),
+            {
+                "ok": True,
+                "checkedAt": "2026-11-16T00:00:00Z",
+                "lanes": [],
+                "progress": {"heartbeat": {"ok": True}, "sources": ["patched"]},
+            },
+        )[1],
+    )
+    monkeypatch.setattr(host_module, "_demo_health", lambda: {"patched": "health"})
+    monkeypatch.setattr(host_module, "_demo_freshness", lambda: {"patched": "freshness"})
+    monkeypatch.setattr(host_module, "_demo_week_share", lambda: {"patched": "week"})
+
+    assert bridge.get_setup_scan()["progress"]["sources"] == ["patched"]
+    assert bridge.run_setup_scan()["started"] == "2026-11-16T00:00:00Z"
+    assert bridge.get_setup_progress()["sources"] == ["patched"]
+    assert scan_calls == [True, True, True]
+
+    diag = bridge.get_diagnostics_data()
+    assert diag["ok"] is True
+    assert diag["health"] == {"patched": "health"}
+    assert diag["freshness"] == {"patched": "freshness"}
+
+    week = bridge.get_week_share_data()
+    assert week == {"ok": True, "week": {"patched": "week"}}
+

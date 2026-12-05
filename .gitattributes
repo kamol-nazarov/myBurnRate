@@ -1,6 +1,11 @@
 spend_web/*.js text eol=lf
 spend_web/*.css text eol=lf
 spend_web/*.html text eol=lf
+spend_app/*.html text eol=lf
+spend_app/ui/**/*.css text eol=lf
+spend_app/ui/**/*.html text eol=lf
+spend_app/ui/**/*.js text eol=lf
+spend_app/ui/**/*.svg text eol=lf
 *.py text eol=lf
 *.sh text eol=lf
 *.yml text eol=lf

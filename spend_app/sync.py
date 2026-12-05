@@ -1502,6 +1502,136 @@ def read_sync_cursor(database_path: Path, hub_url: str) -> dict:
         return {"usage_id": 0, "unpriced_id": 0}
 
 
+def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _read_cursor_from_connection(
+    connection: sqlite3.Connection, *, hub_url: str | None = None
+) -> dict:
+    if not _table_exists(connection, "app_meta"):
+        return {"usage_id": 0, "unpriced_id": 0, "change_seq": 0}
+    resolved_hub = str(hub_url or "").strip().rstrip("/")
+    if resolved_hub:
+        try:
+            from spend_app.hub_origin import hub_origin
+
+            resolved_hub = hub_origin(resolved_hub)
+        except ValueError:
+            pass
+    else:
+        setup_row = connection.execute(
+            "SELECT value FROM app_meta WHERE key='app_setup.v1'"
+        ).fetchone()
+        if setup_row and setup_row[0]:
+            try:
+                setup = json.loads(setup_row[0])
+                spoke = setup.get("spokeConfig") if isinstance(setup, dict) else None
+                if isinstance(spoke, dict):
+                    candidate = str(
+                        spoke.get("credentialOrigin") or spoke.get("hubUrl") or ""
+                    ).strip()
+                    if candidate:
+                        try:
+                            from spend_app.hub_origin import hub_origin
+
+                            resolved_hub = hub_origin(candidate)
+                        except ValueError:
+                            resolved_hub = candidate.rstrip("/")
+            except ValueError:
+                pass
+        if not resolved_hub:
+            try:
+                from spend_app.config import resolve_hub_url
+                from spend_app.hub_origin import hub_origin
+
+                env_hub = resolve_hub_url()
+                if env_hub:
+                    resolved_hub = hub_origin(env_hub)
+            except ValueError:
+                pass
+
+    if resolved_hub:
+        row = connection.execute(
+            "SELECT value FROM app_meta WHERE key=?", (_cursor_key(resolved_hub),)
+        ).fetchone()
+        if row and row[0]:
+            try:
+                parsed = json.loads(row[0])
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+        return {"usage_id": 0, "unpriced_id": 0, "change_seq": 0}
+
+    rows = connection.execute(
+        "SELECT value FROM app_meta WHERE key >= ? AND key < ?",
+        (SYNC_CURSOR_PREFIX, SYNC_CURSOR_PREFIX[:-1] + ";"),
+    ).fetchall()
+    parsed_cursors: list[dict] = []
+    for (raw_val,) in rows:
+        try:
+            parsed = json.loads(raw_val)
+            if isinstance(parsed, dict):
+                parsed_cursors.append(parsed)
+        except (ValueError, TypeError):
+            continue
+    if not parsed_cursors:
+        return {"usage_id": 0, "unpriced_id": 0, "change_seq": 0}
+    return {
+        "usage_id": min(int(c.get("usage_id") or 0) for c in parsed_cursors),
+        "unpriced_id": min(int(c.get("unpriced_id") or 0) for c in parsed_cursors),
+        "change_seq": min(int(c.get("change_seq") or 0) for c in parsed_cursors),
+    }
+
+
+def pending_sync_summary(
+    connection: sqlite3.Connection, *, hub_url: str | None = None
+) -> dict:
+    """Count unsynced local usage events and journal changes without mutating the DB."""
+    try:
+        cursor = _read_cursor_from_connection(connection, hub_url=hub_url)
+        usage_id = int(cursor.get("usage_id") or 0)
+        unpriced_id = int(cursor.get("unpriced_id") or 0)
+        change_seq = int(cursor.get("change_seq") or 0)
+
+        pending_changes = 0
+        if _table_exists(connection, "usage_changes"):
+            row = connection.execute(
+                "SELECT COUNT(DISTINCT raw_id) FROM usage_changes WHERE seq > ?",
+                (change_seq,),
+            ).fetchone()
+            pending_changes = int(row[0] or 0) if row else 0
+
+        pending_usage = 0
+        if _table_exists(connection, "usage_events"):
+            row = connection.execute(
+                "SELECT COUNT(*) FROM usage_events WHERE id > ? AND raw_id NOT LIKE 'm:%'",
+                (usage_id,),
+            ).fetchone()
+            pending_usage = int(row[0] or 0) if row else 0
+
+        pending_unpriced = 0
+        if _table_exists(connection, "unpriced_usage_events"):
+            row = connection.execute(
+                "SELECT COUNT(*) FROM unpriced_usage_events WHERE id > ? AND raw_id NOT LIKE 'm:%'",
+                (unpriced_id,),
+            ).fetchone()
+            pending_unpriced = int(row[0] or 0) if row else 0
+
+        pending_events = max(pending_changes, pending_usage + pending_unpriced)
+        return {
+            "pendingEvents": pending_events,
+            "usageChangesPending": pending_changes > 0,
+        }
+    except (sqlite3.Error, ValueError, TypeError):
+        return {"pendingEvents": 0, "usageChangesPending": False}
+
+
 _ANY_GENERATION = object()
 
 
@@ -1574,6 +1704,56 @@ def rotate_spoke_sync_credential(connection, hub_url: str, token: str) -> None:
     connection.execute("INSERT INTO app_meta(key,value) VALUES(?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                        (_cursor_key(hub_url), json.dumps(cursor)))
+
+
+class SyncPushError(RuntimeError):
+    """HTTP error returned by the hub during a spoke sync push."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        retry_after: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(headers) -> int | None:
+    if headers is None:
+        return None
+    raw = None
+    if hasattr(headers, "get"):
+        raw = headers.get("retry-after")
+        if raw is None:
+            raw = headers.get("Retry-After")
+    if raw is None and hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after":
+                raw = value
+                break
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        parsed = int(text)
+        return parsed if parsed >= 0 else None
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        parsed = parsedate_to_datetime(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        delta = (parsed.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+        return max(0, int(delta))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def sync_once(
@@ -1653,7 +1833,13 @@ def sync_once(
             response = post_fn(endpoint, json=batch, headers=headers)
             if response.status_code >= 400:
                 from spend_app.redact import redact
-                raise RuntimeError(f"Sync push failed ({response.status_code}): {redact(response.text)}")
+
+                parsed_retry_after = _parse_retry_after(getattr(response, "headers", None))
+                raise SyncPushError(
+                    f"Sync push failed ({response.status_code}): {redact(getattr(response, 'text', ''))}",
+                    status_code=response.status_code,
+                    retry_after=parsed_retry_after,
+                )
             last_result = response.json()
             cost_batch = batch.get("providerCosts")
             costs_pending = cost_batch is not None and last_result.get("providerCostsAck") != cost_acknowledgement(cost_batch)
@@ -3051,18 +3237,20 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
             public_setup_state,
             read_setup_state,
         )
+        from spend_app.sync_backoff import reset_spoke_sync_backoff
 
         def _do_trigger() -> dict:
             initialize(settings.database_path)
             try:
-                nudge_quota_lanes(database_path=settings.database_path)
+                nudge_quota_lanes(database_path=settings.database_path, reset_failure_backoff=True)
             except Exception:
                 pass
             try:
                 poll_quotas(database_path=settings.database_path, settings=settings)
             except Exception:
                 pass
-            sync_res = maybe_run_configured_spoke_sync(settings, pricing)
+            reset_spoke_sync_backoff(settings.database_path)
+            sync_res = maybe_run_configured_spoke_sync(settings, pricing, reset_backoff=True)
             expire_hub_proxy_cache()
             aggregate.reset_memo()
             STREAM_BROKER.publish({"type": "sync_trigger", "at": utc_now()})
@@ -3079,6 +3267,15 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
 
         res = await run_in_threadpool(_do_trigger)
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/sync/backoff/reset")
+    async def sync_backoff_reset(request: Request):
+        if request.headers.get("x-burnrate-request") != "1":
+            return error_response("NET-002", status_code=403)
+        from spend_app.sync_backoff import reset_spoke_sync_backoff
+
+        reset_spoke_sync_backoff(settings.database_path)
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @router.post("/api/sync/push")
     async def sync_push(request: Request):

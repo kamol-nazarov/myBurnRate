@@ -44,6 +44,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "pytest>=8.4,<10",
+  "pytest-xdist>=3.6,<4",
   "ruff>=0.6",
   "httpx>=0.28,<1",
   "pip-audit==2.10.1",

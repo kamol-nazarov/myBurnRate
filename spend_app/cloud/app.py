@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
+import sqlite3
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -98,6 +101,52 @@ _MACHINE_POST_PATHS = frozenset(
     }
 )
 _PURGE_INTERVAL_SECONDS = 6 * 3600
+DRAIN_TIMEOUT_SECONDS = 10.0
+
+
+def _drain_timeout_seconds() -> float:
+    raw = os.getenv("BURNRATE_SHUTDOWN_DRAIN_SECONDS", "").strip()
+    if not raw:
+        return DRAIN_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DRAIN_TIMEOUT_SECONDS
+    if not math.isfinite(value):
+        return DRAIN_TIMEOUT_SECONDS
+    return max(0.0, value)
+
+
+async def _run_daemon_with_timeout(func, *args, timeout: float, **kwargs) -> None:
+    """Run a blocking teardown step on a daemon thread with a hard asyncio timeout."""
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
+
+    def _finish(exc: BaseException | None) -> None:
+        if done.done():
+            return
+        if exc is not None:
+            done.set_exception(exc)
+        else:
+            done.set_result(None)
+
+    def _runner() -> None:
+        exc: BaseException | None = None
+        try:
+            func(*args, **kwargs)
+        except BaseException as err:
+            exc = err
+        try:
+            loop.call_soon_threadsafe(_finish, exc)
+        except RuntimeError:
+            pass
+
+    threading.Thread(
+        target=_runner,
+        name="burnrate-cloud-shutdown",
+        daemon=True,
+    ).start()
+    await asyncio.wait_for(done, timeout=timeout)
 
 
 def create_cloud_app(
@@ -123,6 +172,9 @@ def create_cloud_app(
     machine_fail_throttle = Throttle(window=60, max_failures=30, lockout=60)
     sync_push_throttle = Throttle(window=60, max_failures=61, lockout=60)
     bounded_reads = BoundedReadExecutor(max_workers=4)
+    in_flight = 0
+    _idle_event = asyncio.Event()
+    _idle_event.set()
 
     async def _run_bounded_read(fn, *args):
         try:
@@ -154,6 +206,20 @@ def create_cloud_app(
             raise HTTPException(status_code=400, detail="unsupported spend window")
         return canonicalize_window(window)
 
+    def _checkpoint_auth_db() -> None:
+        db_path = getattr(store, "path", None) or getattr(store, "db_path", None)
+        if db_path is None:
+            return
+        target = Path(db_path)
+        if not target.is_file():
+            return
+        conn = sqlite3.connect(target, timeout=5, isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout=2000")
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            conn.close()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         purge_task: asyncio.Task | None = None
@@ -175,13 +241,42 @@ def create_cloud_app(
         try:
             yield
         finally:
+            _app.state.draining = True
             if purge_task is not None:
                 purge_task.cancel()
                 try:
                     await purge_task
                 except asyncio.CancelledError:
                     pass
-            await asyncio.to_thread(bounded_reads.close)
+            drain_timeout = _drain_timeout_seconds()
+            if not _idle_event.is_set():
+                try:
+                    await asyncio.wait_for(_idle_event.wait(), timeout=drain_timeout)
+                except TimeoutError:
+                    LOGGER.warning(
+                        "Cloud shutdown drain timed out after %.1fs with %d in-flight request(s)",
+                        drain_timeout,
+                        in_flight,
+                    )
+            close_timeout = min(3.0, max(0.25, drain_timeout))
+            try:
+                await _run_daemon_with_timeout(bounded_reads.close, timeout=close_timeout)
+            except TimeoutError:
+                LOGGER.warning(
+                    "Cloud bounded read pool close timed out after %.1fs; proceeding with shutdown",
+                    close_timeout,
+                )
+                try:
+                    bounded_reads._executor.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+            finally:
+                try:
+                    await _run_daemon_with_timeout(_checkpoint_auth_db, timeout=3.0)
+                except TimeoutError:
+                    LOGGER.warning("Best-effort auth.db WAL checkpoint timed out on shutdown")
+                except Exception:
+                    LOGGER.debug("Best-effort auth.db WAL checkpoint on shutdown skipped", exc_info=True)
 
     app = FastAPI(
         title="myBurnRate Cloud",
@@ -194,6 +289,14 @@ def create_cloud_app(
     app.state.auth_store = store
     app.state.tenant_manager = tenants
     app.state.email_sender = mailer
+    app.state.bounded_reads = bounded_reads
+    app.state.draining = False
+    app.state._idle_event = _idle_event
+
+    def begin_drain() -> None:
+        app.state.draining = True
+
+    app.state.begin_drain = begin_drain
 
     app.include_router(
         cloud_auth_router(
@@ -243,84 +346,108 @@ def create_cloud_app(
 
     @app.middleware("http")
     async def cloud_access_boundary(request: Request, call_next):
+        nonlocal in_flight
+        path = request.url.path
         if not host_allowed(request.headers.get("host", "")):
             return _boundary_error(403, "Request rejected: unrecognized Host header.", code="NET-002")
 
-        proto_err = check_protocol_version(request.headers.get("x-burnrate-protocol"))
-        if proto_err is not None:
-            return _boundary_error(426, "Protocol version mismatch.", code=proto_err)
+        track_in_flight = path not in {"/healthz", "/readyz"}
+        if track_in_flight and getattr(app.state, "draining", False):
+            return JSONResponse(
+                {"status": "draining", "mode": "cloud"},
+                status_code=503,
+                headers={
+                    "Retry-After": "5",
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "X-Frame-Options": "DENY",
+                    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+                },
+            )
+        if track_in_flight:
+            in_flight += 1
+            _idle_event.clear()
+        try:
+            proto_err = check_protocol_version(request.headers.get("x-burnrate-protocol"))
+            if proto_err is not None:
+                return _boundary_error(426, "Protocol version mismatch.", code=proto_err)
 
-        path = request.url.path
-        method = request.method
-        auth_header = request.headers.get("authorization", "")
-        bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
-        principal = CloudPrincipal()
-        request.state.principal = principal
-        request.state.raw_bearer = bearer
+            method = request.method
+            auth_header = request.headers.get("authorization", "")
+            bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+            principal = CloudPrincipal()
+            request.state.principal = principal
+            request.state.raw_bearer = bearer
 
-        if bearer:
-            if bearer.startswith(CLOUD_MACHINE_PREFIX):
-                ip = resolve_client_ip(request)
-                if wait := machine_fail_throttle.retry_after(ip):
-                    return _boundary_error(429, "Too many invalid machine credentials.", code="AUTH-102", retry_after=wait)
-                found = await run_in_threadpool(store.authenticate_machine, bearer, now=current_now())
-                if found is None:
-                    machine_fail_throttle.fail(ip)
-                    return _boundary_error(401, "Invalid, expired, or revoked device credential.", code="DEV-301")
-                principal = found
-            elif bearer.startswith(CLOUD_SESSION_PREFIX):
-                found = await run_in_threadpool(store.authenticate_session, bearer, now=current_now())
-                if found is None:
-                    return _boundary_error(401, "Session expired or revoked. Sign in again.", code="AUTH-107")
-                principal = found
-            else:
-                return _boundary_error(401, "Invalid cloud credential.", code="AUTH-107")
+            if bearer:
+                if bearer.startswith(CLOUD_MACHINE_PREFIX):
+                    ip = resolve_client_ip(request)
+                    if wait := machine_fail_throttle.retry_after(ip):
+                        return _boundary_error(429, "Too many invalid machine credentials.", code="AUTH-102", retry_after=wait)
+                    found = await run_in_threadpool(store.authenticate_machine, bearer, now=current_now())
+                    if found is None:
+                        machine_fail_throttle.fail(ip)
+                        return _boundary_error(401, "Invalid, expired, or revoked device credential.", code="DEV-301")
+                    principal = found
+                elif bearer.startswith(CLOUD_SESSION_PREFIX):
+                    found = await run_in_threadpool(store.authenticate_session, bearer, now=current_now())
+                    if found is None:
+                        return _boundary_error(401, "Session expired or revoked. Sign in again.", code="AUTH-107")
+                    principal = found
+                else:
+                    return _boundary_error(401, "Invalid cloud credential.", code="AUTH-107")
 
-        request.state.principal = principal
-        request.state.machine_id = principal.machine_id
+            request.state.principal = principal
+            request.state.machine_id = principal.machine_id
 
-        if not csrf_mutation_allowed(request, bearer_ok=bool(bearer)):
-            return _boundary_error(403, "Cross-origin browser requests are not allowed.", code="NET-002")
+            if not csrf_mutation_allowed(request, bearer_ok=bool(bearer)):
+                return _boundary_error(403, "Cross-origin browser requests are not allowed.", code="NET-002")
 
-        # Public liveness and metadata
-        if path in {"/healthz", "/api/hub/info"} and method in {"GET", "HEAD"}:
-            return await call_next(request)
-
-        # Public unauthenticated cloud auth endpoints
-        if path in _PUBLIC_CLOUD_POST_PATHS and method == "POST":
-            return await call_next(request)
-
-        if not path.startswith("/api/"):
-            return await call_next(request)
-
-        if principal.kind == "unauthenticated" or not principal.user_id:
-            return _boundary_error(401, "Authentication required.", code="AUTH-107")
-
-        if principal.kind == "machine":
-            if method == "POST" and path in _MACHINE_POST_PATHS:
+            # Public liveness, readiness, and metadata
+            if path in {"/healthz", "/readyz", "/api/hub/info"} and method in {"GET", "HEAD"}:
                 return await call_next(request)
-            if method in {"GET", "HEAD"} and path == "/api/machines":
+
+            # Public unauthenticated cloud auth endpoints
+            if path in _PUBLIC_CLOUD_POST_PATHS and method == "POST":
                 return await call_next(request)
-            if method in {"GET", "HEAD"} and path in _MACHINE_READ_PATHS:
-                if request.query_params.getlist("machine") != [principal.machine_id]:
-                    return _boundary_error(403, "Machine credentials can only read their own history.", code="DEV-301")
-                user_settings = await run_in_threadpool(_user_settings, principal.user_id)
 
-                def _scoped_read():
-                    report = usage_report(
-                        user_settings, pricing, now=current_now(), period="all", machine=principal.machine_id
-                    )
-                    report.pop("plans", None)
-                    report.pop("machines", None)
-                    report["scope"] = "computer"
-                    return report
+            if not path.startswith("/api/"):
+                return await call_next(request)
 
-                data = await run_in_threadpool(_scoped_read)
-                return JSONResponse(data, headers={"Cache-Control": "no-store"})
-            return _boundary_error(403, "Machine credential is not permitted for this route.", code="DEV-301")
+            if principal.kind == "unauthenticated" or not principal.user_id:
+                return _boundary_error(401, "Authentication required.", code="AUTH-107")
 
-        # Owner principal: proceed to tenant-isolated handler
-        return await call_next(request)
+            if principal.kind == "machine":
+                if method == "POST" and path in _MACHINE_POST_PATHS:
+                    return await call_next(request)
+                if method in {"GET", "HEAD"} and path == "/api/machines":
+                    return await call_next(request)
+                if method in {"GET", "HEAD"} and path in _MACHINE_READ_PATHS:
+                    if request.query_params.getlist("machine") != [principal.machine_id]:
+                        return _boundary_error(403, "Machine credentials can only read their own history.", code="DEV-301")
+                    user_settings = await run_in_threadpool(_user_settings, principal.user_id)
+
+                    def _scoped_read():
+                        report = usage_report(
+                            user_settings, pricing, now=current_now(), period="all", machine=principal.machine_id
+                        )
+                        report.pop("plans", None)
+                        report.pop("machines", None)
+                        report["scope"] = "computer"
+                        return report
+
+                    data = await run_in_threadpool(_scoped_read)
+                    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+                return _boundary_error(403, "Machine credential is not permitted for this route.", code="DEV-301")
+
+            # Owner principal: proceed to tenant-isolated handler
+            return await call_next(request)
+        finally:
+            if track_in_flight:
+                in_flight = max(0, in_flight - 1)
+                if in_flight == 0:
+                    _idle_event.set()
 
     # Outermost proxy header normalization (must wrap HTTP middleware)
     app.add_middleware(TrustedProxyHeadersMiddleware)
@@ -335,11 +462,76 @@ def create_cloud_app(
     async def missing_tenant_handler(_request: Request, _exc: FileNotFoundError):
         return error_response("AUTH-107", status_code=401, include_message=True)
 
-    # -- Public Health & Hub Info -----------------------------------------------
+    # -- Public Health, Readiness & Hub Info ------------------------------------
 
-    @app.get("/healthz")
+    def _probe_readiness() -> dict[str, str]:
+        checks: dict[str, str] = {}
+        try:
+            db_path = getattr(store, "path", None) or getattr(store, "db_path", None)
+            if db_path is not None and not Path(db_path).is_file():
+                checks["authDb"] = "error"
+            else:
+                try:
+                    conn_cm = store._connect(write=False, busy_timeout_ms=1500)
+                except TypeError:
+                    conn_cm = store._connect(write=False)
+                with conn_cm as conn:
+                    row = conn.execute("SELECT 1").fetchone()
+                    if row is None or row[0] != 1:
+                        checks["authDb"] = "error"
+                    else:
+                        schema_row = conn.execute(
+                            "SELECT count(*) FROM sqlite_master"
+                        ).fetchone()
+                        if schema_row is not None and int(schema_row[0]) > 0:
+                            checks["authDb"] = "ok"
+                        else:
+                            checks["authDb"] = "error"
+        except (sqlite3.Error, OSError):
+            checks["authDb"] = "error"
+
+        try:
+            storage_root = tenants.root
+            if storage_root.is_dir() and os.access(storage_root, os.R_OK | os.W_OK):
+                checks["storage"] = "ok"
+            else:
+                checks["storage"] = "error"
+        except OSError:
+            checks["storage"] = "error"
+
+        return checks
+
+    @app.api_route("/healthz", methods=["GET", "HEAD"])
     async def healthz() -> dict:
         return {"status": "ok", "mode": "cloud"}
+
+    @app.api_route("/readyz", methods=["GET", "HEAD"])
+    async def readyz() -> JSONResponse:
+        no_store = {"Cache-Control": "no-store"}
+        if getattr(app.state, "draining", False):
+            return JSONResponse(
+                {"status": "draining", "mode": "cloud"},
+                status_code=503,
+                headers=no_store,
+            )
+        if getattr(bounded_reads, "_closed", False):
+            return JSONResponse(
+                {"status": "not_ready", "mode": "cloud", "checks": {"executor": "closed"}},
+                status_code=503,
+                headers=no_store,
+            )
+        checks = await run_in_threadpool(_probe_readiness)
+        if all(value == "ok" for value in checks.values()):
+            return JSONResponse(
+                {"status": "ready", "mode": "cloud", "checks": checks},
+                status_code=200,
+                headers=no_store,
+            )
+        return JSONResponse(
+            {"status": "not_ready", "mode": "cloud", "checks": checks},
+            status_code=503,
+            headers=no_store,
+        )
 
     @app.get("/api/hub/info")
     async def hub_info() -> JSONResponse:

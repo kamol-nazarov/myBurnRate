@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from spend_app.db import connect, usage_cache_revision
+from spend_app.db import connect_readonly, usage_cache_revision
 from spend_app.diagnostics import collection_stale_after, safe_reason
 from spend_app.plan_service import list_plans
 from spend_app.plans_value_groups import (
@@ -837,6 +837,9 @@ def fetch_plans_value_report(
     """
     if period not in SUPPORTED_PERIODS:
         raise ValueError(f"unsupported period: {period}")
+    snapshot_fn = getattr(pricing, "snapshot_engine", None)
+    if callable(snapshot_fn):
+        pricing = snapshot_fn()
     as_of_utc = (as_of or datetime.now(UTC)).astimezone(UTC)
     zone = ZoneInfo(settings.timezone)
     if period == "this_cycle":
@@ -885,7 +888,7 @@ def get_plans_value(
     """
     path = Path(database_path)
     as_of_utc = (as_of or datetime.now(UTC)).astimezone(UTC)
-    with connect(path) as connection:
+    with connect_readonly(path) as connection:
         return fetch_plans_value_report(
             connection, settings, pricing, period, as_of=as_of_utc
         )

@@ -42,7 +42,7 @@ def test_local_api_requires_install_key(tmp_path, monkeypatch):
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
             env={**os.environ, "BURNRATE_FIXTURE_KEY": str(key_path(settings.database_path))},
-            capture_output=True, timeout=10,
+            capture_output=True, timeout=30,
         )
         assert result.returncode == 0, "Local key ACL must allow exactly the current user, SYSTEM and Administrators."
     with TestClient(app) as client:

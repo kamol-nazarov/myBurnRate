@@ -12,10 +12,9 @@ import os
 import secrets
 import sqlite3
 from dataclasses import dataclass
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
-from spend_app.db import connect
+from spend_app.db import connect, connect_readonly
 
 MACHINE_DAYS = 90
 LEGACY_MACHINE_DAYS = 180
@@ -247,15 +246,26 @@ def authenticate_session(path, token, *, via="bearer", now=None):
     if not token.startswith("br_s_"):
         return None
     sid = token[5:].split("_", 1)[0]
-    with connect(path) as connection:
-        row = connection.execute("SELECT * FROM owner_sessions WHERE id=?", (sid,)).fetchone()
-        if not session_is_live(row, now) or not hmac.compare_digest(digest(token), row["token_hash"]):
-            return None
-        # Read traffic should not contend on the SQLite writer for every GET.
-        last = parse(row["last_used_at"])
-        if last is None or (moment(now) - last) >= timedelta(seconds=60):
-            connection.execute("UPDATE owner_sessions SET last_used_at=? WHERE id=?", (stamp(now), sid))
-        return Principal("owner", row["owner_id"], row["role"], sid, via)
+    try:
+        with connect_readonly(path) as connection:
+            row = connection.execute("SELECT * FROM owner_sessions WHERE id=?", (sid,)).fetchone()
+            if not session_is_live(row, now) or not hmac.compare_digest(digest(token), row["token_hash"]):
+                return None
+            owner_id_value = row["owner_id"]
+            role_value = row["role"]
+            last = parse(row["last_used_at"])
+    except FileNotFoundError:
+        return None
+    # Read traffic should not contend on the SQLite writer for every GET.
+    if last is None or (moment(now) - last) >= timedelta(seconds=60):
+        with connect(path) as connection:
+            cur = connection.execute(
+                "UPDATE owner_sessions SET last_used_at=? WHERE id=? AND revoked_at IS NULL",
+                (stamp(now), sid),
+            )
+            if cur.rowcount == 0:
+                return None
+    return Principal("owner", owner_id_value, role_value, sid, via)
 
 
 def registered_machine_session(connection, actor, *, machine_id, revoked_at=None, now=None):
@@ -294,10 +304,9 @@ def break_glass_matches(path, candidate, configured):
     if not candidate:
         return False
     try:
-        uri = path.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        with connect_readonly(path, busy_timeout_ms=5000) as connection:
             row = connection.execute("SELECT value FROM app_meta WHERE key='auth.break_glass.v1'").fetchone()
-    except sqlite3.DatabaseError:
+    except (FileNotFoundError, sqlite3.DatabaseError):
         # A missing or unreadable credential store cannot restore an old token.
         return False
     expected = row[0] if row else (digest(configured) if configured else "")

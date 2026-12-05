@@ -12,6 +12,7 @@ services:
       context: ../..
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 45s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -32,19 +33,17 @@ services:
     command:
       - python
       - -m
-      - uvicorn
-      - spend_app.api:create_app
-      - --factory
+      - spend_app.cloud.serve
       - --host
       - 0.0.0.0
       - --port
       - "8788"
-      - --workers
-      - "1"
+      - --timeout-graceful-shutdown
+      - "20"
     volumes:
       - cloud_data:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8788/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8788/readyz', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3

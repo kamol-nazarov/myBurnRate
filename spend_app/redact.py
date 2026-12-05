@@ -16,8 +16,22 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 _LINE_SPLIT = re.compile(r"(\r\n|\r|\n)")
 
+_ENV_SECRET_SUFFIXES = (
+    r"access_token|access_key|setup_token|machine_token|session_token|auth_token|"
+    r"bearer_token|refresh_token|hub_token|sync_token|id_token|csrf_token|"
+    r"api_key|admin_key|management_key|secret_key|signing_key|private_key|"
+    r"balance_key|hmac_key|webhook_secret|password|passwd|secret|credential"
+)
+
 _FIELD_NAMES = (
+    rf"(?:[A-Za-z0-9]{{1,24}}_){{1,4}}(?:{_ENV_SECRET_SUFFIXES})|"
     r"api[_-]?key|access[_-]?(?:key|token)|refresh[_-]?token|client[_-]?secret|"
+    r"current[_-]?password|new[_-]?password|setup[_-]?token|machine[_-]?token|"
+    r"session[_-]?token|owner[_-]?session|auth[_-]?token|bearer[_-]?token|"
+    r"hub[_-]?token|sync[_-]?token|id[_-]?token|csrf[_-]?token|"
+    r"webhook[_-]?secret|balance[_-]?key|hmac[_-]?key|"
+    r"pairing[_-]?code|reset[_-]?code|secret[_-]?key|signing[_-]?key|"
+    r"private[_-]?key|admin[_-]?key|management[_-]?key|"
     r"proxy-authorization|authorization|x-api-key|x-auth-token|x-access-token|private-token|"
     r"token|secret|password|passwd|pwd|set-cookie|cookie|session[_-]?key"
 )
@@ -115,23 +129,11 @@ def _is_loopback_host(hostname: str) -> bool:
         return False
 
 
-def configured_hub_terms() -> list[str]:
-    """Return configured/built-in hub origins, netlocs, and non-loopback hosts."""
-    raw_values: list[str] = []
-    env_url = os.getenv("BURNRATE_HUB_URL", "").strip()
-    if env_url:
-        raw_values.append(env_url)
-    try:
-        mod = importlib.import_module("spend_app._build_config")
-        builtin_url = str(getattr(mod, "BUILTIN_HUB_URL", "") or "").strip()
-        if builtin_url:
-            raw_values.append(builtin_url)
-    except ImportError:
-        pass
-
+def hub_terms_from_urls(raw_values) -> list[str]:
+    """Return origins, netlocs, and non-loopback hosts derived from hub URLs."""
     terms: set[str] = set()
-    for raw in raw_values:
-        clean = raw.strip().rstrip("/")
+    for raw in raw_values or ():
+        clean = str(raw or "").strip().rstrip("/")
         if not clean:
             continue
         terms.add(clean)
@@ -147,6 +149,22 @@ def configured_hub_terms() -> list[str]:
         if host and len(host) > 3 and not _is_loopback_host(host):
             terms.add(host)
     return sorted(terms, key=len, reverse=True)
+
+
+def configured_hub_terms() -> list[str]:
+    """Return configured/built-in hub origins, netlocs, and non-loopback hosts."""
+    raw_values: list[str] = []
+    env_url = os.getenv("BURNRATE_HUB_URL", "").strip()
+    if env_url:
+        raw_values.append(env_url)
+    try:
+        mod = importlib.import_module("spend_app._build_config")
+        builtin_url = str(getattr(mod, "BUILTIN_HUB_URL", "") or "").strip()
+        if builtin_url:
+            raw_values.append(builtin_url)
+    except ImportError:
+        pass
+    return hub_terms_from_urls(raw_values)
 
 
 def redact_hub_urls(text: str, terms: list[str] | None = None) -> str:
@@ -197,12 +215,12 @@ def _line_sets_pending(line: str) -> bool:
 
     if tail[-1] in ":=":
         head = tail[:-1].rstrip()
-        return bool(_TRAILING_FIELD_KEY.search(head[-64:]))
+        return bool(_TRAILING_FIELD_KEY.search(head[-128:]))
 
     if _TRAILING_SCHEME.search(tail[-16:]):
         return True
 
-    window = tail[-64:]
+    window = tail[-128:]
     match = _TRAILING_FIELD_KEY.search(window)
     if not match:
         return False
@@ -254,11 +272,16 @@ def redact(
     limit: int | None = None,
     *,
     home: Path | None = None,
+    extra_hub_urls=None,
 ) -> str:
     """Percent-decode, scrub credentials/emails/home paths/hub URLs per line, and cap length."""
     value = "" if text is None else str(text)
     value = _percent_decode(value, max_passes=3)
     hub_terms = configured_hub_terms()
+    if extra_hub_urls:
+        extra = hub_terms_from_urls(extra_hub_urls)
+        if extra:
+            hub_terms = sorted(set(hub_terms) | set(extra), key=len, reverse=True)
 
     home_forms: list[str] = []
     if home is not None:

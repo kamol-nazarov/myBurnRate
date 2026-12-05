@@ -62,17 +62,68 @@ def _get(url: str, timeout: float, token: str | None = None) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
+_DEFAULT_GET = _get
+
+
+def _pid_and_port_verified_for_token(port: int, *, real_transport: bool) -> bool:
+    """Require live verified ``burnrate.pid`` AND matching IPv4-loopback port ownership before sending Bearer."""
+    from spend_app import native_desktop
+
+    file_pid = service.read_pid()
+    port_path = service.port_file()
+    recorded_port = service.read_port(port_path)
+    if (
+        file_pid is not None
+        and native_desktop._pid_is_verified_burnrate_service(file_pid)
+        and native_desktop._pid_bind_host_allows_ipv4_loopback(file_pid)
+    ):
+        if recorded_port is not None:
+            if recorded_port == port:
+                return True
+        elif not (
+            port_path.exists()
+            or port_path.is_symlink()
+            or service._is_link_or_surrogate(port_path)
+        ):
+            if native_desktop._verified_service_owns_ipv4_loopback_port(file_pid, port):
+                return True
+    if real_transport:
+        return False
+    # Pure in-memory unit tests that inject a custom ``get=`` callable without
+    # creating ``run/burnrate.pid`` or ``run/burnrate.port`` are allowed only
+    # when neither ownership file is present on disk.
+    pid_path = service.pid_file()
+    has_pid_file = pid_path.exists() or pid_path.is_symlink()
+    has_port_file = port_path.exists() or port_path.is_symlink()
+    return not has_pid_file and not has_port_file
+
+
 def probe(port: int = service.DEFAULT_PORT, *, get=_get, token: str | None = None) -> tuple[bool, str]:
-    """(healthy, reason). Reads only the loopback health and freshness endpoints."""
+    """(healthy, reason). Reads only the loopback health, hub identity, and freshness endpoints."""
     base = f"http://{service.DEFAULT_HOST}:{port}"
     try:
-        get(base + "/healthz", HEALTH_TIMEOUT_SECONDS)
+        health = get(base + "/healthz", HEALTH_TIMEOUT_SECONDS)
     except Exception as exc:
         return False, f"down ({type(exc).__name__})"
+    if not isinstance(health, dict) or health.get("status") != "ok":
+        return False, "down (invalid health response)"
+    if len(health) > 1 and health.get("application") != "burnrate":
+        return False, "down (foreign health response)"
+    try:
+        info = get(base + "/api/hub/info", HEALTH_TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as exc:
+        return False, f"down (non-burnrate listener HTTP {exc.code})"
+    except Exception as exc:
+        return False, f"down (hub info {type(exc).__name__})"
+    if not isinstance(info, dict) or info.get("service") != "burnrate":
+        return False, "down (non-burnrate listener)"
+    if token:
+        if not _pid_and_port_verified_for_token(port, real_transport=(get is _DEFAULT_GET)):
+            return False, "unverified listener"
     try:
         report = get(base + "/api/spend/freshness", FRESHNESS_TIMEOUT_SECONDS, token)
     except urllib.error.HTTPError as exc:
-        if exc.code in {401, 403, 404}:
+        if exc.code in {401, 403}:
             return True, "freshness unavailable; health only"
         return False, f"unresponsive (HTTP {exc.code})"
     except Exception as exc:
@@ -120,10 +171,86 @@ def restart_script() -> Path:
     return Path(__file__).resolve().parents[1] / "scripts" / "restart-burnrate.ps1"
 
 
-def restart(*, run=subprocess.run) -> tuple[bool, str]:
+def _verified_recorded_port() -> int | None:
+    recorded = service.read_port()
+    if recorded is None or not (1 <= recorded <= 65535):
+        return None
+    if recorded == service.DEFAULT_PORT:
+        return recorded
+    file_pid = service.read_pid()
+    if file_pid is None:
+        LOG.warning(
+            "Ignoring recorded port %s: burnrate.pid is missing or unreadable",
+            recorded,
+        )
+        return None
+    from spend_app import native_desktop
+
+    if not (
+        native_desktop._pid_is_verified_burnrate_service(file_pid)
+        and native_desktop._pid_bind_host_allows_ipv4_loopback(file_pid)
+    ):
+        LOG.warning(
+            "Ignoring recorded port %s: burnrate.pid PID %s is not a verified BURNRATE service",
+            recorded,
+            file_pid,
+        )
+        return None
+    return recorded
+
+
+def _resolve_port(explicit_port: int | None = None) -> int:
+    if explicit_port is not None:
+        if type(explicit_port) is not int or not (1 <= explicit_port <= 65535):
+            raise ValueError(f"invalid port {explicit_port!r}")
+        return explicit_port
+    env_port = (os.environ.get("BURNRATE_PORT") or "").strip()
+    if env_port:
+        try:
+            parsed = int(env_port)
+        except ValueError:
+            LOG.warning("Ignoring invalid BURNRATE_PORT=%r", env_port)
+        else:
+            if 1 <= parsed <= 65535:
+                return parsed
+            LOG.warning("Ignoring out-of-range BURNRATE_PORT=%r", env_port)
+    recorded = _verified_recorded_port()
+    if recorded is not None:
+        return recorded
+    return service.DEFAULT_PORT
+
+
+def _python_restart(port: int | None = None) -> tuple[bool, str]:
+    from spend_app.config import load_settings
+    from spend_app.native_desktop import NativeClient
+
+    env_port = (os.environ.get("BURNRATE_PORT") or "").strip()
+    recorded = _verified_recorded_port()
+    target_port = _resolve_port(port)
+    allow_fallback = not env_port and (
+        port is None or port in {service.DEFAULT_PORT, recorded}
+    )
+    client = NativeClient(
+        load_settings(),
+        port=target_port,
+        allow_port_fallback=allow_fallback,
+    )
+    try:
+        result = client.restart_service()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"python restart failed: {exc}"
+    if isinstance(result, dict) and result.get("ok"):
+        active_port = result.get("port", target_port)
+        return True, f"restarted via Python on port {active_port}"
+    error = result.get("error") if isinstance(result, dict) else None
+    return False, str(error or "python restart failed")
+
+
+def restart(*, run=subprocess.run, port: int | None = None) -> tuple[bool, str]:
+    resolved_port = _resolve_port(port)
     script = restart_script()
-    if not script.is_file():
-        return False, "restart script not found"
+    if not script.is_file() or resolved_port != service.DEFAULT_PORT:
+        return _python_restart(port=port)
     completed = run(
         [_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
         capture_output=True,
@@ -173,7 +300,7 @@ def check_once(*, port: int, dry_run: bool = False, token: str | None = None, sl
         LOG.info("dashboard %s; dry run, not restarting", reason)
         return "dry-run"
     LOG.warning("dashboard %s; restarting", reason)
-    ok, output = restart_fn()
+    ok, output = restart(port=port) if restart_fn is restart else restart_fn()
     state["restarts"] = [*restarts, moment.isoformat()]
     state["lastReason"] = reason
     state["lastResult"] = "restarted" if ok else "failed"
@@ -191,7 +318,7 @@ def check_once(*, port: int, dry_run: bool = False, token: str | None = None, sl
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="spend_app.watchdog")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("BURNRATE_PORT", str(service.DEFAULT_PORT))))
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     from spend_app.config import load_settings, load_user_env
@@ -200,8 +327,9 @@ def main(argv: list[str] | None = None) -> int:
     load_user_env()
     _configure_logging()
     try:
+        port = _resolve_port(args.port)
         token = read_local_key(load_settings().database_path) or os.environ.get("BURNRATE_ACCESS_TOKEN", "").strip() or None
-        outcome = check_once(port=args.port, dry_run=args.dry_run, token=token)
+        outcome = check_once(port=port, dry_run=args.dry_run, token=token)
     except Exception:
         LOG.exception("watchdog run failed")
         return 1

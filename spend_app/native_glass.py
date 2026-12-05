@@ -171,6 +171,16 @@ class _Win32:
         ]
         self.user32.SendMessageW.restype = ctypes.c_ssize_t
         self.user32.GetForegroundWindow.restype = ctypes.c_void_p
+        self.user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        self.user32.SetWindowPos.restype = wintypes.BOOL
         cc = self.comctl32
         cc.SetWindowSubclass.argtypes = [
             wintypes.HWND,
@@ -258,6 +268,7 @@ class GlassController:
         self._subclassed_hwnd = 0
         self._pending = 0
         self._pending_lock = threading.Lock()
+        self._disposed = False
         self._saved_background = None
         self._pref_handler = None
 
@@ -358,11 +369,16 @@ class GlassController:
 
     def dispose(self) -> None:
         """Drop the event handler and the window hook. Safe when the window is gone."""
+        with self._pending_lock:
+            self._disposed = True
         self.unwatch()
+        unhook_result: bool | None = False
         try:
-            self._on_ui(self._unhook, None, timeout=2.0)
+            unhook_result = self._on_ui(self._unhook, None, timeout=2.0)
         except Exception:
             LOGGER.debug("Glass dispose skipped", exc_info=True)
+        if unhook_result is False:
+            self._subclassed_hwnd = 0
         self._active = False
         # Queued work that will never run (the form is going away) must not
         # leave the controller "pending" for ever.
@@ -399,16 +415,24 @@ class GlassController:
                 state["finished"] = True
                 late = state["abandoned"]
             done.set()
+            disposed = False
             if late:
                 with self._pending_lock:
-                    self._pending -= 1
-            if late and self._on_late_change is not None:
+                    self._pending = max(0, self._pending - 1)
+                    disposed = self._disposed
+            if late and not disposed and self._on_late_change is not None:
                 try:
                     self._on_late_change()
                 except Exception:
                     LOGGER.debug("Glass late-change callback failed", exc_info=True)
 
-        run_on_ui(native, run)
+        try:
+            scheduled = run_on_ui(native, run)
+        except Exception:
+            LOGGER.debug("Glass UI dispatch failed", exc_info=True)
+            return False
+        if scheduled is False:
+            return False
         if not done.wait(timeout):
             with gate:
                 if not state["finished"]:

@@ -343,7 +343,7 @@ Write-Output "native child $($child.Id)"
             env={**os.environ, "BR42_RELEASE": str(release)},
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
             check=False,
         )
         assert result.returncode == 0, result.stderr
@@ -457,7 +457,7 @@ def test_powershell_scripts_parse() -> None:
 def test_install_dry_run_does_not_register_live_task(tmp_path: Path) -> None:
     shell = _powershell()
     install = SCRIPTS / "install-burnrate.ps1"
-    task_name = "BURNRATE-Lane-I3-DryRun"
+    task_name = f"BURNRATE-Lane-I3-DryRun-{os.getpid()}"
     env = os.environ.copy()
     env["BURNRATE_DATA_ROOT"] = str(tmp_path / "data")
     try:

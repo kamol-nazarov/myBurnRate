@@ -29,6 +29,7 @@ from collections import OrderedDict
 import glob
 import hashlib
 import os
+import threading
 from spend_app.connection_paths import APPROVED_ROOT, adapter_files, confined, readonly_fd
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -44,6 +45,7 @@ from spend_app.pricing import PricingEngine
 
 SOURCE = "claude_local"
 from spend_app.adapters.claude_records import PARSER_VERSION
+_CACHE_LOCK = threading.Lock()
 _FILE_COUNTS = {}
 _FILE_SIGNATURES: dict[str, tuple[int, int]] = {}
 # Quarantined-record count of a cached file whose content has permanently
@@ -59,13 +61,29 @@ _TAIL_MAX_ENTRIES = 64
 _TAIL_STATE: OrderedDict[tuple, dict] = OrderedDict()
 
 
+def clear_cache(db_path: Path | str | None = None) -> None:
+    """Clear in-memory file signature, count, quarantine, and tail caches without opening SQLite."""
+    if db_path is None:
+        with _CACHE_LOCK:
+            _FILE_SIGNATURES.clear()
+            _FILE_COUNTS.clear()
+            _FILE_QUARANTINED.clear()
+            _TAIL_STATE.clear()
+        return
+    from spend_app.connection_paths import _database_identity
+
+    db_id = _database_identity(db_path)
+    with _CACHE_LOCK:
+        for mapping in (_FILE_SIGNATURES, _FILE_COUNTS, _FILE_QUARANTINED, _TAIL_STATE):
+            for cache_key in list(mapping):
+                if isinstance(cache_key, tuple) and cache_key and cache_key[0] == db_id:
+                    mapping.pop(cache_key, None)
+
+
 def reset_file_cache() -> None:
     from spend_app.adapters import file_cache
 
-    _FILE_SIGNATURES.clear()
-    _FILE_COUNTS.clear()
-    _FILE_QUARANTINED.clear()
-    _TAIL_STATE.clear()
+    clear_cache()
     file_cache.forget(SOURCE)
 
 
@@ -329,7 +347,18 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     # The default run splits sessions that ran under another account's lane out of
     # ~/.claude/projects; a profile run reads its own folder and keeps its override.
     lanes = {} if TOOL_KEY_OVERRIDES.get() else session_lanes(database_path)
-    file_cache.warm(database_path, SOURCE, _FILE_SIGNATURES, _FILE_COUNTS, _FILE_QUARANTINED)
+    warm_signatures: dict = {}
+    warm_counts: dict = {}
+    warm_quarantined: dict = {}
+    file_cache.warm(database_path, SOURCE, warm_signatures, warm_counts, warm_quarantined)
+    if warm_signatures or warm_counts or warm_quarantined:
+        with _CACHE_LOCK:
+            for k, v in warm_signatures.items():
+                _FILE_SIGNATURES.setdefault(k, v)
+            for k, v in warm_counts.items():
+                _FILE_COUNTS.setdefault(k, v)
+            for k, v in warm_quarantined.items():
+                _FILE_QUARANTINED.setdefault(k, v)
     parsed_files = 0
     parsed_events = 0
     confirmed_events = 0
@@ -397,21 +426,22 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         # The rows were persisted (a failure raises before this point), so every
         # parsed file is cached: an unchanged signature means identical bytes and
         # an identical parse, whatever records it had to quarantine.
-        for cache_key, signature, count, unusable in pending:
-            _FILE_SIGNATURES[cache_key] = signature
-            _FILE_COUNTS[cache_key] = count
-            if unusable:
-                _FILE_QUARANTINED[cache_key] = unusable
-            else:
-                _FILE_QUARANTINED.pop(cache_key, None)
-        for cache_key, next_tail in tails:
-            if next_tail is None:
-                _TAIL_STATE.pop(cache_key, None)
-            else:
-                _TAIL_STATE[cache_key] = next_tail
-                _TAIL_STATE.move_to_end(cache_key)
-                while len(_TAIL_STATE) > _TAIL_MAX_ENTRIES:
-                    _TAIL_STATE.popitem(last=False)
+        with _CACHE_LOCK:
+            for cache_key, signature, count, unusable in pending:
+                _FILE_SIGNATURES[cache_key] = signature
+                _FILE_COUNTS[cache_key] = count
+                if unusable:
+                    _FILE_QUARANTINED[cache_key] = unusable
+                else:
+                    _FILE_QUARANTINED.pop(cache_key, None)
+            for cache_key, next_tail in tails:
+                if next_tail is None:
+                    _TAIL_STATE.pop(cache_key, None)
+                else:
+                    _TAIL_STATE[cache_key] = next_tail
+                    _TAIL_STATE.move_to_end(cache_key)
+                    while len(_TAIL_STATE) > _TAIL_MAX_ENTRIES:
+                        _TAIL_STATE.popitem(last=False)
 
     paths_resolved = bool(APPROVED_ROOT.get())
     for file_name in sorted(adapter_files(session_glob)):
@@ -430,7 +460,11 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
             PARSER_VERSION if tool_key == PRIMARY_KEY else f"{PARSER_VERSION}+{tool_key}",
             resolved=paths_resolved,
         )
-        cached = _FILE_SIGNATURES.get(cache_key)
+        with _CACHE_LOCK:
+            cached = _FILE_SIGNATURES.get(cache_key)
+            cached_count = _FILE_COUNTS.get(cache_key, 0)
+            cached_quarantined = _FILE_QUARANTINED.get(cache_key, 0)
+            cached_tail = _TAIL_STATE.get(cache_key)
         try:
             signature = cached if file_cache.unchanged(cached, stat) else file_signature(path, stat)
         except OSError:
@@ -438,14 +472,14 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
             continue
         if cached == signature:
             skipped_files += 1
-            confirmed_events += _FILE_COUNTS.get(cache_key, 0)
-            if _FILE_QUARANTINED.get(cache_key):
+            confirmed_events += cached_count
+            if cached_quarantined:
                 issues.append("claude_partial_source_metadata")
-                quarantined += _FILE_QUARANTINED[cache_key]
+                quarantined += cached_quarantined
             continue
         try:
             session, events, total_events, unusable, is_partial, raw_usage_lines, next_tail = _parse_for_ingest(
-                path, stat, _TAIL_STATE.get(cache_key)
+                path, stat, cached_tail
             )
         except OSError:
             issues.append("claude_file_unavailable")

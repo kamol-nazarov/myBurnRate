@@ -1,0 +1,147 @@
+<!-- Edge resize zones -->
+<div class="rz rz-n" data-edge="top"></div>
+<div class="rz rz-s" data-edge="bottom"></div>
+<div class="rz rz-w" data-edge="left"></div>
+<div class="rz rz-e" data-edge="right"></div>
+<div class="rz rz-nw" data-edge="topleft"></div>
+<div class="rz rz-ne" data-edge="topright"></div>
+<div class="rz rz-sw" data-edge="bottomleft"></div>
+<div class="rz rz-se" data-edge="bottomright"></div>
+
+<div class="app-shell" id="appShell">
+  <!-- Frameless title bar -->
+  <header class="topbar pywebview-drag-region" id="dragHeader">
+    <div class="brand-group">
+      <div class="brand-mark">
+        <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 17L17 7M9 7h8v8"/>
+        </svg>
+      </div>
+      <span class="brand-title">BURNRATE</span>
+      <span class="status-pill pending" id="liveBadge">
+        <span class="status-dot"></span>
+        <span id="liveText">Connecting</span>
+      </span>
+    </div>
+
+    <button class="scope-trigger" id="scopeBtn" type="button" title="Select computer scope" aria-label="Computer scope" aria-haspopup="menu" aria-expanded="false" aria-controls="scopePopover">
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+      <span id="scopeLabel">All computers</span>
+      <svg class="scope-caret" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+
+    <div class="top-actions">
+      <button class="icon-btn" id="refreshBtn" type="button" title="Refresh usage &amp; live limits" aria-label="Refresh usage and live limits">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+        </svg>
+      </button>
+      <button class="icon-btn" id="tabBtn" type="button" title="Collapse to 40px edge-tab" aria-label="Shrink to tab">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="18" height="8" rx="4"/><circle cx="7.5" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+      </button>
+      <button class="icon-btn close-btn" id="closeBtn" type="button" title="Close" aria-label="Close window">
+        <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main scrollable feed -->
+  <div class="scroll-body" id="scrollBody">
+    <div class="section-stack" id="sectionStack" data-active-view="limits">
+      <div class="notice-banner" id="noticeBanner"></div>
+      <div class="err-banner" id="errorBanner" role="alert" hidden></div>
+
+      <!-- Limits: one group per provider or profile, most urgent first -->
+      <section class="sec providers-section" id="providersCard" aria-label="Limits">
+        <div class="sh" title="Click a provider for its tokens and models. Drag to sort, or focus a provider and press Alt+Up or Alt+Down to move it.">
+          <h2 class="sec-title" id="providersTitle">Active quotas</h2>
+          <span class="sec-sub" id="providersSub">most urgent first</span>
+        </div>
+        <div class="provider-list" id="providerList">
+          <div class="limits-skel" role="status">
+            <span class="sr-only">Loading your AI providers…</span>
+            <div class="skel-group" aria-hidden="true"><i class="skel skel-logo"></i><i class="skel skel-line skel-w40"></i></div>
+            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
+            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
+            <div class="skel-group" aria-hidden="true"><i class="skel skel-logo"></i><i class="skel skel-line skel-w40"></i></div>
+            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Today: value, tokens, chart, range -->
+      <section class="sec hero is-loading" id="heroSection" aria-busy="true" aria-label="Spend">
+        <div class="sh">
+          <h2 class="sec-title" id="heroTitle">Today</h2>
+          <span class="sec-sub" id="heroEyebrow">API-equivalent value</span>
+        </div>
+        <div class="hv">
+          <div class="balance-value" id="heroValue">—</div>
+          <button class="subtotal-pill" id="subtotalPill" type="button" style="display:none" data-recovery-action="refresh_pricing" title="Some recorded events used models without a configured rate card — click to refresh pricing">Subtotal</button>
+          <div class="hero-stats">
+            <div class="stat-primary">
+              <span id="heroTokens">Loading usage…</span>
+              <span class="muted" id="heroTokensContext"></span>
+            </div>
+            <div class="stat-secondary" id="heroMeta">Starting local tracker…</div>
+          </div>
+        </div>
+
+        <!-- Spend per interval (bars) and running total (line) -->
+        <div class="hero-mini-chart">
+          <div class="chart-wrap" id="chartWrap" tabindex="0" role="group" aria-label="Usage timeline. Use the left and right arrow keys to inspect each interval.">
+            <svg class="chart-svg" id="chartSvg" aria-hidden="true"></svg>
+            <div class="chart-empty" id="chartEmpty">No timeline</div>
+          </div>
+          <div class="chart-axis" aria-hidden="true"><span id="chartAxisStart"></span><span id="chartAxisEnd"></span></div>
+        </div>
+
+        <!-- Time-range pills -->
+        <div class="h9-period-row">
+          <div class="period-bar" id="periodBar">
+            <div class="period-indicator" id="periodIndicator"></div>
+            <button class="period-pill active" data-period="today" type="button">Today</button>
+            <button class="period-pill" data-period="week" type="button">7 days</button>
+            <button class="period-pill" data-period="month" type="button" title="This calendar month">Month</button>
+            <button class="period-pill" data-period="all" type="button">All</button>
+          </div>
+          <button class="h9-more-btn" id="h9MoreRangeBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="h9RangePopover" aria-label="More time ranges" hidden>
+            <span id="h9MoreRangeLabel">More</span>
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </div>
+
+        <!-- H9 analytics -->
+        <div class="h9-controls" id="h9Controls" hidden>
+          <div class="h9-tool-bar" id="h9ToolBar" role="radiogroup" aria-label="Tool filter" hidden></div>
+        </div>
+
+        <!-- Rate, cache and plan summary -->
+        <div class="summary-grid hero-summary">
+          <div class="summary-cell" title="Average API-equivalent value across the shown period">
+            <span class="summary-label">Burn rate</span>
+            <span class="summary-val" id="metricRate">—</span>
+            <span class="summary-note" id="metricRateNote">per day</span>
+          </div>
+          <div class="summary-cell" title="Share of prompt tokens served from cache (cached, fresh and cache writes)">
+            <span class="summary-label">Cache hit</span>
+            <span class="summary-val" id="metricCache">—</span>
+            <span class="summary-note" id="metricCacheNote">of input</span>
+          </div>
+          <div class="summary-cell" id="metricPlansCell" title="API-equivalent value versus your configured plan cost over the same span">
+            <span class="summary-label">Value vs plans</span>
+            <span class="summary-val" id="metricPlans">—</span>
+            <span class="summary-note" id="metricPlansNote">of plan cost</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- H10 ops/hud -->
+      <section class="sec running-section" id="runningNowCard" aria-label="Running now" hidden>
+        <div class="sh">
+          <h2 class="sec-title">Running now</h2>
+          <span class="sec-sub" id="runningNowCount">0 live</span>
+        </div>
+        <p class="sec-hint" id="runningNowHint" hidden></p>
+        <div class="running-list" id="runningNowList"></div>
+      </section>

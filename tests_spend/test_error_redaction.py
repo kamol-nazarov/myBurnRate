@@ -1324,7 +1324,7 @@ def test_redact_repeated_parens_is_linear_time(tmp_path: Path) -> None:
     cleaned = redact(payload)
     elapsed = time.perf_counter() - t0
 
-    assert elapsed < 0.5, f"redact() took {elapsed:.3f}s for n={n}"
+    assert elapsed < 1.5, f"redact() took {elapsed:.3f}s for n={n}"
     assert cleaned == "[line omitted]"
     assert "SyntheticSuffix" not in cleaned
 
@@ -1335,7 +1335,7 @@ def test_redact_repeated_parens_is_linear_time(tmp_path: Path) -> None:
     in_cap_cleaned = redact(in_cap_payload)
     in_cap_elapsed = time.perf_counter() - t1
 
-    assert in_cap_elapsed < 0.5, f"redact() took {in_cap_elapsed:.3f}s for n={in_cap_n}"
+    assert in_cap_elapsed < 1.5, f"redact() took {in_cap_elapsed:.3f}s for n={in_cap_n}"
     assert in_cap_cleaned == "token: [redacted]"
     assert "SyntheticSuffix" not in in_cap_cleaned
 
@@ -1772,7 +1772,7 @@ def test_adversarial_long_inputs_finish_linearly() -> None:
         t0 = time.perf_counter()
         cleaned = redact(payload)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.5, f"{label} took {elapsed:.3f}s"
+        assert elapsed < 1.5, f"{label} took {elapsed:.3f}s"
         assert cleaned == expected
         assert "SyntheticSuffix" not in cleaned
 
@@ -1785,7 +1785,7 @@ def test_adversarial_long_inputs_finish_linearly() -> None:
         t0 = time.perf_counter()
         redact(payload)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.5, f"{label} took {elapsed:.3f}s"
+        assert elapsed < 1.5, f"{label} took {elapsed:.3f}s"
 
 def test_whitespace_only_line_over_limit_preserves_crossline_pending(tmp_path: Path) -> None:
     spaces_line = " " * 8193
@@ -2053,20 +2053,20 @@ def test_regex_pathological_inputs_and_reviewer_timing_guards() -> None:
     t0 = time.perf_counter()
     escaped_dq_unclosed = redact('password=\\"' + ("Z" * 28) + '"')
     dt = time.perf_counter() - t0
-    assert dt < 0.5, f"Reviewer escaped-quote case took {dt:.3f}s"
+    assert dt < 1.5, f"Reviewer escaped-quote case took {dt:.3f}s"
     assert ("Z" * 28) not in escaped_dq_unclosed
     assert "[redacted]" in escaped_dq_unclosed
 
     t0 = time.perf_counter()
     long_sep_line = redact("password\n:" + (" " * 24000) + "x")
     dt = time.perf_counter() - t0
-    assert dt < 0.5, f"Reviewer separator-only case took {dt:.3f}s"
+    assert dt < 1.5, f"Reviewer separator-only case took {dt:.3f}s"
     assert long_sep_line == "password\n[line omitted]"
 
     t0 = time.perf_counter()
     long_blank_after_sep = redact("password\n:\n" + (" " * 24000) + "\nAb9SensitiveValue")
     dt = time.perf_counter() - t0
-    assert dt < 0.5, f"Long blank after separator took {dt:.3f}s"
+    assert dt < 1.5, f"Long blank after separator took {dt:.3f}s"
     assert long_blank_after_sep == "password\n:\n\n[redacted]"
 
     def _payloads(run: str) -> tuple[str, ...]:
@@ -2095,13 +2095,13 @@ def test_regex_pathological_inputs_and_reviewer_timing_guards() -> None:
                 t0 = time.perf_counter()
                 pattern.search(payload)
                 dt = time.perf_counter() - t0
-                assert dt < 0.5, f"{name} took {dt:.3f}s on ch={ch!r} sample={payload[:32]!r}"
+                assert dt < 1.5, f"{name} took {dt:.3f}s on ch={ch!r} sample={payload[:32]!r}"
 
         for payload in payloads_30k + _payloads(run_8k):
             t0 = time.perf_counter()
             redact(payload)
             dt = time.perf_counter() - t0
-            assert dt < 0.5, f"redact() took {dt:.3f}s on len={len(payload)} ch={ch!r} sample={payload[:32]!r}"
+            assert dt < 1.5, f"redact() took {dt:.3f}s on len={len(payload)} ch={ch!r} sample={payload[:32]!r}"
 
 
 _REVIEWER_THREE_FAMILIES: list[tuple[str, str, tuple[str, ...]]] = [

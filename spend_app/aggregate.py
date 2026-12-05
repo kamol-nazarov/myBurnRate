@@ -10,10 +10,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from pathlib import Path
-from functools import lru_cache
 from zoneinfo import ZoneInfo
 
-from spend_app.db import EXACT_USAGE_SOURCES, connect, usage_cache_revision
+from spend_app.db import EXACT_USAGE_SOURCES, connect_readonly, usage_cache_revision
 from spend_app.organization import (
     ORGANIZATION_SOURCES,
     PROVIDER_COST_ID_SQL,
@@ -30,6 +29,13 @@ from spend_app.subscriptions import daily_cost
 from spend_app.plan_service import effective_terms, plan_has_ended
 from spend_app.opencode_providers import provider_tool_color, provider_tool_name
 from spend_app.adapters.unchanged import pricing_digest
+
+
+def _snapshot_pricing(pricing: PricingEngine | None):
+    snapshot_fn = getattr(pricing, "snapshot_engine", None)
+    if callable(snapshot_fn):
+        return snapshot_fn()
+    return pricing
 
 
 CENTS = Decimal("0.01")
@@ -101,11 +107,11 @@ def reset_memo() -> None:
 
 def evict_database_memo(database_path: Path | str) -> int:
     """Drop all cached entries belonging to a specific SQLite database path."""
-    target = str(database_path)
+    targets = {str(database_path), str(Path(database_path).resolve())}
     removed = 0
     with _MEMO_LOCK:
         for bucket in _MEMO.values():
-            dead = [k for k in bucket if k and str(k[0]) == target]
+            dead = [k for k in bucket if k and str(k[0]) in targets]
             for k in dead:
                 bucket.pop(k, None)
                 removed += 1
@@ -132,7 +138,7 @@ def data_clock(database_path: Path, cadence_seconds: int, now: datetime | None =
     """
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     try:
-        with connect(database_path) as connection:
+        with connect_readonly(database_path) as connection:
             latest = connection.execute(
                 "SELECT MAX(finished_at) FROM ingest_runs WHERE status IN ('success', 'partial')"
             ).fetchone()[0]
@@ -211,8 +217,9 @@ def aggregate_summary_cached(
     computation would produce for that instant.
     """
     now = (now or datetime.now(UTC)).astimezone(UTC)
+    pricing = _snapshot_pricing(pricing)
     window = resolve_window(window_key, now=now, timezone=timezone)
-    with connect(database_path) as connection:
+    with connect_readonly(database_path) as connection:
         window = _actualize_all_window(connection, window, timezone)
         fingerprint = _summary_state_fingerprint(connection, window, tool)
         machines = list_machines(connection, now=now)
@@ -1328,12 +1335,39 @@ def _try_price_event(pricing: PricingEngine, event: dict) -> tuple[Decimal | Non
         return None, None
 
 
-@lru_cache(maxsize=100000)
-def _enrich_one(items: tuple, pricing: PricingEngine) -> dict:
-    # Include every persisted field and the engine identity: edits and new
-    # pricing automatically invalidate this event without expiring history.
+_ENRICH_CACHE: OrderedDict[tuple[tuple, str], dict] = OrderedDict()
+_ENRICH_CACHE_LOCK = threading.Lock()
+_ENRICH_CACHE_MAX = 100000
+
+
+def _clear_enrich_cache() -> None:
+    with _ENRICH_CACHE_LOCK:
+        _ENRICH_CACHE.clear()
+
+
+def _enrich_one(items: tuple, pricing: PricingEngine, pricing_key: str | None = None) -> dict:
+    # Include every persisted field and the pricing content digest: edits and
+    # in-place pricing refreshes automatically invalidate this event without
+    # stale cache hits or concurrent re-insertions.
+    engine = _snapshot_pricing(pricing)
+    digest = pricing_key if pricing_key is not None else pricing_digest(engine)
+    cache_key = (items, digest)
+    with _ENRICH_CACHE_LOCK:
+        hit = _ENRICH_CACHE.get(cache_key)
+        if hit is not None:
+            _ENRICH_CACHE.move_to_end(cache_key)
+            return hit
     event = dict(items)
-    return _enrich([event], pricing, _cache=False)[0]
+    enriched = _enrich([event], engine, _cache=False)[0]
+    with _ENRICH_CACHE_LOCK:
+        _ENRICH_CACHE[cache_key] = enriched
+        _ENRICH_CACHE.move_to_end(cache_key)
+        while len(_ENRICH_CACHE) > _ENRICH_CACHE_MAX:
+            _ENRICH_CACHE.popitem(last=False)
+    return enriched
+
+
+_enrich_one.cache_clear = _clear_enrich_cache  # type: ignore[attr-defined]
 
 
 def _event_when(event: dict) -> datetime:
@@ -1359,8 +1393,10 @@ def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cac
     (partial coverage) instead of failing the whole summary.
     """
     del _authority  # retained in the signature for caller compatibility
+    pricing = _snapshot_pricing(pricing)
     if _cache and len(events) <= 4096:
-        return [_enrich_one(tuple(event.items()), pricing) for event in events]
+        digest = pricing_digest(pricing)
+        return [_enrich_one(tuple(event.items()), pricing, digest) for event in events]
     output = []
     for event in events:
         when = _event_when(event)
@@ -2123,6 +2159,7 @@ def _seven_day_pace(
     Both averages share the same denominator: complete local days with at
     least one record in the last seven (today is excluded).
     """
+    pricing = _snapshot_pricing(pricing)
     zone = ZoneInfo(timezone)
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone)
@@ -2360,13 +2397,14 @@ def aggregate_nav(
     cadence_minutes: float | None = None,
     now: datetime | None = None,
 ) -> dict:
+    pricing = _snapshot_pricing(pricing)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     if cadence_minutes is not None:
         cadence_seconds = int(cadence_minutes * 60)
     zone = ZoneInfo(timezone)
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
-    with connect(database_path) as connection:
+    with connect_readonly(database_path) as connection:
         today = _tracked_value(
             connection,
             pricing,
@@ -2412,6 +2450,8 @@ def _month_usage(
     whether that tool's month-to-date reference value is fully priced, which
     gates any plan-underuse commentary.
     """
+
+    pricing = _snapshot_pricing(pricing)
 
     def compute() -> tuple[TrackedParts, dict[str, Decimal], dict[str, bool]]:
         events, unpriced = _load_usage_events(connection, start, end, tool, machine)
@@ -2463,6 +2503,8 @@ def _heatmap_cells(
     zone: ZoneInfo,
     machine: str = "all",
 ) -> dict[tuple[int, int], Decimal]:
+    pricing = _snapshot_pricing(pricing)
+
     def compute() -> dict[tuple[int, int], Decimal]:
         events, unpriced = _load_usage_events(connection, start, end, tool, machine)
         enriched = _enrich(events, pricing, _cost_buckets(connection, start, end, machine))
@@ -2603,10 +2645,11 @@ def aggregate_summary(
     activity: list[dict] | None = None,
     machine: str = "all",
 ) -> dict:
+    pricing = _snapshot_pricing(pricing)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     window = resolve_window(window_key, now=now, timezone=timezone)
     zone = ZoneInfo(timezone)
-    with connect(database_path) as connection:
+    with connect_readonly(database_path) as connection:
         window = _actualize_all_window(connection, window, timezone)
         events, unpriced_events = _load_usage_events(connection, window.start, window.end, tool, machine)
         charge_conflicts: list[str] = []
@@ -3142,10 +3185,11 @@ def aggregate_entity(
 ) -> dict:
     if kind not in {"model", "tool"}:
         raise ValueError("kind must be model or tool")
+    pricing = _snapshot_pricing(pricing)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     window = resolve_window(window_key, now=now, timezone=timezone)
     zone = ZoneInfo(timezone)
-    with connect(database_path) as connection:
+    with connect_readonly(database_path) as connection:
         window = _actualize_all_window(connection, window, timezone)
         selected_tool = tool if kind == "model" and tool and tool != "all" else None
         tool_filter = key if kind == "tool" else selected_tool or "all"
@@ -3359,13 +3403,20 @@ def aggregate_health_cached(
     it reads can change, so the payload is reused per (clock, fingerprint).
     """
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    with connect(database_path) as connection:
+    engine = _snapshot_pricing(pricing)
+    with connect_readonly(database_path) as connection:
         fingerprint = _health_state_fingerprint(connection)
-    key = (str(database_path), timezone, _iso(now), pricing, fingerprint)
+    key = (
+        str(database_path),
+        timezone,
+        _iso(now),
+        pricing_digest(engine) if engine is not None else None,
+        fingerprint,
+    )
     return _memo(
         "health",
         key,
-        lambda: aggregate_health(database_path=database_path, now=now, timezone=timezone, pricing=pricing),
+        lambda: aggregate_health(database_path=database_path, now=now, timezone=timezone, pricing=engine),
     )
 
 
@@ -3429,9 +3480,10 @@ def aggregate_health(
     timezone: str = "UTC",
     pricing: PricingEngine | None = None,
 ) -> dict:
+    pricing = _snapshot_pricing(pricing)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     since = _iso(now - timedelta(hours=24))
-    with connect(database_path) as connection:
+    with connect_readonly(database_path) as connection:
         sources = [row[0] for row in connection.execute("SELECT DISTINCT source FROM ingest_runs")]
         ingest = []
         for source in sorted(sources):

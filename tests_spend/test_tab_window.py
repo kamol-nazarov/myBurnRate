@@ -632,36 +632,51 @@ def test_animated_region_unfurls_down_and_up_and_retracts_cleanly(host, monkeypa
 
     if sys.platform != "win32":
         pytest.skip("Windows region animation only")
+
+    def wait_until(predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with host._lock:
+                if predicate():
+                    return True
+            time.sleep(0.005)
+        with host._lock:
+            return bool(predicate())
+
     regions = []
     monkeypatch.setattr(host, "_set_region", lambda rects: regions.append(rects))
-    monkeypatch.setattr(host, "OPEN_ANIM_DURATION", 0.04)
-    monkeypatch.setattr(host, "CLOSE_ANIM_DURATION", 0.03)
+    monkeypatch.setattr(host, "OPEN_ANIM_DURATION", 0.08)
+    monkeypatch.setattr(host, "CLOSE_ANIM_DURATION", 0.06)
     monkeypatch.setattr(host, "ANIM_FRAME_SEC", 0.004)
     host.window.native = object()  # enables real Win32 region animation path
     host.set_base(260)
     regions.clear()
 
+    expected_down = [(0, 0, 260, 40, 20), (0, 46, 356, 256, 14)]
     host.expand(356, 256, (0, 356, 210))
-    time.sleep(0.12)
+    assert wait_until(lambda: host._anim_card_h >= 210.0 and bool(regions) and regions[-1] == expected_down)
     assert len(regions) >= 2
     # Intermediate frame started smaller and ended at exact full height 256
     assert regions[0][1][3] < regions[-1][1][3]
-    assert regions[-1] == [(0, 0, 260, 40, 20), (0, 46, 356, 256, 14)]
+    assert regions[-1] == expected_down
 
     # Smooth collapse retracts back to the 40px pill
+    expected_pill = [(0, 0, 260, 40, 20)]
     regions.clear()
     host.collapse()
-    time.sleep(0.12)
+    assert wait_until(lambda: host._expanded is None and bool(regions) and regions[-1] == expected_pill)
     assert host._expanded is None
-    assert regions[-1] == [(0, 0, 260, 40, 20)]
+    assert regions[-1] == expected_pill
 
     # Upward animation anchors the card bottom right above the pill (y = 210)
+    expected_up = [(0, 216, 260, 256, 20), (0, 0, 356, 210, 14)]
     monkeypatch.setattr(native_geometry, "window_rect", lambda hwnd: Rect(100, 980, 360, 1020))
     regions.clear()
     host.expand(356, 256, (0, 356, 210))
-    time.sleep(0.12)
+    assert wait_until(lambda: host._anim_card_h >= 210.0 and bool(regions) and regions[-1] == expected_up)
+    assert len(regions) >= 2
     assert regions[0][1][3] == 210 and regions[0][1][1] > 0  # rose upward from y=210
-    assert regions[-1] == [(0, 216, 260, 256, 20), (0, 0, 356, 210, 14)]
+    assert regions[-1] == expected_up
     host.collapse(instant=True)
     assert host._expanded is None
 

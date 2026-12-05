@@ -119,7 +119,7 @@ def test_invisible_full_fallback_never_commits_and_tray_can_retry(tmp_path):
     assert main_win.visible and not tab_win.visible and bridge.surface == "full"
 
 
-def test_a_second_launch_is_logged_so_a_surprise_full_window_can_be_explained(caplog, monkeypatch):
+def test_a_second_launch_is_logged_so_a_surprise_full_window_can_be_explained(caplog, monkeypatch, tmp_path):
     import sys
     import types
 
@@ -160,6 +160,10 @@ def test_a_second_launch_is_logged_so_a_surprise_full_window_can_be_explained(ca
 
     fake.create_window = create_window
     fake.start = lambda **kw: None
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("BURNRATE_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setattr(ww.tempfile, "gettempdir", lambda: str(temp_dir))
     monkeypatch.setitem(sys.modules, "webview", fake)
     monkeypatch.setattr(ww, "ActivationListener", Listener)
     monkeypatch.setattr(ww, "_focus_existing_window", lambda title: False)

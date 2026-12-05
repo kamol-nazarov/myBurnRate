@@ -616,13 +616,25 @@ button, input {
 }
 
 .subtotal-pill {
+  font-family: inherit;
   font-size: 10.5px;
   font-weight: 600;
-  padding: 1.5px 6px;
+  padding: 1.5px 7px;
   border-radius: 999px;
+  border: 1px solid var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent);
   transform: translateY(-2px);
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.subtotal-pill:hover {
+  background: var(--surface-raised);
+  border-color: var(--accent);
+}
+.subtotal-pill:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .hero-stats {
@@ -2487,6 +2499,113 @@ form.ob-panel, form.inline-editor, form.hub-form { margin: 0; }
   min-height: 92px;
   user-select: text;
 }
+.ob-connect-all-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ob-connect-all-bar .btn-primary {
+  width: 100%;
+  justify-content: center;
+}
+.ob-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ob-quick-connect {
+  font-size: 10.5px;
+  padding: 3px 8px;
+}
+.ob-more-tools {
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.ob-more-tools > summary {
+  padding: 8px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.ob-more-tools > summary::-webkit-details-marker { display: none; }
+.ob-more-tools > summary:hover {
+  background: var(--row-hover);
+  color: var(--ink);
+}
+.ob-more-tools .ob-list {
+  border: none;
+  border-top: 1px solid var(--divider);
+  border-radius: 0;
+}
+.ob-plan-list {
+  display: grid;
+  gap: 8px;
+}
+.ob-plan-card {
+  padding: 9px 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 11px;
+  background: var(--accent-soft);
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.ob-plan-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ob-plan-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ob-plan-price-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--ink);
+  font-weight: 600;
+}
+.ob-plan-price-input {
+  width: 78px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.ob-plan-cadence {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+.ob-plan-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.h11-diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hotkey-status-wrap {
+  padding: 0 12px 8px;
+}
 
 /* <!-- H5 --> */
 @keyframes cloudStageIn {
@@ -3127,6 +3246,129 @@ html.is-comfortable .quick-plan-banner { padding: 11px 12px; }
 .diag-ingest-meta { font-size: 10.5px; color: var(--ink-secondary); line-height: 1.35; overflow-wrap: anywhere; }
 @media (max-width: 420px) {
   .diag-ingest-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.diag-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.diag-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.diag-health-results {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+}
+.diag-health-results[hidden] { display: none !important; }
+.diag-health-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+.diag-item-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.recovery-btn {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  white-space: nowrap;
+}
+.notice-actions,
+.h5-err-actions,
+.h9-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+}
+.h9-banner-actions[hidden] { display: none !important; }
+.err-banner-copy {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.sync-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.sync-meta-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+.sync-meta-pill.is-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+.provider-recovery-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 5px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+}
+.provider-recovery-text {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn);
+}
+.quick-plan-banner {
+  flex-wrap: wrap;
+}
+.quick-plan-price-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.quick-plan-price-input {
+  width: 66px;
+  padding: 2px 5px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.quick-plan-err {
+  flex: 1 0 100%;
+}
+.quick-plan-err[hidden] {
+  display: none !important;
 }
 
 /* H9 analytics */
@@ -5925,7 +6167,7 @@ html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
         </div>
         <div class="hv">
           <div class="balance-value" id="heroValue">—</div>
-          <span class="subtotal-pill" id="subtotalPill" style="display:none" title="Some recorded events used models without a configured rate card">Subtotal</span>
+          <button class="subtotal-pill" id="subtotalPill" type="button" style="display:none" data-recovery-action="refresh_pricing" title="Some recorded events used models without a configured rate card — click to refresh pricing">Subtotal</button>
           <div class="hero-stats">
             <div class="stat-primary">
               <span id="heroTokens">Loading usage…</span>
@@ -6002,6 +6244,9 @@ html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
           </div>
           <p class="h9-banner-note" id="h9CoverageNote"></p>
           <p class="h9-banner-meta" id="h9CoverageUnpriced" hidden></p>
+          <div class="h9-banner-actions" id="h9CoverageActions" hidden>
+            <button class="btn-secondary recovery-btn" id="h9RefreshPricingBtn" type="button" data-recovery-action="refresh_pricing">Refresh pricing</button>
+          </div>
         </div>
 
         <div class="h9-kpi-grid" id="h9KpiGrid">
@@ -6286,6 +6531,20 @@ html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
       <button class="ops-pill" id="diagRefreshBtn" type="button" aria-label="Refresh diagnostics">Refresh</button>
     </div>
 
+    <article class="diag-card" id="diagHealthRepairCard">
+      <div class="diag-card-head">
+        <div>
+          <span class="diag-eyebrow">Self-check &amp; support</span>
+          <h2 class="diag-heading">Health check &amp; repair</h2>
+        </div>
+      </div>
+      <div class="diag-action-row">
+        <button class="btn-primary" id="diagRunHealthRepairBtn" type="button" data-recovery-action="health_repair">Run health check &amp; repair</button>
+        <button class="btn-secondary" id="diagExportBundleBtn" type="button" data-recovery-action="export_bundle">Export support bundle (.zip)</button>
+      </div>
+      <div class="diag-health-results" id="diagHealthResults" hidden></div>
+    </article>
+
     <article class="diag-card">
       <span class="diag-eyebrow">Computers &amp; collection</span>
       <h2 class="diag-heading">Freshness</h2>
@@ -6305,9 +6564,14 @@ html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
       <div class="diag-list" id="diagQuotasList"></div>
     </article>
 
-    <article class="diag-card">
-      <span class="diag-eyebrow">Pricing</span>
-      <h2 class="diag-heading">Unpriced models</h2>
+    <article class="diag-card" id="diagPricingCard">
+      <div class="diag-card-head">
+        <div>
+          <span class="diag-eyebrow">Pricing</span>
+          <h2 class="diag-heading">Unpriced models</h2>
+        </div>
+        <button class="btn-secondary recovery-btn" id="diagRefreshPricingBtn" type="button" data-recovery-action="refresh_pricing">Refresh pricing</button>
+      </div>
       <div class="diag-list" id="diagPricingList"></div>
     </article>
 
@@ -6512,6 +6776,7 @@ const state = {
   diagnosticsData: null,
   savedOverviewScrollTop: 0,
   lastPlanCheckAt: 0,
+  savingQuickPlan: false,
   updateInfo: null,
   updateCheck: { status: "idle", error: "" },
   settingsData: { connections: [], machines: [], setup: {}, hubAvailable: false },
@@ -6555,7 +6820,36 @@ const state = {
   setupScan: { status: "idle", data: null, scanning: false, startedAt: "", pollTimer: 0, pollStarted: 0, progressText: "", error: "", completeBusy: false, deferBusy: false },
   notifications: { status: "idle", available: true, kinds: [], busyKey: "", testing: false, testStatus: "", testError: false },
   diagnostics: { busy: false, text: "", status: "", showBox: false, isError: false },
-  syncTrigger: { busy: false, status: "", code: "", isError: false }
+  syncTrigger: { busy: false, status: "", code: "", isError: false },
+  forceReauthSignIn: false,
+  restartingService: false,
+  pricingRefreshBusy: false,
+  quickPeekHotkey: {
+    loaded: false,
+    supported: true,
+    enabled: false,
+    shortcut: "off",
+    registered: false,
+    conflict: false,
+    error: "",
+    busy: false,
+    presets: [
+      { id: "off", label: "Off" },
+      { id: "ctrl+alt+b", label: "Ctrl+Alt+B" },
+      { id: "ctrl+shift+b", label: "Ctrl+Shift+B" },
+      { id: "win+alt+b", label: "Win+Alt+B" }
+    ]
+  },
+  diagHealth: {
+    busy: false,
+    repairBusy: false,
+    exportBusy: false,
+    data: null,
+    error: "",
+    lastActions: [],
+    exportStatus: "",
+    exportError: false
+  }
 };
 
 function syncUiBusy() {
@@ -7305,6 +7599,12 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
           </span>
         </span>
       </button>
+      ${prov.authError && prov.sourceKey && !state.demo ? `
+        <div class="provider-recovery-row">
+          <span class="provider-recovery-text">API key rejected or expired</span>
+          <button class="btn-secondary recovery-btn" type="button" data-recovery-action="update_api_key" data-source-key="${esc(prov.sourceKey)}">Update API key</button>
+        </div>
+      ` : ""}
       ${configuredSpeed ? `<div class="provider-speed" title="Saved Codex default. Individual chats or turns can select another speed.">${configuredSpeed} · configured on this PC</div>` : ""}
       ${summary.bars.length ? `<div class="pc-bars" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${summary.bars.join("")}</div>` : ""}
       ${summary.note ? `<div class="pc-note">${esc(summary.note)}</div>` : ""}
@@ -7377,7 +7677,10 @@ function showLoadError(res, fallback) {
   const { code, message } = loadErrorParts(res, fallback);
   const stale = !!state.report;
   const banner = document.getElementById("errorBanner");
-  banner.innerHTML = `<span>${esc(message)}</span>${code ? `<code>${esc(code)}</code>` : ""}${stale ? `<small>Showing the last known values.</small>` : ""}`;
+  const restartBtn = code === "APP-901"
+    ? `<button class="btn-secondary recovery-btn" id="errorRestartServiceBtn" type="button" data-recovery-action="restart_service">Restart service</button>`
+    : "";
+  banner.innerHTML = `<div class="err-banner-copy"><span>${esc(message)}</span>${code ? `<code>${esc(code)}</code>` : ""}${stale ? `<small>Showing the last known values.</small>` : ""}</div>${restartBtn}`;
   banner.hidden = false;
   document.getElementById("sectionStack").classList.toggle("is-stale", stale);
 }
@@ -7684,6 +7987,107 @@ function updateGlanceBar(data, providers) {
   }
 }
 
+function renderNoticeBanner(data, providers = null) {
+  const banner = document.getElementById("noticeBanner");
+  if (!banner) return;
+  const provList = Array.isArray(providers) ? providers : getNormalizedProviders(data || {});
+  const notices = [];
+  if (data && data.warning) notices.push(data.warning);
+  if (data && data.organizationWarning) notices.push(data.organizationWarning);
+  if (data && data.quotaStatus === "stale") notices.push("Could not refresh limits. Showing the last known readings.");
+  if (data && data.quotaStatus === "unavailable") notices.push("Limits are unavailable.");
+  if (provList.some(t => t.organization)) {
+    notices.push("Organization API feeds carry an Org API tag because they can overlap local tool sessions.");
+  }
+  const hasExplicitSync = !!(data && Object.prototype.hasOwnProperty.call(data, "sync"));
+  const isStandaloneSync = hasExplicitSync && (
+    !data.sync
+    || (typeof data.sync === "object" && !!data.sync.role && data.sync.role !== "spoke")
+  );
+  let diagSyncChanged = false;
+  if (isStandaloneSync) {
+    if (state.diagnosticsData && state.diagnosticsData.freshness) {
+      if (state.diagnosticsData.freshness.sync !== null) diagSyncChanged = true;
+      state.diagnosticsData.freshness.sync = null;
+      if (Array.isArray(state.diagnosticsData.freshness.issues)) {
+        const beforeLen = state.diagnosticsData.freshness.issues.length;
+        state.diagnosticsData.freshness.issues = state.diagnosticsData.freshness.issues.filter(
+          item => !(item && item.kind === "sync" && item.key === "hub")
+        );
+        if (state.diagnosticsData.freshness.issues.length !== beforeLen) diagSyncChanged = true;
+      }
+    }
+  } else if (data && data.sync && typeof data.sync === "object") {
+    const liveErr = String(data.sync.lastError || data.sync.lastSyncError || "").trim();
+    const liveHealthy = !liveErr && !data.sync.failing && !data.sync.circuitOpen;
+    if (liveHealthy && state.diagnosticsData && state.diagnosticsData.freshness && state.diagnosticsData.freshness.sync) {
+      const cachedSync = state.diagnosticsData.freshness.sync;
+      cachedSync.lastError = null;
+      cachedSync.failing = false;
+      cachedSync.circuitOpen = false;
+      cachedSync.nextRetrySeconds = null;
+      if (data.sync.pendingEvents !== undefined) cachedSync.pendingEvents = data.sync.pendingEvents;
+      const syncTs = data.sync.lastSyncAt || data.sync.lastSuccessAt;
+      if (syncTs) {
+        cachedSync.lastSyncAt = syncTs;
+        cachedSync.lastSuccessAt = syncTs;
+        const parsedMs = Date.parse(String(syncTs));
+        if (!Number.isNaN(parsedMs)) {
+          cachedSync.ageSeconds = Math.max(0, Math.round((Date.now() - parsedMs) / 1000));
+        }
+      } else if (data.sync.ageSeconds !== undefined) {
+        cachedSync.ageSeconds = data.sync.ageSeconds;
+      }
+      if (Array.isArray(state.diagnosticsData.freshness.issues)) {
+        state.diagnosticsData.freshness.issues = state.diagnosticsData.freshness.issues.filter(
+          item => !(item && item.kind === "sync" && item.key === "hub")
+        );
+      }
+      diagSyncChanged = true;
+    }
+  }
+  if (diagSyncChanged && state.diagnosticsOpen && typeof renderDiagnosticsView === "function") {
+    renderDiagnosticsView();
+  }
+  const spokeFallback = state.settingsData && state.settingsData.setup && state.settingsData.setup.spokeConfig;
+  const syncMeta = hasExplicitSync
+    ? (isStandaloneSync ? null : (data.sync || null))
+    : ((state.diagnosticsData && state.diagnosticsData.freshness && state.diagnosticsData.freshness.sync)
+      || (spokeFallback && spokeFallback.enabled ? spokeFallback : null)
+      || null);
+  const syncErrRaw = String((syncMeta && (syncMeta.lastError || syncMeta.lastSyncError)) || "").trim();
+  const warningStr = String((data && data.warning) || "");
+  const explicitRejected = syncErrRaw === "hub_rejected";
+  const explicitUnreachable = syncErrRaw === "hub_unreachable"
+    || syncErrRaw === "sync_failed"
+    || !!(syncMeta && syncMeta.circuitOpen);
+  const isHubRejected = explicitRejected
+    || (!explicitUnreachable && !!warningStr && /sign in|rejected/i.test(warningStr));
+  const isHubUnreachable = !isHubRejected && (
+    explicitUnreachable
+    || (!!warningStr && /until the hub reconnects|could not reach|reconnect your hub/i.test(warningStr))
+  );
+  if (isHubRejected && !(data && data.warning)) {
+    notices.push("Hub rejected this computer's sync credential.");
+  } else if (isHubUnreachable && !(data && data.warning)) {
+    notices.push("Could not reach the hub. Usage stays saved locally.");
+  }
+  const badgesHtml = (isHubUnreachable && syncMeta && typeof syncBackoffBadgeHtml === "function")
+    ? syncBackoffBadgeHtml(syncMeta)
+    : "";
+  const actionBtn = isHubRejected
+    ? '<button class="btn-secondary recovery-btn" id="noticeSignInBtn" type="button" data-recovery-action="sign_in">Sign in again</button>'
+    : isHubUnreachable
+      ? '<button class="btn-secondary recovery-btn" id="noticeRetrySyncBtn" type="button" data-recovery-action="retry_sync">Retry sync now</button>'
+      : "";
+  if (actionBtn || badgesHtml) {
+    banner.innerHTML = `<div class="notice-text">${esc(notices.join(" "))}</div>${badgesHtml}<div class="notice-actions">${actionBtn}</div>`;
+  } else {
+    banner.textContent = notices.join(" ");
+  }
+  banner.classList.toggle("visible", notices.length > 0 || !!actionBtn);
+}
+
 function renderReport(data, animateChart = false) {
   state.report = data;
   clearLoadError();
@@ -7697,17 +8101,7 @@ function renderReport(data, animateChart = false) {
   paintSummary(data);
   if (typeof renderHudOps === "function") renderHudOps(data);
 
-  const notices = [];
-  if (data.warning) notices.push(data.warning);
-  if (data.organizationWarning) notices.push(data.organizationWarning);
-  if (data.quotaStatus === "stale") notices.push("Could not refresh limits. Showing the last known readings.");
-  if (data.quotaStatus === "unavailable") notices.push("Limits are unavailable.");
-  if (providers.some(t => t.organization)) {
-    notices.push("Organization API feeds carry an Org API tag because they can overlap local tool sessions.");
-  }
-  const banner = document.getElementById("noticeBanner");
-  banner.textContent = notices.join(" ");
-  banner.classList.toggle("visible", notices.length > 0);
+  renderNoticeBanner(data, providers);
 
   let scopeName = data.scope === "local-fallback" ? "This computer" : "All computers";
   if (state.machine !== "all") {
@@ -7732,15 +8126,130 @@ function renderReport(data, animateChart = false) {
     return;
   }
 
+  if (state.onboarding) state.onboarding.expanded = null;
   renderLimits(providers);
 }
 
 /* ---------- Guided first run: shown instead of the provider list when nothing is connected ---------- */
 const ONBOARD_STALE_MS = 8000;
 const ONBOARD_RETRY_MS = 30000;
-state.onboarding = { status: "idle", data: null, fetching: false, fetchedAt: 0, sig: "", expanded: null, busy: false, error: "", draft: { source: "", value: "" } };
+state.onboarding = {
+  status: "idle",
+  data: null,
+  fetching: false,
+  fetchPromise: null,
+  refetchQueued: false,
+  fetchedAt: 0,
+  sig: "",
+  renderedSig: null,
+  renderedStatus: "",
+  expanded: null,
+  moreOpen: false,
+  busy: false,
+  connectAllBusy: false,
+  connectingSource: "",
+  planDrafts: {},
+  planErrors: {},
+  planBusyKey: "",
+  pendingRebuild: false,
+  pointerInAccount: false,
+  error: "",
+  draft: { source: "", value: "" }
+};
+
+const OB_ACCOUNT_CONTAINER_SEL = '.h5-ob-account, form[data-hub-account-ctx="onboarding"], form[data-cloud-ctx="onboarding"]';
+const OB_DRAFTED_INPUT_IDS = new Set([
+  "obHubAccountUser",
+  "obHubAccountPass",
+  "obHubAccountComp",
+  "ob_customHubUrlInput",
+]);
+const OB_UNDRAFTED_INPUT_IDS = [
+  "ob_cloudPairCodeInput",
+  "ob_cloudVerifyCodeInput",
+  "obHubSetupToken",
+  "ob_cloudResetEmailInput",
+  "ob_cloudResetCode",
+  "ob_cloudResetNewPass",
+  "ob_cloudResetDisconnect",
+];
+
+function onboardingSig(data) {
+  if (!data || typeof data !== "object") return "";
+  if (data.scan && typeof data.scan === "object") {
+    const stableScan = Object.assign({}, data.scan);
+    delete stableScan.checkedAt;
+    delete stableScan.progress;
+    return JSON.stringify(Object.assign({}, data, { scan: stableScan }));
+  }
+  return JSON.stringify(data);
+}
+
+function onboardingAccountFormContainer(el) {
+  if (!el || typeof el.closest !== "function") return null;
+  return el.closest(OB_ACCOUNT_CONTAINER_SEL);
+}
+
+function onboardingHasDirtyUndraftedInput(list) {
+  if (!list) return false;
+  const container = list.querySelector(OB_ACCOUNT_CONTAINER_SEL);
+  if (!container) return false;
+  const fields = container.querySelectorAll("input, textarea");
+  for (const el of fields) {
+    if (!el || el.hidden || el.disabled) continue;
+    const type = String(el.type || "").toLowerCase();
+    if (type === "hidden") continue;
+    if (OB_DRAFTED_INPUT_IDS.has(el.id)) continue;
+    if (type === "checkbox" || type === "radio") {
+      if (el.dataset.obDirty === "1" && el.checked !== !!el.defaultChecked) return true;
+      continue;
+    }
+    const val = String(el.value || "");
+    if (el.dataset.obDirty === "1" && val.trim() !== "") return true;
+    if (val !== String(el.defaultValue || "") && val.trim() !== "") return true;
+  }
+  return false;
+}
+
+function onboardingAccountFormActive() {
+  const list = document.getElementById("providerList");
+  if (!list) return false;
+  if (state.onboarding.pointerInAccount) return true;
+  const active = document.activeElement;
+  if (active && list.contains(active) && onboardingAccountFormContainer(active)) return true;
+  if ((state.accountBusy || state.cloudResetBusy) && list.querySelector(OB_ACCOUNT_CONTAINER_SEL)) return true;
+  if (onboardingHasDirtyUndraftedInput(list)) return true;
+  return false;
+}
+
+function onboardingFormInputFocused() {
+  return onboardingAccountFormActive();
+}
+
+function validatePlanPriceInput(inputEl, draftVal = "") {
+  if (inputEl && inputEl.validity && inputEl.validity.badInput) {
+    return { ok: false, error: "Enter a valid USD amount (e.g. 20 or 19.99)." };
+  }
+  const raw = String(inputEl ? inputEl.value : (draftVal ?? "")).trim();
+  if (!raw) {
+    return { ok: false, error: "Enter a monthly price between $0.01 and $1,000,000." };
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0.01 || parsed > 1000000) {
+    return { ok: false, error: "Price must be between $0.01 and $1,000,000." };
+  }
+  if (Math.round(parsed * 100) / 100 !== parsed) {
+    return { ok: false, error: "Enter a price with at most 2 decimal places." };
+  }
+  return { ok: true, value: parsed };
+}
 
 function setOnboardingChrome(on) {
+  if (!on && state.onboarding) {
+    state.onboarding.expanded = null;
+    state.onboarding.error = "";
+    state.onboarding.draft = { source: "", value: "" };
+  }
   document.getElementById("providersCard").classList.toggle("is-onboarding", on);
   document.getElementById("providersTitle").textContent = on ? "Get started" : "Active quotas";
   document.getElementById("providersSub").hidden = on;
@@ -7749,58 +8258,90 @@ function setOnboardingChrome(on) {
   if (gb) gb.hidden = on;
 }
 
-async function loadOnboarding() {
+async function loadOnboarding(opts = {}) {
   const ob = state.onboarding;
-  if (ob.fetching) return;
+  const force = !!(opts && opts.force) || ob.status === "idle";
+  if (ob.fetching && ob.fetchPromise) {
+    if (force) ob.refetchQueued = true;
+    try { await ob.fetchPromise; } catch (err) {}
+    if (ob.fetching && ob.fetchPromise) {
+      try { await ob.fetchPromise; } catch (err) {}
+    }
+    if (!ob.refetchQueued && ob.status !== "idle") return;
+  }
   if (!apiHas("get_onboarding_data")) {
+    ob.refetchQueued = false;
     ob.status = "failed";
     ob.fetchedAt = Date.now() + 1e12;
     return;
   }
+  ob.refetchQueued = false;
   ob.fetching = true;
-  let next = null;
-  let scanRes = null;
-  try {
-    const [obSettled, scanSettled] = await Promise.allSettled([
-      window.pywebview.api.get_onboarding_data(),
-      apiHas("get_setup_scan") ? window.pywebview.api.get_setup_scan() : Promise.resolve(null)
-    ]);
-    const res = obSettled.status === "fulfilled" ? obSettled.value : null;
-    if (res && res.ok && (Array.isArray(res.tools) || Array.isArray(res.apiSources))) next = res;
-    scanRes = scanSettled.status === "fulfilled" ? scanSettled.value : null;
-  } catch (err) { next = null; }
-  if (scanRes && scanRes.ok) {
-    state.setupScan.data = scanRes;
-    state.setupScan.status = "ready";
-    state.setupScan.error = "";
-    if (next) next = Object.assign({}, next, { scan: scanRes });
-  } else if (scanRes && scanRes.error) {
-    state.setupScan.error = String(scanRes.error);
-    state.setupScan.status = "failed";
-  }
-  ob.fetching = false;
-  ob.fetchedAt = Date.now();
-  const sig = next ? JSON.stringify(next) : "";
-  const changed = ob.status !== (next ? "ready" : "failed") || sig !== ob.sig;
-  ob.data = next;
-  ob.sig = sig;
-  ob.status = next ? "ready" : "failed";
-  const stillEmpty = !state.report || !getNormalizedProviders(state.report).length;
-  if (changed && stillEmpty) rebuildOnboarding();
+  if (ob.status === "idle" || !ob.data) ob.status = "loading";
+  const run = (async () => {
+    let next = null;
+    let scanRes = null;
+    try {
+      const [obSettled, scanSettled] = await Promise.allSettled([
+        window.pywebview.api.get_onboarding_data(),
+        apiHas("get_setup_scan") ? window.pywebview.api.get_setup_scan() : Promise.resolve(null)
+      ]);
+      const res = obSettled.status === "fulfilled" ? obSettled.value : null;
+      if (res && res.ok && (Array.isArray(res.tools) || Array.isArray(res.apiSources))) next = res;
+      scanRes = scanSettled.status === "fulfilled" ? scanSettled.value : null;
+    } catch (err) { next = null; }
+    if (scanRes && scanRes.ok) {
+      state.setupScan.data = scanRes;
+      state.setupScan.status = "ready";
+      state.setupScan.error = "";
+      if (next) next = Object.assign({}, next, { scan: scanRes });
+    } else if (scanRes && scanRes.error) {
+      state.setupScan.error = String(scanRes.error);
+      state.setupScan.status = "failed";
+    }
+    const invalidatedDuringFetch = ob.status === "idle";
+    const needsRefetch = invalidatedDuringFetch || ob.refetchQueued;
+    ob.fetching = false;
+    ob.fetchPromise = null;
+    if (needsRefetch && !next) {
+      return loadOnboarding({ force: true });
+    }
+    ob.fetchedAt = Date.now();
+    const sig = onboardingSig(next);
+    const changed = ob.status !== (next ? "ready" : "failed") || sig !== ob.sig;
+    ob.data = next;
+    ob.sig = sig;
+    ob.status = next ? "ready" : "failed";
+    const stillEmpty = !state.report || !getNormalizedProviders(state.report).length;
+    if (changed && stillEmpty) rebuildOnboarding();
+    if (needsRefetch) {
+      return loadOnboarding({ force: true });
+    }
+  })();
+  ob.fetchPromise = run;
+  return run;
 }
 
 function renderOnboarding() {
   const ob = state.onboarding;
   const age = Date.now() - ob.fetchedAt;
+  const formTyping = onboardingFormInputFocused();
   if (ob.status === "idle") {
     ob.status = "loading";
+    loadOnboarding({ force: true });
+  } else if (ob.status === "ready" && !ob.expanded && !ob.busy && !ob.connectAllBusy && !ob.connectingSource && !ob.planBusyKey && !formTyping && age > ONBOARD_STALE_MS) {
     loadOnboarding();
-  } else if (ob.status === "ready" && !ob.expanded && !ob.busy && age > ONBOARD_STALE_MS) {
-    loadOnboarding();
-  } else if (ob.status === "failed" && age > ONBOARD_RETRY_MS) {
+  } else if (ob.status === "failed" && !formTyping && age > ONBOARD_RETRY_MS) {
     loadOnboarding();
   }
-  if ((ob.expanded || ob.busy) && document.querySelector("#providerList .ob")) return;
+  const mounted = !!document.querySelector("#providerList .ob, #providerList .empty-state");
+  if (mounted && ob.status === "loading" && ob.data) return;
+  if (mounted && (ob.expanded || ob.busy || ob.connectAllBusy || ob.connectingSource || ob.planBusyKey)) return;
+  if (mounted && ob.renderedStatus === ob.status && ob.renderedSig === ob.sig) return;
+  if (mounted && formTyping) {
+    ob.pendingRebuild = true;
+    return;
+  }
   rebuildOnboarding();
 }
 
@@ -7814,6 +8355,96 @@ function onboardingFallbackHtml() {
     </div>`;
 }
 
+function eligibleDetectedProfilesFor(t) {
+  if (!t || !Array.isArray(t.detectedProfiles)) return [];
+  return t.detectedProfiles.filter(p => p && !p.sameAccountAs && (p.candidateId || p.folder));
+}
+
+function onboardingToolRowHtml(t) {
+  const ob = state.onboarding;
+  const st = t.active ? ["Tracking", "ok"] : t.detected ? ["Detected", "accent"] : ["Not found", ""];
+  const fallback = t.active
+    ? "Usage is being recorded"
+    : t.detected
+      ? (t.manualOnly ? "Found on this PC — import manually in Settings" : "Installed on this computer")
+      : "Not found on this computer";
+  const eligibleProfiles = eligibleDetectedProfilesFor(t);
+  const profilesCount = eligibleProfiles.length;
+  const detailText = (t.detail || fallback) + (profilesCount > 0 ? ` · +${profilesCount} ${profilesCount === 1 ? "profile" : "profiles"} detected` : "");
+  const canConnectDefault = !!t.canConnect && apiHas("connect_source");
+  const canConnectProfiles = !t.canConnect && !t.manualOnly && profilesCount > 0 && apiHas("add_profile");
+  const canQuickConnect = canConnectDefault || canConnectProfiles;
+  const connectingThis = ob.connectingSource === t.source;
+  const btnLabel = connectingThis
+    ? "Connecting…"
+    : (canConnectProfiles && t.active
+      ? (profilesCount === 1 ? "Add profile" : `Add ${profilesCount} profiles`)
+      : "Connect");
+  return `
+    <div class="ob-item">
+      <div class="ob-row ${t.detected || t.active ? "" : "is-missing"}">
+        ${logoHtml(t.brand || t.source, "source-logo")}
+        <div class="source-info">
+          <div class="source-name">${esc(t.name || t.source)}</div>
+          <div class="source-meta">${esc(detailText)}</div>
+        </div>
+        <div class="ob-row-right">
+          <span class="state-badge ${st[1]}">${st[0]}</span>
+          ${canQuickConnect ? `<button class="btn-secondary ob-quick-connect" type="button" data-ob-connect-source="${esc(t.source)}" ${ob.connectAllBusy || ob.connectingSource ? "disabled" : ""}>${btnLabel}</button>` : ""}
+        </div>
+      </div>
+    </div>`;
+}
+
+function onboardingPlanCardsHtml(scan) {
+  const ob = state.onboarding;
+  const rawSuggestions = scan && scan.plans && Array.isArray(scan.plans.suggestions) ? scan.plans.suggestions : [];
+  if (!rawSuggestions.length) return "";
+  const dismissed = new Set(typeof getDismissedPlans === "function" ? getDismissedPlans() : []);
+  const suggestions = rawSuggestions.filter(item => item && !dismissed.has(String(item.lane || item.tool_key || "")));
+  if (!suggestions.length) return "";
+  const cards = suggestions.map(sug => {
+    const laneKey = String(sug.lane || sug.tool_key || "");
+    const defaultAmt = Number(sug.amount_usd || 0);
+    const draftVal = Object.hasOwn(ob.planDrafts, laneKey)
+      ? ob.planDrafts[laneKey]
+      : (defaultAmt > 0 ? String(defaultAmt) : "");
+    const planErr = Object.hasOwn(ob.planErrors, laneKey) ? ob.planErrors[laneKey] : "";
+    const cadence = String(sug.cadence || "monthly");
+    const cadenceShort = cadence === "monthly" ? "mo" : cadence;
+    const busy = ob.planBusyKey === laneKey;
+    return `
+      <div class="ob-plan-card" data-ob-plan-lane="${esc(laneKey)}">
+        <div class="ob-plan-head">
+          ${logoHtml(sug.tool_key || laneKey, "source-logo")}
+          <div class="source-info">
+            <div class="source-name">${esc(sug.name || laneKey)}</div>
+            ${sug.basis ? `<div class="source-meta">${esc(sug.basis)}</div>` : ""}
+          </div>
+        </div>
+        <div class="ob-plan-controls">
+          <label class="ob-plan-price-wrap">
+            <span>$</span>
+            <input class="text-input ob-plan-price-input" type="number" min="0.01" max="1000000" step="0.01"
+              aria-label="${esc(sug.name || laneKey)} monthly price in USD"
+              data-ob-plan-price="${esc(laneKey)}" value="${esc(draftVal)}" ${busy ? "disabled" : ""}/>
+            <span class="ob-plan-cadence">/${esc(cadenceShort)}</span>
+          </label>
+          <div class="ob-plan-btns">
+            <button class="btn-primary" type="button" data-ob-plan-confirm="${esc(laneKey)}" ${busy ? "disabled" : ""}>${busy ? "Saving…" : "Confirm plan"}</button>
+            <button class="btn-ghost" type="button" data-ob-plan-dismiss="${esc(laneKey)}" ${busy ? "disabled" : ""}>Dismiss</button>
+          </div>
+        </div>
+        <div class="ob-error ob-plan-error" data-ob-plan-err="${esc(laneKey)}" role="alert"${planErr ? "" : " hidden"}>${esc(planErr)}</div>
+      </div>`;
+  }).join("");
+  return `
+    <div class="ob-group" id="obPlansGroup">
+      <div class="ob-label"><span>Confirm detected plans</span><span class="ob-count">${suggestions.length} suggested</span></div>
+      <div class="ob-plan-list">${cards}</div>
+    </div>`;
+}
+
 function onboardingHtml() {
   const ob = state.onboarding;
   const hero = `
@@ -7824,29 +8455,42 @@ function onboardingHtml() {
       <div class="ob-title">Let&#8217;s find your AI usage</div>
       <div class="ob-lede">BURNRATE reads usage from the AI tools on this computer, and can follow API balances too.</div>
     </div>`;
-  if (ob.status !== "ready" || !ob.data) {
+  if (!ob.data) {
     return `<div class="ob">${hero}<div class="ob-loading" role="status">Looking for AI tools on this computer…</div></div>`;
   }
   const d = ob.data;
   const tools = Array.isArray(d.tools) ? d.tools : [];
   const apis = Array.isArray(d.apiSources) ? d.apiSources : [];
   const found = tools.filter(t => t.detected || t.active).length;
+  const connectable = tools.filter(t => t.canConnect);
+  const profileOnlyConnectable = tools.filter(
+    t => !t.canConnect && !t.manualOnly && eligibleDetectedProfilesFor(t).length > 0
+  );
+  const eligibleProfileCount = tools.reduce(
+    (sum, t) => sum + (t && !t.manualOnly ? eligibleDetectedProfilesFor(t).length : 0),
+    0
+  );
+  const connectAllCount = connectable.length + eligibleProfileCount;
+  const manualDetected = tools.filter(t => t.manualOnly && t.detected && !t.active && !t.canConnect);
+  const scanQuickTools = [...connectable, ...profileOnlyConnectable, ...manualDetected];
+  const visibleTools = tools.filter(t => t.headline !== false || t.detected || t.active);
+  const moreTools = tools.filter(t => t.headline === false && !t.detected && !t.active);
 
-  const toolRows = tools.map(t => {
-    const st = t.active ? ["Tracking", "ok"] : t.detected ? ["Detected", "accent"] : ["Not found", ""];
-    const fallback = t.active ? "Usage is being recorded" : t.detected ? "Installed on this computer" : "Not found on this computer";
-    return `
-      <div class="ob-item">
-        <div class="ob-row ${t.detected || t.active ? "" : "is-missing"}">
-          ${logoHtml(t.brand || t.source, "source-logo")}
-          <div class="source-info">
-            <div class="source-name">${esc(t.name || t.source)}</div>
-            <div class="source-meta">${esc(t.detail || fallback)}</div>
-          </div>
-          <span class="state-badge ${st[1]}">${st[0]}</span>
-        </div>
-      </div>`;
-  }).join("");
+  const connectAllBar = connectAllCount > 0 && apiHas("connect_all_detected")
+    ? `<div class="ob-connect-all-bar">
+         <button class="btn-primary" id="obConnectAllBtn" type="button" data-ob-connect-all ${ob.connectAllBusy || ob.connectingSource ? "disabled" : ""}>
+           ${ob.connectAllBusy ? "Connecting…" : `Connect all detected (${connectAllCount})`}
+         </button>
+       </div>`
+    : "";
+
+  const toolRows = visibleTools.map(onboardingToolRowHtml).join("");
+  const moreToolsHtml = moreTools.length
+    ? `<details class="ob-more-tools"${ob.moreOpen ? " open" : ""}>
+         <summary data-ob-more-summary="1">More supported tools (${moreTools.length})</summary>
+         <div class="ob-list">${moreTools.map(onboardingToolRowHtml).join("")}</div>
+       </details>`
+    : "";
 
   const apiRows = apis.map(a => {
     const src = esc(a.source);
@@ -7894,6 +8538,7 @@ function onboardingHtml() {
 
   /* H11 settings */
   const scan = d.scan || (apiHas("get_setup_scan") ? state.setupScan.data : null);
+  const plansHtml = onboardingPlanCardsHtml(scan);
   if (scan && scan.ok) {
     const ss = state.setupScan;
     const scanBusy = !!ss.scanning || !!ss.pollTimer;
@@ -7919,8 +8564,12 @@ function onboardingHtml() {
             ${apiHas("run_setup_scan") ? `<button class="btn-secondary" type="button" data-ob-scan ${scanBusy ? "disabled" : ""}>${scanBusy ? "Scanning…" : "Recheck"}</button>` : `<span class="ob-count">${found} detected</span>`}
           </div>
           ${statusText ? `<div class="h11-status-line ${statusCls}" id="obScanStatus" role="status">${esc(statusText)}</div>` : ""}
+          ${connectAllBar}
+          ${scanQuickTools.length > 0 ? `<div class="ob-list">${scanQuickTools.map(onboardingToolRowHtml).join("")}</div>` : ""}
           ${h11ScanBodyHtml(scan, "ob")}
+          ${moreToolsHtml}
         </div>
+        ${plansHtml}
         ${apis.length ? `
           <div class="ob-group">
             <div class="ob-label"><span>Add an API balance</span></div>
@@ -7937,8 +8586,11 @@ function onboardingHtml() {
       ${tools.length ? `
         <div class="ob-group">
           <div class="ob-label"><span>Found on this computer</span><span class="ob-count">${found} detected</span></div>
+          ${connectAllBar}
           <div class="ob-list">${toolRows}</div>
+          ${moreToolsHtml}
         </div>` : ""}
+      ${plansHtml}
       ${apis.length ? `
         <div class="ob-group">
           <div class="ob-label"><span>Add an API balance</span></div>
@@ -7948,30 +8600,108 @@ function onboardingHtml() {
     </div>`;
 }
 
-function rebuildOnboarding() {
+function rebuildOnboarding(opts = {}) {
   const ob = state.onboarding;
   const list = document.getElementById("providerList");
   if (!list) return;
+  const force = !!(opts && opts.force);
+  if (!force && onboardingFormInputFocused()) {
+    ob.pendingRebuild = true;
+    return;
+  }
+  ob.pendingRebuild = false;
+  const existingMore = list.querySelector(".ob-more-tools");
+  if (existingMore) ob.moreOpen = !!existingMore.open;
   const active = document.activeElement;
   let refocus = null;
+  let activeSelStart = null;
+  let activeSelEnd = null;
   if (list.contains(active)) {
     if (active.dataset.obToggle) refocus = `[data-ob-toggle="${CSS.escape(active.dataset.obToggle)}"]`;
     else if (active.dataset.obConnect) refocus = `[data-ob-connect="${CSS.escape(active.dataset.obConnect)}"]`;
+    else if (active.dataset.obConnectSource) refocus = `[data-ob-connect-source="${CSS.escape(active.dataset.obConnectSource)}"]`;
+    else if (active.dataset.obConnectAll !== undefined) refocus = "[data-ob-connect-all]";
+    else if (active.dataset.obMoreSummary !== undefined) refocus = '[data-ob-more-summary="1"]';
+    else if (active.dataset.obPlanPrice) refocus = `[data-ob-plan-price="${CSS.escape(active.dataset.obPlanPrice)}"]`;
+    else if (active.dataset.obPlanConfirm) refocus = `[data-ob-plan-confirm="${CSS.escape(active.dataset.obPlanConfirm)}"]`;
+    else if (active.dataset.obPlanDismiss) refocus = `[data-ob-plan-dismiss="${CSS.escape(active.dataset.obPlanDismiss)}"]`;
     else if (active.dataset.consentKey) refocus = `[data-consent-key="${CSS.escape(active.dataset.consentKey)}"]`;
     else if (active.dataset.obScan !== undefined) refocus = "[data-ob-scan]";
     else if (active.dataset.obComplete !== undefined) refocus = "[data-ob-complete]";
     else if (active.dataset.obDefer !== undefined) refocus = "[data-ob-defer]";
     else if (active.dataset.obHub !== undefined) refocus = "[data-ob-hub]";
     else if (active.id) refocus = "#" + CSS.escape(active.id);
+    try {
+      if (typeof active.selectionStart === "number" && typeof active.selectionEnd === "number") {
+        activeSelStart = active.selectionStart;
+        activeSelEnd = active.selectionEnd;
+      }
+    } catch (err) {}
+  }
+  const clearAccountInputs = !!(opts && opts.clearAccountInputs);
+  const savedAccountInputs = new Map();
+  if (!clearAccountInputs) {
+    for (const id of OB_UNDRAFTED_INPUT_IDS) {
+      const el = list.querySelector("#" + CSS.escape(id));
+      if (!el) continue;
+      const type = String(el.type || "").toLowerCase();
+      if (type === "checkbox" || type === "radio") {
+        if (el.dataset.obDirty === "1" || el.checked !== !!el.defaultChecked) {
+          savedAccountInputs.set(id, {
+            isCheck: true,
+            checked: !!el.checked,
+            dirty: el.dataset.obDirty === "1" || el.checked !== !!el.defaultChecked,
+          });
+        }
+      } else {
+        const val = String(el.value || "");
+        if (el.dataset.obDirty === "1" || val !== String(el.defaultValue || "")) {
+          savedAccountInputs.set(id, {
+            isCheck: false,
+            value: val,
+            dirty: el.dataset.obDirty === "1" || val.trim() !== "",
+          });
+        }
+      }
+    }
   }
   const typing = list.querySelector(".ob-key");
   if (typing && ob.expanded && typing.id === "obKey_" + ob.expanded) ob.draft = { source: ob.expanded, value: typing.value };
+  if (ob.status !== "ready" && ob.status !== "failed" && !ob.data && !ob.fetching && list.querySelector(".h5-ob-account")) {
+    return;
+  }
   list.innerHTML = ob.status === "failed" ? onboardingFallbackHtml() : onboardingHtml();
+  if (savedAccountInputs.size > 0) {
+    for (const [id, snap] of savedAccountInputs.entries()) {
+      const nextEl = list.querySelector("#" + CSS.escape(id));
+      if (!nextEl) continue;
+      if (snap.isCheck) {
+        nextEl.checked = snap.checked;
+      } else {
+        nextEl.value = snap.value;
+      }
+      if (snap.dirty) nextEl.dataset.obDirty = "1";
+    }
+  }
+  ob.renderedSig = ob.sig;
+  ob.renderedStatus = ob.status;
+  const obAcct = list.querySelector(".h5-ob-account");
+  if (obAcct && typeof h5SyncSegThumbs === "function") h5SyncSegThumbs(obAcct, false);
+  const nextMore = list.querySelector(".ob-more-tools");
+  if (nextMore) {
+    nextMore.addEventListener("toggle", () => {
+      ob.moreOpen = !!nextMore.open;
+    });
+  }
   if (refocus) {
     const el = list.querySelector(refocus);
     if (el && !el.disabled) {
       el.focus();
-      if (el.classList.contains("ob-key")) el.setSelectionRange(el.value.length, el.value.length);
+      if (el.classList.contains("ob-key")) {
+        el.setSelectionRange(el.value.length, el.value.length);
+      } else if (activeSelStart !== null && activeSelEnd !== null) {
+        try { el.setSelectionRange(activeSelStart, activeSelEnd); } catch (err) {}
+      }
     }
   }
 }
@@ -7981,7 +8711,7 @@ function toggleOnboardingSource(source) {
   ob.expanded = ob.expanded === source ? null : source;
   ob.error = "";
   ob.draft = { source: "", value: "" };
-  rebuildOnboarding();
+  rebuildOnboarding({ force: true });
   if (ob.expanded) document.getElementById("obKey_" + ob.expanded)?.focus();
   else focusOnboardingToggle(source);
 }
@@ -7998,14 +8728,14 @@ async function connectOnboardingSource(source) {
   const entry = (ob.data.apiSources || []).find(a => a.source === source) || {};
   if (!key) {
     ob.error = "Paste your key first.";
-    rebuildOnboarding();
+    rebuildOnboarding({ force: true });
     document.getElementById("obKey_" + source)?.focus();
     return;
   }
   ob.busy = true;
   ob.error = "";
   ob.draft = { source, value: key };
-  rebuildOnboarding();
+  rebuildOnboarding({ force: true });
   let res = null;
   try {
     res = await window.pywebview.api.connect_source(source, true, key, entry.revision ?? 0);
@@ -8021,28 +8751,335 @@ async function connectOnboardingSource(source) {
     showToast(`${entry.name || "Source"} connected`);
     announce(`${entry.name || "Source"} connected`);
     await loadUsage(true, false);
+    if (!state.report || !getNormalizedProviders(state.report).length) {
+      if (ob.fetching || ob.status !== "ready") await loadOnboarding();
+      if ((!state.report || !getNormalizedProviders(state.report).length) && (ob.status === "ready" || ob.status === "failed")) {
+        rebuildOnboarding({ force: true });
+      }
+    }
   } else {
     ob.error = (res && res.error) || "That key was not accepted.";
-    rebuildOnboarding();
+    rebuildOnboarding({ force: true });
     const field = document.getElementById("obKey_" + source);
     if (field) field.focus();
   }
 }
 
+async function connectAllDetectedTools() {
+  const ob = state.onboarding;
+  if (ob.connectAllBusy || ob.connectingSource || !apiHas("connect_all_detected")) return;
+  ob.connectAllBusy = true;
+  rebuildOnboarding({ force: true });
+  let res = null;
+  try {
+    try {
+      res = await window.pywebview.api.connect_all_detected();
+    } catch (err) {
+      res = { ok: false, error: "Could not connect detected tools." };
+    }
+    if (res && res.ok) {
+      const connected = Array.isArray(res.connected) ? res.connected : [];
+      const failed = Array.isArray(res.failed) ? res.failed : [];
+      let msg = "";
+      if (connected.length > 0 && failed.length > 0) {
+        msg = `Connected ${connected.length} ${connected.length === 1 ? "tool" : "tools"}; ${failed.length} failed`;
+      } else if (connected.length > 0) {
+        msg = `Connected ${connected.length} detected ${connected.length === 1 ? "tool" : "tools"}`;
+      } else if (failed.length > 0) {
+        msg = `Could not connect ${failed.length} ${failed.length === 1 ? "tool" : "tools"}`;
+      } else {
+        msg = "All detected tools are already connected";
+      }
+      showToast(msg);
+      announce(msg);
+      ob.status = "idle";
+      await loadOnboarding();
+      if (connected.length > 0) await loadUsage(true, false);
+    } else {
+      const firstFailedErr = res && Array.isArray(res.failed) && res.failed[0] && res.failed[0].error;
+      showToast((res && res.error) || firstFailedErr || "Could not connect detected tools");
+    }
+  } finally {
+    ob.connectAllBusy = false;
+    if ((!state.report || !getNormalizedProviders(state.report).length) && (ob.status === "ready" || ob.status === "failed")) {
+      rebuildOnboarding({ force: true });
+    }
+  }
+}
+
+async function connectDetectedLocalTool(source) {
+  const ob = state.onboarding;
+  if (!source || ob.connectAllBusy || ob.connectingSource) return;
+  const entry = ((ob.data && ob.data.tools) || []).find(t => t.source === source) || {};
+  const eligibleProfiles = eligibleDetectedProfilesFor(entry);
+  const useProfiles = !entry.canConnect && !entry.manualOnly && eligibleProfiles.length > 0;
+  if (useProfiles) {
+    if (!apiHas("add_profile")) return;
+  } else if (!entry.canConnect || !apiHas("connect_source")) {
+    return;
+  }
+  ob.connectingSource = source;
+  rebuildOnboarding({ force: true });
+  try {
+    if (useProfiles) {
+      let addedCount = 0;
+      let failedCount = 0;
+      let firstErr = "";
+      for (const prof of eligibleProfiles) {
+        const candId = String(prof.candidateId || "").trim();
+        const candFolder = String(prof.folder || prof.location || "").trim();
+        const candName = String(prof.name || "").trim();
+        let pres = null;
+        try {
+          pres = await window.pywebview.api.add_profile(source, candId, candFolder, candName);
+        } catch (err) {
+          pres = { ok: false, error: "Could not add profile." };
+        }
+        if (pres && pres.ok) {
+          addedCount += 1;
+        } else {
+          failedCount += 1;
+          if (!firstErr) firstErr = (pres && pres.error) || "Could not add profile.";
+        }
+      }
+      if (addedCount > 0) {
+        const label = entry.name || source;
+        const msg = failedCount > 0
+          ? `Connected ${addedCount} ${label} ${addedCount === 1 ? "profile" : "profiles"}; ${failedCount} failed`
+          : (addedCount === 1 ? `${label} connected` : `Connected ${addedCount} ${label} profiles`);
+        showToast(msg);
+        announce(msg);
+        ob.status = "idle";
+        await loadOnboarding();
+        await loadUsage(true, false);
+      } else {
+        showToast(firstErr || "Could not connect tool");
+      }
+      return;
+    }
+    let res = null;
+    try {
+      res = await window.pywebview.api.connect_source(
+        source,
+        false,
+        entry.location || "",
+        Number(entry.revision || 0),
+        "default"
+      );
+    } catch (err) {
+      res = { ok: false, error: "Could not connect tool." };
+    }
+    if (res && res.ok) {
+      const msg = `${entry.name || source} connected`;
+      showToast(msg);
+      announce(msg);
+      ob.status = "idle";
+      await loadOnboarding();
+      await loadUsage(true, false);
+    } else {
+      showToast((res && res.error) || "Could not connect tool");
+    }
+  } finally {
+    ob.connectingSource = "";
+    if ((!state.report || !getNormalizedProviders(state.report).length) && (ob.status === "ready" || ob.status === "failed")) {
+      rebuildOnboarding({ force: true });
+    }
+  }
+}
+
+async function confirmOnboardingPlan(laneKey) {
+  const ob = state.onboarding;
+  if (!laneKey || ob.planBusyKey) return;
+  if (!apiHas("confirm_suggested_plan")) {
+    showToast("Plan saving unavailable");
+    return;
+  }
+  const scan = (ob.data && ob.data.scan) || state.setupScan.data;
+  const suggestions = (scan && scan.plans && Array.isArray(scan.plans.suggestions)) ? scan.plans.suggestions : [];
+  const sug = suggestions.find(item => item && String(item.lane || item.tool_key || "") === laneKey);
+  if (!sug) return;
+  const input = document.querySelector(`#providerList [data-ob-plan-price="${CSS.escape(laneKey)}"]`);
+  const errEl = document.querySelector(`#providerList [data-ob-plan-err="${CSS.escape(laneKey)}"]`);
+  const check = validatePlanPriceInput(input, Object.hasOwn(ob.planDrafts, laneKey) ? ob.planDrafts[laneKey] : "");
+  if (!check.ok) {
+    ob.planErrors[laneKey] = check.error;
+    if (errEl) {
+      errEl.textContent = check.error;
+      errEl.hidden = false;
+    }
+    showToast(check.error);
+    if (input) input.focus();
+    return;
+  }
+  delete ob.planErrors[laneKey];
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.hidden = true;
+  }
+  ob.planBusyKey = laneKey;
+  rebuildOnboarding({ force: true });
+  let res = null;
+  try {
+    try {
+      res = await window.pywebview.api.confirm_suggested_plan(Object.assign({}, sug, { amount_usd: check.value }));
+    } catch (err) {
+      res = { ok: false, error: "Could not save plan." };
+    }
+    if (res && res.ok) {
+      delete ob.planDrafts[laneKey];
+      showToast(`Added ${sug.name || "plan"}`);
+      announce(`Added ${sug.name || "plan"}`);
+      state.lastPlanCheckAt = 0;
+      if (typeof h11RefreshSetupScan === "function") await h11RefreshSetupScan(true);
+      if (typeof checkSuggestedPlan === "function") await checkSuggestedPlan(true);
+      await loadUsage(true, false);
+    } else {
+      const errMsg = (res && res.error) || "Could not save plan";
+      ob.planErrors[laneKey] = errMsg;
+      showToast(errMsg);
+    }
+  } finally {
+    ob.planBusyKey = "";
+    if ((!state.report || !getNormalizedProviders(state.report).length) && (ob.status === "ready" || ob.status === "failed")) {
+      rebuildOnboarding({ force: true });
+    }
+  }
+}
+
+function dismissOnboardingPlan(laneKey) {
+  if (!laneKey) return;
+  const existing = typeof getDismissedPlans === "function" ? getDismissedPlans() : [];
+  const next = [...new Set([...existing, laneKey])];
+  try { localStorage.setItem("burnrate:hud-dismissed-plans", JSON.stringify(next)); } catch (err) {}
+  delete state.onboarding.planDrafts[laneKey];
+  delete state.onboarding.planErrors[laneKey];
+  const qp = document.getElementById("hudQuickPlan");
+  if (qp && qp.dataset.planKey === laneKey) {
+    qp.hidden = true;
+    qp.innerHTML = "";
+    delete qp.dataset.planKey;
+  }
+  state.lastPlanCheckAt = 0;
+  if (typeof checkSuggestedPlan === "function") checkSuggestedPlan(true);
+  rebuildOnboarding({ force: true });
+}
+
 function bindOnboarding() {
   const list = document.getElementById("providerList");
+  let pointerClearTimer = null;
+  const releasePointerBeforeAction = () => {
+    if (pointerClearTimer !== null) {
+      clearTimeout(pointerClearTimer);
+      pointerClearTimer = null;
+    }
+    state.onboarding.pointerInAccount = false;
+  };
   list.addEventListener("click", (e) => {
     const toggle = e.target.closest("[data-ob-toggle]");
-    if (toggle) { toggleOnboardingSource(toggle.dataset.obToggle); return; }
-    if (e.target.closest("[data-ob-scan]")) { h11RunSetupScan(); return; }
-    if (e.target.closest("[data-ob-complete]")) { h11CompleteOnboarding(); return; }
-    if (e.target.closest("[data-ob-defer]")) { h11DeferOnboarding(); return; }
+    if (toggle) { releasePointerBeforeAction(); toggleOnboardingSource(toggle.dataset.obToggle); return; }
+    if (e.target.closest("[data-ob-connect-all]")) { releasePointerBeforeAction(); connectAllDetectedTools(); return; }
+    const quickConnect = e.target.closest("[data-ob-connect-source]");
+    if (quickConnect) { releasePointerBeforeAction(); connectDetectedLocalTool(quickConnect.dataset.obConnectSource); return; }
+    const planConfirm = e.target.closest("[data-ob-plan-confirm]");
+    if (planConfirm) { releasePointerBeforeAction(); confirmOnboardingPlan(planConfirm.dataset.obPlanConfirm); return; }
+    const planDismiss = e.target.closest("[data-ob-plan-dismiss]");
+    if (planDismiss) { releasePointerBeforeAction(); dismissOnboardingPlan(planDismiss.dataset.obPlanDismiss); return; }
+    if (e.target.closest("[data-ob-scan]")) { releasePointerBeforeAction(); h11RunSetupScan(); return; }
+    if (e.target.closest("[data-ob-complete]")) { releasePointerBeforeAction(); h11CompleteOnboarding(); return; }
+    if (e.target.closest("[data-ob-defer]")) { releasePointerBeforeAction(); h11DeferOnboarding(); return; }
     if (e.target.closest("[data-ob-hub]")) openSettings("computers");
+  });
+  const markAccountFieldDirty = (target) => {
+    const field = target && target.closest ? target.closest("input, textarea") : null;
+    if (!field || !onboardingAccountFormContainer(field)) return;
+    const type = String(field.type || "").toLowerCase();
+    const dirty = (type === "checkbox" || type === "radio")
+      ? field.checked !== !!field.defaultChecked
+      : String(field.value || "").trim() !== "";
+    if (dirty) field.dataset.obDirty = "1";
+    else delete field.dataset.obDirty;
+  };
+  const flushPendingRebuildIfSafe = () => {
+    if (!state.onboarding.pendingRebuild) return;
+    if (onboardingAccountFormActive()) return;
+    const stillEmpty = !state.report || !getNormalizedProviders(state.report).length;
+    if (stillEmpty) rebuildOnboarding();
+    else state.onboarding.pendingRebuild = false;
+  };
+  const markPointerInOnboarding = (e) => {
+    if (e && typeof e.button === "number" && e.button !== 0) return;
+    const target = e && e.target;
+    const onboardingMounted = !!list.querySelector(".ob, .ob-wrap, .empty-state, " + OB_ACCOUNT_CONTAINER_SEL);
+    if (!onboardingMounted) return;
+    if (
+      onboardingAccountFormContainer(target)
+      || (target && typeof target.closest === "function" && target.closest(".ob, .ob-wrap, .empty-state"))
+      || (target && list.contains(target))
+    ) {
+      if (pointerClearTimer !== null) {
+        clearTimeout(pointerClearTimer);
+        pointerClearTimer = null;
+      }
+      state.onboarding.pointerInAccount = true;
+    }
+  };
+  const clearPointerInOnboarding = () => {
+    if (!state.onboarding.pointerInAccount) return;
+    if (pointerClearTimer !== null) {
+      clearTimeout(pointerClearTimer);
+      pointerClearTimer = null;
+    }
+    pointerClearTimer = setTimeout(() => {
+      pointerClearTimer = null;
+      state.onboarding.pointerInAccount = false;
+      flushPendingRebuildIfSafe();
+    }, 0);
+  };
+  list.addEventListener("pointerdown", markPointerInOnboarding, true);
+  list.addEventListener("mousedown", markPointerInOnboarding, true);
+  window.addEventListener("pointerup", clearPointerInOnboarding, true);
+  window.addEventListener("mouseup", clearPointerInOnboarding, true);
+  window.addEventListener("pointercancel", clearPointerInOnboarding, true);
+  window.addEventListener("contextmenu", clearPointerInOnboarding, true);
+  window.addEventListener("dragend", clearPointerInOnboarding, true);
+  window.addEventListener("blur", clearPointerInOnboarding);
+  list.addEventListener("input", (e) => {
+    markAccountFieldDirty(e.target);
+    const priceInput = e.target.closest("[data-ob-plan-price]");
+    if (priceInput) {
+      const laneKey = priceInput.dataset.obPlanPrice;
+      state.onboarding.planDrafts[laneKey] = priceInput.value;
+      delete state.onboarding.planErrors[laneKey];
+      const errEl = list.querySelector(`[data-ob-plan-err="${CSS.escape(laneKey)}"]`);
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+    }
+  });
+  list.addEventListener("change", (e) => {
+    markAccountFieldDirty(e.target);
+  });
+  list.addEventListener("reset", (e) => {
+    const container = onboardingAccountFormContainer(e.target);
+    if (!container) return;
+    container.querySelectorAll("input, textarea").forEach((el) => {
+      delete el.dataset.obDirty;
+    });
+  });
+  list.addEventListener("focusout", (e) => {
+    if (!state.onboarding.pendingRebuild) return;
+    if (e.relatedTarget && onboardingAccountFormContainer(e.relatedTarget)) return;
+    if (state.onboarding.pointerInAccount) return;
+    setTimeout(() => {
+      flushPendingRebuildIfSafe();
+    }, 0);
   });
   list.addEventListener("submit", (e) => {
     const form = e.target.closest("[data-ob-form]");
     if (!form) return;
     e.preventDefault();
+    releasePointerBeforeAction();
     connectOnboardingSource(form.dataset.obForm);
   });
 }
@@ -8350,7 +9387,7 @@ function startDragAutoScroll() {
   dragState.autoScrollRaf = requestAnimationFrame(tick);
 }
 
-function showFirstLoadFailure() {
+function showFirstLoadFailure(code = "") {
   if (state.report) return;
   const heroSection = document.getElementById("heroSection");
   heroSection.classList.remove("is-loading");
@@ -8358,7 +9395,12 @@ function showFirstLoadFailure() {
   document.getElementById("heroValue").textContent = "Unavailable";
   document.getElementById("heroTokens").textContent = "Usage could not be loaded";
   document.getElementById("heroTokensContext").textContent = "";
-  document.getElementById("heroMeta").textContent = "Press refresh to try again";
+  const heroMeta = document.getElementById("heroMeta");
+  if (code === "APP-901") {
+    heroMeta.innerHTML = 'Local tracker stopped responding. <button class="btn-secondary recovery-btn" id="firstLoadRestartBtn" type="button" data-recovery-action="restart_service">Restart service</button>';
+  } else {
+    heroMeta.textContent = "Press refresh to try again";
+  }
 }
 
 let usageRequest = 0;
@@ -8383,19 +9425,20 @@ async function loadUsage(restart = false, animateChart = false) {
           }
         }
       } else {
+        const errParts = typeof loadErrorParts === "function" ? loadErrorParts(res, "Could not refresh usage") : { code: String((res && res.code) || "") };
         showToast((res && res.error) || "Could not refresh usage");
         showLoadError(res, "Could not refresh usage");
         document.getElementById("liveBadge").classList.remove("pending");
         document.getElementById("liveBadge").classList.add("warn");
         document.getElementById("liveText").textContent = "Unavailable";
-        showFirstLoadFailure();
+        showFirstLoadFailure(errParts.code || "");
       }
     }
   } catch (err) {
     if (request !== usageRequest) return;
     showToast("Refresh failed");
     showLoadError(null, "Could not refresh usage");
-    showFirstLoadFailure();
+    showFirstLoadFailure("");
   } finally {
     if (request === usageRequest) btn.classList.remove("spinning");
   }
@@ -8511,6 +9554,7 @@ window.closeSettings = function(returnFocus = true) {
   /* H11 settings */
   h11StopScanPollIfIdle();
   state.settingsOpen = false;
+  state.forceReauthSignIn = false;
   const sheet = document.getElementById("settingsSheet");
   sheet.classList.remove("open");
   sheet.inert = true;
@@ -8550,17 +9594,53 @@ function setSettingsTab(tab, rerender = true) {
   h11EnsureSettingsTabExtras(tab);
 }
 
+function sourcesEditorHasActiveDraft() {
+  if (!state.settingsOpen || state.settingsTab !== "sources") return false;
+  if (!state.editingSource && !state.addingProvider) return false;
+  const body = document.getElementById("sheetBody");
+  if (!body) return false;
+  const active = document.activeElement;
+  const inputs = [];
+  if (state.editingSource) {
+    const srcInp = document.getElementById("srcInput_" + state.editingSource);
+    const profInp = document.getElementById("profName_" + state.editingSource);
+    if (srcInp && body.contains(srcInp)) inputs.push(srcInp);
+    if (profInp && body.contains(profInp)) inputs.push(profInp);
+  }
+  if (state.addingProvider) {
+    const addPath = document.getElementById("addPath_" + state.addingProvider);
+    const addName = document.getElementById("addName_" + state.addingProvider);
+    if (addPath && body.contains(addPath)) inputs.push(addPath);
+    if (addName && body.contains(addName)) inputs.push(addName);
+  }
+  for (const inp of inputs) {
+    if (!inp || inp.hidden || inp.disabled) continue;
+    if (active === inp) return true;
+    const val = String(inp.value ?? "");
+    const def = String(inp.defaultValue ?? "");
+    if (val !== def) return true;
+    if (inp.id.startsWith("srcInput_") && inp.type === "password" && val.trim() !== "") return true;
+  }
+  return false;
+}
+
 async function refreshSettingsData() {
   if (!apiAvailable()) return;
-  const res = await window.pywebview.api.get_settings_data();
+  let res = null;
+  try {
+    res = await window.pywebview.api.get_settings_data();
+  } catch (err) {
+    showToast("Could not load settings.");
+    return;
+  }
   if (res && res.ok) {
     state.settingsData = res;
-    if (state.settingsTab !== "plans") renderSettingsBody();
+    if (state.settingsOpen && state.settingsTab !== "plans" && !sourcesEditorHasActiveDraft()) renderSettingsBody();
   } else if (res && res.error) {
     showToast(res.error);
   }
   /* H11 settings */
-  h11EnsureSettingsTabExtras(state.settingsTab);
+  if (state.settingsOpen) h11EnsureSettingsTabExtras(state.settingsTab);
 }
 
 function renderSettingsBody() {
@@ -9004,6 +10084,7 @@ function paintSettingsBody() {
           })}
         </div>
       ` : ""}
+      ${(apiHas("set_quick_peek_hotkey") || apiHas("hotkey_state")) && typeof quickPeekHotkeyRowHtml === "function" ? `<div id="quickPeekHotkeySlot" data-hk-sig="${esc(typeof quickPeekHotkeySig === "function" ? quickPeekHotkeySig() : "")}">${quickPeekHotkeyRowHtml()}</div>` : ""}
       ${state.providerOrder.length ? `
         <div class="toggle-row">
           <div>
@@ -9032,11 +10113,12 @@ function paintSettingsBody() {
         : "Background collection and live quota polling continue automatically when you close this window."}
     </div>
     ${apiHas("get_notification_settings") ? `<div id="h11NotificationsSlot">${h11NotificationsCardHtml()}</div>` : ""}
-    ${apiHas("get_diagnostics_report") ? `<div id="h11DiagnosticsSlot">${h11DiagnosticsCardHtml()}</div>` : ""}
+    ${(apiHas("get_diagnostics_report") || apiHas("run_diagnostics_health") || apiHas("run_diagnostics_repair") || apiHas("export_support_bundle")) ? `<div id="h11DiagnosticsSlot">${h11DiagnosticsCardHtml()}</div>` : ""}
   `;
 }
 
 function patchGeneralSettingsInPlace() {
+  if (!state.settingsOpen || state.settingsTab !== "general") return false;
   const card = document.getElementById("generalSettingsCard");
   if (!card) return false;
 
@@ -9083,6 +10165,21 @@ function patchGeneralSettingsInPlace() {
         ? "Closing this window removes the taskbar icon, keeps BURNRATE in the tray, and leaves the floating pill on your desktop. Use Quit to exit."
         : "Closing this window keeps BURNRATE in the tray. Background collection and live quota polling continue automatically; use Quit to exit.")
       : "Background collection and live quota polling continue automatically when you close this window.";
+  }
+
+  const hkSlot = document.getElementById("quickPeekHotkeySlot");
+  if (hkSlot && typeof quickPeekHotkeyRowHtml === "function") {
+    const nextSig = typeof quickPeekHotkeySig === "function" ? quickPeekHotkeySig() : "";
+    if (hkSlot.dataset.hkSig !== nextSig) {
+      const active = document.activeElement;
+      const wasFocused = !!(active && hkSlot.contains(active));
+      hkSlot.innerHTML = quickPeekHotkeyRowHtml();
+      hkSlot.dataset.hkSig = nextSig;
+      if (wasFocused) {
+        const combo = document.getElementById("quickPeekHotkeySelect");
+        if (combo && !combo.disabled) combo.focus({ preventScroll: true });
+      }
+    }
   }
 
   const updSlot = document.getElementById("generalUpdatesSlot");
@@ -9134,8 +10231,11 @@ function suggestProfileNameFromFolder(folder) {
 function renderApiConnectionRow(c) {
   const st = String(c.state || "unknown");
   const ok = st.includes("receiving") || st.includes("connected") || st === "active" || st === "ready";
+  const needsAttn = st === "needs_attention" || st === "error";
+  const badgeCls = ok ? "ok" : (needsAttn ? "warn" : "");
   const label = st.replace(/_/g, " ");
   const editing = state.editingSource === c.source;
+  const actionLabel = editing ? "Cancel" : (needsAttn ? "Update API key" : "Configure");
   return `
     <div>
       <div class="source-row">
@@ -9144,13 +10244,13 @@ function renderApiConnectionRow(c) {
           <div class="source-name">${esc(c.name)}</div>
           <div class="source-meta">${esc(c.detail || c.location || c.capabilityNote || "API telemetry")}</div>
         </div>
-        <span class="state-badge ${ok ? "ok" : ""}">${esc(label)}</span>
+        <span class="state-badge ${badgeCls}">${esc(label)}</span>
         ${!state.demo && c.kind !== "external" ? `
-          <button class="btn-secondary" id="cfg_${esc(c.source)}" type="button"
-            aria-expanded="${editing}" aria-label="${editing ? "Cancel editing" : "Configure"} ${esc(c.name)}"
+          <button class="${needsAttn && !editing ? "btn-primary" : "btn-secondary"}" id="cfg_${esc(c.source)}" type="button"
+            aria-expanded="${editing}" aria-label="${editing ? "Cancel editing" : actionLabel} ${esc(c.name)}"
             data-source="${esc(c.source)}" data-profile="default"
             onclick="toggleSourceEdit(this.dataset.source, this.dataset.profile)">
-            ${editing ? "Cancel" : "Configure"}
+            ${actionLabel}
           </button>
         ` : ""}
       </div>
@@ -9441,6 +10541,36 @@ window.toggleSourceEdit = function(source, profileKey = "default") {
   renderSettingsBody();
 };
 
+window.openUpdateApiKey = async function(sourceKey) {
+  const src = String(sourceKey || "").trim();
+  if (!src) return;
+  if (state.diagnosticsOpen && typeof closeDiagnostics === "function") {
+    closeDiagnostics(false);
+  }
+  state.cloudResetOpen = false;
+  try {
+    await openSettings("sources");
+  } catch (err) {
+    showToast("Could not load source settings");
+  }
+  if (!state.settingsOpen || state.settingsTab !== "sources") return;
+  const edKey = profileEditorKey(src, "default");
+  if (state.editingSource !== edKey) {
+    toggleSourceEdit(src, "default");
+  }
+  if (!state.settingsOpen || state.settingsTab !== "sources") return;
+  const inp = document.getElementById("srcInput_" + src);
+  if (inp) {
+    const active = document.activeElement;
+    const editorForm = inp.closest("form");
+    if (editorForm && active && editorForm.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+      return;
+    }
+    try { inp.scrollIntoView({ block: "nearest" }); } catch (err) {}
+    inp.focus();
+  }
+};
+
 window.browseForSource = async function(editorKey, kind) {
   if (!apiAvailable()) return;
   const picked = await window.pywebview.api.browse_location(kind);
@@ -9542,7 +10672,7 @@ window.browseForNewProfile = async function(source, kind) {
     if (!state.addDraft.nameTouched) {
       state.addDraft.name = suggestProfileNameFromFolder(picked);
     }
-    renderSettingsBody();
+    if (state.settingsOpen && state.settingsTab === "sources") renderSettingsBody();
   }
 };
 
@@ -9562,7 +10692,7 @@ window.submitAddProfile = async function(source) {
   draft.location = location;
   draft.name = name;
   draft.busy = true;
-  renderSettingsBody();
+  if (state.settingsOpen && state.settingsTab === "sources") renderSettingsBody();
   let res = null;
   try {
     res = await window.pywebview.api.add_profile(source, candidateId, location, name);
@@ -9577,7 +10707,7 @@ window.submitAddProfile = async function(source) {
     loadUsage(true, false);
   } else {
     if (state.addDraft) state.addDraft.busy = false;
-    renderSettingsBody();
+    if (state.settingsOpen && state.settingsTab === "sources") renderSettingsBody();
     showToast((res && res.error) || "Could not add profile");
   }
 };
@@ -9679,24 +10809,49 @@ function h5NormalizeErr(res, fallbackMsg) {
   return { code, message: msg };
 }
 
-function h5RenderErrBanner(errObj) {
+function h5RenderErrBanner(errObj, opts = {}) {
   if (!errObj || (!errObj.message && !errObj.code)) return "";
+  const allowSyncActions = !!(opts && opts.allowSyncActions);
+  const allowRestart = !(opts && opts.allowRestart === false);
   const code = String(errObj.code || "").trim();
+  const msg = String(errObj.message || "").trim();
+  const rawError = String(errObj.rawError || "").trim();
   const guide = h5ErrorGuidance(code);
   const tail = code ? `${guide ? guide + " " : ""}Error ${code}` : guide;
+  let actionHtml = "";
+  if (code === "APP-901" && allowRestart && !/\bType DELETE\b/i.test(msg)) {
+    actionHtml = '<button class="btn-secondary recovery-btn" type="button" data-recovery-action="restart_service">Restart service</button>';
+  } else if (allowSyncActions) {
+    if (rawError === "hub_rejected" || code === "AUTH-101" || code === "AUTH-107" || code === "DEV-301") {
+      actionHtml = '<button class="btn-secondary recovery-btn" type="button" data-recovery-action="sign_in">Sign in again</button>';
+    } else if (rawError === "hub_unreachable" || rawError === "sync_failed" || code === "NET-001" || code === "SYNC-201") {
+      actionHtml = '<button class="btn-secondary recovery-btn" type="button" data-recovery-action="retry_sync">Retry sync now</button>';
+    }
+  }
   return `
     <div class="h5-err" role="alert">
       <b>${esc(errObj.message || "Something went wrong.")}</b>
       ${tail ? `<span>${esc(tail)}</span>` : ""}
+      ${actionHtml ? `<div class="h5-err-actions">${actionHtml}</div>` : ""}
     </div>`;
 }
 
 function h5AccountContextData() {
   const sData = state.settingsData || {};
   const obData = (state.onboarding && state.onboarding.data) || {};
-  const setup = sData.setup || {};
-  const account = setup.account || {};
-  const spoke = setup.spokeConfig || {};
+  const sSetup = (sData.setup && typeof sData.setup === "object") ? sData.setup : {};
+  const obSetup = (obData.setup && typeof obData.setup === "object") ? obData.setup : {};
+  const setup = Object.keys(sSetup).length ? sSetup : obSetup;
+  const sAccount = (sSetup.account && typeof sSetup.account === "object" && Object.keys(sSetup.account).length)
+    ? sSetup.account
+    : null;
+  const obAccount = (obSetup.account && typeof obSetup.account === "object") ? obSetup.account : {};
+  const account = sAccount || obAccount;
+  const sSpoke = (sSetup.spokeConfig && typeof sSetup.spokeConfig === "object" && Object.keys(sSetup.spokeConfig).length)
+    ? sSetup.spokeConfig
+    : null;
+  const obSpoke = (obSetup.spokeConfig && typeof obSetup.spokeConfig === "object") ? obSetup.spokeConfig : {};
+  const spoke = sSpoke || obSpoke;
   const machines = (Array.isArray(sData.machines) && sData.machines.length)
     ? sData.machines
     : (Array.isArray(obData.machines) ? obData.machines : []);
@@ -9734,15 +10889,21 @@ function h5AccountContextData() {
     sync_failed: "SYNC-201",
   };
   const syncErrRaw = spoke.lastSyncError ? String(spoke.lastSyncError) : "";
-  const syncErrMapped = syncErrRaw ? (syncErrMap[syncErrRaw] || "Sync failed") : "";
+  const syncErrMapped = syncErrRaw
+    ? (Object.hasOwn(syncErrMap, syncErrRaw) ? syncErrMap[syncErrRaw] || "Sync failed" : "Sync failed")
+    : "";
   const syncErrCode = String(
     syncState.code
     || (syncState.status === "error" ? "SYNC-201" : "")
-    || (syncErrRaw ? (syncCodeMap[syncErrRaw] || "SYNC-201") : "")
+    || (syncErrRaw ? (Object.hasOwn(syncCodeMap, syncErrRaw) ? syncCodeMap[syncErrRaw] || "SYNC-201" : "SYNC-201") : "")
   ).trim();
   const syncErrMsg = syncErrCode
     ? String(syncState.message || syncErrMapped || "Signed in, but the first sync didn't finish. It will retry.")
     : "";
+  const pendingEvents = Number(spoke.pendingEvents || 0);
+  const nextRetrySeconds = spoke.nextRetrySeconds !== null && spoke.nextRetrySeconds !== undefined && Number.isFinite(Number(spoke.nextRetrySeconds))
+    ? Number(spoke.nextRetrySeconds)
+    : null;
   return {
     signedIn,
     email,
@@ -9751,8 +10912,12 @@ function h5AccountContextData() {
     machines,
     currentMachineId: String(account.machineId || ""),
     syncStatus: String(syncState.status || (signedIn ? "syncing" : "idle")),
+    syncErrRaw,
     syncErrCode,
     syncErrMsg,
+    pendingEvents,
+    nextRetrySeconds,
+    circuitOpen: !!spoke.circuitOpen,
   };
 }
 
@@ -9809,13 +10974,20 @@ function h5IsCloudMode(context = "settings") {
   const sData = state.settingsData || {};
   const obData = (state.onboarding && state.onboarding.data) || {};
   const info = h5AccountContextData();
-  if (info.signedIn) {
-    const mode = sData.hubMode || obData.hubMode || (sData.setup && sData.setup.spokeConfig && sData.setup.spokeConfig.hubMode);
+  if (info.signedIn && !state.forceReauthSignIn) {
+    const mode = sData.hubMode
+      || obData.hubMode
+      || (sData.setup && sData.setup.spokeConfig && sData.setup.spokeConfig.hubMode)
+      || (obData.setup && obData.setup.spokeConfig && obData.setup.spokeConfig.hubMode);
     return mode === "cloud";
   }
   if (state.cloudTarget === "cloud") return true;
   if (state.cloudTarget === "self_hosted") return false;
-  const detected = sData.hubMode || obData.hubMode || "cloud";
+  const detected = sData.hubMode
+    || obData.hubMode
+    || (sData.setup && sData.setup.spokeConfig && sData.setup.spokeConfig.hubMode)
+    || (obData.setup && obData.setup.spokeConfig && obData.setup.spokeConfig.hubMode)
+    || "cloud";
   return detected === "cloud" && apiHas("cloud_login");
 }
 
@@ -9931,7 +11103,7 @@ function h5DeleteAccountFormHtml() {
   if (!state.cloudDeleteOpen) return "";
   return `
     <form class="h5-pw-form" id="cloudDeleteForm" autocomplete="off" novalidate onsubmit="event.preventDefault();cloudSubmitDeleteAccount()">
-      <div data-drawer-err="delete">${state.cloudDeleteError ? h5RenderErrBanner(state.cloudDeleteError) : ""}</div>
+      <div data-drawer-err="delete">${state.cloudDeleteError ? h5RenderErrBanner(state.cloudDeleteError, { allowRestart: false }) : ""}</div>
       <div class="h5-hint">This permanently deletes your cloud account, synced database, and paired devices. Local usage on your PCs is untouched.</div>
       <div class="h5-field">
         <label for="cloudDeletePass">Password</label>
@@ -9960,6 +11132,7 @@ function h5SignedOutStageHtml(ctx) {
   const isCloud = h5IsCloudMode(ctx);
   const mode = state.accountAuthMode === "register" ? "register" : (state.accountAuthMode === "pair" && isCloud ? "pair" : "login");
   const busy = !!state.accountBusy;
+  const authBusy = !!(state.accountBusy || state.cloudResetBusy);
   const emailVal = state.accountDraft.email !== "" ? state.accountDraft.email : info.email;
   const compVal = state.accountDraft.computerName !== "" ? state.accountDraft.computerName : info.computerName;
 
@@ -9988,7 +11161,7 @@ function h5SignedOutStageHtml(ctx) {
           </div>
         `}
         <div class="h5-actions">
-          <button class="btn-secondary" type="button" onclick="cloudTogglePasswordReset(false)" ${state.cloudResetBusy ? "disabled" : ""}>Back</button>
+          <button class="btn-secondary" type="button" onclick="cloudTogglePasswordReset(false)" ${authBusy ? "disabled" : ""}>Back</button>
           <button class="btn-primary" type="submit" ${state.cloudResetBusy ? "disabled" : ""}>${state.cloudResetBusy ? "Working…" : (state.cloudResetStep === "confirm" ? "Reset password" : "Send reset code")}</button>
         </div>
       </form>`;
@@ -10024,7 +11197,7 @@ function h5SignedOutStageHtml(ctx) {
           <input class="text-input" id="${idComp}" type="text" autocomplete="off" placeholder="e.g. Desktop-Office" value="${esc(compVal)}" oninput="h5UpdateDraft('computerName', this.value)"/>
         </div>
         <div class="h5-actions">
-          <button class="btn-secondary" type="button" onclick="cloudCancelOtpStep()" ${busy ? "disabled" : ""}>Back</button>
+          <button class="btn-secondary" type="button" onclick="cloudCancelOtpStep()" ${authBusy ? "disabled" : ""}>Back</button>
           <button class="btn-primary" id="${idBtn}" type="submit" ${busy ? "disabled" : ""}>${busy ? "Verifying…" : "Verify & activate"}</button>
         </div>
       ` : `
@@ -10048,7 +11221,7 @@ function h5SignedOutStageHtml(ctx) {
           <button class="btn-primary" id="${idBtn}" type="submit" ${busy ? "disabled" : ""}>
             ${busy ? (mode === "register" ? (isCloud ? "Sending code…" : "Creating…") : "Signing in…") : (mode === "register" ? (isCloud ? "Send verification code" : "Create account") : "Sign in")}
           </button>
-          ${isCloud && mode === "login" ? `<button class="btn-secondary" type="button" onclick="cloudTogglePasswordReset(true)">Forgot password?</button>` : ""}
+          ${isCloud && mode === "login" ? `<button class="btn-secondary" type="button" onclick="cloudTogglePasswordReset(true)" ${authBusy ? "disabled" : ""}>Forgot password?</button>` : ""}
         </div>
       `)}
     </form>
@@ -10065,14 +11238,21 @@ function h5HubAccountHtml(context = "settings") {
   const mode = state.accountAuthMode === "register" ? "register" : (state.accountAuthMode === "pair" && isCloud ? "pair" : "login");
   const pwAuthed = state.settingsData?.passwordAuthenticated !== false;
 
-  if (info.signedIn) {
+  if (info.signedIn && !state.forceReauthSignIn) {
     const badgeCls = info.syncErrCode ? "warn" : "ok";
     const badgeLabel = info.syncErrCode ? "Sync issue" : "Syncing";
     const canManage = ctx === "settings";
     const showEmailMigrate = canManage && !isCloud && !!info.account.needsEmail && !info.account.emailPromptDismissed;
     const errBanner = state.accountError ? h5RenderErrBanner(state.accountError) : "";
     const syncBanner = info.syncErrCode
-      ? h5RenderErrBanner({ code: info.syncErrCode, message: info.syncErrMsg })
+      ? h5RenderErrBanner(
+          { code: info.syncErrCode, message: info.syncErrMsg, rawError: info.syncErrRaw },
+          { allowSyncActions: true }
+        )
+      : "";
+    const backoffBadges = (info.syncErrRaw === "hub_unreachable" || info.pendingEvents > 0 || info.nextRetrySeconds !== null || info.circuitOpen)
+      && typeof syncBackoffBadgeHtml === "function"
+      ? syncBackoffBadgeHtml(info)
       : "";
     const pairOpen = !!(state.cloudPairCodeIssued && state.cloudPairCodeIssued.code);
     return `
@@ -10083,6 +11263,7 @@ function h5HubAccountHtml(context = "settings") {
       <div class="h5-hint" data-cloud-slot="email">Signed in as ${esc(info.email || "account owner")}</div>
       ${isCloud && !pwAuthed ? '<div class="h5-hint">Paired device — sign in with your password to change email, password, or delete account.</div>' : ""}
       ${syncBanner}
+      ${backoffBadges}
       <div data-cloud-slot="err">${errBanner}</div>
       ${showEmailMigrate ? `
         <form autocomplete="off" novalidate onsubmit="event.preventDefault();submitAccountEmail()" class="h5-pw-form">
@@ -10118,11 +11299,12 @@ function h5HubAccountHtml(context = "settings") {
   }
 
   const inReset = isCloud && state.cloudResetOpen;
+  const authBusy = !!(state.accountBusy || state.cloudResetBusy);
   const targetToggleHtml = apiHas("cloud_login") ? `
     <div class="h5-seg" data-seg-group="server" role="tablist" aria-label="Sync server" ${inReset ? "hidden" : ""}>
       <span class="h5-seg-thumb" aria-hidden="true"></span>
-      <button class="h5-seg-btn ${isCloud ? "on" : ""}" id="${prefix}targetCloud" type="button" onclick="setCloudTarget('cloud')">myBurnRate Cloud</button>
-      <button class="h5-seg-btn ${!isCloud ? "on" : ""}" id="${prefix}targetSelfHosted" type="button" onclick="setCloudTarget('self_hosted')">Self-hosted hub</button>
+      <button class="h5-seg-btn ${isCloud ? "on" : ""}" id="${prefix}targetCloud" type="button" onclick="setCloudTarget('cloud')" ${authBusy ? "disabled" : ""}>myBurnRate Cloud</button>
+      <button class="h5-seg-btn ${!isCloud ? "on" : ""}" id="${prefix}targetSelfHosted" type="button" onclick="setCloudTarget('self_hosted')" ${authBusy ? "disabled" : ""}>Self-hosted hub</button>
     </div>` : "";
 
   return `
@@ -10135,9 +11317,9 @@ function h5HubAccountHtml(context = "settings") {
     <div class="h5-hint" data-cloud-slot="hubhost" ${!isCloud && hubHost && !inReset ? "" : "hidden"}>${hubHost ? `Hub ${esc(hubHost)}` : ""}</div>
     <div class="h5-seg" data-seg-group="mode" role="tablist" aria-label="Account mode" ${inReset ? "hidden" : ""}>
       <span class="h5-seg-thumb" aria-hidden="true"></span>
-      <button class="h5-seg-btn ${mode === "login" ? "on" : ""}" id="${prefix}authMode_login" type="button" role="tab" aria-selected="${mode === "login"}" onclick="setAccountAuthMode('login')">Sign in</button>
-      <button class="h5-seg-btn ${mode === "register" ? "on" : ""}" id="${prefix}authMode_register" type="button" role="tab" aria-selected="${mode === "register"}" onclick="setAccountAuthMode('register')">Create account</button>
-      ${apiHas("cloud_login") ? `<button class="h5-seg-btn ${mode === "pair" ? "on" : ""}" id="${prefix}authMode_pair" type="button" role="tab" aria-selected="${mode === "pair"}" ${isCloud ? "" : "hidden"} onclick="setAccountAuthMode('pair')">Pair with code</button>` : ""}
+      <button class="h5-seg-btn ${mode === "login" ? "on" : ""}" id="${prefix}authMode_login" type="button" role="tab" aria-selected="${mode === "login"}" onclick="setAccountAuthMode('login')" ${authBusy ? "disabled" : ""}>Sign in</button>
+      <button class="h5-seg-btn ${mode === "register" ? "on" : ""}" id="${prefix}authMode_register" type="button" role="tab" aria-selected="${mode === "register"}" onclick="setAccountAuthMode('register')" ${authBusy ? "disabled" : ""}>Create account</button>
+      ${apiHas("cloud_login") ? `<button class="h5-seg-btn ${mode === "pair" ? "on" : ""}" id="${prefix}authMode_pair" type="button" role="tab" aria-selected="${mode === "pair"}" ${isCloud ? "" : "hidden"} onclick="setAccountAuthMode('pair')" ${authBusy ? "disabled" : ""}>Pair with code</button>` : ""}
     </div>
     <div data-cloud-slot="err">${!inReset && state.accountError ? h5RenderErrBanner(state.accountError) : ""}</div>
     <div data-cloud-slot="form">${h5SignedOutStageHtml(ctx)}</div>
@@ -10152,6 +11334,7 @@ function h5PatchSignedOutCard(card, { stageChanged = true } = {}) {
   const isCloud = h5IsCloudMode(ctx);
   const mode = state.accountAuthMode === "register" ? "register" : (state.accountAuthMode === "pair" && isCloud ? "pair" : "login");
   const inReset = isCloud && state.cloudResetOpen;
+  const authBusy = !!(state.accountBusy || state.cloudResetBusy);
   const hubHost = ctx === "onboarding" ? state.onboarding?.data?.hubHost : state.settingsData?.hubHost;
 
   const titleEl = card.querySelector('[data-cloud-slot="title"]');
@@ -10172,17 +11355,17 @@ function h5PatchSignedOutCard(card, { stageChanged = true } = {}) {
     serverSeg.hidden = inReset;
     const bCloud = serverSeg.querySelector(`#${prefix}targetCloud`);
     const bSelf = serverSeg.querySelector(`#${prefix}targetSelfHosted`);
-    if (bCloud) bCloud.classList.toggle("on", isCloud);
-    if (bSelf) bSelf.classList.toggle("on", !isCloud);
+    if (bCloud) { bCloud.classList.toggle("on", isCloud); bCloud.disabled = authBusy; }
+    if (bSelf) { bSelf.classList.toggle("on", !isCloud); bSelf.disabled = authBusy; }
   }
   if (modeSeg) {
     modeSeg.hidden = inReset;
     const bLogin = modeSeg.querySelector(`#${prefix}authMode_login`);
     const bReg = modeSeg.querySelector(`#${prefix}authMode_register`);
     const bPair = modeSeg.querySelector(`#${prefix}authMode_pair`);
-    if (bLogin) { bLogin.classList.toggle("on", mode === "login"); bLogin.setAttribute("aria-selected", String(mode === "login")); }
-    if (bReg) { bReg.classList.toggle("on", mode === "register"); bReg.setAttribute("aria-selected", String(mode === "register")); }
-    if (bPair) { bPair.hidden = !isCloud; bPair.classList.toggle("on", mode === "pair"); bPair.setAttribute("aria-selected", String(mode === "pair")); }
+    if (bLogin) { bLogin.classList.toggle("on", mode === "login"); bLogin.setAttribute("aria-selected", String(mode === "login")); bLogin.disabled = authBusy; }
+    if (bReg) { bReg.classList.toggle("on", mode === "register"); bReg.setAttribute("aria-selected", String(mode === "register")); bReg.disabled = authBusy; }
+    if (bPair) { bPair.hidden = !isCloud; bPair.classList.toggle("on", mode === "pair"); bPair.setAttribute("aria-selected", String(mode === "pair")); bPair.disabled = authBusy; }
   }
   if (errEl) {
     errEl.innerHTML = (!inReset && state.accountError) ? h5RenderErrBanner(state.accountError) : "";
@@ -10190,22 +11373,41 @@ function h5PatchSignedOutCard(card, { stageChanged = true } = {}) {
   if (stageChanged && formEl) {
     formEl.innerHTML = h5SignedOutStageHtml(ctx);
   } else if (!stageChanged && formEl) {
+    const busy = !!state.accountBusy;
     const btn = formEl.querySelector(`#${ctx === "onboarding" ? "obHubSignInBtn" : "hubSignInBtn"}`);
     if (btn) {
-      const busy = !!state.accountBusy;
       btn.disabled = busy;
       if (isCloud && mode === "pair") btn.textContent = busy ? "Pairing…" : "Pair this computer";
       else if (isCloud && mode === "register" && state.cloudOtpPending) btn.textContent = busy ? "Verifying…" : "Verify & activate";
       else btn.textContent = busy ? (mode === "register" ? (isCloud ? "Sending code…" : "Creating…") : "Signing in…") : (mode === "register" ? (isCloud ? "Send verification code" : "Create account") : "Sign in");
     }
+    formEl.querySelectorAll('button[onclick*="cloudCancelOtpStep"], button[onclick*="cloudTogglePasswordReset"]').forEach(b => {
+      b.disabled = authBusy;
+    });
     const rErr = formEl.querySelector('[data-drawer-err="reset"]');
-    if (rErr) rErr.innerHTML = state.cloudResetError ? h5RenderErrBanner(state.cloudResetError) : "";
+    if (rErr) {
+      rErr.innerHTML = state.cloudResetError ? h5RenderErrBanner(state.cloudResetError) : "";
+      const resetForm = rErr.closest("form") || formEl.querySelector("form[data-cloud-ctx]");
+      if (resetForm) {
+        const rBusy = !!state.cloudResetBusy;
+        const backBtn = resetForm.querySelector('.h5-actions button[type="button"]');
+        if (backBtn) backBtn.disabled = authBusy;
+        const subBtn = resetForm.querySelector('.h5-actions button[type="submit"]');
+        if (subBtn) {
+          subBtn.disabled = rBusy;
+          subBtn.textContent = rBusy
+            ? "Working…"
+            : (state.cloudResetStep === "confirm" ? "Reset password" : "Send reset code");
+        }
+      }
+    }
   }
   requestAnimationFrame(() => h5SyncSegThumbs(card, true));
   return true;
 }
 
 function h5PatchSignedIn(part) {
+  if (!state.settingsOpen || state.settingsTab !== "computers") return false;
   const card = document.getElementById("h5AccountCard");
   if (!card) return false;
   const head = card.querySelector(".h5-head");
@@ -10278,7 +11480,7 @@ function h5PatchSignedIn(part) {
     const key = part.replace("-err", "");
     const errObj = key === "pw" ? state.changePwError : (key === "email" ? state.cloudEmailError : state.cloudDeleteError);
     const errBox = card.querySelector(`[data-drawer-err="${key}"]`);
-    if (errBox) errBox.innerHTML = errObj ? h5RenderErrBanner(errObj) : "";
+    if (errBox) errBox.innerHTML = errObj ? h5RenderErrBanner(errObj, key === "delete" ? { allowRestart: false } : {}) : "";
     const busy = key === "pw" ? state.changePwBusy : (key === "email" ? state.cloudEmailBusy : state.cloudDeleteBusy);
     const form = card.querySelector(`[data-cloud-slot="${key}-inner"] form`);
     if (form) {
@@ -10295,6 +11497,10 @@ function h5PatchSignedIn(part) {
   return false;
 }
 
+function h5RenderComputersTabIfOpen() {
+  if (state.settingsOpen && state.settingsTab === "computers") renderSettingsBody();
+}
+
 function h5RenderAccountSurfaces(opts = {}) {
   const full = !!opts.full;
   if (state.settingsOpen && state.settingsTab === "computers") {
@@ -10305,7 +11511,14 @@ function h5RenderAccountSurfaces(opts = {}) {
       renderSettingsBody();
     }
   }
-  if (!state.report || !getNormalizedProviders(state.report).length) rebuildOnboarding();
+  if (!state.report || !getNormalizedProviders(state.report).length) {
+    const obCard = document.querySelector("#providerList .h5-ob-account");
+    if (!full && obCard && h5PatchSignedOutCard(obCard, { stageChanged: opts.stageChanged !== false })) {
+      // Patched smoothly in place without wiping onboarding DOM
+    } else {
+      rebuildOnboarding({ force: true, clearAccountInputs: full || opts.stageChanged !== false });
+    }
+  }
 }
 
 window.h5UpdateDraft = function(field, value) {
@@ -10320,6 +11533,7 @@ window.toggleAccountForm = function() {
 };
 
 window.setAccountAuthMode = function(mode) {
+  if (state.accountBusy || state.cloudResetBusy) return;
   const next = (mode === "register" || mode === "pair") ? mode : "login";
   const changed = state.accountAuthMode !== next || state.cloudOtpPending;
   state.accountAuthMode = next;
@@ -10329,6 +11543,7 @@ window.setAccountAuthMode = function(mode) {
 };
 
 window.setCloudTarget = function(target) {
+  if (state.accountBusy || state.cloudResetBusy) return;
   const next = target === "self_hosted" ? "self_hosted" : "cloud";
   state.cloudTarget = next;
   if (state.cloudTarget === "self_hosted" && state.accountAuthMode === "pair") {
@@ -10341,6 +11556,7 @@ window.setCloudTarget = function(target) {
 };
 
 window.cloudCancelOtpStep = function() {
+  if (state.accountBusy || state.cloudResetBusy) return;
   state.cloudOtpPending = false;
   state.accountError = null;
   h5RenderAccountSurfaces({ stageChanged: true });
@@ -10351,7 +11567,7 @@ window.cloudGeneratePairingCode = async function() {
   state.cloudPairBusy = true;
   state.accountError = null;
   state.cloudPairCopied = false;
-  if (!h5PatchSignedIn("pair")) renderSettingsBody();
+  if (!h5PatchSignedIn("pair")) h5RenderComputersTabIfOpen();
   try {
     const res = await window.pywebview.api.cloud_create_pairing_code();
     state.cloudPairBusy = false;
@@ -10364,7 +11580,7 @@ window.cloudGeneratePairingCode = async function() {
     state.cloudPairBusy = false;
     state.accountError = { code: "HUB-501", message: "Could not create pairing code." };
   }
-  if (!h5PatchSignedIn("pair")) renderSettingsBody();
+  if (!h5PatchSignedIn("pair")) h5RenderComputersTabIfOpen();
 };
 
 window.cloudCopyPairingCode = function() {
@@ -10386,10 +11602,11 @@ window.cloudCopyPairingCode = function() {
 window.cloudDismissPairingCode = function() {
   state.cloudPairCodeIssued = null;
   state.cloudPairCopied = false;
-  if (!h5PatchSignedIn("pair")) renderSettingsBody();
+  if (!h5PatchSignedIn("pair")) h5RenderComputersTabIfOpen();
 };
 
 window.cloudTogglePasswordReset = function(open) {
+  if (state.accountBusy || state.cloudResetBusy) return;
   state.cloudResetOpen = open !== undefined ? !!open : !state.cloudResetOpen;
   state.cloudResetStep = "request";
   state.cloudResetError = null;
@@ -10463,7 +11680,7 @@ window.cloudToggleEmailChange = function() {
     if (state.changePwOpen) { state.changePwOpen = false; state.changePwError = null; h5PatchSignedIn("pw"); }
     if (state.cloudDeleteOpen) { state.cloudDeleteOpen = false; state.cloudDeleteError = null; h5PatchSignedIn("delete"); }
   }
-  if (!h5PatchSignedIn("email")) renderSettingsBody();
+  if (!h5PatchSignedIn("email")) h5RenderComputersTabIfOpen();
 };
 
 window.cloudSubmitEmailChange = async function() {
@@ -10526,8 +11743,133 @@ window.cloudToggleDeleteAccount = function() {
     if (state.changePwOpen) { state.changePwOpen = false; state.changePwError = null; h5PatchSignedIn("pw"); }
     if (state.cloudEmailOpen) { state.cloudEmailOpen = false; state.cloudEmailError = null; h5PatchSignedIn("email"); }
   }
-  if (!h5PatchSignedIn("delete")) renderSettingsBody();
+  if (!h5PatchSignedIn("delete")) h5RenderComputersTabIfOpen();
 };
+
+function h5ClearStaleSyncErrors({ standalone = false } = {}) {
+  state.diagnosticsData = null;
+  if (state.syncTrigger) {
+    state.syncTrigger.code = "";
+    state.syncTrigger.isError = false;
+    if (standalone) state.syncTrigger.status = "";
+  }
+  const cleanReport = (rep) => {
+    if (!rep || typeof rep !== "object") return;
+    if (standalone) {
+      rep.sync = null;
+    } else if (rep.sync && typeof rep.sync === "object") {
+      rep.sync.lastError = null;
+      rep.sync.lastSyncError = null;
+      rep.sync.failing = false;
+      rep.sync.circuitOpen = false;
+      rep.sync.nextRetrySeconds = null;
+    }
+    if (rep.warning && /sign in|rejected|until the hub reconnects|could not reach|reconnect your hub/i.test(String(rep.warning))) {
+      rep.warning = "";
+    }
+  };
+  cleanReport(state.report);
+  cleanReport(state.lastReport);
+  if (state.settingsData) {
+    state.settingsData.syncState = standalone
+      ? { status: "idle", code: null, message: null }
+      : { status: "ok", code: null, message: null };
+    if (state.settingsData.setup && state.settingsData.setup.spokeConfig && typeof state.settingsData.setup.spokeConfig === "object") {
+      const sp = state.settingsData.setup.spokeConfig;
+      delete sp.lastSyncError;
+      sp.circuitOpen = false;
+      sp.nextRetrySeconds = null;
+      if (standalone) {
+        sp.hasOwnerSession = false;
+        sp.enabled = false;
+        delete sp.ownerSessionExpiresAt;
+      }
+    }
+  }
+  if (state.report && typeof renderNoticeBanner === "function") {
+    renderNoticeBanner(state.report);
+  }
+}
+
+function h5ApplySignedInResult(res, { isCloud = true, email = "", computerName = "" } = {}) {
+  const acctEmail = String(
+    (res && res.account && (res.account.email || res.account.username))
+    || (res && res.accountEmail)
+    || email
+    || ""
+  ).trim();
+  const compName = String((res && res.computerName) || computerName || "").trim();
+  const hubMode = isCloud ? "cloud" : "self_hosted";
+  const pwAuthed = (res && res.passwordAuthenticated !== undefined)
+    ? res.passwordAuthenticated !== false
+    : !(res && res.paired);
+  const nextSessionExpiresAt = (res && (res.ownerSessionExpiresAt || res.sessionExpiresAt)) || null;
+  if (state.settingsData) {
+    const prevSetup = state.settingsData.setup || {};
+    const nextSpoke = Object.assign({}, prevSetup.spokeConfig || {}, {
+      enabled: true,
+      hasOwnerSession: true,
+      hubMode,
+      circuitOpen: false,
+      nextRetrySeconds: null,
+    });
+    delete nextSpoke.lastSyncError;
+    if (nextSessionExpiresAt) {
+      nextSpoke.ownerSessionExpiresAt = nextSessionExpiresAt;
+    } else {
+      delete nextSpoke.ownerSessionExpiresAt;
+    }
+    state.settingsData.setup = Object.assign({}, prevSetup, {
+      account: (res && res.account) || prevSetup.account || (acctEmail ? { email: acctEmail } : {}),
+      computerName: compName || prevSetup.computerName || "",
+      spokeConfig: nextSpoke,
+    });
+    if (acctEmail) state.settingsData.accountEmail = acctEmail;
+    state.settingsData.hasOwnerSession = true;
+    state.settingsData.hubMode = hubMode;
+    state.settingsData.passwordAuthenticated = pwAuthed;
+    if (res && Array.isArray(res.machines)) state.settingsData.machines = res.machines;
+  }
+  h5ClearStaleSyncErrors({ standalone: false });
+  if (state.settingsData && res && res.syncStarted) {
+    state.settingsData.syncState = { status: "syncing", code: null, message: null };
+  }
+  if (state.onboarding && state.onboarding.data) {
+    const nextOb = Object.assign({}, state.onboarding.data, {
+      hubConnected: true,
+      hasOwnerSession: true,
+      hubMode,
+      accountEmail: acctEmail || state.onboarding.data.accountEmail || "",
+      computerName: compName || state.onboarding.data.computerName || "",
+      machines: (res && Array.isArray(res.machines)) ? res.machines : (state.onboarding.data.machines || []),
+      syncState: { status: (res && res.syncStarted) ? "syncing" : "ok", code: null, message: null },
+    });
+    if (nextOb.setup && typeof nextOb.setup === "object" && nextOb.setup.spokeConfig && typeof nextOb.setup.spokeConfig === "object") {
+      const nextObSpoke = Object.assign({}, nextOb.setup.spokeConfig, {
+        enabled: true,
+        hasOwnerSession: true,
+        hubMode,
+        circuitOpen: false,
+        nextRetrySeconds: null,
+      });
+      delete nextObSpoke.lastSyncError;
+      if (nextSessionExpiresAt) {
+        nextObSpoke.ownerSessionExpiresAt = nextSessionExpiresAt;
+      } else {
+        delete nextObSpoke.ownerSessionExpiresAt;
+      }
+      nextOb.setup = Object.assign({}, nextOb.setup, {
+        account: (res && res.account) || nextOb.setup.account || (acctEmail ? { email: acctEmail } : {}),
+        computerName: compName || nextOb.setup.computerName || "",
+        spokeConfig: nextObSpoke,
+      });
+    }
+    state.onboarding.data = nextOb;
+    state.onboarding.sig = typeof onboardingSig === "function"
+      ? onboardingSig(state.onboarding.data)
+      : JSON.stringify(state.onboarding.data);
+  }
+}
 
 window.cloudSubmitDeleteAccount = async function() {
   if (state.cloudDeleteBusy || !apiHas("cloud_delete_account")) return;
@@ -10536,23 +11878,74 @@ window.cloudSubmitDeleteAccount = async function() {
   state.cloudDeleteBusy = true;
   state.cloudDeleteError = null;
   h5PatchSignedIn("delete-err");
+  let res = null;
+  let threw = false;
   try {
-    const res = await window.pywebview.api.cloud_delete_account(password, confirm);
-    state.cloudDeleteBusy = false;
-    if (res && res.ok) {
-      state.cloudDeleteOpen = false;
-      state.cloudPairCodeIssued = null;
-      showToast("Cloud account deleted. Local history kept.");
-      await refreshSettingsData();
-      loadUsage(false, false);
-      return;
-    } else {
-      state.cloudDeleteError = h5NormalizeErr(res, "Could not delete account.");
-    }
+    res = await window.pywebview.api.cloud_delete_account(password, confirm);
   } catch (err) {
+    threw = true;
+  } finally {
     state.cloudDeleteBusy = false;
-    state.cloudDeleteError = { code: "HUB-501", message: "Could not delete account." };
+    state.accountBusy = false;
   }
+  if (!threw && res && res.ok) {
+    state.forceReauthSignIn = false;
+    state.changePwOpen = false;
+    state.changePwError = null;
+    state.cloudEmailOpen = false;
+    state.cloudEmailError = null;
+    state.cloudDeleteOpen = false;
+    state.cloudDeleteError = null;
+    state.cloudResetOpen = false;
+    state.cloudResetStep = "request";
+    state.cloudResetError = null;
+    state.cloudOtpPending = false;
+    state.cloudOtpEmail = "";
+    state.cloudPairCodeIssued = null;
+    state.cloudPairCopied = false;
+    state.removeConfirmId = null;
+    state.accountError = null;
+    state.accountDraft.password = "";
+    if (state.settingsData) {
+      state.settingsData.hasOwnerSession = false;
+      state.settingsData.accountEmail = "";
+      if (state.settingsData.setup) {
+        state.settingsData.setup.account = {};
+      }
+      state.settingsData.machines = [];
+    }
+    h5ClearStaleSyncErrors({ standalone: true });
+    if (state.onboarding && state.onboarding.data) {
+      const nextOb = Object.assign({}, state.onboarding.data, {
+        hubConnected: false,
+        hasOwnerSession: false,
+        accountEmail: "",
+        machines: [],
+        syncState: null,
+      });
+      if (nextOb.setup && typeof nextOb.setup === "object") {
+        const nextObSpoke = nextOb.setup.spokeConfig && typeof nextOb.setup.spokeConfig === "object"
+          ? Object.assign({}, nextOb.setup.spokeConfig, { enabled: false, hasOwnerSession: false, hubConfigured: false })
+          : nextOb.setup.spokeConfig;
+        nextOb.setup = Object.assign({}, nextOb.setup, {
+          account: {},
+          ...(nextObSpoke !== undefined ? { spokeConfig: nextObSpoke } : {}),
+        });
+      }
+      state.onboarding.data = nextOb;
+      state.onboarding.sig = typeof onboardingSig === "function"
+        ? onboardingSig(state.onboarding.data)
+        : JSON.stringify(state.onboarding.data);
+    }
+    showToast("Cloud account deleted. Local history kept.");
+    h5RenderAccountSurfaces({ full: true });
+    try { await refreshSettingsData(); } catch (err) {}
+    loadUsage(false, false);
+    return;
+  }
+  state.cloudDeleteError = threw
+    ? { code: "HUB-501", message: "Could not delete account." }
+    : h5NormalizeErr(res, "Could not delete account.");
   h5PatchSignedIn("delete-err");
 };
 
@@ -10578,22 +11971,34 @@ window.submitHubAccount = async function(context = "settings") {
     state.accountBusy = true;
     state.accountError = null;
     h5RenderAccountSurfaces({ stageChanged: false });
+    let res = null;
+    let threw = false;
     try {
-      const res = await window.pywebview.api.cloud_redeem_pairing_code(pairCode, computerName);
-      state.accountBusy = false;
-      if (res && res.ok) {
-        state.accountFormOpen = false;
-        showToast("Computer paired with myBurnRate Cloud");
-        await refreshSettingsData();
-        loadUsage(false, false);
-        return;
-      } else {
-        state.accountError = h5NormalizeErr(res, "Could not pair this computer.");
-      }
+      res = await window.pywebview.api.cloud_redeem_pairing_code(pairCode, computerName);
     } catch (err) {
+      threw = true;
+    } finally {
       state.accountBusy = false;
-      state.accountError = { code: "HUB-501", message: "Could not pair this computer." };
     }
+    if (!threw && res && res.ok) {
+      state.accountFormOpen = false;
+      state.forceReauthSignIn = false;
+      state.accountError = null;
+      h5ApplySignedInResult(res, { isCloud: true, computerName });
+      showToast(res.warning || "Computer paired with myBurnRate Cloud");
+      h5RenderAccountSurfaces({ full: true });
+      try { await refreshSettingsData(); } catch (err) {}
+      loadUsage(false, false);
+      if (res.syncStarted) {
+        setTimeout(() => {
+          if (!state.demo && apiHas("get_settings_data")) refreshSettingsData();
+        }, 1600);
+      }
+      return;
+    }
+    state.accountError = threw
+      ? { code: "HUB-501", message: "Could not pair this computer." }
+      : h5NormalizeErr(res, "Could not pair this computer.");
     h5RenderAccountSurfaces({ stageChanged: false });
     return;
   }
@@ -10603,24 +12008,36 @@ window.submitHubAccount = async function(context = "settings") {
     state.accountBusy = true;
     state.accountError = null;
     h5RenderAccountSurfaces({ stageChanged: false });
+    let res = null;
+    let threw = false;
     try {
-      const res = await window.pywebview.api.cloud_register_verify(state.cloudOtpEmail, code, computerName);
-      state.accountBusy = false;
-      if (res && res.ok) {
-        state.cloudOtpPending = false;
-        state.accountFormOpen = false;
-        state.accountDraft.password = "";
-        showToast("Cloud account activated");
-        await refreshSettingsData();
-        loadUsage(false, false);
-        return;
-      } else {
-        state.accountError = h5NormalizeErr(res, "Verification failed.");
-      }
+      res = await window.pywebview.api.cloud_register_verify(state.cloudOtpEmail, code, computerName);
     } catch (err) {
+      threw = true;
+    } finally {
       state.accountBusy = false;
-      state.accountError = { code: "HUB-501", message: "Verification failed." };
     }
+    if (!threw && res && res.ok) {
+      state.cloudOtpPending = false;
+      state.accountFormOpen = false;
+      state.forceReauthSignIn = false;
+      state.accountError = null;
+      state.accountDraft.password = "";
+      h5ApplySignedInResult(res, { isCloud: true, email: state.cloudOtpEmail, computerName });
+      showToast(res.warning || "Cloud account activated");
+      h5RenderAccountSurfaces({ full: true });
+      try { await refreshSettingsData(); } catch (err) {}
+      loadUsage(false, false);
+      if (res.syncStarted) {
+        setTimeout(() => {
+          if (!state.demo && apiHas("get_settings_data")) refreshSettingsData();
+        }, 1600);
+      }
+      return;
+    }
+    state.accountError = threw
+      ? { code: "HUB-501", message: "Verification failed." }
+      : h5NormalizeErr(res, "Verification failed.");
     h5RenderAccountSurfaces({ stageChanged: false });
     return;
   }
@@ -10650,24 +12067,34 @@ window.submitHubAccount = async function(context = "settings") {
   state.accountError = null;
   h5RenderAccountSurfaces({ stageChanged: false });
 
-  try {
-    let res;
-    if (isCloud && state.accountAuthMode === "register") {
+  if (isCloud && state.accountAuthMode === "register") {
+    let res = null;
+    let threw = false;
+    try {
       res = await window.pywebview.api.cloud_register_start(email, password);
+    } catch (err) {
+      threw = true;
+    } finally {
       state.accountBusy = false;
-      if (res && res.ok) {
-        state.cloudOtpPending = true;
-        state.cloudOtpEmail = res.email || email;
-        state.accountDraft.password = "";
-        showToast("Check your email for a 6-digit verification code");
-        h5RenderAccountSurfaces({ stageChanged: true });
-        return;
-      } else {
-        state.accountError = h5NormalizeErr(res, "Could not start registration.");
-      }
-      h5RenderAccountSurfaces({ stageChanged: false });
+    }
+    if (!threw && res && res.ok) {
+      state.cloudOtpPending = true;
+      state.cloudOtpEmail = res.email || email;
+      state.accountDraft.password = "";
+      showToast("Check your email for a 6-digit verification code");
+      h5RenderAccountSurfaces({ stageChanged: true });
       return;
     }
+    state.accountError = threw
+      ? { code: "HUB-501", message: "Could not start registration." }
+      : h5NormalizeErr(res, "Could not start registration.");
+    h5RenderAccountSurfaces({ stageChanged: false });
+    return;
+  }
+
+  let res = null;
+  let threw = false;
+  try {
     if (isCloud) {
       res = await window.pywebview.api.cloud_login(email, password, computerName);
     } else if (state.accountAuthMode === "register") {
@@ -10677,54 +12104,30 @@ window.submitHubAccount = async function(context = "settings") {
       if (apiHas("sign_in")) res = await window.pywebview.api.sign_in(email, password, computerName, customUrl);
       else res = await window.pywebview.api.connect_hub_account(email, password, computerName, "login");
     }
-    state.accountBusy = false;
-    if (res && res.ok) {
-      state.accountFormOpen = false;
-      state.accountError = null;
-      state.accountDraft.password = "";
-      if (res.account && state.settingsData) {
-        state.settingsData.setup = Object.assign({}, state.settingsData.setup || {}, {
-          account: res.account,
-          computerName: res.computerName || computerName,
-          spokeConfig: Object.assign({}, (state.settingsData.setup || {}).spokeConfig || {}, {
-            enabled: true,
-            hasOwnerSession: true,
-            hubMode: isCloud ? "cloud" : "self_hosted",
-          }),
-        });
-        state.settingsData.accountEmail = res.account.email || res.account.username || email;
-        state.settingsData.hasOwnerSession = true;
-        state.settingsData.hubMode = isCloud ? "cloud" : "self_hosted";
-        state.settingsData.passwordAuthenticated = res.passwordAuthenticated !== false;
-        if (Array.isArray(res.machines)) state.settingsData.machines = res.machines;
-      }
-      if (state.onboarding && state.onboarding.data) {
-        state.onboarding.data = Object.assign({}, state.onboarding.data, {
-          hubConnected: true,
-          hasOwnerSession: true,
-          hubMode: isCloud ? "cloud" : "self_hosted",
-          accountEmail: (res.account && (res.account.email || res.account.username)) || email,
-          computerName: res.computerName || computerName,
-          machines: Array.isArray(res.machines) ? res.machines : (state.onboarding.data.machines || []),
-        });
-        state.onboarding.sig = JSON.stringify(state.onboarding.data);
-      }
-      showToast(res.warning || (state.accountAuthMode === "register" ? "Account created" : "Signed in"));
-      h5RenderAccountSurfaces({ full: true });
-      await refreshSettingsData();
-      loadUsage(false, false);
-      if (res.syncStarted) {
-        setTimeout(() => {
-          if (!state.demo && apiHas("get_settings_data")) refreshSettingsData();
-        }, 1600);
-      }
-    } else {
-      state.accountError = h5NormalizeErr(res, "Sign-in failed.");
-      h5RenderAccountSurfaces({ stageChanged: false });
-    }
   } catch (err) {
+    threw = true;
+  } finally {
     state.accountBusy = false;
-    state.accountError = { code: "HUB-501", message: "Sign-in failed." };
+  }
+  if (!threw && res && res.ok) {
+    state.accountFormOpen = false;
+    state.forceReauthSignIn = false;
+    state.accountError = null;
+    state.accountDraft.password = "";
+    h5ApplySignedInResult(res, { isCloud, email, computerName });
+    showToast(res.warning || (state.accountAuthMode === "register" ? "Account created" : "Signed in"));
+    h5RenderAccountSurfaces({ full: true });
+    try { await refreshSettingsData(); } catch (err) {}
+    loadUsage(false, false);
+    if (res.syncStarted) {
+      setTimeout(() => {
+        if (!state.demo && apiHas("get_settings_data")) refreshSettingsData();
+      }, 1600);
+    }
+  } else {
+    state.accountError = threw
+      ? { code: "HUB-501", message: "Sign-in failed." }
+      : h5NormalizeErr(res, "Sign-in failed.");
     h5RenderAccountSurfaces({ stageChanged: false });
   }
 };
@@ -10734,59 +12137,81 @@ window.h5SignOut = async function() {
   state.signOutBusy = true;
   state.accountError = null;
   if (!h5PatchSignedIn("err")) h5RenderAccountSurfaces({ full: true });
-  const signOutBtn = document.getElementById("h5SignOutBtn") || document.getElementById("ob_h5SignOutBtn");
+  const getActiveSignOutBtn = () => (state.settingsOpen && state.settingsTab === "computers")
+    ? (document.getElementById("h5SignOutBtn") || document.getElementById("ob_h5SignOutBtn"))
+    : (document.getElementById("ob_h5SignOutBtn") || document.getElementById("h5SignOutBtn"));
+  const signOutBtn = getActiveSignOutBtn();
   if (signOutBtn) { signOutBtn.disabled = true; signOutBtn.textContent = "Signing out…"; }
+  let res = null;
+  let threw = false;
   try {
-    const res = await window.pywebview.api.sign_out();
-    state.signOutBusy = false;
-    if (res && (res.ok || res.code === "NET-001")) {
-      state.changePwOpen = false;
-      state.changePwError = null;
-      state.cloudEmailOpen = false;
-      state.cloudEmailError = null;
-      state.cloudDeleteOpen = false;
-      state.cloudDeleteError = null;
-      state.cloudPairCodeIssued = null;
-      state.cloudPairCopied = false;
-      state.removeConfirmId = null;
-      state.accountError = res.ok ? null : h5NormalizeErr(res, "Could not sign out.");
-      state.accountDraft.password = "";
-      if (state.settingsData) {
-        state.settingsData.hasOwnerSession = false;
-        state.settingsData.accountEmail = "";
-        state.settingsData.syncState = { status: "idle", code: null, message: null };
-        if (state.settingsData.setup) {
-          state.settingsData.setup.account = {};
-          if (state.settingsData.setup.spokeConfig) {
-            state.settingsData.setup.spokeConfig.hasOwnerSession = false;
-            state.settingsData.setup.spokeConfig.enabled = false;
-          }
-        }
-        state.settingsData.machines = [];
-      }
-      if (state.onboarding && state.onboarding.data) {
-        state.onboarding.data = Object.assign({}, state.onboarding.data, {
-          hubConnected: false,
-          hasOwnerSession: false,
-          accountEmail: "",
-          machines: [],
-          syncState: { status: "idle", code: null, message: null },
-        });
-        state.onboarding.sig = JSON.stringify(state.onboarding.data);
-      }
-      if (res.ok) showToast("Signed out");
-      h5RenderAccountSurfaces({ full: true });
-      await refreshSettingsData();
-      loadUsage(false, false);
-    } else {
-      state.accountError = h5NormalizeErr(res, "Could not sign out.");
-      if (signOutBtn) { signOutBtn.disabled = false; signOutBtn.textContent = "Sign out"; }
-      if (!h5PatchSignedIn("err")) h5RenderAccountSurfaces({ full: true });
-    }
+    res = await window.pywebview.api.sign_out();
   } catch (err) {
+    threw = true;
+  } finally {
     state.signOutBusy = false;
-    state.accountError = { code: "HUB-501", message: "Could not sign out." };
-    if (signOutBtn) { signOutBtn.disabled = false; signOutBtn.textContent = "Sign out"; }
+    state.accountBusy = false;
+  }
+  if (!threw && res && (res.ok || res.code === "NET-001")) {
+    state.forceReauthSignIn = false;
+    state.changePwOpen = false;
+    state.changePwError = null;
+    state.cloudEmailOpen = false;
+    state.cloudEmailError = null;
+    state.cloudDeleteOpen = false;
+    state.cloudDeleteError = null;
+    state.cloudResetOpen = false;
+    state.cloudResetStep = "request";
+    state.cloudResetError = null;
+    state.cloudOtpPending = false;
+    state.cloudOtpEmail = "";
+    state.cloudPairCodeIssued = null;
+    state.cloudPairCopied = false;
+    state.removeConfirmId = null;
+    state.accountError = res.ok ? null : h5NormalizeErr(res, "Could not sign out.");
+    state.accountDraft.password = "";
+    if (state.settingsData) {
+      state.settingsData.hasOwnerSession = false;
+      state.settingsData.accountEmail = "";
+      if (state.settingsData.setup) {
+        state.settingsData.setup.account = {};
+      }
+      state.settingsData.machines = [];
+    }
+    h5ClearStaleSyncErrors({ standalone: true });
+    if (state.onboarding && state.onboarding.data) {
+      const nextOb = Object.assign({}, state.onboarding.data, {
+        hubConnected: false,
+        hasOwnerSession: false,
+        accountEmail: "",
+        machines: [],
+        syncState: { status: "idle", code: null, message: null },
+      });
+      if (nextOb.setup && typeof nextOb.setup === "object") {
+        const nextObSpoke = nextOb.setup.spokeConfig && typeof nextOb.setup.spokeConfig === "object"
+          ? Object.assign({}, nextOb.setup.spokeConfig, { enabled: false, hasOwnerSession: false, hubConfigured: false })
+          : nextOb.setup.spokeConfig;
+        if (nextObSpoke && typeof nextObSpoke === "object") delete nextObSpoke.ownerSessionExpiresAt;
+        nextOb.setup = Object.assign({}, nextOb.setup, {
+          account: {},
+          ...(nextObSpoke !== undefined ? { spokeConfig: nextObSpoke } : {}),
+        });
+      }
+      state.onboarding.data = nextOb;
+      state.onboarding.sig = typeof onboardingSig === "function"
+        ? onboardingSig(state.onboarding.data)
+        : JSON.stringify(state.onboarding.data);
+    }
+    if (res.ok) showToast("Signed out");
+    h5RenderAccountSurfaces({ full: true });
+    try { await refreshSettingsData(); } catch (err) {}
+    loadUsage(false, false);
+  } else {
+    state.accountError = threw
+      ? { code: "HUB-501", message: "Could not sign out." }
+      : h5NormalizeErr(res, "Could not sign out.");
+    const curBtn = getActiveSignOutBtn() || signOutBtn;
+    if (curBtn) { curBtn.disabled = false; curBtn.textContent = "Sign out"; }
     if (!h5PatchSignedIn("err")) h5RenderAccountSurfaces({ full: true });
   }
 };
@@ -10799,7 +12224,7 @@ window.h5ToggleChangePassword = function() {
     if (state.cloudEmailOpen) { state.cloudEmailOpen = false; state.cloudEmailError = null; h5PatchSignedIn("email"); }
     if (state.cloudDeleteOpen) { state.cloudDeleteOpen = false; state.cloudDeleteError = null; h5PatchSignedIn("delete"); }
   }
-  if (!h5PatchSignedIn("pw")) renderSettingsBody();
+  if (!h5PatchSignedIn("pw")) h5RenderComputersTabIfOpen();
 };
 
 window.h5SubmitChangePassword = async function() {
@@ -10809,22 +12234,22 @@ window.h5SubmitChangePassword = async function() {
   const confirmPass = document.getElementById("h5ConfirmPass")?.value ?? newPass;
   if (!curPass) {
     state.changePwError = { code: "AUTH-101", message: "Enter your current password." };
-    if (!h5PatchSignedIn("pw-err")) renderSettingsBody();
+    if (!h5PatchSignedIn("pw-err")) h5RenderComputersTabIfOpen();
     return;
   }
   if (newPass.length < 12) {
     state.changePwError = { code: "AUTH-105", message: "Use a password of at least 12 characters." };
-    if (!h5PatchSignedIn("pw-err")) renderSettingsBody();
+    if (!h5PatchSignedIn("pw-err")) h5RenderComputersTabIfOpen();
     return;
   }
   if (newPass !== confirmPass) {
     state.changePwError = { code: "AUTH-105", message: "New passwords don't match." };
-    if (!h5PatchSignedIn("pw-err")) renderSettingsBody();
+    if (!h5PatchSignedIn("pw-err")) h5RenderComputersTabIfOpen();
     return;
   }
   state.changePwBusy = true;
   state.changePwError = null;
-  if (!h5PatchSignedIn("pw-err")) renderSettingsBody();
+  if (!h5PatchSignedIn("pw-err")) h5RenderComputersTabIfOpen();
   try {
     const res = await window.pywebview.api.change_password(curPass, newPass);
     state.changePwBusy = false;
@@ -10832,26 +12257,26 @@ window.h5SubmitChangePassword = async function() {
       state.changePwOpen = false;
       state.changePwError = null;
       showToast("Password updated");
-      if (!h5PatchSignedIn("pw")) renderSettingsBody();
+      if (!h5PatchSignedIn("pw")) h5RenderComputersTabIfOpen();
     } else {
       state.changePwError = h5NormalizeErr(res, "Could not update password.");
-      if (!h5PatchSignedIn("pw-err")) renderSettingsBody();
+      if (!h5PatchSignedIn("pw-err")) h5RenderComputersTabIfOpen();
     }
   } catch (err) {
     state.changePwBusy = false;
     state.changePwError = { code: "HUB-501", message: "Could not update password." };
-    if (!h5PatchSignedIn("pw-err")) renderSettingsBody();
+    if (!h5PatchSignedIn("pw-err")) h5RenderComputersTabIfOpen();
   }
 };
 
 window.h5AskRemoveComputer = function(id) {
   state.removeConfirmId = String(id || "");
-  if (!h5PatchSignedIn("machines")) renderSettingsBody();
+  if (!h5PatchSignedIn("machines")) h5RenderComputersTabIfOpen();
 };
 
 window.h5CancelRemoveComputer = function() {
   state.removeConfirmId = null;
-  if (!h5PatchSignedIn("machines")) renderSettingsBody();
+  if (!h5PatchSignedIn("machines")) h5RenderComputersTabIfOpen();
 };
 
 window.h5ConfirmRemoveComputer = async function(id) {
@@ -10859,28 +12284,42 @@ window.h5ConfirmRemoveComputer = async function(id) {
   if (!mid || !apiHas("remove_computer") || state.removeBusyId) return;
   state.removeBusyId = mid;
   state.accountError = null;
-  if (!h5PatchSignedIn("machines")) renderSettingsBody();
+  if (!h5PatchSignedIn("machines")) h5RenderComputersTabIfOpen();
   try {
     const res = await window.pywebview.api.remove_computer(mid);
     state.removeBusyId = null;
     state.removeConfirmId = null;
     if (res && res.ok) {
-      if (Array.isArray(res.machines) && state.settingsData) {
-        state.settingsData.machines = res.machines;
+      let nextMachines = null;
+      if (Array.isArray(res.machines)) {
+        nextMachines = res.machines;
+        if (state.settingsData) state.settingsData.machines = res.machines;
       } else {
         await refreshSettingsData();
+        if (state.settingsData && Array.isArray(state.settingsData.machines)) {
+          nextMachines = state.settingsData.machines;
+        }
+      }
+      if (Array.isArray(nextMachines) && state.onboarding && state.onboarding.data) {
+        state.onboarding.data = Object.assign({}, state.onboarding.data, { machines: nextMachines });
+        state.onboarding.sig = typeof onboardingSig === "function"
+          ? onboardingSig(state.onboarding.data)
+          : JSON.stringify(state.onboarding.data);
+        if (!state.report || !getNormalizedProviders(state.report).length) {
+          rebuildOnboarding({ force: true });
+        }
       }
       showToast("Computer removed");
-      if (!h5PatchSignedIn("machines")) renderSettingsBody();
+      if (!h5PatchSignedIn("machines")) h5RenderComputersTabIfOpen();
     } else {
       state.accountError = h5NormalizeErr(res, "Could not remove computer.");
-      if (!h5PatchSignedIn("machines")) renderSettingsBody();
+      if (!h5PatchSignedIn("machines")) h5RenderComputersTabIfOpen();
     }
   } catch (err) {
     state.removeBusyId = null;
     state.removeConfirmId = null;
     state.accountError = { code: "HUB-501", message: "Could not remove computer." };
-    if (!h5PatchSignedIn("machines")) renderSettingsBody();
+    if (!h5PatchSignedIn("machines")) h5RenderComputersTabIfOpen();
   }
 };
 
@@ -10954,11 +12393,15 @@ window.toggleTopmost = async function() {
   }
 };
 
+function renderGeneralTabIfOpen() {
+  if (state.settingsOpen && state.settingsTab === "general") renderSettingsBody();
+}
+
 window.selectTheme = async function(pref) {
   if (pref !== "system" && pref !== "light" && pref !== "dark") return;
   state.theme = pref;
   window.burnrateTheme.apply(pref);
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   if (apiHas("set_theme")) {
     try { await window.pywebview.api.set_theme(pref); } catch (err) { showToast("Could not save the theme"); }
   }
@@ -10968,7 +12411,7 @@ async function toggleHostFlag(stateKey, method, resultKey, failMessage) {
   if (!apiHas(method)) return;
   const desired = !state[stateKey];
   state[stateKey] = desired;
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   let res = null;
   try { res = await window.pywebview.api[method](desired); } catch (err) { res = null; }
   if (res && res.ok) {
@@ -10977,7 +12420,7 @@ async function toggleHostFlag(stateKey, method, resultKey, failMessage) {
     state[stateKey] = !desired;
     showToast((res && res.error) || failMessage);
   }
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
 }
 window.toggleCloseToTray = () => toggleHostFlag("closeToTray", "set_close_to_tray", "closeToTray", "Could not change tray behavior");
 window.toggleCloseToTab = () => toggleHostFlag("closeToTab", "set_close_to_tab", "closeToTab", "Could not change close behavior");
@@ -11011,7 +12454,7 @@ function updateGearDot() {
 window.checkForUpdates = async function() {
   if (!apiHas("check_for_update") || state.updateCheck.status === "checking") return;
   state.updateCheck = { status: "checking", error: "" };
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   try {
     const res = await window.pywebview.api.check_for_update();
     if (res && res.ok) {
@@ -11024,13 +12467,13 @@ window.checkForUpdates = async function() {
     state.updateCheck = { status: "done", error: "Could not check for updates." };
   }
   updateGearDot();
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
 };
 
 window.installUpdate = async function() {
   if (!apiHas("install_update") || state.updateCheck.status === "installing") return;
   state.updateCheck = { status: "installing", error: "" };
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   let res = null;
   try { res = await window.pywebview.api.install_update(); } catch (err) { res = null; }
   if (res && res.ok) {
@@ -11038,7 +12481,7 @@ window.installUpdate = async function() {
   } else {
     state.updateCheck = { status: "done", error: (res && res.error) || "The update could not be installed." };
   }
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
 };
 
 window.openUpdatePage = function(url) {
@@ -11051,7 +12494,7 @@ window.openUpdatePage = function(url) {
 
 window.toggleAutoFade = async function() {
   state.autoFade = !state.autoFade;
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   if (apiAvailable() && window.pywebview.api.set_auto_fade) {
     await window.pywebview.api.set_auto_fade(state.autoFade);
   }
@@ -11105,7 +12548,7 @@ window.toggleGlassWindow = function() {
 
 window.selectIdleOpacity = async function(val) {
   state.idleOpacity = Number(val);
-  if (!patchGeneralSettingsInPlace()) renderSettingsBody();
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
   if (apiAvailable() && window.pywebview.api.set_idle_opacity) {
     await window.pywebview.api.set_idle_opacity(state.idleOpacity);
   }
@@ -11294,6 +12737,8 @@ document.addEventListener("click", (e) => {
     closeCpSelect(true);
     if (action === "pillLimit") {
       selectPillLimit(val);
+    } else if (action === "quickPeekHotkey") {
+      selectQuickPeekHotkey(val);
     }
     return;
   }
@@ -11350,12 +12795,184 @@ window.syncPillLimitFromHost = function(val) {
   if (state.settingsOpen && state.settingsTab === "general") renderSettingsBody();
 };
 
+function applyHotkeyState(raw) {
+  if (!raw || typeof raw !== "object") return;
+  const hk = state.quickPeekHotkey;
+  const presets = Array.isArray(raw.presets) && raw.presets.length
+    ? raw.presets.map(p => ({ id: String(p.id ?? ""), label: String(p.label || p.id || "Off") }))
+    : hk.presets;
+  const offPreset = presets.find(p => !p.id || p.id.toLowerCase() === "off") || presets[0];
+  const rawShortcut = raw.shortcut !== undefined && raw.shortcut !== null ? String(raw.shortcut) : "";
+  const effective = (!raw.enabled || !rawShortcut || rawShortcut.toLowerCase() === "off")
+    ? (offPreset ? offPreset.id : "off")
+    : rawShortcut;
+  hk.presets = presets;
+  hk.supported = raw.supported !== undefined ? !!raw.supported : hk.supported;
+  hk.enabled = !!raw.enabled;
+  hk.shortcut = effective;
+  hk.registered = !!raw.registered;
+  hk.conflict = !!raw.conflict;
+  hk.error = raw.error ? String(raw.error) : "";
+  hk.loaded = true;
+}
+
+function quickPeekHotkeyOptionsData() {
+  const hk = state.quickPeekHotkey;
+  const presets = Array.isArray(hk.presets) && hk.presets.length
+    ? hk.presets
+    : [
+        { id: "off", label: "Off" },
+        { id: "ctrl+alt+b", label: "Ctrl+Alt+B" },
+        { id: "ctrl+shift+b", label: "Ctrl+Shift+B" },
+        { id: "win+alt+b", label: "Win+Alt+B" }
+      ];
+  return presets.map(p => ({
+    value: String(p.id ?? ""),
+    label: String(p.label || p.id || "Off"),
+    badge: (!p.id || String(p.id).toLowerCase() === "off") ? "" : (hk.shortcut === p.id && hk.conflict ? "Conflict" : ""),
+    badgeTone: (hk.shortcut === p.id && hk.conflict) ? "is-danger" : ""
+  }));
+}
+
+function quickPeekHotkeySig() {
+  const hk = state.quickPeekHotkey || {};
+  return JSON.stringify({
+    supported: !!hk.supported,
+    enabled: !!hk.enabled,
+    shortcut: String(hk.shortcut || "off"),
+    registered: !!hk.registered,
+    conflict: !!hk.conflict,
+    error: String(hk.error || ""),
+    busy: !!hk.busy,
+    canSet: apiHas("set_quick_peek_hotkey"),
+    presets: Array.isArray(hk.presets) ? hk.presets : []
+  });
+}
+
+function quickPeekHotkeyRowHtml() {
+  const hk = state.quickPeekHotkey;
+  let statusHtml = "";
+  if (hk.conflict) {
+    statusHtml = `<div class="hotkey-status-wrap"><div class="setting-note err" id="quickPeekHotkeyStatus" role="alert">${esc(hk.error || "That shortcut is already used by another app. Pick a different shortcut.")}</div></div>`;
+  } else if (!hk.supported) {
+    statusHtml = '<div class="hotkey-status-wrap"><div class="setting-note" id="quickPeekHotkeyStatus">Global quick-peek hotkey is available on Windows.</div></div>';
+  } else if (hk.error) {
+    statusHtml = `<div class="hotkey-status-wrap"><div class="setting-note err" id="quickPeekHotkeyStatus" role="alert">${esc(hk.error)}</div></div>`;
+  }
+  return `
+    <div class="toggle-row wrap">
+      <div>
+        <div class="source-name" id="quickPeekHotkeyLabel">Quick-peek hotkey</div>
+        <div class="source-meta">Show or hide BURNRATE from anywhere with a global shortcut</div>
+      </div>
+      ${buildCpSelectHtml({
+        id: "quickPeekHotkeySelect",
+        labelledBy: "quickPeekHotkeyLabel",
+        inline: true,
+        value: hk.shortcut,
+        disabled: !hk.supported || !!hk.busy || !apiHas("set_quick_peek_hotkey"),
+        onSelectAction: "quickPeekHotkey",
+        options: quickPeekHotkeyOptionsData(),
+      })}
+    </div>
+    ${statusHtml}`;
+}
+
+window.loadHotkeyState = async function(force = false) {
+  if (!apiHas("hotkey_state")) return;
+  const hk = state.quickPeekHotkey;
+  if (hk.loaded && !force) return;
+  try {
+    const res = await window.pywebview.api.hotkey_state();
+    if (res && typeof res === "object") applyHotkeyState(res);
+  } catch (err) {
+    hk.loaded = true;
+  }
+  if (state.settingsOpen && state.settingsTab === "general" && !patchGeneralSettingsInPlace()) {
+    renderSettingsBody();
+  }
+};
+
+window.selectQuickPeekHotkey = async function(shortcut) {
+  if (!apiHas("set_quick_peek_hotkey")) return;
+  const hk = state.quickPeekHotkey;
+  if (hk.busy) return;
+  const target = String(shortcut ?? "off");
+  const prevShortcut = hk.shortcut;
+  const prevEnabled = hk.enabled;
+  const prevRegistered = hk.registered;
+  const prevConflict = hk.conflict;
+  const hkSlotBefore = document.getElementById("quickPeekHotkeySlot");
+  const hadFocus = !!(hkSlotBefore && document.activeElement && hkSlotBefore.contains(document.activeElement));
+  hk.busy = true;
+  hk.shortcut = target;
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
+  let res = null;
+  let rejected = false;
+  try {
+    res = await window.pywebview.api.set_quick_peek_hotkey(target);
+  } catch (err) {
+    rejected = true;
+    res = { ok: false, error: "Could not change quick-peek hotkey." };
+  }
+  hk.busy = false;
+  if (rejected) {
+    hk.shortcut = prevShortcut;
+    hk.enabled = prevEnabled;
+    hk.registered = prevRegistered;
+    hk.conflict = prevConflict;
+    hk.error = "Could not change quick-peek hotkey.";
+  } else if (res && typeof res === "object") {
+    const hasStateFields = ("shortcut" in res) || ("enabled" in res) || ("registered" in res) || ("conflict" in res) || ("supported" in res);
+    if (hasStateFields) {
+      applyHotkeyState(res);
+    } else {
+      hk.shortcut = prevShortcut;
+      hk.enabled = prevEnabled;
+      hk.registered = prevRegistered;
+      hk.conflict = prevConflict;
+      hk.error = res.error ? String(res.error) : (res.ok ? "" : "Could not change quick-peek hotkey.");
+    }
+  } else {
+    hk.shortcut = prevShortcut;
+    hk.enabled = prevEnabled;
+    hk.registered = prevRegistered;
+    hk.conflict = prevConflict;
+    hk.error = "Could not change quick-peek hotkey.";
+  }
+  const isOff = !hk.shortcut || hk.shortcut.toLowerCase() === "off";
+  if (hk.conflict) {
+    showToast(hk.error || "Shortcut conflict — choose another key combination");
+  } else if (res && res.ok && !hk.error && (isOff || hk.registered)) {
+    if (isOff || !hk.enabled) {
+      showToast("Quick-peek hotkey turned off");
+    } else {
+      const matched = (hk.presets || []).find(p => p.id === hk.shortcut);
+      const label = matched ? matched.label : hk.shortcut;
+      showToast(`Quick-peek hotkey set to ${label}`);
+    }
+  } else if (res && res.ok && !hk.error && !isOff && !hk.registered) {
+    showToast("Quick-peek hotkey saved (not registered yet)");
+  } else {
+    showToast(hk.error || (res && res.error) || "Could not change quick-peek hotkey");
+  }
+  if (!patchGeneralSettingsInPlace()) renderGeneralTabIfOpen();
+  if (hadFocus && state.settingsOpen && state.settingsTab === "general") {
+    const body = document.getElementById("sheetBody");
+    const active = document.activeElement;
+    if (!body || !active || !body.contains(active) || active === document.body) {
+      const combo = document.getElementById("quickPeekHotkeySelect");
+      if (combo && !combo.disabled) combo.focus({ preventScroll: true });
+    }
+  }
+};
+
 window.resetProviderOrder = async function() {
   state.providerOrder = [];
   if (apiAvailable() && window.pywebview.api.save_provider_order) {
     await window.pywebview.api.save_provider_order([]);
   }
-  renderSettingsBody();
+  renderGeneralTabIfOpen();
   loadUsage(false, false);
   showToast("Provider order reset");
 };
@@ -11539,12 +13156,15 @@ function h11SourcesScanCardHtml() {
 function h11SyncCardHtml() {
   const st = state.syncTrigger;
   const statusText = st.status || "";
+  const spoke = (state.settingsData && state.settingsData.setup && state.settingsData.setup.spokeConfig) || null;
+  const backoffBadges = spoke && typeof syncBackoffBadgeHtml === "function" ? syncBackoffBadgeHtml(spoke) : "";
   return `
     <div class="wf-card" id="h11SyncCard">
       <div class="toggle-row">
         <div>
           <div class="source-name">Hub sync</div>
           <div class="source-meta">Push recent usage and refresh computers in view</div>
+          ${backoffBadges}
         </div>
         <button class="btn-secondary" id="syncNowBtn" type="button" onclick="h11TriggerSync()" ${st.busy ? "disabled" : ""}>${st.busy ? "Syncing…" : "Sync now"}</button>
       </div>
@@ -11592,15 +13212,26 @@ function h11NotificationsCardHtml() {
 
 function h11DiagnosticsCardHtml() {
   const dg = state.diagnostics;
+  const dh = state.diagHealth || {};
+  const canCopy = apiHas("get_diagnostics_report");
+  const canHealth = apiHas("run_diagnostics_health") || apiHas("run_diagnostics_repair");
+  const canExport = apiHas("export_support_bundle");
+  const healthSummary = typeof diagHealthSummaryHtml === "function" ? diagHealthSummaryHtml() : "";
   return `
     <div class="wf-card" id="h11DiagnosticsCard">
       <div class="toggle-row">
         <div>
           <div class="source-name">Diagnostics</div>
-          <div class="source-meta">Copy a redacted report of sources, sync and recent errors</div>
+          <div class="source-meta">Copy a redacted report, run a health check &amp; repair, or export a support bundle</div>
         </div>
-        <button class="btn-secondary" id="diagCopyBtn" type="button" onclick="h11CopyDiagnostics()" ${dg.busy ? "disabled" : ""}>${dg.busy ? "Collecting…" : "Copy diagnostics"}</button>
+        <div class="h11-diag-actions">
+          ${canHealth ? `<button class="btn-primary" id="settingsHealthRepairBtn" type="button" data-recovery-action="health_repair" ${dh.busy || dh.repairBusy ? "disabled" : ""}>${dh.busy || dh.repairBusy ? "Checking…" : "Run health check &amp; repair"}</button>` : ""}
+          ${canExport ? `<button class="btn-secondary" id="settingsExportBundleBtn" type="button" data-recovery-action="export_bundle" ${dh.exportBusy ? "disabled" : ""}>${dh.exportBusy ? "Exporting…" : "Export support bundle (.zip)"}</button>` : ""}
+          ${canCopy ? `<button class="btn-secondary" id="diagCopyBtn" type="button" onclick="h11CopyDiagnostics()" ${dg.busy ? "disabled" : ""}>${dg.busy ? "Collecting…" : "Copy diagnostics"}</button>` : ""}
+        </div>
       </div>
+      ${healthSummary ? `<div class="h11-card-block" style="padding-top:0">${healthSummary}</div>` : ""}
+      ${dh.exportStatus ? `<div class="h11-card-block" style="padding-top:0"><div class="h11-status-line ${dh.exportError ? "err" : "ok"}" id="settingsExportStatus" role="${dh.exportError ? "alert" : "status"}">${esc(dh.exportStatus)}</div></div>` : ""}
       ${(dg.status || dg.showBox) ? `
         <div class="h11-card-block" style="padding-top:0">
           ${dg.status ? `<div class="h11-status-line ${dg.isError ? "err" : "ok"}" id="diagStatus" role="status">${esc(dg.status)}</div>` : ""}
@@ -11609,9 +13240,45 @@ function h11DiagnosticsCardHtml() {
     </div>`;
 }
 
-function h11RenderScanSurfaces() {
-  if (state.settingsOpen && state.settingsTab === "sources") renderSettingsBody();
-  if (!state.report || !getNormalizedProviders(state.report).length) rebuildOnboarding();
+function h11PatchSourcesScanCard() {
+  if (!state.settingsOpen || state.settingsTab !== "sources") return false;
+  const body = document.getElementById("sheetBody");
+  const card = body && body.querySelector("#h11SourcesScanCard");
+  if (!card) return false;
+  const active = document.activeElement;
+  let refocusSel = "";
+  if (active && card.contains(active)) {
+    if (active.id) {
+      refocusSel = "#" + CSS.escape(active.id);
+    } else if (active.dataset && active.dataset.consentKey) {
+      refocusSel = `[data-consent-key="${CSS.escape(active.dataset.consentKey)}"]`;
+    }
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = h11SourcesScanCardHtml().trim();
+  const nextCard = tpl.content.firstElementChild;
+  if (!nextCard) return false;
+  card.replaceWith(nextCard);
+  if (refocusSel) {
+    const nextEl = nextCard.querySelector(refocusSel);
+    if (nextEl && !nextEl.disabled && !nextEl.hidden) {
+      nextEl.focus({ preventScroll: true });
+    }
+  }
+  return true;
+}
+
+function h11RenderScanSurfaces(opts = {}) {
+  const force = !!(opts && typeof opts === "object" && opts.force);
+  if (state.settingsOpen && state.settingsTab === "sources") {
+    if (!h11PatchSourcesScanCard()) {
+      const hasDraft = typeof sourcesEditorHasActiveDraft === "function" && sourcesEditorHasActiveDraft();
+      if (!hasDraft) renderSettingsBody();
+    }
+  }
+  if (!state.report || !getNormalizedProviders(state.report).length) {
+    rebuildOnboarding(force ? { force: true } : {});
+  }
 }
 
 function h11StopScanPollIfIdle() {
@@ -11623,12 +13290,12 @@ function h11StopScanPollIfIdle() {
   }
 }
 
-async function h11RefreshSetupScan(silent = false) {
+async function h11RefreshSetupScan(silent = false, opts = {}) {
   if (!apiHas("get_setup_scan")) return;
   const ss = state.setupScan;
   if (!silent && !ss.data) {
     ss.status = "loading";
-    h11RenderScanSurfaces();
+    h11RenderScanSurfaces(opts);
   }
   let res = null;
   try {
@@ -11642,17 +13309,21 @@ async function h11RefreshSetupScan(silent = false) {
     ss.error = "";
     if (state.onboarding.data) {
       state.onboarding.data = Object.assign({}, state.onboarding.data, { scan: res });
-      state.onboarding.sig = JSON.stringify(state.onboarding.data);
+      state.onboarding.sig = typeof onboardingSig === "function"
+        ? onboardingSig(state.onboarding.data)
+        : JSON.stringify(state.onboarding.data);
     }
   } else {
     ss.status = "failed";
     ss.error = (res && res.error) || "Could not check this computer.";
   }
-  h11RenderScanSurfaces();
+  h11RenderScanSurfaces(opts);
 }
 
-async function h11PollSetupProgress() {
+async function h11PollSetupProgress(opts = {}) {
   if (!apiHas("get_setup_progress")) return;
+  const force = !!(opts && typeof opts === "object" && opts.force);
+  const renderOpts = force ? { force: true } : {};
   const ss = state.setupScan;
   let data = null;
   try {
@@ -11682,9 +13353,9 @@ async function h11PollSetupProgress() {
       clearInterval(ss.pollTimer);
       ss.pollTimer = 0;
     }
-    await h11RefreshSetupScan(true);
+    await h11RefreshSetupScan(true, renderOpts);
   } else {
-    h11RenderScanSurfaces();
+    h11RenderScanSurfaces(renderOpts);
   }
 }
 
@@ -11695,7 +13366,7 @@ window.h11RunSetupScan = async function() {
   ss.scanning = true;
   ss.error = "";
   ss.progressText = "Starting tool check…";
-  h11RenderScanSurfaces();
+  h11RenderScanSurfaces({ force: true });
   let res = null;
   try {
     res = await window.pywebview.api.run_setup_scan();
@@ -11706,17 +13377,17 @@ window.h11RunSetupScan = async function() {
   if (!res || !res.ok) {
     ss.error = (res && res.error) || "Could not start a check.";
     ss.progressText = "";
-    h11RenderScanSurfaces();
+    h11RenderScanSurfaces({ force: true });
     return;
   }
   ss.startedAt = res.started || "";
   if (apiHas("get_setup_progress")) {
     if (ss.pollTimer) clearInterval(ss.pollTimer);
     ss.pollStarted = Date.now();
-    ss.pollTimer = setInterval(h11PollSetupProgress, 2500);
-    await h11PollSetupProgress();
+    ss.pollTimer = setInterval(() => { h11PollSetupProgress(); }, 2500);
+    await h11PollSetupProgress({ force: true });
   } else {
-    await h11RefreshSetupScan(true);
+    await h11RefreshSetupScan(true, { force: true });
   }
 };
 
@@ -11732,7 +13403,7 @@ window.h11ToggleConsent = async function(key) {
   };
   patchConsent(nextVal);
   ss.error = "";
-  h11RenderScanSurfaces();
+  h11RenderScanSurfaces({ force: true });
   let res = null;
   try {
     res = await window.pywebview.api.set_setup_consent(key, nextVal);
@@ -11742,12 +13413,12 @@ window.h11ToggleConsent = async function(key) {
   if (res && res.ok) {
     if (Array.isArray(res.consent) && ss.data) ss.data.consent = res.consent;
     if (res.warning) ss.progressText = String(res.warning);
-    h11RenderScanSurfaces();
+    h11RenderScanSurfaces({ force: true });
     setTimeout(() => { h11RefreshSetupScan(true); }, 3000);
   } else {
     patchConsent(!nextVal);
     ss.error = (res && res.error) || "Could not change that setting.";
-    h11RenderScanSurfaces();
+    h11RenderScanSurfaces({ force: true });
   }
 };
 
@@ -11757,7 +13428,7 @@ window.h11CompleteOnboarding = async function() {
   if (ss.completeBusy) return;
   ss.completeBusy = true;
   ss.error = "";
-  rebuildOnboarding();
+  if (!state.report || !getNormalizedProviders(state.report).length) rebuildOnboarding({ force: true });
   let res = null;
   try {
     res = await window.pywebview.api.complete_onboarding("");
@@ -11773,7 +13444,7 @@ window.h11CompleteOnboarding = async function() {
   } else {
     ss.error = (res && res.error) || "Could not finish setup.";
   }
-  rebuildOnboarding();
+  if (!state.report || !getNormalizedProviders(state.report).length) rebuildOnboarding({ force: true });
 };
 
 window.h11DeferOnboarding = async function() {
@@ -11782,7 +13453,7 @@ window.h11DeferOnboarding = async function() {
   if (ss.deferBusy) return;
   ss.deferBusy = true;
   ss.error = "";
-  rebuildOnboarding();
+  if (!state.report || !getNormalizedProviders(state.report).length) rebuildOnboarding({ force: true });
   let res = null;
   try {
     res = await window.pywebview.api.defer_onboarding();
@@ -11796,7 +13467,7 @@ window.h11DeferOnboarding = async function() {
   } else {
     ss.error = (res && res.error) || "Could not defer setup.";
   }
-  rebuildOnboarding();
+  if (!state.report || !getNormalizedProviders(state.report).length) rebuildOnboarding({ force: true });
 };
 
 function h11PatchNotificationsCard() {
@@ -11848,7 +13519,31 @@ function h11PatchNotificationsCard() {
 function h11PatchDiagnosticsCard() {
   const slot = document.getElementById("h11DiagnosticsSlot");
   if (!slot) return false;
+  const active = document.activeElement;
+  let refocusSel = "";
+  if (active && slot.contains(active)) {
+    if (active.id) {
+      refocusSel = "#" + CSS.escape(active.id);
+    } else if (active.dataset && active.dataset.recoveryAction) {
+      refocusSel = `[data-recovery-action="${CSS.escape(active.dataset.recoveryAction)}"]`;
+    }
+  } else if (slot.dataset.pendingRefocus && (!active || active === document.body || active === document.documentElement)) {
+    refocusSel = slot.dataset.pendingRefocus;
+  } else {
+    delete slot.dataset.pendingRefocus;
+  }
   slot.innerHTML = h11DiagnosticsCardHtml();
+  if (refocusSel) {
+    const nextEl = slot.querySelector(refocusSel);
+    if (nextEl && !nextEl.disabled && !nextEl.hidden) {
+      delete slot.dataset.pendingRefocus;
+      nextEl.focus({ preventScroll: true });
+    } else if (nextEl && nextEl.disabled) {
+      slot.dataset.pendingRefocus = refocusSel;
+    } else {
+      delete slot.dataset.pendingRefocus;
+    }
+  }
   return true;
 }
 
@@ -11884,7 +13579,7 @@ window.h11ToggleNotificationKind = async function(key) {
   nf.busyKey = key;
   nf.testStatus = "";
   nf.testError = false;
-  if (!h11PatchNotificationsCard()) renderSettingsBody();
+  if (state.settingsOpen && state.settingsTab === "general" && !h11PatchNotificationsCard()) renderSettingsBody();
   let res = null;
   try {
     res = await window.pywebview.api.set_notification_kind(key, nextVal);
@@ -11900,7 +13595,7 @@ window.h11ToggleNotificationKind = async function(key) {
     nf.testStatus = (res && res.error) || "Could not save notification preference.";
     nf.testError = true;
   }
-  if (!h11PatchNotificationsCard()) renderSettingsBody();
+  if (state.settingsOpen && state.settingsTab === "general" && !h11PatchNotificationsCard()) renderSettingsBody();
 };
 
 window.h11SendTestNotification = async function() {
@@ -11910,7 +13605,7 @@ window.h11SendTestNotification = async function() {
   nf.testing = true;
   nf.testStatus = "Sending…";
   nf.testError = false;
-  if (!h11PatchNotificationsCard()) renderSettingsBody();
+  if (state.settingsOpen && state.settingsTab === "general" && !h11PatchNotificationsCard()) renderSettingsBody();
   let res = null;
   try {
     res = await window.pywebview.api.send_test_notification();
@@ -11925,7 +13620,7 @@ window.h11SendTestNotification = async function() {
     nf.testStatus = (res && res.error) || "Could not send test notification.";
     nf.testError = true;
   }
-  if (!h11PatchNotificationsCard()) renderSettingsBody();
+  if (state.settingsOpen && state.settingsTab === "general" && !h11PatchNotificationsCard()) renderSettingsBody();
 };
 
 window.h11CopyDiagnostics = async function() {
@@ -11935,7 +13630,7 @@ window.h11CopyDiagnostics = async function() {
   dg.busy = true;
   dg.status = "Collecting…";
   dg.isError = false;
-  if (!h11PatchDiagnosticsCard()) renderSettingsBody();
+  if (state.settingsOpen && state.settingsTab === "general" && !h11PatchDiagnosticsCard()) renderSettingsBody();
   let res = null;
   try {
     res = await window.pywebview.api.get_diagnostics_report();
@@ -11946,7 +13641,7 @@ window.h11CopyDiagnostics = async function() {
   if (!res || !res.ok) {
     dg.status = (res && res.error) || "Could not collect diagnostics.";
     dg.isError = true;
-    if (!h11PatchDiagnosticsCard()) renderSettingsBody();
+    if (state.settingsOpen && state.settingsTab === "general" && !h11PatchDiagnosticsCard()) renderSettingsBody();
     return;
   }
   const reportText = String(res.text || "");
@@ -11964,25 +13659,112 @@ window.h11CopyDiagnostics = async function() {
     dg.status = "Copied to the clipboard.";
     dg.showBox = false;
     dg.isError = false;
-    if (!h11PatchDiagnosticsCard()) renderSettingsBody();
+    if (state.settingsOpen && state.settingsTab === "general" && !h11PatchDiagnosticsCard()) renderSettingsBody();
   } else {
     dg.status = "Select the text below and copy it.";
     dg.showBox = true;
     dg.isError = false;
-    if (!h11PatchDiagnosticsCard()) renderSettingsBody();
-    const box = document.getElementById("diagReportText");
-    if (box) {
-      box.focus();
-      box.select();
+    if (state.settingsOpen && state.settingsTab === "general") {
+      if (!h11PatchDiagnosticsCard()) renderSettingsBody();
+      const box = document.getElementById("diagReportText");
+      if (box) {
+        box.focus();
+        box.select();
+      }
     }
   }
 };
 
 function h11PatchSyncCard() {
+  if (!state.settingsOpen || state.settingsTab !== "computers") return false;
   const slot = document.getElementById("h11SyncSlot");
   if (!slot) return false;
   slot.innerHTML = h11SyncCardHtml();
   return true;
+}
+
+function h11RefreshSyncSurface(fullComputers = false) {
+  if (!state.settingsOpen || state.settingsTab !== "computers") return;
+  if (fullComputers || !h11PatchSyncCard()) renderSettingsBody();
+}
+
+function isLocalOnlyMachinePlaceholder(machines) {
+  return Array.isArray(machines)
+    && machines.length === 1
+    && machines[0]
+    && typeof machines[0] === "object"
+    && String(machines[0].id || "") === "local";
+}
+
+function applySyncResultToCachedState(res) {
+  if (!res || typeof res !== "object") return;
+  const hasNonEmptySetup = !!(res.setup && typeof res.setup === "object" && Object.keys(res.setup).length > 0);
+  if (state.settingsData) {
+    if (hasNonEmptySetup) {
+      state.settingsData.setup = res.setup;
+    }
+    if (Array.isArray(res.machines) && res.machines.length > 0) {
+      const existingMachines = Array.isArray(state.settingsData.machines) ? state.settingsData.machines : [];
+      const hasRemoteMachines = existingMachines.some(
+        m => m && typeof m === "object" && String(m.id || "") && String(m.id || "") !== "local"
+      );
+      const existingSpoke = (state.settingsData.setup && state.settingsData.setup.spokeConfig) || {};
+      const signedInToHub = !!(
+        state.settingsData.hasOwnerSession
+        || existingSpoke.hasOwnerSession
+        || (existingSpoke.enabled && (existingSpoke.hubConfigured || existingSpoke.hubUrl))
+      );
+      if (!(isLocalOnlyMachinePlaceholder(res.machines) && (hasRemoteMachines || signedInToHub))) {
+        state.settingsData.machines = res.machines;
+      }
+    }
+    if (res.ok) {
+      state.settingsData.syncState = { status: "ok", code: null, message: null };
+      if (!hasNonEmptySetup && state.settingsData.setup && state.settingsData.setup.spokeConfig && typeof state.settingsData.setup.spokeConfig === "object") {
+        state.settingsData.setup.spokeConfig.lastSyncError = null;
+        state.settingsData.setup.spokeConfig.circuitOpen = false;
+        state.settingsData.setup.spokeConfig.nextRetrySeconds = null;
+      }
+    } else {
+      state.settingsData.syncState = {
+        status: "error",
+        code: res.code || "SYNC-201",
+        message: res.error || "Sync failed.",
+      };
+      if (!hasNonEmptySetup && res.rawError && state.settingsData.setup && state.settingsData.setup.spokeConfig && typeof state.settingsData.setup.spokeConfig === "object") {
+        state.settingsData.setup.spokeConfig.lastSyncError = String(res.rawError);
+      }
+    }
+  }
+  const spoke = hasNonEmptySetup && res.setup.spokeConfig && typeof res.setup.spokeConfig === "object"
+    ? res.setup.spokeConfig
+    : null;
+  if (state.diagnosticsData && state.diagnosticsData.freshness) {
+    const fresh = state.diagnosticsData.freshness;
+    if (res.ok) {
+      if (fresh.sync && typeof fresh.sync === "object") {
+        fresh.sync.failing = false;
+        fresh.sync.lastError = null;
+        fresh.sync.circuitOpen = false;
+        fresh.sync.nextRetrySeconds = null;
+        fresh.sync.pendingEvents = spoke && spoke.pendingEvents !== undefined ? Number(spoke.pendingEvents || 0) : 0;
+        if (res.triggeredAt) fresh.sync.lastSuccessAt = res.triggeredAt;
+        fresh.sync.ageSeconds = 0;
+      }
+      if (Array.isArray(fresh.issues)) {
+        fresh.issues = fresh.issues.filter(item => !(item && item.kind === "sync" && item.key === "hub"));
+      }
+    } else if (fresh.sync && typeof fresh.sync === "object") {
+      const rawErr = String(res.rawError || (spoke && spoke.lastSyncError) || "sync_failed");
+      fresh.sync.failing = true;
+      fresh.sync.lastError = rawErr;
+      if (spoke) {
+        if (spoke.pendingEvents !== undefined) fresh.sync.pendingEvents = Number(spoke.pendingEvents || 0);
+        if (spoke.nextRetrySeconds !== undefined) fresh.sync.nextRetrySeconds = spoke.nextRetrySeconds;
+        if (spoke.circuitOpen !== undefined) fresh.sync.circuitOpen = !!spoke.circuitOpen;
+      }
+    }
+  }
 }
 
 window.h11TriggerSync = async function() {
@@ -11993,31 +13775,28 @@ window.h11TriggerSync = async function() {
   st.status = "";
   st.code = "";
   st.isError = false;
-  if (!h11PatchSyncCard()) renderSettingsBody();
+  h11RefreshSyncSurface(false);
   let res = null;
   try {
     res = await window.pywebview.api.trigger_sync();
   } catch (err) {
     res = { ok: false, code: "SYNC-201", error: "Could not sync with hub." };
+  } finally {
+    st.busy = false;
   }
-  st.busy = false;
+  applySyncResultToCachedState(res);
   if (res && res.ok) {
     st.code = "";
     st.isError = false;
     st.status = res.triggeredAt ? `Synced at ${h11FormatTime(res.triggeredAt)}.` : "Synced with hub.";
-    if (state.settingsData) {
-      if (Array.isArray(res.machines)) state.settingsData.machines = res.machines;
-      state.settingsData.syncState = { status: "ok", code: null, message: null };
-    }
-    if (!h11PatchSyncCard()) renderSettingsBody();
-    else if (Array.isArray(res.machines)) h5PatchSignedIn("machines");
+    h11RefreshSyncSurface(true);
     loadUsage(false, false);
   } else {
     st.code = (res && res.code) || "SYNC-201";
     st.isError = true;
     const msg = (res && res.error) || "Sync failed.";
     st.status = `[${st.code}] ${msg}`;
-    if (!h11PatchSyncCard()) renderSettingsBody();
+    h11RefreshSyncSurface(true);
   }
 };
 
@@ -12027,6 +13806,9 @@ function h11EnsureSettingsTabExtras(tab) {
   }
   if (tab === "general" && apiHas("get_notification_settings") && state.notifications.status === "idle") {
     h11LoadNotifications(false);
+  }
+  if (tab === "general" && apiHas("hotkey_state") && !state.quickPeekHotkey.loaded && typeof loadHotkeyState === "function") {
+    loadHotkeyState(false);
   }
 }
 
@@ -12098,27 +13880,28 @@ document.addEventListener("keydown", (e) => {
       else closeSettings(true);
       return;
     }
-    if (state.editingSource) {
+    if (state.settingsTab === "sources" && state.editingSource) {
       const src = state.editingSource;
       state.editingSource = null;
       state.editingProfile = null;
       renderSettingsBody();
       document.getElementById("cfg_" + src)?.focus();
-    } else if (state.addingProvider) {
+    } else if (state.settingsTab === "sources" && state.addingProvider) {
       const src = state.addingProvider;
       state.addingProvider = null;
       state.addDraft = null;
       renderSettingsBody();
       document.getElementById("addProfBtn_" + src)?.focus();
-    } else if (state.removeConfirmId) {
+    } else if (state.settingsTab === "computers" && state.removeConfirmId) {
       state.removeConfirmId = null;
       renderSettingsBody();
-    } else if (state.changePwOpen) {
+    } else if (state.settingsTab === "computers" && state.changePwOpen) {
+      if (state.changePwBusy) return;
       state.changePwOpen = false;
       state.changePwError = null;
       renderSettingsBody();
       document.getElementById("h5ChangePwToggleBtn")?.focus();
-    } else if (state.accountFormOpen) {
+    } else if (state.settingsTab === "computers" && state.accountFormOpen) {
       state.accountFormOpen = false;
       renderSettingsBody();
     } else {
@@ -12127,15 +13910,18 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   const ob = state.onboarding;
+  const onboardingActive = !state.report || !getNormalizedProviders(state.report).length;
   if (ob && ob.expanded) {
-    e.preventDefault();
     const src = ob.expanded;
     ob.expanded = null;
     ob.error = "";
     ob.draft = { source: "", value: "" };
-    rebuildOnboarding();
-    focusOnboardingToggle(src);
-    return;
+    if (onboardingActive) {
+      e.preventDefault();
+      rebuildOnboarding({ force: true });
+      focusOnboardingToggle(src);
+      return;
+    }
   }
   if (!state.diagnosticsOpen && state.h9Pinned != null && state.h9View !== "detail") {
     e.preventDefault();
@@ -12192,7 +13978,7 @@ window.addEventListener("resize", () => {
       _segResizeRaf = 0;
       const acctCard = document.getElementById("h5AccountCard");
       if (acctCard && state.settingsOpen && state.settingsTab === "computers") h5SyncSegThumbs(acctCard, false);
-      const obPanel = document.getElementById("onboardingPanel");
+      const obPanel = document.querySelector("#providerList .h5-ob-account") || document.getElementById("onboardingPanel");
       if (obPanel && !obPanel.hidden) h5SyncSegThumbs(obPanel, false);
     });
   }
@@ -12527,6 +14313,8 @@ function renderH9Coverage(data) {
     unpricedEl.hidden = true;
     unpricedEl.textContent = "";
   }
+  const actionsEl = document.getElementById("h9CoverageActions");
+  if (actionsEl) actionsEl.hidden = !hasUnpriced;
 }
 
 function renderH9Kpis(data) {
@@ -13556,6 +15344,9 @@ async function boot() {
     state.trayAvailable = !!init.trayAvailable;
     state.version = init.version ? String(init.version) : "";
     state.update = init.update && typeof init.update === "object" ? init.update : null;
+    if (init.quickPeekHotkey && typeof init.quickPeekHotkey === "object" && typeof applyHotkeyState === "function") {
+      applyHotkeyState(init.quickPeekHotkey);
+    }
     document.querySelectorAll(".period-pill").forEach(b => b.classList.toggle("active", b.dataset.period === state.period));
     updatePeriodIndicator();
     if (typeof applyHudDensity === "function") applyHudDensity(init.hudDensity || "compact", false);
@@ -13764,6 +15555,148 @@ function pricingGuidanceRows(data) {
   return rows;
 }
 
+function formatRetryEta(seconds) {
+  const n = Number(seconds);
+  if (seconds === null || seconds === undefined || !Number.isFinite(n)) return "";
+  if (n <= 0) return "soon";
+  if (n < 60) return `${Math.ceil(n)}s`;
+  if (n < 3600) return `${Math.ceil(n / 60)}m`;
+  return `${Math.ceil(n / 3600)}h`;
+}
+
+function syncBackoffBadgeHtml(meta) {
+  if (!meta || typeof meta !== "object") return "";
+  const pills = [];
+  const pending = Number(meta.pendingEvents || 0);
+  if (Number.isFinite(pending) && pending > 0) {
+    pills.push(`<span class="sync-meta-pill">${esc(pending.toLocaleString())} pending ${pending === 1 ? "event" : "events"}</span>`);
+  }
+  const retrySec = meta.nextRetrySeconds;
+  if (retrySec !== null && retrySec !== undefined && Number.isFinite(Number(retrySec))) {
+    pills.push(`<span class="sync-meta-pill">Next retry in ${esc(formatRetryEta(Number(retrySec)))}</span>`);
+  }
+  if (meta.circuitOpen) {
+    pills.push('<span class="sync-meta-pill is-warn">Sync paused</span>');
+  }
+  return pills.length ? `<div class="sync-meta-row">${pills.join("")}</div>` : "";
+}
+
+function fmtDiagBytes(bytes) {
+  const n = Number(bytes);
+  if (bytes === null || bytes === undefined || !Number.isFinite(n) || n < 0) return "—";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function diagApiSourceKey(rawKey) {
+  const low = String(rawKey || "").trim().toLowerCase();
+  if (!low) return null;
+  if (low === "openrouter" || low === "api:openrouter") return "openrouter";
+  if (low === "deepseek" || low === "api:deepseek") return "deepseek";
+  if (low === "openai_admin" || low === "api:openai_admin" || low === "openai") return "openai_admin";
+  if (low === "anthropic_admin" || low === "api:anthropic_admin" || low === "anthropic") return "anthropic_admin";
+  return null;
+}
+
+function diagHealthSummaryHtml() {
+  const dh = state.diagHealth || {};
+  if (!dh.data && !dh.error && !dh.lastActions.length) return "";
+  const data = dh.data || {};
+  const checks = Array.isArray(data.checks) ? data.checks : [];
+  const actions = Array.isArray(dh.lastActions) ? dh.lastActions : [];
+  const metaParts = [];
+  if (data.dbSizeBytes !== null && data.dbSizeBytes !== undefined) {
+    metaParts.push(`DB ${fmtDiagBytes(data.dbSizeBytes)}`);
+  }
+  if (data.walSizeBytes !== null && data.walSizeBytes !== undefined) {
+    metaParts.push(`WAL ${fmtDiagBytes(data.walSizeBytes)}`);
+  }
+  const unpricedCount = Array.isArray(data.unpricedModels)
+    ? data.unpricedModels.length
+    : (data.unpricedModels !== null && data.unpricedModels !== undefined && Number.isFinite(Number(data.unpricedModels))
+      ? Math.max(0, Number(data.unpricedModels))
+      : null);
+  if (unpricedCount !== null) {
+    metaParts.push(`${unpricedCount} unpriced ${unpricedCount === 1 ? "model" : "models"}`);
+  }
+  if (data.lastRecovery) {
+    const recText = typeof data.lastRecovery === "string"
+      ? data.lastRecovery
+      : (data.lastRecovery.reason || data.lastRecovery.at || "recorded");
+    metaParts.push(`Last recovery: ${recText}`);
+  }
+  const checksHtml = checks.map(chk => {
+    const st = String(chk.status || "ok").toLowerCase();
+    const tone = (st === "ok" || st === "pass" || st === "healthy")
+      ? "tone-mint"
+      : (st === "warn" || st === "degraded")
+        ? "tone-warn"
+        : "tone-danger";
+    return `
+      <div class="diag-item">
+        <div class="diag-item-main">
+          <strong>${esc(chk.name || chk.id || "Check")}</strong>
+          ${chk.detail ? `<small>${esc(chk.detail)}</small>` : ""}
+        </div>
+        <span class="diag-tag ${tone}">${esc(chk.status || "ok")}</span>
+      </div>`;
+  }).join("");
+  const formatAction = (a) => (
+    typeof a === "string"
+      ? a
+      : (a.detail || a.error || a.action || a.id || a.name || (a.ok ? "ok" : "failed"))
+  );
+  const applied = actions.filter(a => (typeof a === "string" ? !!a : !!(a && a.ok)));
+  const failed = actions.filter(a => a && typeof a === "object" && !a.ok);
+  const actionsHtml = [
+    applied.length
+      ? `<div class="diag-note">Repairs applied: ${esc(applied.map(formatAction).join(", "))}</div>`
+      : "",
+    failed.length
+      ? `<div class="h11-status-line err" role="alert">Repairs failed: ${esc(failed.map(formatAction).join(", "))}</div>`
+      : "",
+  ].filter(Boolean).join("");
+  const canRepair = apiHas("run_diagnostics_repair");
+  return `
+    ${dh.error ? `<div class="h11-status-line err" role="alert">${esc(dh.error)}</div>` : ""}
+    ${metaParts.length ? `<div class="diag-health-meta">${esc(metaParts.join(" · "))}</div>` : ""}
+    ${checksHtml ? `<div class="diag-list">${checksHtml}</div>` : ""}
+    ${actionsHtml}
+    ${canRepair ? `<div class="diag-action-row"><button class="btn-secondary recovery-btn" type="button" data-recovery-action="run_safe_repair" ${dh.repairBusy ? "disabled" : ""}>${dh.repairBusy ? "Repairing…" : "Run safe repairs"}</button></div>` : ""}
+  `;
+}
+
+function renderDiagHealthResults() {
+  const el = document.getElementById("diagHealthResults");
+  if (el) {
+    const html = diagHealthSummaryHtml();
+    const dh = state.diagHealth || {};
+    const exportLine = dh.exportStatus
+      ? `<div class="h11-status-line ${dh.exportError ? "err" : "ok"}" role="${dh.exportError ? "alert" : "status"}">${esc(dh.exportStatus)}</div>`
+      : "";
+    const combined = html + exportLine;
+    el.innerHTML = combined;
+    el.hidden = !combined.trim();
+  }
+  const runBtn = document.getElementById("diagRunHealthRepairBtn");
+  if (runBtn) {
+    const busy = !!(state.diagHealth && (state.diagHealth.busy || state.diagHealth.repairBusy));
+    runBtn.disabled = busy;
+    runBtn.textContent = busy ? "Checking…" : "Run health check & repair";
+  }
+  const expBtn = document.getElementById("diagExportBundleBtn");
+  if (expBtn) {
+    const busy = !!(state.diagHealth && state.diagHealth.exportBusy);
+    expBtn.disabled = busy;
+    expBtn.textContent = busy ? "Exporting…" : "Export support bundle (.zip)";
+  }
+  if (state.settingsOpen && state.settingsTab === "general" && typeof h11PatchDiagnosticsCard === "function") {
+    h11PatchDiagnosticsCard();
+  }
+}
+
 function renderDiagnosticsView() {
   const payload = state.diagnosticsData;
   const fresh = payload?.freshness || null;
@@ -13791,7 +15724,11 @@ function renderDiagnosticsView() {
     }
     noteEl.textContent = fresh ? (parts.join(" · ") || "Every source on this computer is current.") : "Freshness unavailable.";
 
+    const syncMeta = fresh?.sync || null;
+    const syncLastErr = String((syncMeta && syncMeta.lastError) || "");
     const machineRows = (fresh?.machines || []).map(item => ({
+      kind: "machine",
+      key: item.key,
       short: item.key,
       state: item.state || "online",
       severity: item.state === "online" ? "info" : "warn",
@@ -13799,6 +15736,8 @@ function renderDiagnosticsView() {
       detail: item.lastSeenAt ? `Last synced ${fmtDiagTimestamp(item.lastSeenAt)}` : "Never synced"
     }));
     const issueRows = (fresh?.issues || []).map(item => ({
+      kind: item.kind || "issue",
+      key: item.key || "",
       short: diagDisplayName(item.short || item.name || item.key),
       state: item.state || "issue",
       severity: item.severity || "warn",
@@ -13812,13 +15751,35 @@ function renderDiagnosticsView() {
       freshList.innerHTML = combined.map(item => {
         const tone = item.severity === "alarm" ? "tone-danger" : item.severity === "warn" ? "tone-warn" : item.state === "online" ? "tone-mint" : "";
         const ageTag = item.ageSeconds !== null && item.ageSeconds !== undefined ? ` · ${diagAgoText(item.ageSeconds)}` : "";
+        let actionHtml = "";
+        let extraBadges = "";
+        if (item.kind === "sync" && item.key === "hub") {
+          const isRejected = syncLastErr === "hub_rejected" || /rejected|sign in again/i.test(String(item.detail || ""));
+          const canRetry = item.state === "stale"
+            || (syncMeta && (syncMeta.failing || syncLastErr === "hub_unreachable" || syncLastErr === "sync_failed" || syncMeta.circuitOpen));
+          if (isRejected) {
+            actionHtml = '<button class="btn-secondary recovery-btn" type="button" data-recovery-action="sign_in">Sign in again</button>';
+          } else if (canRetry) {
+            actionHtml = '<button class="btn-secondary recovery-btn" type="button" data-recovery-action="retry_sync">Retry sync now</button>';
+            if (syncMeta) extraBadges = syncBackoffBadgeHtml(syncMeta);
+          }
+        } else if (item.kind !== "sync") {
+          const apiSrc = diagApiSourceKey(item.key);
+          if (apiSrc && (item.severity === "alarm" || /rejected|401|403|auth/i.test(String(item.detail || "")))) {
+            actionHtml = `<button class="btn-secondary recovery-btn" type="button" data-recovery-action="update_api_key" data-source-key="${esc(apiSrc)}">Update API key</button>`;
+          }
+        }
         return `
           <div class="diag-item">
             <div class="diag-item-main">
               <strong>${esc(item.short)}</strong>
               <small>${esc(item.detail)}</small>
+              ${extraBadges}
             </div>
-            <span class="diag-tag ${tone}">${esc(item.state + ageTag)}</span>
+            <div class="diag-item-side">
+              ${actionHtml}
+              <span class="diag-tag ${tone}">${esc(item.state + ageTag)}</span>
+            </div>
           </div>
         `;
       }).join("");
@@ -13838,6 +15799,8 @@ function renderDiagnosticsView() {
         const srcName = diagDisplayName(item.source);
         const detail = item.lastSuccess ? `Last success ${fmtDiagTimestamp(item.lastSuccess)}` : (item.error || "No successful run");
         const count = item.eventsLast24h !== null && item.eventsLast24h !== undefined ? Number(item.eventsLast24h).toLocaleString() : "0";
+        const apiSrc = diagApiSourceKey(item.source);
+        const showApiKeyFix = !!apiSrc && (st === "failed" || st === "error" || /rejected|401|403|auth/i.test(String(item.error || "")));
         return `
           <div class="diag-ingest-card">
             <div class="diag-ingest-head">
@@ -13847,6 +15810,7 @@ function renderDiagnosticsView() {
             <span class="diag-ingest-status ${tone}">${esc(st)}</span>
             <span class="diag-ingest-meta">${esc(count)} events in 24h</span>
             <span class="diag-ingest-meta">${esc(detail)}</span>
+            ${showApiKeyFix ? `<button class="btn-secondary recovery-btn" type="button" data-recovery-action="update_api_key" data-source-key="${esc(apiSrc)}">Update API key</button>` : ""}
           </div>
         `;
       }).join("");
@@ -13864,13 +15828,18 @@ function renderDiagnosticsView() {
         const tone = st === "ok" || st === "live" ? "tone-mint" : st === "error" || st === "failed" ? "tone-danger" : "tone-warn";
         const provName = diagDisplayName(item.providerKey);
         const sub = item.reason || (item.lastPoll ? `polled ${fmtDiagTimestamp(item.lastPoll)}` : "no poll");
+        const apiSrc = diagApiSourceKey(item.providerKey);
+        const showApiKeyFix = !!apiSrc && (st === "error" || st === "failed" || /rejected|401|403|auth/i.test(String(item.reason || "")));
         return `
           <div class="diag-item">
             <div class="diag-item-main">
               <strong title="${esc(item.providerKey)}">${esc(provName)}</strong>
               <small>${esc(sub)}</small>
             </div>
-            <span class="diag-tag ${tone}">${esc(st)}</span>
+            <div class="diag-item-side">
+              ${showApiKeyFix ? `<button class="btn-secondary recovery-btn" type="button" data-recovery-action="update_api_key" data-source-key="${esc(apiSrc)}">Update API key</button>` : ""}
+              <span class="diag-tag ${tone}">${esc(st)}</span>
+            </div>
           </div>
         `;
       }).join("");
@@ -13902,6 +15871,7 @@ function renderDiagnosticsView() {
       ? "Variance unavailable."
       : `Provider-reported versus computed cost differs by ${Number(v).toFixed(1)}%.`;
   }
+  renderDiagHealthResults();
 }
 
 async function loadDiagnostics(background = false) {
@@ -14135,10 +16105,12 @@ function getDismissedPlans() {
 async function checkSuggestedPlan(force = false) {
   const banner = document.getElementById("hudQuickPlan");
   if (!banner || !apiHas("get_setup_check")) return;
+  if (state.savingQuickPlan) return;
   if (!force && Date.now() - state.lastPlanCheckAt < 60000) return;
   state.lastPlanCheckAt = Date.now();
   try {
     const res = await window.pywebview.api.get_setup_check();
+    if (state.savingQuickPlan) return;
     if (!res || !res.ok || !res.check) return;
     const suggestions = res.check.plans?.suggestions || [];
     const dismissed = new Set(getDismissedPlans());
@@ -14146,49 +16118,110 @@ async function checkSuggestedPlan(force = false) {
     if (!sug) {
       banner.hidden = true;
       banner.innerHTML = "";
+      delete banner.dataset.planKey;
+      return;
+    }
+    const laneKey = String(sug.lane || sug.tool_key || "");
+    const existingInput = banner.querySelector("#quickPlanPriceInput");
+    const samePlan = !banner.hidden && banner.dataset.planKey === laneKey;
+    if (!force && samePlan && existingInput && (banner.contains(document.activeElement) || existingInput.dataset.dirty === "1")) {
       return;
     }
     const amount = Number(sug.amount_usd || 0);
-    const priceLabel = amount > 0 ? `$${amount.toFixed(amount % 1 === 0 ? 0 : 2)}` : "";
+    const amountVal = amount > 0 ? String(amount % 1 === 0 ? amount : amount.toFixed(2)) : "";
     const cadence = String(sug.cadence || "monthly");
-    const laneKey = String(sug.lane || sug.tool_key || "");
+    const cadenceShort = cadence === "monthly" ? "mo" : cadence;
+    banner.dataset.planKey = laneKey;
     banner.innerHTML = `
       <div class="quick-plan-copy">
-        <span>Track <strong>${esc(sug.name)}</strong>${priceLabel ? ` (${esc(priceLabel)}/${esc(cadence)})` : ""}?</span>
+        <span>Track <strong>${esc(sug.name)}</strong>${amountVal ? ` ($${esc(amountVal)}/${esc(cadence)})` : ""}?</span>
         ${sug.basis ? `<small>${esc(sug.basis)}</small>` : ""}
       </div>
       <div class="quick-plan-actions">
+        <label class="quick-plan-price-wrap">
+          <span>$</span>
+          <input class="text-input quick-plan-price-input" id="quickPlanPriceInput" type="number" min="0.01" max="1000000" step="0.01"
+            aria-label="${esc(sug.name)} price in USD" value="${esc(amountVal)}"/>
+          <span>/${esc(cadenceShort)}</span>
+        </label>
         <button class="ops-confirm-btn" id="quickPlanConfirmBtn" type="button">Confirm</button>
         <button class="ops-dismiss-btn" id="quickPlanDismissBtn" type="button" aria-label="Dismiss plan suggestion">×</button>
       </div>
+      <div class="h11-status-line err quick-plan-err" id="quickPlanError" role="alert" hidden></div>
     `;
     banner.hidden = false;
 
+    const priceInputEl = document.getElementById("quickPlanPriceInput");
+    const errEl = document.getElementById("quickPlanError");
+    if (priceInputEl) {
+      priceInputEl.addEventListener("input", () => {
+        priceInputEl.dataset.dirty = "1";
+        if (errEl) {
+          errEl.textContent = "";
+          errEl.hidden = true;
+        }
+      });
+    }
+
     document.getElementById("quickPlanConfirmBtn").addEventListener("click", async () => {
+      if (state.savingQuickPlan) return;
       const btn = document.getElementById("quickPlanConfirmBtn");
+      const priceEl = document.getElementById("quickPlanPriceInput");
       if (!apiHas("confirm_suggested_plan")) {
         showToast("Plan saving unavailable");
         return;
       }
+      const check = typeof validatePlanPriceInput === "function"
+        ? validatePlanPriceInput(priceEl, "")
+        : { ok: false, error: "Enter a valid monthly price." };
+      if (!check.ok) {
+        if (errEl) {
+          errEl.textContent = check.error;
+          errEl.hidden = false;
+        }
+        showToast(check.error);
+        if (priceEl) priceEl.focus();
+        return;
+      }
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+      state.savingQuickPlan = true;
       btn.disabled = true;
       btn.textContent = "Saving…";
       try {
-        const saveRes = await window.pywebview.api.confirm_suggested_plan(sug);
+        const saveRes = await window.pywebview.api.confirm_suggested_plan(
+          Object.assign({}, sug, { amount_usd: check.value })
+        );
         if (saveRes && saveRes.ok) {
           banner.hidden = true;
           banner.innerHTML = "";
+          delete banner.dataset.planKey;
           showToast(`Added ${sug.name}`);
-          loadUsage(true, false);
+          await loadUsage(true, false);
+          state.savingQuickPlan = false;
           setTimeout(() => checkSuggestedPlan(true), 250);
         } else {
-          btn.disabled = false;
-          btn.textContent = "Confirm";
-          showToast((saveRes && saveRes.error) || "Could not save plan");
+          const msg = (saveRes && saveRes.error) || "Could not save plan";
+          if (errEl) {
+            errEl.textContent = msg;
+            errEl.hidden = false;
+          }
+          showToast(msg);
         }
       } catch (err) {
-        btn.disabled = false;
-        btn.textContent = "Confirm";
+        if (errEl) {
+          errEl.textContent = "Could not save plan";
+          errEl.hidden = false;
+        }
         showToast("Could not save plan");
+      } finally {
+        state.savingQuickPlan = false;
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = "Confirm";
+        }
       }
     });
 
@@ -14197,11 +16230,304 @@ async function checkSuggestedPlan(force = false) {
       try { localStorage.setItem("burnrate:hud-dismissed-plans", JSON.stringify(next)); } catch (err) {}
       banner.hidden = true;
       banner.innerHTML = "";
+      delete banner.dataset.planKey;
       setTimeout(() => checkSuggestedPlan(true), 100);
     });
   } catch (err) {
   }
 }
+
+window.openRecoverySignIn = async function() {
+  if (state.diagnosticsOpen) closeDiagnostics(false);
+  state.accountAuthMode = "login";
+  state.cloudResetOpen = false;
+  state.cloudOtpPending = false;
+  state.forceReauthSignIn = true;
+  if (!state.settingsOpen || state.settingsTab !== "computers") {
+    try {
+      await openSettings("computers");
+    } catch (err) {
+      showToast("Could not load account settings");
+    }
+  } else {
+    renderSettingsBody();
+  }
+  if (!state.settingsOpen || state.settingsTab !== "computers") return;
+  const active = document.activeElement;
+  const form = document.querySelector('#h5AccountCard form[data-hub-account-ctx]');
+  if (form && active && form.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+    return;
+  }
+  const emailEl = document.getElementById("hubAccountUser") || document.getElementById("hubSignInBtn");
+  if (emailEl) emailEl.focus();
+};
+
+window.retryHubSyncNow = async function(triggerBtn = null) {
+  if (!apiHas("trigger_sync")) {
+    await loadUsage(true, false);
+    return;
+  }
+  const st = state.syncTrigger;
+  if (st.busy) return;
+  st.busy = true;
+  if (typeof h11PatchSyncCard === "function") h11PatchSyncCard();
+  const origText = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Retrying…";
+  }
+  let res = null;
+  try {
+    try {
+      res = await window.pywebview.api.trigger_sync();
+    } catch (err) {
+      res = { ok: false, code: "SYNC-201", error: "Could not sync with hub." };
+    }
+    if (typeof applySyncResultToCachedState === "function") {
+      applySyncResultToCachedState(res);
+    }
+    if (res && res.ok) {
+      st.code = "";
+      st.isError = false;
+      st.status = res.triggeredAt && typeof h11FormatTime === "function"
+        ? `Synced at ${h11FormatTime(res.triggeredAt)}.`
+        : "Synced with hub.";
+      showToast("Synced with hub");
+      announce("Synced with hub");
+      if (state.settingsOpen && state.settingsTab === "computers") renderSettingsBody();
+      if (state.diagnosticsOpen) await loadDiagnostics(false);
+      await loadUsage(false, false);
+    } else {
+      st.code = (res && res.code) || "SYNC-201";
+      st.isError = true;
+      st.status = `[${st.code}] ${(res && res.error) || "Sync failed."}`;
+      showToast((res && res.error) || "Could not reach the hub");
+      if (state.settingsOpen && state.settingsTab === "computers") renderSettingsBody();
+      if (state.diagnosticsOpen) await loadDiagnostics(false);
+    }
+  } finally {
+    st.busy = false;
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origText || "Retry sync now";
+    }
+    if (state.settingsOpen && state.settingsTab === "computers" && typeof h11PatchSyncCard === "function") {
+      h11PatchSyncCard();
+    }
+  }
+};
+
+window.restartLocalService = async function(triggerBtn = null) {
+  if (state.restartingService) return;
+  if (!apiHas("restart_service")) {
+    showToast("Service restart unavailable");
+    return;
+  }
+  state.restartingService = true;
+  const buttons = Array.from(document.querySelectorAll('[data-recovery-action="restart_service"]'));
+  if (triggerBtn && !buttons.includes(triggerBtn)) buttons.push(triggerBtn);
+  buttons.forEach(b => {
+    b.disabled = true;
+    b.textContent = "Restarting…";
+  });
+  try {
+    let res = null;
+    try {
+      res = await window.pywebview.api.restart_service();
+    } catch (err) {
+      res = { ok: false, error: "Could not restart local service." };
+    }
+    if (res && res.ok) {
+      if (typeof clearLoadError === "function") clearLoadError();
+      state.accountError = null;
+      showToast("Local service restarted");
+      announce("Local service restarted");
+      await loadUsage(true, false);
+      if (state.settingsOpen && typeof refreshSettingsData === "function") {
+        try { await refreshSettingsData(); } catch (err) {}
+      }
+      if (state.diagnosticsOpen) {
+        try { await loadDiagnostics(false); } catch (err) {}
+      }
+    } else {
+      showToast((res && res.error) || "Could not restart local service");
+    }
+  } finally {
+    state.restartingService = false;
+    buttons.forEach(b => {
+      if (b.isConnected) {
+        b.disabled = false;
+        b.textContent = "Restart service";
+      }
+    });
+  }
+};
+
+window.triggerRefreshPricing = async function(triggerBtn = null) {
+  if (state.pricingRefreshBusy) return;
+  if (!apiHas("refresh_pricing")) {
+    showToast("Pricing refresh unavailable");
+    return;
+  }
+  state.pricingRefreshBusy = true;
+  const buttons = Array.from(document.querySelectorAll('[data-recovery-action="refresh_pricing"]'));
+  if (triggerBtn && !buttons.includes(triggerBtn)) buttons.push(triggerBtn);
+  const savedLabels = new Map();
+  buttons.forEach(b => {
+    savedLabels.set(b, b.textContent);
+    b.disabled = true;
+    if (b.id !== "subtotalPill") b.textContent = "Refreshing…";
+  });
+  try {
+    let res = null;
+    try {
+      res = await window.pywebview.api.refresh_pricing();
+    } catch (err) {
+      res = { ok: false, error: "Could not refresh pricing." };
+    }
+    if (res && res.ok) {
+      const repriced = Number(res.repriced || 0);
+      const remainingCount = Array.isArray(res.remainingUnpriced)
+        ? res.remainingUnpriced.length
+        : Math.max(0, Number(res.remainingUnpriced || 0) || 0);
+      let msg = "";
+      if (repriced > 0 && remainingCount === 0) {
+        msg = `Repriced ${repriced} ${repriced === 1 ? "event" : "events"} — all models priced`;
+      } else if (repriced > 0) {
+        msg = `Repriced ${repriced} ${repriced === 1 ? "event" : "events"}; ${remainingCount} ${remainingCount === 1 ? "model" : "models"} still unpriced`;
+      } else if (remainingCount > 0 && res.updateAvailable) {
+        msg = "Update BURNRATE to get newer model pricing rate cards";
+      } else if (remainingCount > 0) {
+        msg = `${remainingCount} ${remainingCount === 1 ? "model" : "models"} still missing rate cards`;
+      } else {
+        msg = "Pricing is up to date";
+      }
+      showToast(msg);
+      announce(msg);
+      await loadUsage(false, false);
+      if (state.diagnosticsOpen) await loadDiagnostics(false);
+      if (typeof loadH9Analytics === "function" && !state.diagnosticsOpen) {
+        if (state.h9View === "detail" && state.h9Entity && typeof loadH9Detail === "function") {
+          await loadH9Detail(true);
+        } else {
+          await loadH9Analytics(true);
+        }
+      }
+    } else {
+      showToast((res && res.error) || "Could not refresh pricing");
+    }
+  } finally {
+    state.pricingRefreshBusy = false;
+    buttons.forEach(b => {
+      if (b.isConnected) {
+        b.disabled = false;
+        if (savedLabels.has(b)) b.textContent = savedLabels.get(b);
+      }
+    });
+  }
+};
+
+window.runHealthCheckAndRepair = async function(triggerBtn = null, repairOnly = false) {
+  const dh = state.diagHealth;
+  if (dh.busy || dh.repairBusy) return;
+  if (!apiHas("run_diagnostics_health") && !apiHas("run_diagnostics_repair")) {
+    showToast("Health check unavailable");
+    return;
+  }
+  dh.error = "";
+  dh.lastActions = [];
+  if (repairOnly) dh.repairBusy = true;
+  else dh.busy = true;
+  renderDiagHealthResults();
+  try {
+    let healthRes = null;
+    if (!repairOnly && apiHas("run_diagnostics_health")) {
+      healthRes = await window.pywebview.api.run_diagnostics_health();
+      if (!healthRes || !healthRes.ok) {
+        dh.error = (healthRes && healthRes.error) || "Health check failed.";
+        showToast(dh.error);
+        return;
+      }
+      dh.data = healthRes;
+    }
+    const checks = Array.isArray(dh.data && dh.data.checks) ? dh.data.checks : [];
+    const needsRepair = repairOnly || !apiHas("run_diagnostics_health") || checks.some(c => {
+      const st = String(c && c.status || "ok").toLowerCase();
+      return st !== "ok" && st !== "pass" && st !== "healthy";
+    });
+    if (needsRepair && apiHas("run_diagnostics_repair")) {
+      dh.repairBusy = true;
+      renderDiagHealthResults();
+      const repairRes = await window.pywebview.api.run_diagnostics_repair("all_safe");
+      if (repairRes && typeof repairRes === "object") {
+        if (repairRes.health && typeof repairRes.health === "object") dh.data = repairRes.health;
+        if (Array.isArray(repairRes.actions)) dh.lastActions = repairRes.actions;
+      }
+      if (repairRes && repairRes.ok) {
+        dh.error = "";
+        const appliedCount = dh.lastActions.filter(a => (typeof a === "string" ? !!a : !!(a && a.ok))).length;
+        showToast(appliedCount ? "Health check & safe repairs complete" : "Health check complete");
+        await loadUsage(false, false);
+        if (state.diagnosticsOpen) await loadDiagnostics(false);
+      } else {
+        dh.error = (repairRes && repairRes.error) || "Safe repair failed.";
+        showToast(dh.error);
+      }
+    } else if (healthRes && healthRes.ok) {
+      showToast("All health checks passed");
+    }
+  } catch (err) {
+    dh.error = "Health check failed.";
+    showToast(dh.error);
+  } finally {
+    dh.busy = false;
+    dh.repairBusy = false;
+    renderDiagHealthResults();
+  }
+};
+
+window.triggerExportSupportBundle = async function(triggerBtn = null) {
+  const dh = state.diagHealth;
+  if (dh.exportBusy) return;
+  if (!apiHas("export_support_bundle")) {
+    showToast("Support bundle export unavailable");
+    return;
+  }
+  dh.exportBusy = true;
+  dh.exportStatus = "";
+  dh.exportError = false;
+  renderDiagHealthResults();
+  let res = null;
+  try {
+    res = await window.pywebview.api.export_support_bundle();
+  } catch (err) {
+    res = { ok: false, error: "Could not export support bundle." };
+  } finally {
+    dh.exportBusy = false;
+  }
+  if (res && res.cancelled) {
+    renderDiagHealthResults();
+    return;
+  }
+  if (res && res.ok) {
+    const rawName = String(res.filename || "support-bundle.zip");
+    const baseName = rawName.split(/[\\/]/).pop() || rawName;
+    const sizeText = Number.isFinite(Number(res.bytes)) && Number(res.bytes) > 0
+      ? ` (${fmtDiagBytes(Number(res.bytes))})`
+      : "";
+    const msg = `Exported ${baseName}${sizeText}`;
+    dh.exportError = false;
+    dh.exportStatus = msg;
+    showToast(msg);
+    announce(msg);
+  } else {
+    const msg = (res && res.error) || "Could not export support bundle";
+    dh.exportError = true;
+    dh.exportStatus = msg;
+    showToast(msg);
+  }
+  renderDiagHealthResults();
+};
 
 document.getElementById("diagBtn")?.addEventListener("click", () => openDiagnostics());
 document.getElementById("viewNavBar")?.addEventListener("click", (e) => {
@@ -14223,6 +16549,21 @@ document.getElementById("scopePopover")?.addEventListener("click", (e) => {
   if (opt && typeof window.selectScope === "function") window.selectScope(opt.dataset.scopeId);
 });
 document.addEventListener("click", (e) => {
+  const recBtn = e.target.closest("[data-recovery-action]");
+  if (recBtn && !recBtn.disabled) {
+    const action = recBtn.dataset.recoveryAction;
+    if (action === "sign_in") { window.openRecoverySignIn(); return; }
+    if (action === "retry_sync") { window.retryHubSyncNow(recBtn); return; }
+    if (action === "restart_service") { window.restartLocalService(recBtn); return; }
+    if (action === "update_api_key" && typeof window.openUpdateApiKey === "function") {
+      window.openUpdateApiKey(recBtn.dataset.sourceKey || "");
+      return;
+    }
+    if (action === "refresh_pricing") { window.triggerRefreshPricing(recBtn); return; }
+    if (action === "health_repair") { window.runHealthCheckAndRepair(recBtn, false); return; }
+    if (action === "run_safe_repair") { window.runHealthCheckAndRepair(recBtn, true); return; }
+    if (action === "export_bundle") { window.triggerExportSupportBundle(recBtn); return; }
+  }
   const sw = e.target.closest("[data-switch-action]");
   if (sw) {
     const fn = window[sw.dataset.switchAction];

@@ -466,6 +466,11 @@ def _public_record(record: dict) -> dict:
     }
 
 
+_CURATED_AUTH_REJECTION_DETAIL = (
+    "Connected provider rejected the credential or its read scope."
+)
+
+
 def record_completion(store, source, revision, result, profile="default"):
     """Record a collection outcome only for the binding that was collected."""
     with store.transaction() as state:
@@ -505,6 +510,11 @@ def record_completion(store, source, revision, result, profile="default"):
             record.update(
                 state="needs_attention",
                 detail="Saved location is missing. Restore it or choose its current location.",
+            )
+        elif result.get("reason") == _CURATED_AUTH_REJECTION_DETAIL:
+            record.update(
+                state="needs_attention",
+                detail=_CURATED_AUTH_REJECTION_DETAIL,
             )
         else:
             record.update(

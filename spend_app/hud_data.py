@@ -13,7 +13,7 @@ from spend_app.capacity_forecast import (
     apply_forecasts,
     load_pace_samples,
 )
-from spend_app.db import connect, usage_cache_revision
+from spend_app.db import connect_readonly, usage_cache_revision
 from spend_app.native_usage import ORGANIZATION_SOURCES
 from spend_app.sync import list_machines
 from spend_app.timeutil import epoch_micros
@@ -123,7 +123,7 @@ def _last_success_stamp(connection) -> str | None:
 
 
 def live_snapshot(settings, *, now: datetime, machine: str = "all") -> dict:
-    with connect(settings.database_path) as connection:
+    with connect_readonly(settings.database_path) as connection:
         machines = list_machines(connection, now=now)
         capacity = aggregate._capacity_from_rows(
             aggregate._load_quota_rows(connection, now=now), now=now, month_to_date={},
@@ -158,7 +158,7 @@ def local_usage_machine(settings, machine: str) -> str:
     try:
         from spend_app.setup_wizard import read_setup_state
 
-        with connect(settings.database_path) as connection:
+        with connect_readonly(settings.database_path) as connection:
             state = read_setup_state(connection)
     except Exception:
         return machine
@@ -169,10 +169,13 @@ def local_usage_machine(settings, machine: str) -> str:
 
 
 def recorded_usage(settings, pricing, *, now: datetime, machine: str = "all") -> dict:
+    snapshot_fn = getattr(pricing, "snapshot_engine", None)
+    if callable(snapshot_fn):
+        pricing = snapshot_fn()
     zone = ZoneInfo(settings.timezone)
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
-    with connect(settings.database_path) as connection:
+    with connect_readonly(settings.database_path) as connection:
         today = aggregate._tracked_value(connection, pricing, today_start, now, "all", settings.timezone,
                                          cap_date=local_now.date(), machine=machine)
         burn, average = aggregate._seven_day_pace(connection, pricing, now, settings.timezone, machine)
@@ -216,8 +219,11 @@ def week_card(settings, pricing, *, now: datetime, machine: str = "all") -> dict
 
     Totals and tool names only; repository names stay off a card meant for sharing.
     """
+    snapshot_fn = getattr(pricing, "snapshot_engine", None)
+    if callable(snapshot_fn):
+        pricing = snapshot_fn()
     start = now - timedelta(days=7)
-    with connect(settings.database_path) as connection:
+    with connect_readonly(settings.database_path) as connection:
         parts = aggregate._tracked_value(connection, pricing, start, now, "all", settings.timezone, machine=machine)
         events = aggregate.usage_projection(connection, pricing, start, now, machine=machine)
     mix = aggregate.TokenMix()

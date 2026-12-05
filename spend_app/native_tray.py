@@ -28,23 +28,30 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def run_on_ui(native, work: Callable[[], None]) -> None:
+def run_on_ui(native, work: Callable[[], None]) -> bool:
     """Run ``work`` on ``native``'s UI thread without blocking the caller.
 
-    Runs inline when already on that thread, or when the form has no live
-    handle (before it is created, or after it closed).
+    Returns ``True`` when ``work`` ran inline or was enqueued via ``BeginInvoke``,
+    and ``False`` when ``native`` is missing, disposed, has no live handle, or
+    ``BeginInvoke`` raised.
     """
     try:
-        if native is None or native.IsDisposed or not native.IsHandleCreated:
-            work()
-        elif native.InvokeRequired:
+        if native is None:
+            return False
+        if getattr(native, "IsDisposed", False):
+            return False
+        if hasattr(native, "IsHandleCreated") and not native.IsHandleCreated:
+            return False
+        if getattr(native, "InvokeRequired", False):
             from System import Func, Type  # type: ignore[import-not-found]
 
             native.BeginInvoke(Func[Type](work))
-        else:
-            work()
+            return True
+        work()
+        return True
     except Exception:
         LOGGER.debug("UI-thread call skipped", exc_info=True)
+        return False
 
 
 class TrayController:
@@ -193,7 +200,8 @@ class TrayController:
         if self._disposed:
             return
         self._disposed = True
-        run_on_ui(self._native, self._release)
+        if not run_on_ui(self._native, self._release):
+            self._release()
 
     def _release(self) -> None:
         icon, menu, owned = self._icon, self._menu, self._owned_icon

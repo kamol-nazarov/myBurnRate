@@ -1,0 +1,90 @@
+    <!-- H9 analytics detail view -->
+    <section class="h9-detail-view" id="h9DetailView" aria-label="Entity analytics detail" hidden>
+      <div class="h9-detail-topbar">
+        <button type="button" class="h9-back-btn" id="h9DetailBack">&#8592; Overview</button>
+        <button type="button" class="h9-more-btn active" id="h9DetailRangeBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="h9RangePopover" aria-label="Detail time range">
+          <span id="h9DetailRangeLabel">1d</span>
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
+
+      <p class="h9-empty" id="h9DetailStatus" role="status" hidden></p>
+      <article class="h9-card">
+        <div class="h9-card-head">
+          <div>
+            <span class="h9-card-sub" id="h9DetailKind">Detail</span>
+            <div style="display:flex;align-items:center;gap:6px;margin-top:2px">
+              <span id="h9DetailLogo"></span>
+              <strong class="h9-card-title" id="h9DetailName" style="font-size:15px">—</strong>
+              <span class="h9-chip" id="h9DetailPlan">—</span>
+            </div>
+          </div>
+          <span class="h9-chip" id="h9DetailCov">—</span>
+        </div>
+        <p class="h9-banner-note" id="h9DetailSub"></p>
+        <div class="h9-detail-share-track"><span class="h9-detail-share-fill" id="h9DetailShareBar" style="width:0%"></span></div>
+        <span class="h9-card-sub" id="h9DetailShareLabel">—</span>
+      </article>
+
+      <div class="h9-detail-kpis" id="h9DetailKpis"></div>
+
+      <div class="h9-two-col">
+        <article class="h9-card">
+          <div class="h9-card-head">
+            <span class="h9-card-title">Token trend</span>
+            <div class="h9-hover-readout"><span id="h9DetailHoverLabel">Window total</span><strong id="h9DetailHoverVal">—</strong></div>
+          </div>
+          <div class="h9-chart-shell">
+            <div class="h9-gutter" id="h9DetailGutter" aria-hidden="true"></div>
+            <div class="h9-plot-stage">
+              <div class="h9-grid-lines" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+              <div class="h9-detail-bars" id="h9DetailBars"></div>
+              <div class="h9-hits" id="h9DetailHits"></div>
+            </div>
+            <div class="h9-axis" id="h9DetailAxis" aria-hidden="true"></div>
+          </div>
+        </article>
+
+        <article class="h9-card">
+          <div class="h9-card-head">
+            <span class="h9-card-title">Token mix</span>
+            <span class="h9-card-sub">Input vs cached vs output</span>
+          </div>
+          <div class="h9-mix-bar" id="h9DetailMixBar"></div>
+          <div class="h9-mix-rows" id="h9DetailMixCards"></div>
+        </article>
+      </div>
+
+      <div class="h9-two-col">
+        <article class="h9-card h9-opp-card" id="h9OpportunityPanel">
+          <div class="h9-card-head">
+            <span class="h9-card-title" id="h9OppTitle">Opportunity</span>
+            <span class="h9-card-sub" id="h9OppUnit">in this window</span>
+          </div>
+          <div class="h9-kpi-val"><span id="h9OppMarker"></span><span id="h9OppVal">—</span></div>
+          <p class="h9-banner-note" id="h9OppDetail"></p>
+          <div><span class="h9-fix-chip" id="h9OppFix">—</span></div>
+          <div class="h9-subfoot"><span>Already saved by cache</span><strong id="h9OppSaved">—</strong></div>
+        </article>
+
+        <article class="h9-card">
+          <div class="h9-card-head">
+            <span class="h9-card-title" id="h9EntityLimitTitle">Provider limits</span>
+            <span class="h9-chip" id="h9EntityLimitPlan">—</span>
+          </div>
+          <div class="limits-stack" id="h9EntityLimits"></div>
+        </article>
+      </div>
+
+      <article class="h9-card">
+        <div class="h9-card-head">
+          <span class="h9-card-title">Most expensive sessions</span>
+          <span class="h9-card-sub" id="h9SessionsFoot">—</span>
+        </div>
+        <div class="h9-session-head">
+          <span>Session</span><span>Project</span><span class="h9-num">Duration</span><span class="h9-num">Tokens</span><span class="h9-num">Cache</span><span class="h9-num">Value</span>
+        </div>
+        <div id="h9SessionsBody" class="h9-list"></div>
+      </article>
+    </section>
+  </div>

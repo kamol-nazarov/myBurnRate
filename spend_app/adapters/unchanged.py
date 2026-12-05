@@ -26,9 +26,29 @@ _LOCK = threading.Lock()
 _LAST: dict[tuple, tuple[tuple, float, dict, str | None]] = {}
 
 
-def reset_state() -> None:
+def clear_cache(db_path: Path | str | None = None) -> None:
+    """Clear cached unchanged-pass entries for ``db_path`` (or all databases when None)."""
+    if db_path is None:
+        with _LOCK:
+            _LAST.clear()
+        return
+    from spend_app.connection_paths import _database_identity
+
+    db_id = _database_identity(db_path)
     with _LOCK:
-        _LAST.clear()
+        for cache_key in list(_LAST):
+            if (
+                isinstance(cache_key, tuple)
+                and len(cache_key) >= 2
+                and isinstance(cache_key[1], tuple)
+                and cache_key[1]
+                and cache_key[1][0] == db_id
+            ):
+                _LAST.pop(cache_key, None)
+
+
+def reset_state() -> None:
+    clear_cache()
 
 
 def _fingerprint(path: Path) -> tuple:

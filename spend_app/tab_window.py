@@ -21,6 +21,8 @@ from pathlib import Path
 
 from spend_app import native_geometry
 from spend_app.error_codes import ERROR_CATALOG
+from spend_app.native_recovery import WebViewCrashGuard
+from spend_app.native_tray import run_on_ui
 from spend_app.provider_urgency import (
     LEVEL_RANK,
     compute_urgency,
@@ -1126,7 +1128,16 @@ def clamp_number(value, low: float, high: float) -> float:
 class TabHost:
     """Owns the tab's pywebview window: placement, size, drag, show and hide."""
 
-    def __init__(self, window, *, store, hwnd_box: list[int] | None = None, icon_path: Path | None = None, persist: bool = True) -> None:
+    def __init__(
+        self,
+        window,
+        *,
+        store,
+        hwnd_box: list[int] | None = None,
+        icon_path: Path | None = None,
+        persist: bool = True,
+        html_loader=None,
+    ) -> None:
         self.window = window
         self.hwnd_box = hwnd_box if hwnd_box is not None else [0]
         self._store = store
@@ -1162,9 +1173,27 @@ class TabHost:
         self._last_budget: float | None = None
         self._reflowing = False
         self._layout_revision = 0
+        self._dark_theme = False
+        self._last_payload: dict | None = None
+        self._html_loader = html_loader
+        self._loaded_event = None
+        self._loaded_handler = self.on_loaded
+        self._recovering = False
+        self.crash_guard = WebViewCrashGuard(
+            on_recover=self._recover_webview,
+            run_on_ui_fn=run_on_ui,
+        )
         self.visible = False
         self.quitting = False
         self._lock = threading.RLock()
+        events = getattr(window, "events", None)
+        loaded_event = getattr(events, "loaded", None) if events is not None else None
+        if loaded_event is not None:
+            try:
+                loaded_event += self._loaded_handler
+                self._loaded_event = loaded_event
+            except Exception:  # noqa: BLE001
+                LOGGER.debug("Tab loaded hook skipped", exc_info=True)
 
     @property
     def hwnd(self) -> int:
@@ -1203,6 +1232,94 @@ class TabHost:
         focus ring is inside it."""
         return self._expanded is not None or self.keyboard_focus
 
+    @staticmethod
+    def _win32_user32():
+        import ctypes
+        from ctypes import wintypes
+
+        windll = getattr(ctypes, "windll", None)
+        loader = getattr(ctypes, "LibraryLoader", None)
+        if windll is not None and (loader is None or not isinstance(windll, loader)):
+            return windll.user32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = wintypes.LONG
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+        user32.SetWindowLongW.restype = wintypes.LONG
+        user32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND,
+            wintypes.COLORREF,
+            ctypes.c_ubyte,
+            wintypes.DWORD,
+        ]
+        user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.SetWindowRgn.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+        user32.SetWindowRgn.restype = ctypes.c_int
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        return user32
+
+    @staticmethod
+    def _win32_gdi32():
+        import ctypes
+        from ctypes import wintypes
+
+        windll = getattr(ctypes, "windll", None)
+        loader = getattr(ctypes, "LibraryLoader", None)
+        if windll is not None and (loader is None or not isinstance(windll, loader)):
+            return windll.gdi32
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        gdi32.CreateRoundRectRgn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        gdi32.CreateRoundRectRgn.restype = ctypes.c_void_p
+        gdi32.CombineRgn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        gdi32.CombineRgn.restype = ctypes.c_int
+        gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        return gdi32
+
+    @staticmethod
+    def _win32_dwmapi():
+        import ctypes
+        from ctypes import wintypes
+
+        windll = getattr(ctypes, "windll", None)
+        loader = getattr(ctypes, "LibraryLoader", None)
+        if windll is not None and (loader is None or not isinstance(windll, loader)):
+            return windll.dwmapi
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        return dwmapi
+
     def prepare_layered(self) -> None:
         """Make the (still hidden) form a layered window at full alpha, so the
         first fade later is only an alpha change: no restyle while it is on
@@ -1210,9 +1327,7 @@ class TabHost:
         if sys.platform != "win32" or not self.hwnd:
             return
         try:
-            import ctypes
-
-            user32 = ctypes.windll.user32
+            user32 = self._win32_user32()
             style = user32.GetWindowLongW(self.hwnd, -20)
             if not (style & 0x00080000):
                 user32.SetWindowLongW(self.hwnd, -20, style | 0x00080000)
@@ -1262,25 +1377,17 @@ class TabHost:
         """SetWindowPos without activating or showing (pywebview's resize shows)."""
         if sys.platform != "win32" or not self.hwnd:
             return
-        import ctypes
-
         flags = 0x0004 | 0x0010 | 0x4000  # NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
         if x is None or y is None:
             flags |= 0x0002  # SWP_NOMOVE
             x = y = 0
-        ctypes.windll.user32.SetWindowPos(self.hwnd, 0, x, y, width, height, flags)
+        self._win32_user32().SetWindowPos(self.hwnd, 0, x, y, width, height, flags)
 
     def _set_region(self, rects: list[tuple[int, int, int, int, int]]) -> None:
         """Cut the window down to ``rects`` (rounded), invisible outside them."""
         if sys.platform != "win32" or not self.hwnd or not rects:
             return
-        import ctypes
-
-        gdi32, user32 = ctypes.windll.gdi32, ctypes.windll.user32
-        gdi32.CreateRoundRectRgn.restype = ctypes.c_void_p
-        gdi32.CombineRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
-        gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
-        user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        gdi32, user32 = self._win32_gdi32(), self._win32_user32()
         region = None
         for left, top, right, bottom, radius in rects:
             part = gdi32.CreateRoundRectRgn(left, top, right + 1, bottom + 1, radius * 2, radius * 2)
@@ -1657,10 +1764,8 @@ class TabHost:
             return
         try:
             import ctypes
-            from ctypes import wintypes
 
-            setter = ctypes.windll.dwmapi.DwmSetWindowAttribute
-            setter.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            setter = self._win32_dwmapi().DwmSetWindowAttribute
             for attribute, value in ((33, 1), (34, 0xFFFFFFFE)):  # DONOTROUND, no border
                 number = ctypes.c_uint(value)
                 setter(self.hwnd, attribute, ctypes.byref(number), ctypes.sizeof(number))
@@ -1676,9 +1781,7 @@ class TabHost:
         if sys.platform != "win32" or not self.hwnd:
             return
         try:
-            import ctypes
-
-            user32 = ctypes.windll.user32
+            user32 = self._win32_user32()
             gwl_exstyle, tool_window, app_window = -20, 0x00000080, 0x00040000
             style = user32.GetWindowLongW(self.hwnd, gwl_exstyle)
             desired = (style | tool_window) & ~app_window
@@ -1740,10 +1843,8 @@ class TabHost:
         """Move without resizing, activating or restacking."""
         if sys.platform != "win32" or not self.hwnd:
             return
-        import ctypes
-
         flags = 0x0001 | 0x0004 | 0x0010  # NOSIZE | NOZORDER | NOACTIVATE
-        ctypes.windll.user32.SetWindowPos(self.hwnd, 0, x, y, 0, 0, flags)
+        self._win32_user32().SetWindowPos(self.hwnd, 0, x, y, 0, 0, flags)
 
     # -- show / hide ---------------------------------------------------------
 
@@ -1765,9 +1866,7 @@ class TabHost:
             return False
         if sys.platform != "win32" or not self.hwnd:
             return True
-        import ctypes
-
-        return bool(ctypes.windll.user32.IsWindowVisible(self.hwnd))
+        return bool(self._win32_user32().IsWindowVisible(self.hwnd))
 
     def show(self, *, activate: bool = True, strict: bool = False) -> None:
         """Show the tab. With ``strict`` a failure is raised (after being logged)
@@ -1781,9 +1880,7 @@ class TabHost:
             if activate:
                 self.window.show()
             elif sys.platform == "win32" and self.hwnd:
-                import ctypes
-
-                ctypes.windll.user32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+                self._win32_user32().ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
             else:
                 self.window.show()
             self.visible = True
@@ -1807,9 +1904,29 @@ class TabHost:
         except Exception:  # noqa: BLE001
             LOGGER.warning("Tab hide failed", exc_info=True)
 
+    def dispose(self) -> None:
+        """Release timers and WebView2 crash-recovery subscriptions (idempotent)."""
+        timer = self._settle_timer
+        self._settle_timer = None
+        if timer is not None:
+            timer.cancel()
+        loaded_event = self._loaded_event
+        self._loaded_event = None
+        if loaded_event is not None:
+            try:
+                loaded_event -= self._loaded_handler
+            except Exception:  # noqa: BLE001
+                pass
+        self.crash_guard.dispose()
+
+    def shutdown(self) -> None:
+        """Dispose native hooks and destroy the tab window."""
+        self.destroy()
+
     def destroy(self) -> None:
         self.quitting = True
         self._anim_gen += 1
+        self.dispose()
         self.tracker.disable()
         try:
             self.window.destroy()
@@ -1818,6 +1935,11 @@ class TabHost:
 
     def push(self, payload: dict) -> None:
         """Hand a payload to the page on a worker (never on the UI thread)."""
+        with self._lock:
+            if isinstance(payload, dict):
+                self._last_payload = dict(payload)
+                if "dark" in payload:
+                    self._dark_theme = bool(payload["dark"])
         script = (
             "window.burnrateTab && window.burnrateTab.update && "
             f"window.burnrateTab.update({json.dumps(payload)})"
@@ -1831,12 +1953,72 @@ class TabHost:
 
         threading.Thread(target=run, name="burnrate-tab-push", daemon=True).start()
 
+    def _recover_webview(self, kind: str) -> None:
+        """Reload tab HTML and re-push state off the UI thread after a WebView2 crash."""
+        with self._lock:
+            if self.quitting or self._recovering:
+                return
+            self._recovering = True
+            dark = self._dark_theme
+            last_payload = (
+                dict(self._last_payload) if self._last_payload is not None else None
+            )
+        try:
+            LOGGER.warning(
+                "Tab WebView2 process failed (%s); reloading tab surface", kind
+            )
+            try:
+                html = (
+                    self._html_loader()
+                    if self._html_loader is not None
+                    else load_tab_html("dark" if dark else "light")
+                )
+            except Exception:  # noqa: BLE001
+                LOGGER.warning(
+                    "Could not load tab HTML for WebView2 recovery", exc_info=True
+                )
+                return
+            load_html = getattr(self.window, "load_html", None)
+            if callable(load_html):
+                try:
+                    load_html(html)
+                except Exception:  # noqa: BLE001
+                    LOGGER.warning(
+                        "Tab WebView2 load_html recovery failed", exc_info=True
+                    )
+                    return
+            if self.quitting:
+                return
+            self.crash_guard.attach(getattr(self.window, "native", None))
+            if self.on_reflow is not None:
+                try:
+                    self.on_reflow()
+                    return
+                except Exception:  # noqa: BLE001
+                    LOGGER.debug(
+                        "Tab recovery reflow skipped; falling back to cached payload",
+                        exc_info=True,
+                    )
+            if last_payload is not None:
+                self.push(last_payload)
+        finally:
+            with self._lock:
+                self._recovering = False
+
+    def on_loaded(self, *_args) -> None:
+        """Attach WebView2 crash recovery once the tab page finishes loading."""
+        if self.quitting:
+            return
+        self.crash_guard.attach(getattr(self.window, "native", None))
+
     # -- form events (UI thread) ---------------------------------------------
 
     def on_before_show(self, *, on_close_request, dark: bool) -> None:
         from spend_app.wealthfront_window import _apply_win11_chrome
 
+        self._dark_theme = bool(dark)
         native = getattr(self.window, "native", None)
+        self.crash_guard.attach(native)
         try:
             self.hwnd_box[0] = int(native.Handle.ToInt64())
         except (AttributeError, OSError, RuntimeError):
@@ -1855,6 +2037,7 @@ class TabHost:
                 return
             # Windows shutdown, application exit, owner close: let it through.
             self.quitting = True
+            self.dispose()
             self.tracker.flush()
             self.tracker.disable()
 
