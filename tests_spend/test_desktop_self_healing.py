@@ -2270,6 +2270,8 @@ def test_post_startup_foreign_listener_401_never_steals_access_key_via_recovery_
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Foreign401Handler)
+    server.daemon_threads = True
+    server.block_on_close = False
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -2421,6 +2423,8 @@ def test_real_loopback_spoofing_listener_receives_zero_authorization_across_all_
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), SpoofingHandler)
+    server.daemon_threads = True
+    server.block_on_close = False
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -2871,6 +2875,8 @@ def test_live_prod_upgrade_missing_port_file_and_unauthenticated_protocol_mismat
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), MismatchHandler)
+    server.daemon_threads = True
+    server.block_on_close = False
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

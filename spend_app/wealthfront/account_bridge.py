@@ -775,6 +775,13 @@ class _AccountBridgeMixin:
         request_fn = getattr(self._client, "request", None)
         if not callable(request_fn):
             return
+        allow_bearer_fn = getattr(self._client, "_allow_bearer_for_port", None)
+        if callable(allow_bearer_fn):
+            target_port = getattr(self._client, "port", None)
+            if not self._service_ready and (
+                not isinstance(target_port, int) or not allow_bearer_fn(target_port)
+            ):
+                return
         try:
             request_fn("/api/sync/backoff/reset", {})
         except Exception:

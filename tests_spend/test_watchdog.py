@@ -237,6 +237,8 @@ def test_probe_real_loopback_spoofing_listener_never_receives_bearer_token(
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), SpoofHandler)
+    server.daemon_threads = True
+    server.block_on_close = False
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -370,6 +372,8 @@ def test_probe_live_prod_upgrade_without_port_file_verifies_cmdline_port(
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.block_on_close = False
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

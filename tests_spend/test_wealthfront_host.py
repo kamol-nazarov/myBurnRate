@@ -1388,6 +1388,8 @@ def test_host_starts_the_checker_only_for_real_installer_runs(monkeypatch, tmp_p
         host_module.UpdateChecker, "start", lambda self: started.append(self) or True
     )
     monkeypatch.setattr(host_module, "_apply_win11_chrome", lambda *a, **k: 0)
+    monkeypatch.setattr(host_module.native_recovery.PowerResumeWatcher, "start", lambda self: False)
+    monkeypatch.setattr(host_module.native_hotkey.HotkeyController, "attach", lambda self, _native: None)
 
     def build(updates_enabled):
         bridge = DesktopBridge(DemoClient(), demo=updates_enabled is None)
@@ -1411,7 +1413,8 @@ def test_host_starts_the_checker_only_for_real_installer_runs(monkeypatch, tmp_p
         host.on_shown()
         return host, notes
 
-    build(False)  # demo / smoke test: never
+    demo_host, _ = build(False)  # demo / smoke test: never
+    demo_host.shutdown()
     assert started == []
     host, notes = build(True)
     assert len(started) == 1

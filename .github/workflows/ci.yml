@@ -53,7 +53,8 @@ jobs:
 
       - name: Run pytest (synthetic fixtures; skip live DB and Chrome)
         run: |
-          python -m pytest tests_spend -q -n auto --dist loadscope `
+          $workers = if ("${{ matrix.os }}" -eq "windows-latest") { "2" } else { "auto" }
+          python -m pytest tests_spend -q -n $workers --dist loadscope `
             --ignore=tests_spend/test_s01_real_db.py `
             --ignore=tests_spend/test_s02_real_db.py `
             --ignore=tests_spend/test_s03_real_db.py `

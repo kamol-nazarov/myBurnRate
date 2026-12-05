@@ -772,6 +772,11 @@ class NativeClient:
                 return cached
 
             if real_http:
+                if not self._pid_file_allows_bearer(target_port):
+                    raise DesktopError(
+                        "Local BURNRATE service identity could not be verified.",
+                        code="APP-901",
+                    )
                 unauth = self._unauthenticated_burnrate_check(
                     client, target_port, check_protocol=False
                 )
@@ -781,7 +786,7 @@ class NativeClient:
                         503,
                         code="APP-901",
                     )
-                if not unauth or not self._pid_file_allows_bearer(target_port):
+                if not unauth:
                     raise DesktopError(
                         "Local BURNRATE service identity could not be verified.",
                         code="APP-901",

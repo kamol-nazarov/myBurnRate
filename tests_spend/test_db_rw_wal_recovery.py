@@ -474,6 +474,7 @@ def _safe_symlink(link: Path, target: Path) -> bool:
         done = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link), str(target)],
             capture_output=True,
+            timeout=30,
         )
         if done.returncode == 0:
             return True

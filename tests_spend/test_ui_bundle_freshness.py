@@ -106,6 +106,7 @@ def test_cli_check_passes_for_checked_in_bundle_without_warnings():
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert "OK:" in result.stdout
@@ -139,6 +140,7 @@ def test_js_partials_and_assembled_scripts_parse_with_node(tmp_path):
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
         assert result.returncode == 0, f"{name} failed node --check:\n{result.stderr}"
 
@@ -154,6 +156,7 @@ def test_js_partials_and_assembled_scripts_parse_with_node(tmp_path):
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
         assert result.returncode == 0, (
             f"assembled script #{idx} failed node --check:\n{result.stderr}"
@@ -218,6 +221,7 @@ def test_gitattributes_enforces_lf_on_ui_bundle_and_partials():
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
         assert result.returncode == 0, result.stderr or result.stdout
         lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip()]
