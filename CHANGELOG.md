@@ -9,6 +9,15 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.18] - Unreleased
+
+### Changed
+
+- **Lower desktop, collector, SQLite, and Hub RAM usage without sacrificing responsiveness.**
+  - **WebView2 low-memory lifecycle:** Added `spend_app/native_memory.py` to set `CoreWebView2.MemoryUsageTargetLevel = Low`, append conservative Chromium memory flags (`--disable-extensions --disable-background-networking --disable-sync --js-flags=--max-old-space-size=128`, opt-out via `BURNRATE_WEBVIEW_LOW_MEMORY=0`), suspend hidden WebView2 windows via `TrySuspendAsync()` after an 8s grace delay and `Resume()` immediately on show, defer tab JS pushes while suspended, pause 15s DOM usage polling while `document.hidden` (refreshing immediately on `visibilitychange`), and keep the corner pill refreshed via a lightweight Python timer only while the pill is visible and the main window is hidden.
+  - **Leaner `CollectorWorker` & GUI host imports (~48 MB Python RAM saved):** Extracted `spend_app/ingest_runner.py` so `CollectorWorker` no longer loads `fastapi`, `starlette`, `pydantic`, `apscheduler`, or `httpx` (dropping worker RSS from ~52 MB to ~25 MB), lazily resolved adapter imports in `spend_app/providers.py`, lazy-loaded `httpx` in `connection_secrets.py` and `antigravity_local.py`, defined `SETUP_META_KEY` in `db.py`, and moved `JSONResponse` inside `error_codes.error_response` (dropping GUI host RSS from ~50 MB to ~31 MB).
+  - **Bounded caches, SQLite memory cap & Linux Hub allocator tuning:** Capped SQLite `PRAGMA cache_size=-2000` (2 MB/connection) with `PRAGMA shrink_memory` during maintenance, bounded `traycer_local._PROJECTION_CACHE` (512-entry LRU) and `antigravity_local._TRAJECTORY_SIGNATURES` (4,096-entry LRU), added periodic `gc.collect()` / `malloc_trim(0)` in `CollectorWorker`, and set `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=65536` in `Dockerfile`, `deploy/hub/compose.yaml`, and `deploy/cloud/compose.yaml`.
+
 ## [0.6.17] - 2026-12-05
 
 ### Added
