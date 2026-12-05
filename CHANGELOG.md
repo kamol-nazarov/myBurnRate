@@ -18,6 +18,11 @@ This project is licensed under Apache-2.0.
   - **Leaner `CollectorWorker` & GUI host imports (~48 MB Python RAM saved):** Extracted `spend_app/ingest_runner.py` so `CollectorWorker` no longer loads `fastapi`, `starlette`, `pydantic`, `apscheduler`, or `httpx` (dropping worker RSS from ~52 MB to ~25 MB), lazily resolved adapter imports in `spend_app/providers.py`, lazy-loaded `httpx` in `connection_secrets.py` and `antigravity_local.py`, defined `SETUP_META_KEY` in `db.py`, and moved `JSONResponse` inside `error_codes.error_response` (dropping GUI host RSS from ~50 MB to ~31 MB).
   - **Bounded caches, SQLite memory cap & Linux Hub allocator tuning:** Capped SQLite `PRAGMA cache_size=-2000` (2 MB/connection) with `PRAGMA shrink_memory` during maintenance, bounded `traycer_local._PROJECTION_CACHE` (512-entry LRU) and `antigravity_local._TRAJECTORY_SIGNATURES` (4,096-entry LRU), added periodic `gc.collect()` / `malloc_trim(0)` in `CollectorWorker`, and set `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=65536` in `Dockerfile`, `deploy/hub/compose.yaml`, and `deploy/cloud/compose.yaml`.
 
+### Fixed
+
+- **SQLite recovery and concurrent sync hardening.** Guarded the read-only recovery read-write fallback in `spend_app/subscription_schema.py` under `_recovery_lock()` with an explicit `path.is_file()` + `?mode=rw` check, narrowed `_inspect_source`'s unknown-schema fallback to missing-table/column `OperationalError`s so real I/O and corruption errors propagate cleanly, and serialized shared test-client cookie-jar isolation in `spend_app/sync.py` with `_HUB_TEST_CLIENT_LOCK`.
+- **Leaner, faster, de-flaked test suite.** Consolidated redundant pricing, accounting, and provider tests into parametrized fixture tables with independent literal expected totals, pruned brittle UI styling/markup assertions while preserving all accounting, security, and `"Unpriced"` ≠ `$0` invariants, batched Windows PowerShell test invocations, and fixed recurring Windows/Ubuntu CI flakes.
+
 ## [0.6.17] - 2026-12-05
 
 ### Added
