@@ -764,3 +764,76 @@ def test_unofficial_host_still_rejected_without_owner_assertion(tmp_path: Path) 
     document = _OWNER_ASSERTED_ROW.replace("source_policy: owner-asserted", "")
     with pytest.raises(ValueError, match="official"):
         _write_engine(tmp_path, {"owner.yaml": document})
+
+
+def test_glm_5_4_pricing_and_display_labels() -> None:
+    from spend_app.aggregate import display_model
+
+    engine = PricingEngine.load(ROOT / "pricing")
+    when_coding_plan = datetime(2026, 11, 25, 12, tzinfo=UTC)
+    when_api = datetime(2026, 12, 5, 12, tzinfo=UTC)
+
+    for key in (
+        "zcode:glm-5.4",
+        "opencode:glm-5.4",
+        "opencode:z-ai/glm-5.4",
+        "opencode:zhipuai/glm-5.4",
+        "zai:glm-5.4",
+        "glm-5.4",
+    ):
+        price = engine.resolve(key, when_coding_plan)
+        assert (
+            price.model_key,
+            price.provider,
+            price.input_per_mtok,
+            price.cached_input_per_mtok,
+            price.cache_write_per_mtok,
+            price.output_per_mtok,
+        ) == (
+            "zcode:glm-5.4",
+            "zai",
+            Decimal("1.40"),
+            Decimal("0.26"),
+            Decimal("0.00"),
+            Decimal("4.40"),
+        )
+        assert price.source_url.startswith("https://docs.z.ai/")
+
+    go_price = engine.resolve("opencode-go:glm-5.4", when_api)
+    assert (
+        go_price.provider,
+        go_price.input_per_mtok,
+        go_price.cached_input_per_mtok,
+        go_price.cache_write_per_mtok,
+        go_price.output_per_mtok,
+    ) == (
+        "opencode-go",
+        Decimal("1.40"),
+        Decimal("0.26"),
+        Decimal("0.00"),
+        Decimal("4.40"),
+    )
+
+    for or_key in ("openrouter:z-ai/glm-5.4", "openrouter:glm-5.4"):
+        or_price = engine.resolve(or_key, when_api)
+        assert (
+            or_price.model_key,
+            or_price.provider,
+            or_price.input_per_mtok,
+            or_price.cached_input_per_mtok,
+            or_price.cache_write_per_mtok,
+            or_price.output_per_mtok,
+        ) == (
+            "openrouter:z-ai/glm-5.4",
+            "openrouter",
+            Decimal("1.20"),
+            Decimal("0.22"),
+            Decimal("0.00"),
+            Decimal("4.00"),
+        )
+
+    assert display_model("opencode:glm-5.4") == "OpenCode GLM 5.4"
+    assert display_model("opencode-go:glm-5.4") == "OpenCode Go GLM 5.4"
+    assert display_model("zcode:glm-5.4") == "ZCode GLM 5.4"
+    assert display_model("openrouter:z-ai/glm-5.4") == "OpenRouter GLM 5.4"
+

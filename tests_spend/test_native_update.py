@@ -1900,3 +1900,104 @@ def test_managed_runtime_includes_pyvenv_home_and_wheel_worker_handles_wal_and_i
     script = (ROOT / "spend_app" / "wheel_update.ps1").read_text(encoding="utf-8")
     assert "(?:-I\\s+)?" in script
     assert "?mode=ro" not in script
+
+
+def test_wheel_update_fixes_ps5_stderr_dep_fallback_collector_matching_and_diagnostics(
+    tmp_path, monkeypatch
+):
+    script = (ROOT / "spend_app" / "wheel_update.ps1").read_text(encoding="utf-8")
+    # PowerShell 5.1 safety: native commands must run through Invoke-NativeLogged
+    # with $ErrorActionPreference = 'Continue' so pip warnings on stderr never throw.
+    assert "function Invoke-NativeLogged" in script
+    assert "$ErrorActionPreference = 'Continue'" in script
+    assert "'--no-warn-script-location'" in script
+    # Hash-pinned dependency fallback from the verified signed wheel when pip check fails.
+    assert "burnrate-notices/requirements-runtime.txt" in script
+    assert "'--require-hashes'" in script
+    # Preserves failure diagnostics outside wheel-* staging directories.
+    assert "last-wheel-update.log" in script
+    # Watchdog pause marker prevents Task Scheduler watchdog respawns mid-update.
+    assert "$stopMarker = Join-Path $runDir 'stopped'" in script
+
+    # Collector command-line regex accepts desktop, isolated, scheduled-task, and fallback-port launches,
+    # while still rejecting foreign processes or non-loopback/non-BURNRATE arguments.
+    m = re.search(r"\$pattern = '([^']+)'", script)
+    assert m is not None
+    pat = re.compile(m.group(1), re.IGNORECASE)
+    for valid in (
+        r'"C:\Users\me\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe" -m spend_app.service --port 17331',
+        r'"C:\Users\me\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe" -I -m spend_app.service --port 17332',
+        r'"C:\Users\me\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe" -m spend_app.service --host 127.0.0.1 --port 17331 --app spend_app.api:app',
+        r'pythonw.exe -m spend_app.service --host localhost --port 17335',
+        r'pythonw.exe -m spend_app.service',
+    ):
+        assert pat.match(valid), f"Expected valid collector command line to match: {valid}"
+    for invalid in (
+        r'python.exe -m http.server 17331',
+        r'pythonw.exe -m spend_app.service --host 0.0.0.0 --port 17331',
+        r'pythonw.exe -m spend_app.service --app evil:app',
+        r'pythonw.exe -c "import spend_app.service"',
+    ):
+        assert not pat.match(invalid), f"Expected invalid command line to be rejected: {invalid}"
+
+    # Verify _install_wheel records fallback collectorPort from run/burnrate.port.
+    wheel = b"synthetic release wheel"
+    name = nu.wheel_name(NEW_VERSION)
+    url = f"{GH}/download/v{NEW_VERSION}/{name}"
+    pub, feed = make_feed()
+    _, signature = minisign(
+        KEY_SEED, wheel, alg=b"ED", trusted=f"timestamp:1\tfile:{name}".encode()
+    )
+    feed["wheel"] = {
+        "url": url,
+        "signature": signature,
+        "sha256": hashlib.sha256(wheel).hexdigest(),
+        "size": len(wheel),
+    }
+    net = feed_routes(feed, **{url: lambda: Resp(200, wheel)})
+    runtime = tmp_path / "native-python"
+    runtime.mkdir()
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "burnrate.port").write_text("17335\n", encoding="utf-8")
+    captured = {}
+
+    def launch(_path, args):
+        job = Path(args[-1]).parent
+        captured["request"] = json.loads((job / "request.json").read_text(encoding="utf-8"))
+        (job / "ready").touch()
+
+    fx = Fixture(tmp_path, net, pub, frozen=False, launcher=launch)
+    monkeypatch.setattr(fx.updater, "_managed_runtime", lambda: runtime)
+    assert fx.updater.install()["ok"] is True
+    assert captured["request"]["collectorPort"] == 17335
+
+
+def test_parse_json_object_output_handles_powershell_preamble_warnings():
+    assert nu._parse_json_object_output('{"status":"NotSigned","thumbprint":"","subject":""}\n') == {
+        "status": "NotSigned",
+        "thumbprint": "",
+        "subject": "",
+    }
+    noisy = (
+        "WARNING: Module path notice\n"
+        '{"status":"Valid","thumbprint":"ABC","subject":"CN=Test"}\n'
+    )
+    assert nu._parse_json_object_output(noisy) == {
+        "status": "Valid",
+        "thumbprint": "ABC",
+        "subject": "CN=Test",
+    }
+    assert nu._parse_json_object_output("not json at all") is None
+    assert nu._parse_json_object_output("[]") is None
+
+
+def test_nsis_installer_retries_internal_cleanup_and_checks_extraction_errors():
+    nsi = (ROOT / "packaging" / "burnrate-native.nsi").read_text(encoding="utf-8")
+    install = nsi.split('Section "Install"', 1)[1].split("SectionEnd", 1)[0]
+    assert "ClearErrors" in install
+    assert "${If} ${Errors}" in install
+    assert "SetErrorLevel 2" in install
+    assert "Sleep 500" in install
+    guard = (ROOT / "packaging" / "native-install-guard.ps1").read_text(encoding="utf-8")
+    assert "[IO.File]::Open($executable, 'Open', 'ReadWrite', 'None')" in guard
+

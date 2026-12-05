@@ -685,6 +685,14 @@ prices:
     output_per_mtok: 1.15
     effective_from: 2026-11-19T00:00:00Z
     source_url: https://openrouter.ai/api/v1/models?q=stepfun/step-3.7-flash
+  - model_key: openrouter:z-ai/glm-5.4
+    aliases: [openrouter:glm-5.4]
+    input_per_mtok: 1.20
+    cached_input_per_mtok: 0.22
+    cache_write_per_mtok: 0.00
+    output_per_mtok: 4.00
+    effective_from: 2026-12-02T00:00:00Z
+    source_url: https://openrouter.ai/api/v1/models?q=z-ai/glm-5.4
   - model_key: openrouter:z-ai/glm-5.3
     input_per_mtok: 0.0699
     cached_input_per_mtok: 0.0689

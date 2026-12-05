@@ -8,6 +8,7 @@ FROM python:3.12-slim AS wheel
 ARG BURNRATE_PUBLIC_BUILD=1
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE NOTICE requirements-build.txt hatch_build.py ./
+COPY requirements-runtime.txt ./
 COPY packaging/build_config.py ./packaging/build_config.py
 COPY spend_app ./spend_app
 COPY pricing ./pricing

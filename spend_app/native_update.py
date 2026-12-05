@@ -670,6 +670,29 @@ _AUTHENTICODE_SCRIPT = (
 )
 
 
+def _parse_json_object_output(stdout: str) -> dict[str, Any] | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    for line in reversed(text.splitlines()):
+        candidate = line.strip()
+        if not (candidate.startswith("{") and candidate.endswith("}")):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
 def powershell_authenticode(path: Path) -> dict[str, str] | None:
     """Authenticode status of ``path`` via a non-interactive PowerShell; the path is passed
     through the environment, never spliced into the command. ``None`` when it cannot be read."""
@@ -677,18 +700,25 @@ def powershell_authenticode(path: Path) -> dict[str, str] | None:
         return None
     root = os.environ.get("SystemRoot") or r"C:\Windows"
     shell = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    env = child_environment(BURNRATE_AUTHCHECK_PATH=str(path))
+    ps_modules = str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
+    env = child_environment(
+        BURNRATE_AUTHCHECK_PATH=str(path),
+        PSModulePath=ps_modules,
+    )
     try:
         result = subprocess.run(
             [
                 str(shell),
                 "-NoProfile",
                 "-NonInteractive",
+                "-InputFormat",
+                "None",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
                 _AUTHENTICODE_SCRIPT,
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=60,
@@ -696,7 +726,7 @@ def powershell_authenticode(path: Path) -> dict[str, str] | None:
             creationflags=0x08000000,  # CREATE_NO_WINDOW
             check=False,
         )
-        data = json.loads(result.stdout)
+        data = _parse_json_object_output(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if result.returncode != 0 or not isinstance(data, dict):
@@ -1079,11 +1109,18 @@ class Updater:
                             add_base_dir(home_dir)
                             with contextlib.suppress(OSError):
                                 add_base_dir(home_dir.resolve())
+                collector_port = 17331
+                with contextlib.suppress(Exception):
+                    from spend_app import service as _service
+
+                    recorded = _service.read_port(runtime.parent / "run" / _service.PORT_NAME)
+                    if recorded is not None:
+                        collector_port = recorded
                 (job / "request.json").write_text(json.dumps({
                     "runtime": str(runtime), "wheel": wheel.name, "version": feed.version,
                     "sha256": feed.wheel.sha256, "database": str(default_database_path().resolve()),
                     "basePython": str(resolved_base), "basePythonDirs": base_dirs,
-                    "desktopPid": os.getpid(),
+                    "desktopPid": os.getpid(), "collectorPort": collector_port,
                 }), encoding="utf-8")
                 powershell = Path(self._environ().get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
                 self._report(progress, "preparing restart", None)

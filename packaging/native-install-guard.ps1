@@ -205,6 +205,17 @@ try {
         }
     }
     [void][BurnrateInstallPaths]::MatchingProcesses($executable, $true)
+    if ($Action -eq 'Update') {
+        for ($j = 0; $j -lt 10; $j++) {
+            try {
+                $probe = [IO.File]::Open($executable, 'Open', 'ReadWrite', 'None')
+                $probe.Dispose()
+                break
+            } catch {
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    }
     Assert-RegisteredInstall (Get-CanonicalFolder $env:BURNRATE_NSIS_PROGRAM_DIR)
     exit 2
 } catch {

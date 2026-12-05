@@ -2,6 +2,9 @@ version = 1
 revision = 3
 requires-python = "==3.12.*"
 
+[manifest]
+constraints = [{ name = "opentelemetry-api", specifier = ">=1.44,<1.46" }]
+
 [[package]]
 name = "altgraph"
 version = "0.17.5"
@@ -88,7 +91,7 @@ wheels = [
 
 [[package]]
 name = "burnrate"
-version = "0.6.16"
+version = "0.6.17"
 source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },
@@ -96,7 +99,6 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "keyring" },
-    { name = "opentelemetry-api" },
     { name = "python-dotenv" },
     { name = "pywebview", marker = "sys_platform == 'win32'" },
     { name = "pyyaml" },
@@ -136,7 +138,6 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.28,<1" },
     { name = "keyring", specifier = ">=25,<26" },
-    { name = "opentelemetry-api", specifier = ">=1.44,<1.46" },
     { name = "pip-audit", marker = "extra == 'dev'", specifier = "==2.10.1" },
     { name = "pyinstaller", marker = "extra == 'build'", specifier = "==6.22.3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.4,<10" },
