@@ -12,7 +12,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from spend_app import aggregate
-from spend_app.db import connect
+from spend_app.db import connect_readonly
 from spend_app.organization import ORGANIZATION_SOURCES, admin_row_pricing_args, verified_bucket_id
 from spend_app.pricing import PricingEngine, UnpricedModelError
 from spend_app.source_reconcile import reconcile_events
@@ -164,9 +164,12 @@ def usage_report(
     period: str = "today",
     machine: str = "all",
 ) -> dict:
+    snapshot_fn = getattr(pricing, "snapshot_engine", None)
+    if callable(snapshot_fn):
+        pricing = snapshot_fn()
     now = now.astimezone(UTC)
     start = period_start(period, now, settings.timezone)
-    with connect(settings.database_path) as connection:
+    with connect_readonly(settings.database_path) as connection:
         fingerprint = aggregate._range_fingerprint(connection, start, now, "all")
         machines = list_machines(connection, now=now)
         from spend_app.adapters.unchanged import pricing_digest
@@ -183,7 +186,7 @@ def usage_report(
         )
 
     def compute():
-        with connect(settings.database_path) as connection:
+        with connect_readonly(settings.database_path) as connection:
             rows = _rows(connection, start, now, machine)
         total, organizations = _empty(), _empty()
         organization_scope_unknown = 0
@@ -340,7 +343,7 @@ def _plan_comparison(settings, report: dict, *, now: datetime, machine: str) -> 
     if active_from is None:
         return None
     local_today = now.astimezone(ZoneInfo(settings.timezone)).date()
-    with connect(settings.database_path) as connection:
+    with connect_readonly(settings.database_path) as connection:
         accrual, _ = aggregate._subscription_cost(
             connection, active_from, now, settings.timezone, cap_date=local_today
         )

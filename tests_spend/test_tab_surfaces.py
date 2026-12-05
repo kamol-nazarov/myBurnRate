@@ -435,7 +435,12 @@ class FakeWebviewWindow:
         return None
 
 
-def install_fake_webview(monkeypatch, *, tab_page_ok=True):
+def install_fake_webview(monkeypatch, tmp_path=None, *, tab_page_ok=True):
+    if tmp_path is not None:
+        temp_dir = tmp_path / "tmp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("BURNRATE_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setattr(ww.tempfile, "gettempdir", lambda: str(temp_dir))
     fake = types.ModuleType("webview")
     fake.windows = []
     fake.settings = {"ALLOW_FILE_URLS": True}
@@ -468,7 +473,7 @@ def install_fake_webview(monkeypatch, *, tab_page_ok=True):
 
 
 def test_run_webview_creates_the_hidden_always_on_top_tab(monkeypatch, tmp_path):
-    fake = install_fake_webview(monkeypatch)
+    fake = install_fake_webview(monkeypatch, tmp_path)
     assert ww.run_webview(DemoClient(), demo=True, smoke_test=True) == 0
     main, tab = fake.windows
     assert main.title.startswith("BURNRATE") and tab.title == "BURNRATE tab"
@@ -482,15 +487,15 @@ def test_run_webview_creates_the_hidden_always_on_top_tab(monkeypatch, tmp_path)
     assert "destroy" in tab.calls and "destroy" in main.calls
 
 
-def test_the_smoke_test_fails_when_the_tab_page_is_missing(monkeypatch):
-    install_fake_webview(monkeypatch, tab_page_ok=False)
+def test_the_smoke_test_fails_when_the_tab_page_is_missing(monkeypatch, tmp_path):
+    install_fake_webview(monkeypatch, tmp_path, tab_page_ok=False)
     assert ww.run_webview(DemoClient(), demo=True, smoke_test=True) == 1
 
 
 def test_a_tab_launch_starts_the_full_window_hidden_and_raises_the_tab(monkeypatch, tmp_path):
     prefs = tmp_path / "native-window.json"
     prefs.write_text(json.dumps({"surface": "tab"}), encoding="utf-8")
-    fake = install_fake_webview(monkeypatch)
+    fake = install_fake_webview(monkeypatch, tmp_path)
 
     def start(**_kwargs):
         for window in fake.windows:
@@ -510,7 +515,7 @@ def test_a_tab_launch_starts_the_full_window_hidden_and_raises_the_tab(monkeypat
 def test_a_tab_launch_recovers_when_the_native_tab_cannot_be_shown(monkeypatch, tmp_path):
     prefs = tmp_path / "native-window.json"
     prefs.write_text(json.dumps({"surface": "tab"}), encoding="utf-8")
-    fake = install_fake_webview(monkeypatch)
+    fake = install_fake_webview(monkeypatch, tmp_path)
     monkeypatch.setattr(ww.WindowHost, "is_visible", lambda host: "show" in host.window.calls)
 
     def fail_to_show():
@@ -532,7 +537,7 @@ def test_a_tab_launch_recovers_when_the_native_tab_cannot_be_shown(monkeypatch, 
 
 
 def test_a_full_launch_creates_the_main_window_visible(monkeypatch, tmp_path):
-    fake = install_fake_webview(monkeypatch)
+    fake = install_fake_webview(monkeypatch, tmp_path)
 
     def start(**_kwargs):
         fake.windows[0].destroy()

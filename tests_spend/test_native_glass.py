@@ -1573,6 +1573,8 @@ def test_host_on_before_show_and_on_shown_glass_lifecycle(tmp_path, monkeypatch)
     monkeypatch.setattr(host_module, "_apply_win11_chrome", lambda *_a, **_k: 1234)
     monkeypatch.setattr(native_geometry, "apply_default_size", lambda _native: None)
     monkeypatch.setattr(WindowHost, "_install_form_hooks", lambda self, _native: None)
+    monkeypatch.setattr(host_module.native_recovery.PowerResumeWatcher, "start", lambda self: False)
+    monkeypatch.setattr(host_module.native_hotkey.HotkeyController, "attach", lambda self, _native: None)
 
     # Disabled -> neither on_before_show nor on_shown touches glass or pushes setGlass.
     bridge_off, host_off, _w_off, glass_off = make_host(tmp_path / "off")
@@ -1581,6 +1583,7 @@ def test_host_on_before_show_and_on_shown_glass_lifecycle(tmp_path, monkeypatch)
     host_off.on_before_show()
     host_off.on_shown()
     assert glass_off.calls == [] and pushed_off == []
+    host_off.shutdown()
 
     # Enabled & supported -> on_before_show applies once; on_shown pushes without re-applying.
     bridge_on, host_on, _w_on, glass_on = make_host(tmp_path / "on")
@@ -1609,6 +1612,7 @@ def test_host_on_before_show_and_on_shown_glass_lifecycle(tmp_path, monkeypatch)
             ),
         )
     ]
+    host_on.shutdown()
 
     # Enabled & not yet active (e.g. skipped before_show) -> on_shown applies then pushes.
     bridge_late, host_late, _w_late, glass_late = make_host(tmp_path / "late")
@@ -1618,6 +1622,7 @@ def test_host_on_before_show_and_on_shown_glass_lifecycle(tmp_path, monkeypatch)
     host_late.on_shown()
     assert ("apply", LIGHT_BACKGROUND) in glass_late.calls
     assert pushed_late[-1][1][0]["active"] is True
+    host_late.shutdown()
 
     # Failed before show -> on_shown does not retry apply, still pushes failure state.
     bridge_fail, host_fail, _w_fail, glass_fail = make_host(
@@ -1642,6 +1647,7 @@ def test_host_on_before_show_and_on_shown_glass_lifecycle(tmp_path, monkeypatch)
             ),
         )
     ]
+    host_fail.shutdown()
 
 
 def test_host_shutdown_disposes_glass(tmp_path, monkeypatch):

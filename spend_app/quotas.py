@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import concurrent.futures
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import math
@@ -154,6 +156,9 @@ class QuotaSample:
     # Set when the provider answered 429: seconds the lane must wait (from
     # Retry-After when given). Never persisted; drives the lane back-off.
     throttle_seconds: float | None = None
+    # Set when a probe timed out or failed transiently and should enter
+    # exponential failure back-off. Never persisted.
+    failed: bool = False
     observed_at: str | None = None
     pool_id: str | None = None
     scope: str | None = None
@@ -179,6 +184,12 @@ QUOTA_ACTIVITY_WINDOW_SECONDS = 300
 THROTTLE_BACKOFF_MIN_SECONDS = 60
 THROTTLE_BACKOFF_MAX_SECONDS = 3600  # long enough to honour a full-hour Retry-After
 THROTTLED_STATUS = 429
+FAILURE_BACKOFF_MIN_SECONDS = 30.0
+FAILURE_BACKOFF_MAX_SECONDS = 600.0
+QUOTA_LANE_TIMEOUT_SECONDS = 20.0
+QUOTA_POLL_MAX_WORKERS = 6
+QUOTA_LANE_TIMEOUT_REASON = "Quota poll timed out for this lane; it will retry after backoff."
+QUOTA_COLLECTION_FAILED_REASON = "Quota collection failed for this lane; it will retry on the next tick."
 # A poll whose readings could not be saved (database locked) is retried this
 # soon instead of waiting out the lane's whole interval.
 RETRY_AFTER_FAILED_SAVE_SECONDS = 60
@@ -199,7 +210,7 @@ def lane_cadence(provider_key: str, cadence: dict[str, tuple[int, int]] | None =
 
 
 class QuotaLaneScheduler:
-    """Decides per lane whether a tick should poll it, with 429 back-off."""
+    """Decides per lane whether a tick should poll it, with 429 and failure back-off."""
 
     def __init__(self, cadence: dict[str, tuple[int, int]] | None = None, *, clock=None) -> None:
         self.cadence = dict(cadence or LANE_CADENCE)
@@ -207,25 +218,63 @@ class QuotaLaneScheduler:
         self._next_due: dict[str, float] = {}
         self._last_polled: dict[str, float] = {}
         self._backoff: dict[str, float] = {}
+        self._failure_backoff: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def lane_cadence(self, provider_key: str) -> tuple[int, int]:
         return lane_cadence(provider_key, self.cadence)
 
     def due(self, provider_key: str, *, active: bool = False) -> bool:
+        active_interval: float | None = None
+        if active:
+            # Resolve cadence (which may inspect SQLite for custom profile keys)
+            # outside self._lock so the lock only guards in-memory state.
+            interval, _ = self.lane_cadence(provider_key)
+            active_interval = float(interval)
         with self._lock:
             now = self._clock()
             due_at = self._next_due.get(provider_key, float("-inf"))
-            if active and provider_key not in self._backoff and provider_key in self._last_polled:
-                active_interval, _ = self.lane_cadence(provider_key)
-                due_at = min(due_at, self._last_polled[provider_key] + float(active_interval))
+            if (
+                active
+                and active_interval is not None
+                and provider_key not in self._backoff
+                and provider_key not in self._failure_backoff
+                and provider_key in self._last_polled
+            ):
+                due_at = min(due_at, self._last_polled[provider_key] + active_interval)
             return now >= due_at
 
     def backoff_seconds(self, provider_key: str) -> float:
         with self._lock:
             return self._backoff.get(provider_key, 0.0)
 
-    def record(self, provider_key: str, samples: Sequence[QuotaSample], *, active: bool) -> None:
+    def failure_backoff_seconds(self, provider_key: str) -> float | None:
+        with self._lock:
+            return self._failure_backoff.get(provider_key)
+
+    def record_failure(self, provider_key: str, *, active: bool = False) -> float:
+        """Apply exponential failure/timeout back-off without touching HTTP 429 back-off."""
+        del active  # Reserved for cadence symmetry; failure back-off governs retry delay.
+        with self._lock:
+            now = self._clock()
+            self._last_polled[provider_key] = now
+            previous = self._failure_backoff.get(provider_key, 0.0)
+            wait = min(
+                max(FAILURE_BACKOFF_MIN_SECONDS, previous * 2.0),
+                FAILURE_BACKOFF_MAX_SECONDS,
+            )
+            self._failure_backoff[provider_key] = wait
+            self._next_due[provider_key] = now + wait
+            return wait
+
+    def record(
+        self,
+        provider_key: str,
+        samples: Sequence[QuotaSample],
+        *,
+        active: bool,
+        failed: bool = False,
+    ) -> None:
         active_interval, idle_interval = self.lane_cadence(provider_key)
         interval = float(active_interval if active else idle_interval)
         throttles = [s.throttle_seconds for s in samples if s.throttle_seconds is not None]
@@ -238,8 +287,17 @@ class QuotaLaneScheduler:
                 wait = max(max(throttles), min(wait, THROTTLE_BACKOFF_MAX_SECONDS))
                 self._backoff[provider_key] = wait
                 self._next_due[provider_key] = now + wait
+            elif failed:
+                previous = self._failure_backoff.get(provider_key, 0.0)
+                wait = min(
+                    max(FAILURE_BACKOFF_MIN_SECONDS, previous * 2.0),
+                    FAILURE_BACKOFF_MAX_SECONDS,
+                )
+                self._failure_backoff[provider_key] = wait
+                self._next_due[provider_key] = now + wait
             else:
                 self._backoff.pop(provider_key, None)
+                self._failure_backoff.pop(provider_key, None)
                 self._next_due[provider_key] = now + interval
 
     def retry_soon(self, provider_key: str, seconds: float = RETRY_AFTER_FAILED_SAVE_SECONDS) -> None:
@@ -249,65 +307,198 @@ class QuotaLaneScheduler:
             self._last_polled[provider_key] = now
             self._next_due[provider_key] = now + float(seconds)
 
-    def nudge(self, provider_key: str | None = None) -> None:
+    def nudge(
+        self,
+        provider_key: str | None = None,
+        *,
+        reset_failure_backoff: bool = False,
+    ) -> None:
+        if provider_key:
+            targets = [provider_key]
+        else:
+            with self._lock:
+                targets = [
+                    key
+                    for key in dict.fromkeys(
+                        [*self.cadence, *self._next_due, *self._last_polled, *self._failure_backoff]
+                    )
+                    if key
+                ]
+        # Resolve custom profile checks and lane cadences outside self._lock so
+        # SQLite lookups never execute while the scheduler lock is held.
+        immediate_keys: set[str] = set()
+        active_intervals: dict[str, float] = {}
+        for key in targets:
+            if key in {"codex", "grok", "antigravity"} or _is_codex_profile_key(key):
+                immediate_keys.add(key)
+            else:
+                active_interval, _ = self.lane_cadence(key)
+                active_intervals[key] = float(active_interval)
         with self._lock:
-            targets = (
-                [provider_key]
-                if provider_key
-                else list(dict.fromkeys([*self.cadence, *self._next_due, *self._last_polled]))
-            )
             for key in targets:
                 if not key or key in self._backoff:
                     continue
-                if key in {"codex", "grok", "antigravity"} or _is_codex_profile_key(key):
+                if reset_failure_backoff:
+                    had_failure_backoff = self._failure_backoff.pop(key, None) is not None
+                else:
+                    if key in self._failure_backoff:
+                        # Automatic background nudges preserve exponential failure backoff.
+                        continue
+                    had_failure_backoff = False
+                if had_failure_backoff or key in immediate_keys:
                     self._next_due[key] = float("-inf")
                 elif key in self._last_polled:
-                    active_interval, _ = self.lane_cadence(key)
                     self._next_due[key] = min(
                         self._next_due.get(key, float("-inf")),
-                        self._last_polled[key] + float(active_interval),
+                        self._last_polled[key] + active_intervals[key],
                     )
 
 
 _DEFAULT_LANES = QuotaLaneScheduler()
 _DATABASE_LANES: dict[str, QuotaLaneScheduler] = {}
+_DATABASE_LANES_LOCK = threading.Lock()
+
+_IN_FLIGHT_POLLS: dict[tuple[str, str], tuple[Future, float]] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
 
 
-def nudge_quota_lanes(database_path: Path | str, provider_key: str | None = None) -> None:
+def _effective_lane_timeout(lane_timeout: float | None) -> float:
+    if lane_timeout is not None:
+        value = float(lane_timeout)
+        if math.isfinite(value) and value > 0:
+            return value
+    raw = os.getenv("BURNRATE_QUOTA_LANE_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if math.isfinite(parsed) and parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return float(QUOTA_LANE_TIMEOUT_SECONDS)
+
+
+def _run_collector(collector: Callable[[], Sequence[QuotaSample]]) -> list[QuotaSample]:
+    return list(collector())
+
+
+def _submit_lane(
+    flight_key: tuple[str, str],
+    collector: Callable[[], Sequence[QuotaSample]],
+    *,
+    timeout: float = QUOTA_LANE_TIMEOUT_SECONDS,
+) -> Future | None:
+    """Run ``collector`` on a daemon thread, coalescing healthy in-flight polls.
+
+    If an earlier poll for ``flight_key`` is still running within ``timeout``
+    and has not already timed out, return its ``Future`` so overlapping callers
+    share the result instead of falsely marking the lane timed out. If it has
+    exceeded ``timeout`` or already timed out, return ``None`` without spawning
+    a duplicate thread.
+    """
+    now_mono = time_module.monotonic()
+    with _IN_FLIGHT_LOCK:
+        existing = _IN_FLIGHT_POLLS.get(flight_key)
+        if existing is not None:
+            existing_fut, started_mono = existing
+            if not existing_fut.done():
+                if (
+                    not getattr(existing_fut, "_burnrate_timed_out", False)
+                    and (now_mono - started_mono) < timeout
+                ):
+                    return existing_fut
+                return None
+        future: Future = Future()
+        entry = (future, now_mono)
+        _IN_FLIGHT_POLLS[flight_key] = entry
+
+    def _cleanup(
+        _done_future: Future,
+        key: tuple[str, str] = flight_key,
+        expected: tuple[Future, float] = entry,
+    ) -> None:
+        with _IN_FLIGHT_LOCK:
+            if _IN_FLIGHT_POLLS.get(key) is expected:
+                _IN_FLIGHT_POLLS.pop(key, None)
+
+    future.add_done_callback(_cleanup)
+
+    def _worker() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            result = _run_collector(collector)
+        except BaseException as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"burnrate-quota-{flight_key[1]}",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except BaseException as exc:
+        future.set_exception(exc)
+    return future
+
+
+def nudge_quota_lanes(
+    database_path: Path | str,
+    provider_key: str | None = None,
+    *,
+    reset_failure_backoff: bool = False,
+) -> None:
     """Wake due quota lanes and clear local telemetry caches when new activity/usage lands."""
     try:
         from spend_app import claude_accounts, opencode_profiles
         from spend_app.limits import _CACHE, _CACHE_LOCK
 
+        # Compute all cache keys/prefixes (including any SQLite profile checks)
+        # BEFORE acquiring _CACHE_LOCK so the lock only guards in-memory pops.
+        exact_keys: list[str] = []
+        prefixes: tuple[str, ...] = ()
+        if provider_key is None:
+            prefixes = ("codex_quota_poll:", "claude_account_poll:", "opencode_go_profile_poll:")
+        elif provider_key == "codex" or _is_codex_profile_key(provider_key, database_path):
+            prefixes = (f"codex_quota_poll:{provider_key}:",)
+        elif claude_accounts.is_account_key(provider_key, database_path):
+            exact_keys.append(f"claude_account_poll:{provider_key}")
+        elif opencode_profiles.is_profile_key(provider_key, database_path):
+            exact_keys.append(f"opencode_go_profile_poll:{provider_key}")
+        if (
+            provider_key in {None, "claude", "claude-code"}
+            or (isinstance(provider_key, str) and provider_key.startswith("claude-code-"))
+        ):
+            exact_keys.append("claude_quota_poll")
+        if provider_key in {None, "grok"}:
+            exact_keys.append("grok_quota_poll")
+        if provider_key in {None, "antigravity"}:
+            exact_keys.append("antigravity_quota_poll")
+        if provider_key in {None, "muse"}:
+            exact_keys.append("muse_quota_poll")
+        if provider_key in {None, "opencode-go"}:
+            exact_keys.append("opencode_go_quota_poll")
+        if provider_key in {None, "opencode", "zai"}:
+            exact_keys.append("zai_quota_poll")
+        if provider_key in {None, "deepseek"}:
+            exact_keys.append("deepseek_balance_poll")
+
         with _CACHE_LOCK:
-            if provider_key is None:
-                for k in [
-                    k
-                    for k in _CACHE
-                    if k.startswith(("codex_quota_poll:", "claude_account_poll:", "opencode_go_profile_poll:"))
-                ]:
+            if prefixes:
+                for k in [k for k in _CACHE if k.startswith(prefixes)]:
                     _CACHE.pop(k, None)
-            elif provider_key == "codex" or _is_codex_profile_key(provider_key, database_path):
-                prefix = f"codex_quota_poll:{provider_key}:"
-                for k in [k for k in _CACHE if k.startswith(prefix)]:
-                    _CACHE.pop(k, None)
-            elif claude_accounts.is_account_key(provider_key, database_path):
-                _CACHE.pop(f"claude_account_poll:{provider_key}", None)
-            elif opencode_profiles.is_profile_key(provider_key, database_path):
-                _CACHE.pop(f"opencode_go_profile_poll:{provider_key}", None)
-            if provider_key in {None, "grok"}:
-                _CACHE.pop("grok_quota_poll", None)
-            if provider_key in {None, "antigravity"}:
-                _CACHE.pop("antigravity_quota_poll", None)
-            if provider_key in {None, "muse"}:
-                _CACHE.pop("muse_quota_poll", None)
-            if provider_key in {None, "opencode-go"}:
-                _CACHE.pop("opencode_go_quota_poll", None)
+            for k in exact_keys:
+                _CACHE.pop(k, None)
     except Exception:
         pass
-    scheduler = _DATABASE_LANES.get(str(Path(database_path).resolve()))
+    db_key = str(Path(database_path).resolve())
+    with _DATABASE_LANES_LOCK:
+        scheduler = _DATABASE_LANES.get(db_key)
     if scheduler is not None:
-        scheduler.nudge(provider_key)
+        scheduler.nudge(provider_key, reset_failure_backoff=reset_failure_backoff)
 
 
 def lane_is_active(database_path: Path | str, provider_key: str, *, now: datetime | None = None) -> bool:
@@ -385,6 +576,12 @@ def _apply_throttle(samples: list[QuotaSample], payload: dict) -> list[QuotaSamp
             )
         )
     return throttled
+
+
+def _apply_poll_failure(samples: list[QuotaSample], payload: dict) -> list[QuotaSample]:
+    if not isinstance(payload, dict) or not payload.get("timedOut"):
+        return samples
+    return [replace(sample, failed=True) for sample in samples]
 
 
 @dataclass(frozen=True)
@@ -899,6 +1096,16 @@ def _claude_quota_collector() -> list[QuotaSample]:
         if desktop is None:
             try:
                 return _claude_from_traycer_result(_traycer_profile_rate_limits("claude")), "traycer_profile"
+            except TimeoutError as exc:
+                return {
+                    **cached,
+                    "status": "error",
+                    "timedOut": True,
+                    "detail": (
+                        "Experimental Traycer CLI profile-rate-limits Claude quota lookup "
+                        f"timed out ({type(exc).__name__}); it will retry after backoff."
+                    ),
+                }, "traycer_profile"
             except Exception:
                 return cached, "claude_code_cache"
         return _copy_quota_resets(desktop, _claude_reset_donor()), "claude_desktop_history"
@@ -906,7 +1113,8 @@ def _claude_quota_collector() -> list[QuotaSample]:
     # The lane scheduler owns the cadence; the short cache only coalesces a
     # poll with a concurrent compatibility /limits read.
     payload, source = _cached("claude_quota_poll", 10, load)
-    return _apply_throttle(claude_quota_samples(payload, source=source), payload)
+    samples = _apply_poll_failure(claude_quota_samples(payload, source=source), payload)
+    return _apply_throttle(samples, payload)
 
 
 def _profile_location_unchanged(profile_or_path, provider: str) -> bool:
@@ -1023,7 +1231,8 @@ def _grok_quota_collector() -> list[QuotaSample]:
     # Local CLI billing snapshot first (no network); Traycer profile otherwise.
     payload = _cached("grok_quota_poll", 10, _grok_limits_uncached)
     source = str(payload.get("source") or "traycer_profile")
-    return _apply_throttle(grok_quota_samples(payload, source=source), payload)
+    samples = _apply_poll_failure(grok_quota_samples(payload, source=source), payload)
+    return _apply_throttle(samples, payload)
 
 
 def _collect(name: str, ttl: int, loader: Callable[[], dict], builder, source: str) -> list[QuotaSample]:
@@ -1380,13 +1589,14 @@ def poll_quotas(
     activity: Callable[[str], bool] | None = None,
     settings=None,
     pricing=None,
+    lane_timeout: float | None = None,
 ) -> dict:
     """Poll the lanes that are due on this tick and persist their samples.
 
     With explicit ``collectors`` (tests, backfills) every collector runs each
     call unless ``lanes`` is given. The scheduled job uses the default lane
     scheduler: local lanes every tick, external lanes on their active/idle
-    cadence, and any lane that answered 429 waits out its back-off.
+    cadence, and any lane that answered 429 or timed out waits out its back-off.
     """
     path = Path(database_path)
     polled_at = (now or utc_now)()
@@ -1401,7 +1611,17 @@ def poll_quotas(
             "deferredProviders": [],
         }
     resolved = collectors if collectors is not None else default_quota_collectors(path)
-    scheduler = lanes if lanes is not None else (_DATABASE_LANES.setdefault(str(path.resolve()), QuotaLaneScheduler()) if collectors is None else None)
+    db_key = str(path.resolve())
+    if lanes is not None:
+        scheduler = lanes
+    elif collectors is None:
+        with _DATABASE_LANES_LOCK:
+            scheduler = _DATABASE_LANES.get(db_key)
+            if scheduler is None:
+                scheduler = QuotaLaneScheduler()
+                _DATABASE_LANES[db_key] = scheduler
+    else:
+        scheduler = None
     is_active = activity or (lambda provider: lane_is_active(path, provider))
     managed_completion: dict[str, dict] = {}
     if collectors is None:
@@ -1415,29 +1635,73 @@ def poll_quotas(
     polled: list[str] = []
     deferred: list[str] = []
     paced = []
-    polled_samples: list[tuple[str, list[QuotaSample], bool, bool]] = []
+    due_lanes: list[tuple[str, bool]] = []
     for provider_key in sorted(resolved):
         lane_active = bool(is_active(provider_key)) if scheduler is not None else False
         if scheduler is not None and not scheduler.due(provider_key, active=lane_active):
             deferred.append(provider_key)
             continue
         polled.append(provider_key)
-        try:
-            samples = list(resolved[provider_key]())
-        except PolicyDenied as exc:
-            # Actionable, secret-free denial copy \u2014 never a class name.
-            samples = unavailable_samples(provider_key, str(exc))
-        except Exception:
-            samples = unavailable_samples(
-                provider_key,
-                "Quota collection failed for this lane; it will retry on the next tick.",
-            )
+        due_lanes.append((provider_key, lane_active))
+
+    timeout = _effective_lane_timeout(lane_timeout)
+    submitted: dict[str, Future] = {}
+    already_in_flight: set[str] = set()
+    for provider_key, _lane_active in due_lanes:
+        future = _submit_lane((db_key, provider_key), resolved[provider_key], timeout=timeout)
+        if future is None:
+            already_in_flight.add(provider_key)
+        else:
+            submitted[provider_key] = future
+
+    done_futures: set[Future] = set()
+    if submitted:
+        done_futures, not_done_futures = concurrent.futures.wait(
+            submitted.values(),
+            timeout=timeout,
+            return_when=concurrent.futures.ALL_COMPLETED,
+        )
+        for pending in not_done_futures:
+            setattr(pending, "_burnrate_timed_out", True)
+            pending.cancel()
+
+    polled_samples: list[tuple[str, list[QuotaSample], bool, bool, bool]] = []
+    for provider_key, lane_active in due_lanes:
+        failed = False
+        if provider_key in already_in_flight:
+            failed = True
+            LOG.warning("Quota poll for %s is still in flight; skipping duplicate poll", provider_key)
+            samples = unavailable_samples(provider_key, QUOTA_LANE_TIMEOUT_REASON)
+        else:
+            future = submitted[provider_key]
+            if future not in done_futures:
+                failed = True
+                LOG.warning("Quota poll for %s timed out after %.2fs", provider_key, timeout)
+                samples = unavailable_samples(provider_key, QUOTA_LANE_TIMEOUT_REASON)
+            else:
+                try:
+                    samples = list(future.result())
+                except PolicyDenied as exc:
+                    # Actionable, secret-free denial copy — never a class name.
+                    samples = unavailable_samples(provider_key, str(exc))
+                except Exception:
+                    failed = True
+                    samples = unavailable_samples(
+                        provider_key,
+                        QUOTA_COLLECTION_FAILED_REASON,
+                    )
         if provider_key in BALANCE_SOURCES:
             balance_ok[provider_key] = any(sample.used is not None for sample in samples)
         throttled = any(sample.throttle_seconds is not None for sample in samples)
-        if scheduler is not None and throttled:
-            # A provider back-off holds even if saving fails below.
-            scheduler.record(provider_key, samples, active=lane_active)
+        if not failed and any(sample.failed for sample in samples):
+            failed = True
+        if scheduler is not None:
+            if throttled:
+                # A provider back-off holds even if saving fails below.
+                scheduler.record(provider_key, samples, active=lane_active)
+            elif failed:
+                # Failure/timeout back-off holds even if saving fails below.
+                scheduler.record_failure(provider_key, active=lane_active)
         present = {sample.limit_key for sample in samples}
         for limit_key, label in REQUIRED_LIMITS.get(provider_key, ()):
             if limit_key not in present:
@@ -1450,7 +1714,7 @@ def poll_quotas(
                         "No sample was produced for this limit during the poll.",
                     )
                 )
-        polled_samples.append((provider_key, samples, lane_active, throttled))
+        polled_samples.append((provider_key, samples, lane_active, throttled, failed))
 
     sources_by_provider = {"codex": "codex_local", "claude-code": "claude_local", "grok": "grok_local", "opencode": "opencode_local", "opencode-go": "opencode_local", "antigravity": "antigravity_local", "muse": "muse_local", "openrouter": "openrouter"}
     try:
@@ -1460,7 +1724,7 @@ def poll_quotas(
                 from spend_app.connections import Store
                 current_bindings = Store(path).read()["bindings"]
             with connect(path) as connection:
-                for provider_key, samples, _active, _throttled in polled_samples:
+                for provider_key, samples, _active, _throttled, _failed in polled_samples:
                     source_key = sources_by_provider.get(provider_key)
                     if (collectors is None and provider_key not in BALANCE_SOURCES
                             and suppresses_default_profile(source_key, current_bindings.get(source_key))):
@@ -1546,14 +1810,14 @@ def poll_quotas(
                                        {"status": "success" if balance_ok.get(source) else "failed", "eventsSeen": 0})
     except Exception:
         if scheduler is not None:
-            for provider_key, _samples, _active, throttled in polled_samples:
-                if not throttled:
+            for provider_key, _samples, _active, throttled, failed in polled_samples:
+                if not throttled and not failed:
                     scheduler.retry_soon(provider_key)
         raise
     # Only saved readings move a lane to its next interval; see retry_soon above.
     if scheduler is not None:
-        for provider_key, samples, lane_active, throttled in polled_samples:
-            if not throttled:
+        for provider_key, samples, lane_active, throttled, failed in polled_samples:
+            if not throttled and not failed:
                 scheduler.record(provider_key, samples, active=lane_active)
     if written > 0:
         if collectors is None:

@@ -33,7 +33,7 @@ jobs:
           python -m pip install --require-hashes -r requirements-ci.txt
           python -m pip install --no-deps --no-build-isolation -e .
       - name: Verify native accounting, client and updater
-        run: python -m pytest tests_spend/test_native_usage.py tests_spend/test_native_desktop.py tests_spend/test_native_frame.py tests_spend/test_native_update.py tests_spend/test_packaging.py -q
+        run: python -m pytest tests_spend/test_native_usage.py tests_spend/test_native_desktop.py tests_spend/test_native_frame.py tests_spend/test_native_update.py tests_spend/test_packaging.py -q -n auto --dist loadscope
       - name: Ensure NSIS is available
         run: ./.github/scripts/prepare-nsis.ps1
       # Unsigned here: only the release workflow signs, and only from a version tag.

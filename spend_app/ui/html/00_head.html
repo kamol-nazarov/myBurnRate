@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" data-theme-pref="system" data-glass="off">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>BURNRATE</title>
+<script>
+/* Resolve the theme before first paint. The host rewrites the pref attribute on <html>;
+   "system" follows the OS live. Everything else keys off html[data-theme]. */
+(function () {
+  var root = document.documentElement;
+  var query = null;
+  try { query = window.matchMedia("(prefers-color-scheme: dark)"); } catch (e) {}
+  var listeners = [];
+  function resolve(pref) {
+    if (pref === "dark" || pref === "light") return pref;
+    return query && query.matches ? "dark" : "light";
+  }
+  function apply(pref) {
+    if (pref !== "dark" && pref !== "light" && pref !== "system") pref = "system";
+    root.dataset.themePref = pref;
+    var next = resolve(pref);
+    var changed = root.dataset.theme !== next;
+    root.dataset.theme = next;
+    if (changed) listeners.forEach(function (fn) { try { fn(next); } catch (e) {} });
+    return next;
+  }
+  window.burnrateTheme = {
+    apply: apply,
+    pref: function () { return root.dataset.themePref || "system"; },
+    onChange: function (fn) { listeners.push(fn); }
+  };
+  apply(root.dataset.themePref);
+  if (query) {
+    var follow = function () { if (window.burnrateTheme.pref() === "system") apply("system"); };
+    if (query.addEventListener) query.addEventListener("change", follow);
+    else if (query.addListener) query.addListener(follow);
+  }
+})();
+</script>

@@ -1,0 +1,168 @@
+      <!-- H9 analytics -->
+      <section class="h9-analytics-section" id="h9AnalyticsSection" aria-label="Detailed spend analytics" hidden>
+        <div class="h9-banner" id="h9CoverageBanner" data-state="quiet">
+          <div class="h9-banner-head">
+            <strong id="h9CoverageTitle">Pricing coverage</strong>
+            <span class="h9-banner-meta" id="h9CoverageExact">exact: —</span>
+          </div>
+          <p class="h9-banner-note" id="h9CoverageNote"></p>
+          <p class="h9-banner-meta" id="h9CoverageUnpriced" hidden></p>
+          <div class="h9-banner-actions" id="h9CoverageActions" hidden>
+            <button class="btn-secondary recovery-btn" id="h9RefreshPricingBtn" type="button" data-recovery-action="refresh_pricing">Refresh pricing</button>
+          </div>
+        </div>
+
+        <div class="h9-kpi-grid" id="h9KpiGrid">
+          <article class="h9-kpi-card" id="h9KpiTrackedCard">
+            <div class="h9-kpi-top"><span class="h9-kpi-label">Tracked value</span><span class="h9-chip" id="h9KpiTrackedChip">—</span></div>
+            <div class="h9-kpi-val"><span id="h9KpiTrackedMarker"></span><span id="h9KpiTrackedVal">—</span></div>
+            <p class="h9-kpi-note" id="h9KpiTrackedNote">—</p>
+          </article>
+          <article class="h9-kpi-card">
+            <div class="h9-kpi-top"><span class="h9-kpi-label">Measured tokens</span><span class="h9-chip good">exact</span></div>
+            <div class="h9-kpi-val"><span id="h9KpiTokensVal">—</span></div>
+            <p class="h9-kpi-note" id="h9KpiTokensNote">—</p>
+          </article>
+          <article class="h9-kpi-card">
+            <div class="h9-kpi-top"><span class="h9-kpi-label">API cost / 1M</span><span class="h9-chip" id="h9KpiRateChip">—</span></div>
+            <div class="h9-kpi-val"><span id="h9KpiRateMarker"></span><span id="h9KpiRateVal">—</span></div>
+            <p class="h9-kpi-note" id="h9KpiRateNote">—</p>
+          </article>
+          <article class="h9-kpi-card">
+            <div class="h9-kpi-top"><span class="h9-kpi-label">Cache reuse</span><span class="h9-chip good">prompt</span></div>
+            <div class="h9-kpi-val"><span id="h9KpiCacheVal">—</span></div>
+            <p class="h9-kpi-note" id="h9KpiCacheNote">—</p>
+          </article>
+          <article class="h9-kpi-card">
+            <div class="h9-kpi-top"><span class="h9-kpi-label">Sessions</span><span class="h9-chip">runs</span></div>
+            <div class="h9-kpi-val"><span id="h9KpiSessionsVal">—</span></div>
+            <p class="h9-kpi-note" id="h9KpiSessionsNote">—</p>
+          </article>
+        </div>
+
+        <article class="h9-card" id="h9ChartCard">
+          <div class="h9-card-head">
+            <div>
+              <span class="h9-card-title">Token activity</span>
+              <div class="h9-hover-readout"><span id="h9HoverLabel">Window total</span><strong id="h9HoverValue">—</strong></div>
+            </div>
+            <div class="h9-mode-switch" id="h9ChartMode" role="radiogroup" aria-label="Chart display mode">
+              <button type="button" class="h9-mode-btn active" role="radio" aria-checked="true" data-mode="stacked">Stacked</button>
+              <button type="button" class="h9-mode-btn" role="radio" aria-checked="false" data-mode="cumulative">Cumulative</button>
+            </div>
+          </div>
+          <div class="h9-chart-shell">
+            <div class="h9-gutter" id="h9ValueGutter" aria-hidden="true"></div>
+            <div class="h9-plot-stage" id="h9PlotStage">
+              <div class="h9-grid-lines" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+              <div class="h9-bars-plot" id="h9StackedPlot"></div>
+              <svg class="h9-cum-svg" id="h9CumulativePlot" viewBox="0 0 600 222" preserveAspectRatio="none" hidden aria-hidden="true">
+                <defs>
+                  <linearGradient id="h9CumGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
+                    <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+                  </linearGradient>
+                </defs>
+                <path id="h9CumArea" fill="url(#h9CumGrad)"/>
+                <path id="h9CumLine" fill="none" stroke="var(--accent)" stroke-width="2.5" vector-effect="non-scaling-stroke"/>
+                <circle id="h9CumEnd" r="4" fill="var(--accent)"/>
+              </svg>
+              <div class="h9-hits" id="h9ChartHits"></div>
+              <div class="h9-chart-tooltip" id="h9ChartTooltip" hidden></div>
+            </div>
+            <div class="h9-axis" id="h9ChartAxis" aria-hidden="true"></div>
+          </div>
+          <div class="sr-only" id="h9ChartLive" aria-live="polite"></div>
+          <div class="h9-legend-grid" id="h9LegendCards"></div>
+          <table class="sr-only" aria-label="Token activity data">
+            <thead><tr><th>Interval</th><th>Total tokens</th><th>By tool</th></tr></thead>
+            <tbody id="h9ChartTableBody"></tbody>
+          </table>
+        </article>
+
+        <div class="h9-two-col">
+          <article class="h9-card" id="h9WasteCard">
+            <div class="h9-card-head">
+              <span class="h9-card-title">Where money leaks</span>
+              <span class="h9-card-sub" id="h9WasteMonthNote">—</span>
+            </div>
+            <div class="h9-kpi-val"><span id="h9WasteMarker"></span><span id="h9WasteDay">—</span></div>
+            <div class="h9-list" id="h9WasteItems"></div>
+            <div class="h9-subfoot"><span>Cache savings in window</span><strong id="h9CacheSavings">—</strong></div>
+          </article>
+
+          <article class="h9-card" id="h9ForecastCard">
+            <div class="h9-card-head">
+              <span class="h9-card-title">Plans against value</span>
+              <span class="h9-card-sub" id="h9ForecastDelta">—</span>
+            </div>
+            <div class="h9-kpi-val"><span id="h9ForecastMarker"></span><span id="h9ForecastVal">—</span></div>
+            <div class="h9-pace-track"><span class="h9-pace-fill" id="h9PaceBar" style="width:0%"></span></div>
+            <div class="h9-pace-meta"><span id="h9PaceLabel">—</span><span id="h9RunRate">—</span></div>
+            <p class="h9-kpi-note" id="h9ForecastNote"></p>
+          </article>
+        </div>
+
+        <div class="h9-two-col">
+          <article class="h9-card" id="h9MixCard">
+            <button type="button" class="h9-mix-toggle" id="h9MixToggle" aria-expanded="true" aria-controls="h9MixDetails">
+              <span class="h9-card-title">Token mix</span>
+              <span class="h9-card-sub"><span id="h9MixSummary">—</span> <span id="h9MixCaret" aria-hidden="true">▲</span></span>
+            </button>
+            <div class="h9-mix-bar" id="h9MixBar"></div>
+            <div class="h9-mix-details" id="h9MixDetails">
+              <div class="h9-mix-rows" id="h9MixRows"></div>
+              <p class="h9-kpi-note" id="h9MixNote" style="margin-top:6px"></p>
+            </div>
+          </article>
+
+          <article class="h9-card" id="h9PriceCard">
+            <div class="h9-card-head">
+              <span class="h9-card-title">What a million costs</span>
+              <span class="h9-card-sub">Blended effective $/1M</span>
+            </div>
+            <div id="h9PriceBoard" class="h9-list"></div>
+          </article>
+        </div>
+
+        <article class="h9-card" id="h9ModelsCard">
+          <div class="h9-card-head">
+            <span class="h9-card-title">Cost by model</span>
+            <span class="h9-card-sub">Click a model for drilldown</span>
+          </div>
+          <div class="h9-table-head" id="h9ModelHead"></div>
+          <div id="h9ModelBody" class="h9-list"></div>
+        </article>
+
+        <article class="h9-card" id="h9HeatCard">
+          <div class="h9-card-head">
+            <span class="h9-card-title">Activity heatmap</span>
+            <span class="h9-card-sub">Peak hour share: <strong id="h9HeatShare">—</strong></span>
+          </div>
+          <div class="h9-heat-warning" id="h9HeatWarning" hidden>Showing trailing 7-day pattern (selected window is under 24 hours).</div>
+          <div class="h9-heat-summary">
+            <span id="h9HeatSpan">—</span>
+            <span><strong id="h9HeatLabel">Peak window</strong>: <strong id="h9HeatValue">—</strong></span>
+          </div>
+          <div class="h9-heat-grid" id="h9Heatmap" role="grid" aria-label="Weekday by hour reference usage heatmap"></div>
+          <div class="h9-card-sub" id="h9HeatUnit">reference usage (USD at documented rates)</div>
+          <table class="sr-only" aria-label="Activity heatmap data">
+            <thead><tr><th>Day</th><th>Hour</th><th>Reference usage</th></tr></thead>
+            <tbody id="h9HeatTableBody"></tbody>
+          </table>
+        </article>
+      </section>
+
+      <!-- Plans, with the quick plan suggestion when one is waiting -->
+      <section class="sec plans-section" id="plansCard" aria-label="Plans">
+        <div class="sh">
+          <h2 class="sec-title">Plans</h2>
+          <span class="sec-sub" id="plansSub"></span>
+          <button class="btn-secondary" id="managePlansBtn" type="button" aria-label="Manage plans" hidden>Manage</button>
+        </div>
+        <div class="quick-plan-banner" id="hudQuickPlan" role="region" aria-label="Suggested subscription plan" hidden></div>
+        <ul class="plans" id="plansList"></ul>
+      </section>
+
+      <div class="footer-note" id="footerStatus">Click a provider for its tokens and models</div>
+    </div>

@@ -240,13 +240,30 @@ class CloudAuthStore:
         self.initialize()
 
     @contextmanager
-    def _connect(self, *, write: bool = False):
+    def _connect(self, *, write: bool = False, busy_timeout_ms: int | None = None):
+        effective_busy_ms = (
+            max(0, int(busy_timeout_ms))
+            if busy_timeout_ms is not None
+            else (30000 if write else 15000)
+        )
+        connect_timeout = (
+            max(0.001, effective_busy_ms / 1000.0)
+            if busy_timeout_ms is not None
+            else 30
+        )
         if write:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+            conn = sqlite3.connect(self.path, timeout=connect_timeout, isolation_level=None)
+        elif str(self.path) == ":memory:":
+            conn = sqlite3.connect(":memory:", timeout=connect_timeout, isolation_level=None)
+        else:
+            if not self.path.is_file():
+                raise FileNotFoundError(self.path)
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=connect_timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=15000" if not write else "PRAGMA busy_timeout=30000")
+            conn.execute(f"PRAGMA busy_timeout={effective_busy_ms}")
             if write:
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA secure_delete=ON")

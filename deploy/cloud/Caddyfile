@@ -16,5 +16,11 @@
     reverse_proxy cloud-hub:8788 {
         header_up Host {host}
         header_up X-Forwarded-Proto {scheme}
+        health_uri /readyz
+        health_interval 3s
+        health_timeout 2s
+        health_headers {
+            Host {$BURNRATE_CLOUD_DOMAIN}
+        }
     }
 }

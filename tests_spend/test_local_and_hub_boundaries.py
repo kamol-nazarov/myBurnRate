@@ -42,7 +42,7 @@ def test_local_api_requires_install_key(tmp_path, monkeypatch):
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
             env={**os.environ, "BURNRATE_FIXTURE_KEY": str(key_path(settings.database_path))},
-            capture_output=True, timeout=10,
+            capture_output=True, timeout=30,
         )
         assert result.returncode == 0, "Local key ACL must allow exactly the current user, SYSTEM and Administrators."
     with TestClient(app) as client:
@@ -102,27 +102,37 @@ def test_benchmark_uses_authorized_json_api(tmp_path):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "2")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b"{}")
+
+    class FastThreadingHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        block_on_close = False
 
     key = tmp_path / ".burnrate-auth" / "access.key"
     key.parent.mkdir()
     key.write_text(token, encoding="ascii")
     script = Path(__file__).resolve().parents[1] / "scripts" / "Bench-Burnrate.ps1"
-    fixture_env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT", "TEMP", "TMP")
-                   if name in os.environ}
+    fixture_env = {
+        name: os.environ[name]
+        for name in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "COMSPEC", "ProgramFiles", "USERPROFILE")
+        if name in os.environ
+    }
     fixture_env["BURNRATE_DATA_ROOT"] = str(tmp_path)
-    with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
+    with FastThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
         serving = Thread(target=server.serve_forever, daemon=True)
         serving.start()
         try:
             result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-InputFormat", "None",
+                 "-ExecutionPolicy", "Bypass",
                  "-File", str(script),
                  "-BaseUrl", f"http://127.0.0.1:{server.server_port}", "-Requests", "2",
                  "-Baseline", str(tmp_path / "unused-baseline.json")],
                 # Allow PowerShell startup and the benchmark's own HTTP timeout
                 # to finish independently on a loaded Windows runner.
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=90,
                 env=fixture_env,
             )

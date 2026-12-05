@@ -1,0 +1,805 @@
+/* ---------- Limits: one card per provider or profile, one level bar per limit ---------- */
+const LIMIT_NAMES = {
+  "5h": "5-hour",
+  weekly: "Weekly",
+  "weekly-fable": "Fable weekly",
+  monthly: "Monthly",
+  balance: "Balance",
+};
+const LIMIT_TAGS = { out: "Out of quota", soon: "About to run out", warn: "Dry before refill" };
+function limitName(w) {
+  const k = String(w.limitKey || "");
+  if (LIMIT_NAMES[k]) return LIMIT_NAMES[k];
+  if (k.startsWith("weekly-")) {
+    const suffix = k.slice("weekly-".length).replace(/-/g, " ").trim();
+    if (suffix) return suffix.replace(/\b\w/g, ch => ch.toUpperCase()) + " weekly";
+  }
+  return String(w.label || w.shortLabel || "Limit").replace(/\s+window$/i, "");
+}
+
+function hoursUntil(iso) {
+  const ms = Date.parse(iso || "");
+  return Number.isFinite(ms) ? (ms - Date.now()) / 3600000 : null;
+}
+
+/* Coarse spans for lane notes: 40m, 2h, 32h, 5d */
+function fmtSpan(hours) {
+  if (hours < 1 && Math.round(hours * 60) < 60) return `${Math.max(1, Math.round(hours * 60))}m`;
+  if (hours < 1) return "1h";
+  if (hours < 48) return `${Math.round(hours)}h`;
+  return `${Math.round(hours / 24)}d`;
+}
+
+/* The forecast's verdict, or null when there is none (no forecast, a stale one, a state we do not know). */
+function paceState(w) {
+  const pace = w && w.pace && typeof w.pace === "object" ? w.pace : null;
+  return pace && (pace.state === "tight" || pace.state === "dry" || pace.state === "safe") ? pace.state : null;
+}
+
+/* The forecast, only when it says the window runs dry before it resets. */
+function paceOf(w) {
+  const state = paceState(w);
+  if (state !== "tight" && state !== "dry") return null;
+  return Number.isFinite(Number(w.pace.hoursToDry)) ? w.pace : null;
+}
+
+
+/* One limit as the card shows it: share left, tone, and the forecast and refill text.
+   Tone thresholds are the page's long-standing ones (10% left, or dry within 2h, is "about to run out"). */
+function limitInfo(w) {
+  const name = limitName(w);
+  const key = String(w.limitKey || "");
+  const hasPct = !w.unavailable && w.remainingPct !== null && w.remainingPct !== undefined && Number.isFinite(Number(w.remainingPct));
+  if (!hasPct) {
+    return { key, name, muted: true, why: String(w.reason || "").trim() || "Awaiting reading", rem: null, tone: "", dry: "", reset: "", detail: "" };
+  }
+  const rem = Math.max(0, Math.min(100, Number(w.remainingPct)));
+  const resetH = hoursUntil(w.resetsAt);
+  const pace = paceOf(w);
+  const hasClock = resetH !== null && resetH > 0;
+  const cd = fmtCountdown(w.resetsAt);
+  const resetWords = !hasClock ? "" : (cd === "resets soon" ? "resets soon" : `resets in ${cd}`);
+  const notes = [];
+  let tone = rem <= 10 ? "is-soon" : "";
+  let dry = "";
+  let reset = resetWords;
+  if (w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined) {
+    notes.push(`${fmtCredits(w.remainingCredits)} cr left`);
+  }
+  if (!hasClock) {
+    if (!pace && (w.runway || w.forecast)) notes.push(w.runway || w.forecast);
+  } else if (rem <= 0) {
+    tone = "is-soon";
+    reset = `out · ${resetWords}`;
+    notes.push(`Out · refills in ${fmtSpan(resetH)}`);
+  } else if (pace) {
+    const hd = Number(pace.hoursToDry);
+    tone = (hd <= 2 || rem <= 10) ? "is-soon" : "is-warn";
+    dry = `dry in ~${fmtSpan(hd)}`;
+    notes.push(`Dry in ~${fmtSpan(hd)}`, `refills in ${fmtSpan(resetH)}`);
+  } else {
+    notes.push(`Refills in ${fmtSpan(resetH)}`);
+    if (w.runway || w.forecast) notes.push(w.runway || w.forecast);
+    else if (paceState(w) !== "safe") notes.push("no pace forecast yet");
+  }
+  return { key, name, muted: false, why: "", rem, tone, dry, reset, detail: notes.join(" · ") };
+}
+
+/* One bar: the limit's short name and share left above a 6px level bar. The forecast stays in the hover title and accessible label. */
+function renderLimitBar(info) {
+  if (info.muted) {
+    const label = `${info.name}: ${info.why}`;
+    return `
+      <div class="pc-bar is-muted" data-limit="${esc(info.key)}" role="img" aria-label="${esc(label)}" title="${esc(label)}">
+        <span class="pc-bl"><span class="pc-bn">${esc(info.name)}</span><b class="pc-bp">—</b></span>
+        <span class="pc-track"></span>
+      </div>`;
+  }
+  const label = `${info.name}: ${Math.round(info.rem)}% left${info.detail ? ". " + info.detail : ""}`;
+  return `
+    <div class="pc-bar ${info.tone}" data-limit="${esc(info.key)}" role="img" aria-label="${esc(label)}" title="${esc(label)}">
+      <span class="pc-bl"><span class="pc-bn">${esc(info.name)}</span><b class="pc-bp">${Math.round(info.rem)}%</b></span>
+      <span class="pc-track"><i class="pc-fill" style="width:${info.rem.toFixed(1)}%"></i></span>
+    </div>`;
+}
+
+function fundsRunwayText(prov, w) {
+  const f = prov.fundsRunwayInfo;
+  if (f && typeof f === "object") {
+    if (f.state === "estimate" && Number.isFinite(Number(f.days))) return `runway ~${fmtSpan(Number(f.days) * 24)} at recent pace`;
+    if (f.state === "learning") return "runway after a day of readings";
+    if (f.state === "idle") return "no recent spend";
+  }
+  return (w && (w.runway || w.forecast)) || (prov.remaining && prov.remaining.summary) || "";
+}
+
+/* Anything to read a limit or a balance from: a measured window, funds, or an older service's headline. */
+function hasReading(prov) {
+  const measured = (prov.windows || []).some(w => !w.unavailable && (finiteOrNull(w.remainingPct) !== null || (w.unit === "usd" && finiteOrNull(w.remainingUsd) !== null)));
+  const kind = prov.remaining && prov.remaining.kind;
+  return measured || finiteOrNull(prov.fundsRemainingUsd) !== null || kind === "quota" || kind === "balance";
+}
+
+/* The provider's headline limit: the one the service ranked most urgent (urgency.limitKey, the same
+   limit that orders the list and the edge tab); the least left when an older service names none. */
+function headlineLimit(infos, prov) {
+  const measured = infos.filter(i => !i.muted);
+  if (!measured.length) return null;
+  const key = prov.urgency && prov.urgency.limitKey ? String(prov.urgency.limitKey) : "";
+  const named = key ? measured.find(i => i.key === key) : null;
+  return named || measured.reduce((a, b) => (b.rem < a.rem ? b : a));
+}
+
+const URGENCY_TONE = { out: "is-soon", soon: "is-soon", warn: "is-warn", ok: "is-ok" };
+const BALANCE_TONE = { danger: "is-soon", warn: "is-warn", mint: "" };
+
+/* The card's right-hand headline and the line under it, plus its bars and an optional quiet note. */
+function cardSummary(prov, windows) {
+  const level = prov.urgency && prov.urgency.level ? String(prov.urgency.level) : "";
+  const rem = prov.remaining || {};
+  const isBalance = (w) => w.unit === "usd" && w.remainingUsd !== null && w.remainingUsd !== undefined;
+  const balWin = windows.find(isBalance);
+  const infos = windows.filter(w => !isBalance(w)).map(limitInfo);
+  const head = headlineLimit(infos, prov);
+  const bars = infos.map(renderLimitBar);
+  if (head) {
+    const tone = (URGENCY_TONE[level] !== undefined ? URGENCY_TONE[level] : head.tone) || "is-ok";
+    /* A provider that also reports a dollar balance keeps it visible, in the quiet line. */
+    const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd), true, true)} left` : "";
+    return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "", extra };
+  }
+  if (balWin) {
+    const bal = Number(balWin.remainingUsd);
+    const t = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
+    const runway = fundsRunwayText(prov, balWin).replace(/^runway (?=~)/, "");
+    return { head: `${fmtMoney(bal, true, true)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars, note: "" };
+  }
+  if (infos.length) {
+    return { head: "—", tone: "is-muted", sub: infos[0].why, bars, note: "" };
+  }
+  if (rem.kind === "idle") {
+    const why = String(rem.summary || rem.headline || "").trim() || "Awaiting reading";
+    const dashed = renderLimitBar({ muted: true, key: "", name: rem.headline || "Idle", why });
+    return { head: "—", tone: "is-muted", sub: why, bars: [dashed], note: "" };
+  }
+  /* Usage-only provider: its own headline, and the explanation as a quiet note. */
+  const cd = fmtCountdown(rem.resetsAt);
+  const sub = cd ? `${rem.sub || ""} · ${cd}` : (rem.sub || "");
+  const text = String(prov.key || "").startsWith("opencode-provider:")
+    ? "Usage recorded by OpenCode. No provider allowance is connected."
+    : (rem.summary || "Pay-as-you-go telemetry feed — no fixed subscription cap.");
+  const t = rem.tone === "danger" ? "is-soon" : rem.tone === "warn" ? "is-warn" : rem.tone === "muted" ? "is-muted" : "";
+  return { head: rem.headline || "—", tone: t, sub: sub.replace(/^ · /, ""), bars: [], note: text };
+}
+
+const finiteOrNull = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))) ? Number(v) : null;
+
+/* The service decides the order (provider.displayRank, 0 first) so this window and the tab can never drift apart.
+   Without it (an older service) the service's own order stays; a saved custom order always wins. */
+function orderProviders(providers) {
+  const ranked = !state.providerOrder.length && providers.length > 0 && providers.every(p => finiteOrNull(p.displayRank) !== null);
+  if (!ranked) return { list: providers, byUrgency: false };
+  const list = providers.map((p, i) => ({ p, i })).sort((a, b) => Number(a.p.displayRank) - Number(b.p.displayRank) || a.i - b.i).map(x => x.p);
+  return { list, byUrgency: true };
+}
+
+const CALM_LEVELS = new Set(["ok", "balance", "idle"]);
+function isCalmProvider(prov) {
+  const level = prov.urgency && prov.urgency.level ? String(prov.urgency.level) : "";
+  if (!CALM_LEVELS.has(level)) return false;
+  const windows = Array.isArray(prov.windows) ? prov.windows : [];
+  for (const w of windows) {
+    if (w.unit === "usd" || w.unavailable) continue;
+    const rem = finiteOrNull(w.remainingPct);
+    const resetH = hoursUntil(w.resetsAt);
+    if (rem !== null && resetH !== null && resetH > 0 && (rem <= 0 || paceOf(w) || paceState(w) === "safe")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
+  const key = String(prov.key || "");
+  const isOpen = state.expandedTools.has(key);
+  const burn = prov.burn || {};
+  const level = prov.urgency && prov.urgency.level ? String(prov.urgency.level) : "";
+  const isCalm = allowCalm && isCalmProvider(prov);
+  const windows = Array.isArray(prov.windows) ? prov.windows : [];
+  const models = Array.isArray(prov.models) ? prov.models : [];
+  const profile = prov.profile ? String(prov.profile) : "";
+  const title = prov.name || "Unknown provider";
+  /* An older service names the profile only through the badge; keep showing it as a tag. */
+  const badge = prov.badge && prov.badge !== profile ? String(prov.badge) : "";
+  const badgeCls = (badge === "Primary" || badge === "Org API") ? "acct-tag neutral" : "acct-tag";
+  const plan = prov.plan === "PAYG" ? "Pay as you go" : String(prov.plan || "");
+  const speedLabels = { standard: "Standard", fast: "Fast", ultrafast: "Ultrafast" };
+  const configuredSpeed = prov.key === "codex" && Object.hasOwn(speedLabels, prov.configuredSpeed) ? speedLabels[prov.configuredSpeed] : "";
+  const urgencyLabel = LIMIT_TAGS[level] || "";
+
+  const dayValue = burn.dayTokens;
+  const hoverSummary = dayValue === null || dayValue === undefined
+    ? "No token data for today"
+    : Number(dayValue) === 0 ? "No tokens recorded today" : `Today: ${fmtTokens(dayValue)} tokens`;
+  const burnCells = [
+    ["Today", burn.dayTokens],
+    ...(burn.hasSession ? [["5-hour", burn.sessionTokens, "5-hour window"]] : []),
+    [burn.weekBasis === "window" ? "Weekly" : "7 days", burn.weekTokens, burn.weekBasis === "window" ? "Weekly window" : "Last 7 days"]
+  ];
+  const missingBurn = burnCells.some(([, value]) => value === null || value === undefined);
+  const periodLabel = ({today: "Today", week: "Last 7 days", month: "This month", all: "All time"})[state.period] || "Selected period";
+  const hasApiValue = prov.valueUsd !== null && prov.valueUsd !== undefined && Number(prov.valueUsd) > 0;
+  const chips = [];
+  if (Number(prov.tokens || 0) > 0) {
+    chips.push(["Fresh input", prov.input], ["Cached input", prov.cached], ["Output", prov.output]);
+    if (Number(prov.writes || 0) > 0) chips.push(["Cache writes", prov.writes]);
+    if (prov.reasoning !== null && prov.reasoning !== undefined) chips.push(["Reasoning", prov.reasoning, "Reasoning tokens (included in output)"]);
+  }
+
+  const summary = cardSummary(prov, windows);
+  const creditWin = windows.find(w => w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined);
+  const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : "", summary.extra || ""].filter(Boolean).join(" · ");
+  const cols = summary.bars.length <= 3 ? Math.max(1, summary.bars.length) : (summary.bars.length === 4 ? 2 : 3);
+
+  const enterStyle = doStagger ? `style="animation-delay:${Math.min(idx * 26, 220)}ms"` : "";
+  return `
+    <div class="provider-item ${isCalm ? "is-calm" : ""} ${isOpen ? "open" : ""} ${doStagger ? "enter-anim" : ""}" data-key="${esc(key)}" data-level="${esc(level)}" ${enterStyle}>
+      <button class="provider-row" type="button" data-row-key="${esc(key)}" aria-expanded="${isOpen}" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" title="${esc(hoverSummary)}">
+        ${logoHtml(key, "logo-badge", !!prov.inUse)}
+        <span class="tile-ident">
+          <span class="pc-nameline">
+            <span class="provider-name">${esc(title)}</span>
+            ${profile ? `<span class="acct-tag neutral">${esc(profile)}</span>` : ""}
+            ${badge ? `<span class="${badgeCls}">${esc(badge)}</span>` : ""}
+          </span>
+          ${prov.inUse ? '<span class="sr-only">Active now</span>' : ""}
+          ${urgencyLabel ? `<span class="sr-only">${esc(urgencyLabel)}</span>` : ""}
+          ${quiet ? `<span class="provider-sub">${esc(quiet)}</span>` : ""}
+        </span>
+        <span class="pc-stat">
+          <span class="pc-head ${summary.tone}">${esc(summary.head)}</span>
+          ${summary.sub ? `<span class="pc-sub" title="${esc(summary.sub)}">${esc(summary.sub)}</span>` : ""}
+        </span>
+        <span class="tile-affordance" aria-hidden="true">
+          <span class="drag-grip" title="Drag to reorder">
+            <svg width="8" height="12" viewBox="0 0 10 16" fill="currentColor">
+              <circle cx="3" cy="3" r="1.25"/><circle cx="7" cy="3" r="1.25"/>
+              <circle cx="3" cy="8" r="1.25"/><circle cx="7" cy="8" r="1.25"/>
+              <circle cx="3" cy="13" r="1.25"/><circle cx="7" cy="13" r="1.25"/>
+            </svg>
+          </span>
+          <span class="chevron">
+            <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+          </span>
+        </span>
+      </button>
+      ${prov.authError && prov.sourceKey && !state.demo ? `
+        <div class="provider-recovery-row">
+          <span class="provider-recovery-text">API key rejected or expired</span>
+          <button class="btn-secondary recovery-btn" type="button" data-recovery-action="update_api_key" data-source-key="${esc(prov.sourceKey)}">Update API key</button>
+        </div>
+      ` : ""}
+      ${configuredSpeed ? `<div class="provider-speed" title="Saved Codex default. Individual chats or turns can select another speed.">${configuredSpeed} · configured on this PC</div>` : ""}
+      ${summary.bars.length ? `<div class="pc-bars" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${summary.bars.join("")}</div>` : ""}
+      ${summary.note ? `<div class="pc-note">${esc(summary.note)}</div>` : ""}
+      <div class="drawer-collapse">
+        <div class="drawer-inner">
+          <div class="model-drawer">
+            <div class="drawer-box">
+              <div class="burn-section-label burn-first">Tokens recorded</div>
+              <div class="drawer-burn-strip">
+                ${burnCells.map(([lbl, val, full]) => `
+                  <div class="burn-stat" title="${esc(full || lbl)}">
+                    <span class="burn-stat-lbl">${esc(lbl)}</span>
+                    <span class="burn-stat-val">${esc(fmtTokens(val))}</span>
+                  </div>
+                `).join("")}
+              </div>
+              ${missingBurn ? `<div class="burn-note">&#8212; No reading available for this period</div>` : ""}
+              ${(chips.length || hasApiValue) ? `
+                <div class="burn-section-label">${esc(periodLabel)} breakdown</div>
+                <div class="breakdown-box">
+                  ${chips.length ? `
+                    <div class="breakdown-grid">
+                      ${chips.map(([lbl, v, tip]) => `
+                        <div class="breakdown-cell"${tip ? ` title="${esc(tip)}"` : ""}>
+                          <span class="breakdown-lbl">${esc(lbl)}</span>
+                          <strong class="breakdown-val">${fmtTokens(v || 0)}</strong>
+                        </div>
+                      `).join("")}
+                    </div>
+                  ` : ""}
+                  ${hasApiValue ? `
+                    <div class="api-equivalent${chips.length ? " has-sep" : ""}">
+                      <span>API equivalent (${esc(periodLabel)})</span>
+                      <strong>${esc(fmtMoney(prov.valueUsd, prov.complete !== false, true))}</strong>
+                    </div>
+                  ` : ""}
+                </div>
+              ` : ""}
+              ${models.length ? `
+                <div class="model-rows">
+                  ${models.map(m => `
+                    <div class="model-row">
+                      <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
+                      <span class="model-metrics">
+                        <span class="model-tok">${fmtTokens(m.tokens || 0)}</span>
+                        <span class="model-val">${esc(fmtMoney(m.valueUsd, m.complete !== false, true))}</span>
+                      </span>
+                    </div>
+                  `).join("")}
+                </div>
+              ` : ""}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+/* A failed refresh: the plain message and its code, with the last values kept and marked stale. */
+function loadErrorParts(res, fallback) {
+  const parts = h5NormalizeErr(res, fallback);
+  if (!parts.code) {
+    const m = parts.message.match(/\s*Error\s+([A-Z]{2,5}-\d{3})\s*$/);
+    if (m) return { code: m[1], message: parts.message.slice(0, m.index).trim() };
+  }
+  return parts;
+}
+
+function showLoadError(res, fallback) {
+  const { code, message } = loadErrorParts(res, fallback);
+  const stale = !!state.report;
+  const banner = document.getElementById("errorBanner");
+  const restartBtn = code === "APP-901"
+    ? `<button class="btn-secondary recovery-btn" id="errorRestartServiceBtn" type="button" data-recovery-action="restart_service">Restart service</button>`
+    : "";
+  banner.innerHTML = `<div class="err-banner-copy"><span>${esc(message)}</span>${code ? `<code>${esc(code)}</code>` : ""}${stale ? `<small>Showing the last known values.</small>` : ""}</div>${restartBtn}`;
+  banner.hidden = false;
+  document.getElementById("sectionStack").classList.toggle("is-stale", stale);
+}
+
+function clearLoadError() {
+  document.getElementById("errorBanner").hidden = true;
+  document.getElementById("sectionStack").classList.remove("is-stale");
+}
+
+function renderLimits(providers) {
+  if (dragState.active || dragState.pointerId !== null) {
+    dragState.pendingRender = true;
+    return;
+  }
+  const list = document.getElementById("providerList");
+  const doStagger = state.firstRender;
+  state.firstRender = false;
+  const focusedKey = list.contains(document.activeElement) ? document.activeElement.dataset.rowKey : null;
+  const { list: ordered, byUrgency } = orderProviders(providers);
+  document.getElementById("providersSub").textContent =
+    `${ordered.length} ${ordered.length === 1 ? "provider" : "providers"} \u00b7 ${byUrgency ? "most urgent first" : "your order"}`;
+  const emptyCard = !ordered.some(hasReading) ? `
+    <div class="limits-empty">
+      <b>Waiting for the first readings</b>
+      <span>Limits show here as each source reports.</span>
+      <button class="limits-empty-link" type="button" onclick="openSettings('sources')">Add a source</button>
+    </div>` : "";
+  list.classList.toggle("is-custom-order", !byUrgency);
+  list.innerHTML = emptyCard + ordered.map((prov, idx) => renderLimitGroup(prov, idx, doStagger, byUrgency)).join("");
+  if (focusedKey) {
+    const again = Array.from(list.querySelectorAll(".provider-row")).find(el => el.dataset.rowKey === focusedKey);
+    if (again) again.focus();
+  }
+}
+
+function renderWindowItem(w) {
+  const cd = fmtCountdown(w.resetsAt);
+  const resetText = cd ? (cd === "resets soon" ? "Resets soon" : `Resets in ${cd}`) : "";
+  let rightHtml = "";
+  let usedText = "";
+  let barPct = null;
+  let barTone = "accent";
+
+  if (w.unit === "usd" && w.remainingUsd !== null && w.remainingUsd !== undefined) {
+    const bal = Number(w.remainingUsd);
+    rightHtml = `${esc(fmtMoney(bal, true, true))} left`;
+    barPct = bal >= 25 ? 100 : Math.max(8, (bal / 25) * 100);
+    barTone = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
+  } else if (!w.unavailable && w.remainingPct !== null && w.remainingPct !== undefined) {
+    const rem = Number(w.remainingPct);
+    const used = Number(w.usedPct ?? (100 - rem));
+    usedText = `${used.toFixed(0)}% used`;
+    barPct = Math.max(0, Math.min(100, rem));
+    barTone = rem <= 8 ? "danger" : rem <= 20 ? "warn" : "accent";
+    if (w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined) {
+      rightHtml = `${esc(fmtCredits(w.remainingCredits))} cr left`;
+    } else {
+      rightHtml = `${rem.toFixed(0)}% left`;
+    }
+  } else {
+    rightHtml = `<span class="used-muted">Awaiting reading</span>`;
+  }
+
+  const note = w.runway || w.forecast || w.reason || "";
+  const winTok = (w.windowTokens !== null && w.windowTokens !== undefined && w.windowTokens > 0)
+    ? `${fmtTokens(w.windowTokens)} tok in window`
+    : "";
+  const combinedNote = [winTok, note].filter(Boolean).join(" · ");
+
+  return `
+    <div class="limit-row">
+      <div class="limit-head">
+        <span class="limit-title">
+          ${esc(w.label || w.shortLabel)}
+        </span>
+        <span class="limit-val">${rightHtml}</span>
+      </div>
+      ${resetText || usedText ? `
+        <div class="limit-meta">
+          ${resetText ? `<span class="limit-reset">${esc(resetText)}</span>` : ""}
+          ${usedText ? `<span class="limit-used">${esc(usedText)}</span>` : ""}
+        </div>
+      ` : ""}
+      ${barPct !== null ? `
+        <div class="limit-bar-track">
+          <span class="limit-bar-fill tone-${barTone}" style="width:${barPct.toFixed(1)}%"></span>
+        </div>
+      ` : ""}
+      ${combinedNote ? `<div class="limit-note">${esc(combinedNote)}</div>` : ""}
+    </div>
+  `;
+}
+
+function fmtMultiple(n) {
+  return n >= 10 ? `${Math.round(n)}×` : `${n.toFixed(1)}×`;
+}
+
+/* Burn rate, cache hit and value vs plans. Unknown stays a dash, never a zero. */
+function paintSummary(data) {
+  const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  const hourly = state.period === "today";
+  const rate = data.rate || null;
+  const perVal = rate ? (hourly ? rate.perHourUsd : rate.perDayUsd) : null;
+  const rateKnown = perVal !== null && perVal !== undefined && Number.isFinite(Number(perVal));
+  set("metricRate", rateKnown ? fmtMoney(Number(perVal), true, true) + (rate.complete === false ? "+" : "") : "—");
+  set("metricRateNote", hourly ? "per hour" : "per day");
+
+  let cached = 0, fresh = 0, writes = 0;
+  (data.tools || []).filter(t => !t.organization).forEach(t => {
+    cached += Math.max(0, Number(t.cached || 0));
+    fresh += Math.max(0, Number(t.input || 0));
+    writes += Math.max(0, Number(t.writes || 0));
+  });
+  const prompt = cached + fresh + writes;
+  set("metricCache", prompt > 0 ? `${Math.round((cached / prompt) * 100)}%` : "—");
+  set("metricCacheNote", "of input");
+
+  const plans = data.plans || null;
+  if (state.machine !== "all") {
+    set("metricPlans", "—");
+    set("metricPlansNote", "all computers");
+  } else if (plans && plans.multiple !== null && plans.multiple !== undefined && Number.isFinite(Number(plans.multiple))) {
+    set("metricPlans", fmtMultiple(Number(plans.multiple)) + (plans.basis === "lower_bound" ? "+" : ""));
+    set("metricPlansNote", "of plan cost");
+  } else {
+    set("metricPlans", "—");
+    set("metricPlansNote", plans && Number(plans.accruedUsd) === 0 ? "no plans set" : "no plan data");
+  }
+}
+
+/* Plans: the configured subscriptions with their price when the analytics summary has them,
+   else the plan each provider reports. */
+const PLAN_CADENCE = { monthly: "/mo", annual: "/yr", yearly: "/yr", quarterly: "/qtr", weekly: "/wk" };
+
+function planPrice(sub) {
+  const amount = finiteOrNull(sub.amountUsd);
+  if (amount === null) return sub.planState ? String(sub.planState) : "no paid plan";
+  const text = "$" + amount.toLocaleString(undefined, { minimumFractionDigits: amount % 1 === 0 ? 0 : 2, maximumFractionDigits: 2 });
+  return text + (PLAN_CADENCE[sub.cadence] || (sub.cadence ? "/" + sub.cadence : ""));
+}
+
+function planMonthlyEquiv(sub) {
+  const direct = finiteOrNull(sub.monthlyEquivalent);
+  if (direct !== null && direct > 0) return direct;
+  const amt = finiteOrNull(sub.amountUsd);
+  if (amt === null || amt <= 0) return null;
+  if (sub.cadence === "annual" || sub.cadence === "yearly") return amt / 12;
+  if (sub.cadence === "quarterly") return amt / 3;
+  if (sub.cadence === "weekly") return amt * 4.333;
+  return amt;
+}
+
+function matchProvidersValue(toolKey, providers) {
+  const tk = String(toolKey || "").toLowerCase();
+  if (!tk || !Array.isArray(providers)) return 0;
+  let sum = 0;
+  for (const p of providers) {
+    const pk = String(p.key || "").toLowerCase();
+    const match = pk === tk || pk.startsWith(tk + "-") || (tk === "opencode" && pk === "zcode");
+    if (match) sum += Math.max(0, Number(p.valueUsd || 0));
+  }
+  return sum;
+}
+
+function planPeriodFactor() {
+  if (state.period === "today") return 1 / 30;
+  if (state.period === "week") return 7 / 30;
+  return 1;
+}
+
+function planRoiHtml(toolKey, monthlyEquiv, providers, maxVal) {
+  const val = matchProvidersValue(toolKey, providers);
+  if (monthlyEquiv !== null && monthlyEquiv > 0 && state.machine === "all") {
+    const periodCost = monthlyEquiv * planPeriodFactor();
+    if (periodCost > 0) {
+      const mult = val / periodCost;
+      const pct = Math.max(val > 0 ? 6 : 0, Math.min(100, mult * 100));
+      const good = mult >= 1;
+      const cls = good ? "is-good" : "is-warn";
+      const label = val > 0
+        ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)} value`
+        : "0× · unused";
+      return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
+    }
+  }
+  if (val > 0 && maxVal > 0) {
+    const pct = Math.max(8, Math.min(100, (val / maxVal) * 100));
+    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge">${esc(fmtMoney(val, true, true))} API value</span></div>`;
+  }
+  return "";
+}
+
+function renderPlans(data, providers) {
+  const card = document.getElementById("plansCard");
+  const listEl = document.getElementById("plansList");
+  const canManage = !state.demo && apiHas("get_plan_settings");
+  document.getElementById("managePlansBtn").hidden = !canManage;
+  card.classList.toggle("has-management", canManage);
+  const subs = state.h9Summary && Array.isArray(state.h9Summary.subscriptions)
+    ? state.h9Summary.subscriptions.filter(s => s && s.name) : [];
+  const rows = [];
+  const maxVal = providers.reduce((m, p) => Math.max(m, Number(p.valueUsd || 0)), 0);
+  if (subs.length) {
+    for (const s of subs) {
+      rows.push({
+        label: String(s.name),
+        price: planPrice(s),
+        roi: planRoiHtml(s.toolKey, planMonthlyEquiv(s), providers, maxVal),
+      });
+    }
+  } else if (!canManage) {
+    const seen = new Set();
+    for (const p of providers) {
+      if (p.isPayg || p.remaining?.kind === "usage_only" || !p.plan) continue;
+      const label = p.profile ? `${p.name} · ${p.profile}` : p.name;
+      const id = `${label}|${p.plan}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      rows.push({
+        label,
+        price: p.plan,
+        roi: planRoiHtml(p.key, null, providers, maxVal),
+      });
+    }
+  }
+  listEl.innerHTML = rows.map(r => `<li><span>${esc(r.label)}</span><b>${esc(r.price)}</b>${r.roi}</li>`).join("");
+  const plans = data && data.plans || null;
+  const accrued = plans && plans.accruedUsd !== null && plans.accruedUsd !== undefined ? Number(plans.accruedUsd) : NaN;
+  const hasAccrued = Number.isFinite(accrued) && accrued > 0;
+  document.getElementById("plansSub").textContent = hasAccrued
+    ? `${fmtMoney(accrued, true, true)} accrued this period` : "";
+  const plansMeta = document.getElementById("glancePlansMeta");
+  if (plansMeta) plansMeta.textContent = hasAccrued ? `· ${fmtMoney(accrued, true, true)}` : "";
+  card.classList.toggle("has-rows", rows.length > 0);
+}
+
+function setActiveViewTab(view, animate = false) {
+  const next = view === "spend" || view === "plans" ? view : "limits";
+  const nav = document.getElementById("viewNavBar");
+  const stack = document.getElementById("sectionStack");
+  const idx = next === "spend" ? "1" : next === "plans" ? "2" : "0";
+  if (nav) nav.dataset.idx = idx;
+  const changed = stack && stack.dataset.activeView !== next;
+  if (stack) {
+    stack.dataset.activeView = next;
+    if (animate && changed && !prefersReducedMotion()) {
+      stack.classList.remove("cp-view-enter");
+      void stack.offsetWidth;
+      stack.classList.add("cp-view-enter");
+    }
+  }
+  document.querySelectorAll("#viewNavBar .view-tab").forEach(btn => {
+    const on = btn.dataset.view === next;
+    btn.classList.toggle("active", on);
+    if (on) btn.setAttribute("aria-current", "true");
+    else btn.removeAttribute("aria-current");
+  });
+}
+
+function updateGlanceBar(data, providers) {
+  const bar = document.getElementById("glanceBar");
+  const total = (data && data.total) || {};
+  const unavailable = data && data.scope === "unavailable";
+  const usdEl = document.getElementById("glanceUsd");
+  const subEl = document.getElementById("glanceSub");
+  const metaEl = document.getElementById("glanceMeta");
+  const badgeEl = document.getElementById("glanceUrgentBadge");
+
+  if (usdEl) {
+    usdEl.textContent = unavailable
+      ? "Unavailable"
+      : fmtMoney(Number(total.valueUsd || 0), total.complete !== false, true);
+  }
+  const pName = ({ today: "today", week: "7d", month: "month", all: "all time" })[state.period] || "today";
+  if (subEl) {
+    subEl.textContent = unavailable
+      ? "offline"
+      : `${pName} · ${fmtTokens(total.tokens || 0)} tok`;
+  }
+  if (metaEl) {
+    const parts = [];
+    const rateVal = document.getElementById("metricRate")?.textContent || "—";
+    const rateUnit = state.period === "today" ? "/h" : "/d";
+    if (rateVal && rateVal !== "—") parts.push(`<span><b>${esc(rateVal)}</b>${rateUnit}</span>`);
+    const cacheVal = document.getElementById("metricCache")?.textContent || "—";
+    if (cacheVal && cacheVal !== "—") parts.push(`<span><b>${esc(cacheVal)}</b> cache</span>`);
+    const planVal = document.getElementById("metricPlans")?.textContent || "—";
+    if (planVal && planVal !== "—") parts.push(`<span><b>${esc(planVal)}</b> ROI</span>`);
+    metaEl.innerHTML = parts.join(" · ");
+  }
+  if (badgeEl) {
+    const urgent = (providers || []).filter(p => {
+      const lv = p.urgency && p.urgency.level;
+      return lv === "out" || lv === "soon" || lv === "warn";
+    });
+    if (urgent.length > 0) {
+      const hasDanger = urgent.some(p => p.urgency.level === "out" || p.urgency.level === "soon");
+      badgeEl.textContent = String(urgent.length);
+      badgeEl.classList.toggle("is-warn", !hasDanger);
+      badgeEl.hidden = false;
+    } else {
+      badgeEl.hidden = true;
+    }
+  }
+}
+
+function renderNoticeBanner(data, providers = null) {
+  const banner = document.getElementById("noticeBanner");
+  if (!banner) return;
+  const provList = Array.isArray(providers) ? providers : getNormalizedProviders(data || {});
+  const notices = [];
+  if (data && data.warning) notices.push(data.warning);
+  if (data && data.organizationWarning) notices.push(data.organizationWarning);
+  if (data && data.quotaStatus === "stale") notices.push("Could not refresh limits. Showing the last known readings.");
+  if (data && data.quotaStatus === "unavailable") notices.push("Limits are unavailable.");
+  if (provList.some(t => t.organization)) {
+    notices.push("Organization API feeds carry an Org API tag because they can overlap local tool sessions.");
+  }
+  const hasExplicitSync = !!(data && Object.prototype.hasOwnProperty.call(data, "sync"));
+  const isStandaloneSync = hasExplicitSync && (
+    !data.sync
+    || (typeof data.sync === "object" && !!data.sync.role && data.sync.role !== "spoke")
+  );
+  let diagSyncChanged = false;
+  if (isStandaloneSync) {
+    if (state.diagnosticsData && state.diagnosticsData.freshness) {
+      if (state.diagnosticsData.freshness.sync !== null) diagSyncChanged = true;
+      state.diagnosticsData.freshness.sync = null;
+      if (Array.isArray(state.diagnosticsData.freshness.issues)) {
+        const beforeLen = state.diagnosticsData.freshness.issues.length;
+        state.diagnosticsData.freshness.issues = state.diagnosticsData.freshness.issues.filter(
+          item => !(item && item.kind === "sync" && item.key === "hub")
+        );
+        if (state.diagnosticsData.freshness.issues.length !== beforeLen) diagSyncChanged = true;
+      }
+    }
+  } else if (data && data.sync && typeof data.sync === "object") {
+    const liveErr = String(data.sync.lastError || data.sync.lastSyncError || "").trim();
+    const liveHealthy = !liveErr && !data.sync.failing && !data.sync.circuitOpen;
+    if (liveHealthy && state.diagnosticsData && state.diagnosticsData.freshness && state.diagnosticsData.freshness.sync) {
+      const cachedSync = state.diagnosticsData.freshness.sync;
+      cachedSync.lastError = null;
+      cachedSync.failing = false;
+      cachedSync.circuitOpen = false;
+      cachedSync.nextRetrySeconds = null;
+      if (data.sync.pendingEvents !== undefined) cachedSync.pendingEvents = data.sync.pendingEvents;
+      const syncTs = data.sync.lastSyncAt || data.sync.lastSuccessAt;
+      if (syncTs) {
+        cachedSync.lastSyncAt = syncTs;
+        cachedSync.lastSuccessAt = syncTs;
+        const parsedMs = Date.parse(String(syncTs));
+        if (!Number.isNaN(parsedMs)) {
+          cachedSync.ageSeconds = Math.max(0, Math.round((Date.now() - parsedMs) / 1000));
+        }
+      } else if (data.sync.ageSeconds !== undefined) {
+        cachedSync.ageSeconds = data.sync.ageSeconds;
+      }
+      if (Array.isArray(state.diagnosticsData.freshness.issues)) {
+        state.diagnosticsData.freshness.issues = state.diagnosticsData.freshness.issues.filter(
+          item => !(item && item.kind === "sync" && item.key === "hub")
+        );
+      }
+      diagSyncChanged = true;
+    }
+  }
+  if (diagSyncChanged && state.diagnosticsOpen && typeof renderDiagnosticsView === "function") {
+    renderDiagnosticsView();
+  }
+  const spokeFallback = state.settingsData && state.settingsData.setup && state.settingsData.setup.spokeConfig;
+  const syncMeta = hasExplicitSync
+    ? (isStandaloneSync ? null : (data.sync || null))
+    : ((state.diagnosticsData && state.diagnosticsData.freshness && state.diagnosticsData.freshness.sync)
+      || (spokeFallback && spokeFallback.enabled ? spokeFallback : null)
+      || null);
+  const syncErrRaw = String((syncMeta && (syncMeta.lastError || syncMeta.lastSyncError)) || "").trim();
+  const warningStr = String((data && data.warning) || "");
+  const explicitRejected = syncErrRaw === "hub_rejected";
+  const explicitUnreachable = syncErrRaw === "hub_unreachable"
+    || syncErrRaw === "sync_failed"
+    || !!(syncMeta && syncMeta.circuitOpen);
+  const isHubRejected = explicitRejected
+    || (!explicitUnreachable && !!warningStr && /sign in|rejected/i.test(warningStr));
+  const isHubUnreachable = !isHubRejected && (
+    explicitUnreachable
+    || (!!warningStr && /until the hub reconnects|could not reach|reconnect your hub/i.test(warningStr))
+  );
+  if (isHubRejected && !(data && data.warning)) {
+    notices.push("Hub rejected this computer's sync credential.");
+  } else if (isHubUnreachable && !(data && data.warning)) {
+    notices.push("Could not reach the hub. Usage stays saved locally.");
+  }
+  const badgesHtml = (isHubUnreachable && syncMeta && typeof syncBackoffBadgeHtml === "function")
+    ? syncBackoffBadgeHtml(syncMeta)
+    : "";
+  const actionBtn = isHubRejected
+    ? '<button class="btn-secondary recovery-btn" id="noticeSignInBtn" type="button" data-recovery-action="sign_in">Sign in again</button>'
+    : isHubUnreachable
+      ? '<button class="btn-secondary recovery-btn" id="noticeRetrySyncBtn" type="button" data-recovery-action="retry_sync">Retry sync now</button>'
+      : "";
+  if (actionBtn || badgesHtml) {
+    banner.innerHTML = `<div class="notice-text">${esc(notices.join(" "))}</div>${badgesHtml}<div class="notice-actions">${actionBtn}</div>`;
+  } else {
+    banner.textContent = notices.join(" ");
+  }
+  banner.classList.toggle("visible", notices.length > 0 || !!actionBtn);
+}
+
+function renderReport(data, animateChart = false) {
+  state.report = data;
+  clearLoadError();
+  paintHeroText(data, true);
+  renderChart(animateChart);
+
+  const total = data.total || {};
+  const providers = getNormalizedProviders(data);
+  const ordinary = providers.filter(p => !p.organization);
+  const machines = data.machines || [];
+  paintSummary(data);
+  if (typeof renderHudOps === "function") renderHudOps(data);
+
+  renderNoticeBanner(data, providers);
+
+  let scopeName = data.scope === "local-fallback" ? "This computer" : "All computers";
+  if (state.machine !== "all") {
+    const found = machines.find(m => m.id === state.machine);
+    scopeName = found ? (found.name || found.id) : "Selected computer";
+  }
+  document.getElementById("scopeLabel").textContent = scopeName;
+
+  // Skip rebuilding DOM while holding or actively dragging so pointer state stays intact
+  if (dragState.active || dragState.pointerId !== null) {
+    dragState.pendingRender = true;
+    return;
+  }
+  dragState.pendingRender = false;
+
+  setOnboardingChrome(!providers.length);
+  renderPlans(data, ordinary);
+  updateGlanceBar(data, providers);
+  if (typeof h9SyncHeroFromFilter === "function" && state.tool && state.tool !== "all") h9SyncHeroFromFilter();
+  if (!providers.length) {
+    renderOnboarding();
+    return;
+  }
+
+  if (state.onboarding) state.onboarding.expanded = null;
+  renderLimits(providers);
+}

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-
+import inspect
 import logging
+import math
 import os
+import threading
 from contextlib import ExitStack, asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -34,6 +37,72 @@ CONTENT_SECURITY_POLICY = (
     "default-src 'none'; base-uri 'none'; form-action 'none'; "
     "object-src 'none'; frame-ancestors 'none'"
 )
+SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+
+
+def _scheduler_shutdown_timeout_seconds() -> float:
+    raw = os.getenv("BURNRATE_SCHEDULER_SHUTDOWN_SECONDS", "").strip()
+    if not raw:
+        return SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS
+    if not math.isfinite(value):
+        return SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS
+    return max(0.0, value)
+
+
+def _scheduler_accepts_timeout(shutdown_fn) -> bool:
+    try:
+        sig = inspect.signature(shutdown_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "timeout" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+async def _run_daemon_with_timeout(func, *args, timeout: float, **kwargs) -> None:
+    """Run a blocking shutdown step on a daemon thread with a hard asyncio timeout.
+
+    Unlike ``asyncio.to_thread``, a timed-out call does not pin the event loop's
+    default ``ThreadPoolExecutor`` during loop/process shutdown.
+    """
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
+
+    def _finish(exc: BaseException | None) -> None:
+        if done.done():
+            return
+        if exc is not None:
+            done.set_exception(exc)
+        else:
+            done.set_result(None)
+
+    def _runner() -> None:
+        exc: BaseException | None = None
+        try:
+            func(*args, **kwargs)
+        except BaseException as err:
+            exc = err
+        try:
+            loop.call_soon_threadsafe(_finish, exc)
+        except RuntimeError:
+            pass
+
+    threading.Thread(
+        target=_runner,
+        name="burnrate-scheduler-shutdown",
+        daemon=True,
+    ).start()
+    await asyncio.wait_for(done, timeout=timeout)
 
 
 def _stamp_hub_age(payload: dict, *, now, stamp: str | None = None) -> dict:
@@ -200,10 +269,49 @@ def create_app(
         finally:
             try:
                 if scheduler:
-                    await asyncio.to_thread(scheduler.shutdown, wait=False)
+                    drain_timeout = _scheduler_shutdown_timeout_seconds()
+                    if _scheduler_accepts_timeout(scheduler.shutdown):
+                        try:
+                            await _run_daemon_with_timeout(
+                                partial(scheduler.shutdown, wait=True, timeout=drain_timeout),
+                                timeout=drain_timeout + 2.0,
+                            )
+                        except TimeoutError:
+                            logging.getLogger("burnrate.api").warning(
+                                "Scheduler shutdown did not finish within %.1fs; proceeding with teardown",
+                                drain_timeout + 2.0,
+                            )
+                    else:
+                        try:
+                            await _run_daemon_with_timeout(
+                                scheduler.shutdown,
+                                wait=True,
+                                timeout=drain_timeout,
+                            )
+                        except TimeoutError:
+                            logging.getLogger("burnrate.api").warning(
+                                "Scheduler shutdown did not finish within %.1fs; falling back to non-blocking shutdown",
+                                drain_timeout,
+                            )
+                            try:
+                                await _run_daemon_with_timeout(
+                                    scheduler.shutdown,
+                                    wait=False,
+                                    timeout=1.0,
+                                )
+                            except Exception:
+                                pass
             finally:
                 try:
-                    await asyncio.to_thread(bounded_reads.close)
+                    await _run_daemon_with_timeout(bounded_reads.close, timeout=3.0)
+                except TimeoutError:
+                    logging.getLogger("burnrate.api").warning(
+                        "Bounded read pool close timed out on shutdown; proceeding with teardown"
+                    )
+                    try:
+                        bounded_reads._executor.shutdown(wait=False, cancel_futures=True)
+                    except Exception:
+                        pass
                 finally:
                     resource_stack.close()
 
@@ -736,14 +844,17 @@ def create_app(
             # The demo's meters are made up; polling would read this computer's accounts.
             return {"ok": True, "refreshedAt": stamp, "providersPolled": 0, "polledProviders": [], "syncResult": None}
         try:
-            nudge_quota_lanes(database_path=settings.database_path)
+            nudge_quota_lanes(database_path=settings.database_path, reset_failure_backoff=True)
         except Exception:
             pass
         try:
             outcomes = poll_quotas(database_path=settings.database_path, now=lambda: stamp, settings=settings)
         except Exception:
             outcomes = {}
-        sync_res = maybe_run_configured_spoke_sync(settings, pricing)
+        from spend_app.sync_backoff import reset_spoke_sync_backoff
+
+        reset_spoke_sync_backoff(settings.database_path)
+        sync_res = maybe_run_configured_spoke_sync(settings, pricing, reset_backoff=True)
         expire_hub_proxy_cache()
         from spend_app import aggregate as _agg
         _agg.reset_memo()
@@ -756,6 +867,133 @@ def create_app(
             "polledProviders": polled_list,
             "syncResult": sync_res,
         }
+
+    @app.post("/api/spend/pricing/refresh")
+    def refresh_pricing(request: Request) -> JSONResponse:
+        if request.headers.get("x-burnrate-request") != "1":
+            return boundary_error(
+                403,
+                "Request rejected: missing X-BURNRATE-Request header.",
+                code="NET-002",
+            )
+        now_val = current_now()
+        stamp = now_val.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        if demo_mode():
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "refreshedAt": stamp,
+                    "repriced": 0,
+                    "remainingUnpriced": 0,
+                    "remainingUnpricedModels": [],
+                    "expiringSoon": [],
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            fresh_pricing = PricingEngine.load(settings.pricing_path)
+        except Exception:
+            logging.getLogger("burnrate.api").warning(
+                "Could not reload pricing rate cards from %s",
+                settings.pricing_path,
+                exc_info=True,
+            )
+            return JSONResponse(
+                {"ok": False, "error": "Could not reload pricing rate cards."},
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not fresh_pricing.prices:
+            logging.getLogger("burnrate.api").warning(
+                "Pricing reload from %s returned zero rate cards; keeping live pricing table",
+                settings.pricing_path,
+            )
+            return JSONResponse(
+                {"ok": False, "error": "Pricing rate cards could not be loaded."},
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        from spend_app import aggregate as _agg
+        from spend_app import pricing_audit
+        from spend_app import reference_rates as _ref_rates
+        from spend_app.adapters.common import (
+            promote_priced_unpriced_events,
+            resolve_pricing_gaps,
+        )
+        from spend_app.db import sync_model_prices
+        from spend_app.plans_value_store import (
+            clear_plans_value_cache,
+            evict_plans_value_cache,
+        )
+        from spend_app.pricing_refresh import expiring_cards
+        from spend_app.setup_wizard import maybe_run_configured_spoke_sync
+        from spend_app.sync import STREAM_BROKER, expire_hub_proxy_cache
+
+        with connect(settings.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            sync_model_prices(connection, fresh_pricing)
+            repriced_count = promote_priced_unpriced_events(connection, fresh_pricing)
+            resolve_pricing_gaps(connection, fresh_pricing)
+
+        pricing.replace_with(fresh_pricing)
+        collector_worker = getattr(app.state, "collector_worker", None)
+        if collector_worker is not None and hasattr(collector_worker, "reload_pricing"):
+            try:
+                collector_worker.reload_pricing()
+            except Exception:
+                logging.getLogger("burnrate.api").warning(
+                    "Collector worker pricing reload failed",
+                    exc_info=True,
+                )
+
+        _agg.reset_memo()
+        if hasattr(_agg, "_enrich_one") and hasattr(_agg._enrich_one, "cache_clear"):
+            _agg._enrich_one.cache_clear()
+        evict_plans_value_cache(settings.database_path)
+        clear_plans_value_cache()
+        if hasattr(_ref_rates, "_engine") and hasattr(_ref_rates._engine, "cache_clear"):
+            _ref_rates._engine.cache_clear()
+        if repriced_count > 0:
+            try:
+                maybe_run_configured_spoke_sync(settings, pricing)
+            except Exception:
+                logging.getLogger("burnrate.api").warning(
+                    "Post-pricing-refresh spoke sync failed",
+                    exc_info=True,
+                )
+        expire_hub_proxy_cache()
+
+        audit_report = pricing_audit.audit(
+            settings.database_path, fresh_pricing, now=now_val
+        )
+        remaining_unpriced = sorted(
+            {
+                str(row["model"])
+                for row in (audit_report.get("models") or [])
+                if row.get("model") and int(row.get("missingRateRecords") or 0) > 0
+            }
+        )
+        expiring_soon = expiring_cards(
+            [
+                {"model_key": p.model_key, "effective_to": p.effective_to}
+                for p in fresh_pricing.prices
+                if p.effective_to is not None
+            ],
+            now=now_val,
+        )
+        STREAM_BROKER.publish({"type": "pricing_refresh", "at": stamp})
+        return JSONResponse(
+            {
+                "ok": True,
+                "refreshedAt": stamp,
+                "repriced": int(repriced_count),
+                "remainingUnpriced": len(remaining_unpriced),
+                "remainingUnpricedModels": remaining_unpriced,
+                "expiringSoon": expiring_soon,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/spend/limits")
     def spend_limits() -> dict:

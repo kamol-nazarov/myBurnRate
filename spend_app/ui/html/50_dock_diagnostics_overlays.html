@@ -1,0 +1,113 @@
+  <!-- Floating Frosted-Glass Copilot Pulse Capsule Dock -->
+  <div class="dock-wrap" id="dockWrap">
+    <div class="dock-capsule">
+      <nav class="view-tabs" id="viewNavBar" aria-label="Primary navigation">
+        <button class="view-tab active" data-view="limits" type="button" aria-current="true">Overview<span class="view-tab-badge" id="glanceUrgentBadge" hidden></span></button>
+        <button class="view-tab" data-view="spend" type="button">Spend</button>
+        <button class="view-tab" data-view="plans" type="button">Plans<span class="view-tab-meta" id="glancePlansMeta"></span></button>
+      </nav>
+      <span class="dock-sep" aria-hidden="true"></span>
+      <div class="foot" id="opsBar" role="toolbar" aria-label="Window actions">
+        <button class="ops-pill" id="diagBtn" type="button" aria-label="Open diagnostics" title="Diagnostics &amp; data health">
+          <span class="ops-dot" aria-hidden="true"></span>
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+        </button>
+        <button class="ops-pill" id="shareWeekBtn" type="button" aria-label="Copy weekly share card" title="Copy weekly share card">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+        </button>
+        <button class="ops-pill pin-btn" id="pinBtn" type="button" aria-label="Pin window above other apps" aria-pressed="false" title="Keep on top">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6l-1 5 3 3v2H7v-2l3-3-1-5ZM12 13v8"/></svg>
+        </button>
+        <button class="ops-pill" id="settingsBtn" type="button" title="Settings &amp; Sources" aria-label="Settings and sources" aria-haspopup="dialog">
+          <span class="update-dot" id="updateDot" aria-hidden="true"></span>
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- H10 ops/hud -->
+  <section class="diagnostics-view" id="diagnosticsView" aria-label="Diagnostics" hidden>
+    <div class="diag-topbar">
+      <button class="diag-back-btn" id="diagnosticsBackBtn" type="button">← Overview</button>
+      <span class="diag-view-title">Diagnostics</span>
+      <button class="ops-pill" id="diagRefreshBtn" type="button" aria-label="Refresh diagnostics">Refresh</button>
+    </div>
+
+    <article class="diag-card" id="diagHealthRepairCard">
+      <div class="diag-card-head">
+        <div>
+          <span class="diag-eyebrow">Self-check &amp; support</span>
+          <h2 class="diag-heading">Health check &amp; repair</h2>
+        </div>
+      </div>
+      <div class="diag-action-row">
+        <button class="btn-primary" id="diagRunHealthRepairBtn" type="button" data-recovery-action="health_repair">Run health check &amp; repair</button>
+        <button class="btn-secondary" id="diagExportBundleBtn" type="button" data-recovery-action="export_bundle">Export support bundle (.zip)</button>
+      </div>
+      <div class="diag-health-results" id="diagHealthResults" hidden></div>
+    </article>
+
+    <article class="diag-card">
+      <span class="diag-eyebrow">Computers &amp; collection</span>
+      <h2 class="diag-heading">Freshness</h2>
+      <p class="diag-note" id="diagFreshnessNote">—</p>
+      <div class="diag-list" id="diagFreshnessList"></div>
+    </article>
+
+    <article class="diag-card">
+      <span class="diag-eyebrow">Ingest</span>
+      <h2 class="diag-heading">Ingest passes</h2>
+      <div class="diag-ingest-grid" id="diagIngestGrid"></div>
+    </article>
+
+    <article class="diag-card">
+      <span class="diag-eyebrow">Quotas</span>
+      <h2 class="diag-heading">Quota pollers</h2>
+      <div class="diag-list" id="diagQuotasList"></div>
+    </article>
+
+    <article class="diag-card" id="diagPricingCard">
+      <div class="diag-card-head">
+        <div>
+          <span class="diag-eyebrow">Pricing</span>
+          <h2 class="diag-heading">Unpriced models</h2>
+        </div>
+        <button class="btn-secondary recovery-btn" id="diagRefreshPricingBtn" type="button" data-recovery-action="refresh_pricing">Refresh pricing</button>
+      </div>
+      <div class="diag-list" id="diagPricingList"></div>
+    </article>
+
+    <article class="diag-card">
+      <span class="diag-eyebrow">Variance</span>
+      <h2 class="diag-heading">Provider vs computed</h2>
+      <p class="diag-note" id="diagVarianceNote">—</p>
+    </article>
+  </section>
+</div>
+
+<!-- Scope Selector Popover -->
+<div class="popover-backdrop" id="scopeBackdrop"></div>
+<div class="scope-popover" id="scopePopover" role="menu" aria-label="Computer scope" inert></div>
+
+<!-- H9 Analytics Range Popover -->
+<div class="popover-backdrop" id="h9RangeBackdrop"></div>
+<div class="scope-popover h9-range-popover" id="h9RangePopover" role="menu" aria-label="More time ranges" inert></div>
+
+<!-- Slide-over Settings Sheet -->
+<aside class="settings-sheet" id="settingsSheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" inert>
+  <div class="sheet-header pywebview-drag-region">
+    <span class="sheet-title" id="sheetTitle">Settings</span>
+    <button class="btn-primary" id="settingsDoneBtn" type="button">Done</button>
+  </div>
+  <div class="sheet-tabs" role="tablist" aria-label="Settings sections">
+    <button class="sheet-tab active" data-tab="sources" type="button" role="tab" aria-selected="true">Sources</button>
+    <button class="sheet-tab" data-tab="computers" type="button" role="tab" aria-selected="false" tabindex="-1">Computers</button>
+    <button class="sheet-tab" data-tab="plans" type="button" role="tab" aria-selected="false" tabindex="-1">Plans</button>
+    <button class="sheet-tab" data-tab="general" type="button" role="tab" aria-selected="false" tabindex="-1">General</button>
+  </div>
+  <div class="sheet-body" id="sheetBody"></div>
+</aside>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="sr-only" id="liveRegion" role="status" aria-live="polite"></div>

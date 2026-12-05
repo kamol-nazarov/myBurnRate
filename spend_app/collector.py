@@ -100,12 +100,26 @@ def _worker_main(connection, settings) -> None:
             message = connection.recv()
         except (EOFError, OSError):
             return  # the web process ended
-        if not isinstance(message, dict) or message.get("op") != "pass":
+        if not isinstance(message, dict):
             return
-        try:
-            reply = run_local_pass(settings, pricing)
-        except Exception as exc:  # never leave the web process waiting
-            reply = {"timings": {}, "results": {}, "errors": [f"collector pass failed ({type(exc).__name__})"]}
+        op = message.get("op")
+        if op == "pass":
+            try:
+                reply = run_local_pass(settings, pricing)
+            except Exception as exc:  # never leave the web process waiting
+                reply = {"timings": {}, "results": {}, "errors": [f"collector pass failed ({type(exc).__name__})"]}
+        elif op == "reload_pricing":
+            try:
+                fresh = PricingEngine.load(settings.pricing_path)
+                if not fresh.prices:
+                    reply = {"ok": False, "error": "Pricing rate cards could not be loaded."}
+                else:
+                    pricing.replace_with(fresh)
+                    reply = {"ok": True, "priceCount": len(pricing.prices)}
+            except Exception as exc:
+                reply = {"ok": False, "error": f"pricing reload failed ({type(exc).__name__})"}
+        else:
+            return
         try:
             connection.send(reply)
         except (EOFError, OSError):
@@ -125,6 +139,7 @@ class CollectorWorker:
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._stopping = threading.Event()
+        self._pricing_reload_needed = threading.Event()
 
     def _ensure(self):
         with self._state_lock:
@@ -168,25 +183,101 @@ class CollectorWorker:
             self._process, self._connection = None, None
         self._dispose(connection, process)
 
+    def _exchange_locked(self, connection, payload: dict, *, timeout: float, label: str) -> dict:
+        if self._stopping.is_set():
+            raise CollectorStopped("Collector is stopped")
+        connection.send(payload)
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            if self._stopping.is_set():
+                raise CollectorStopped("Collector is stopped")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"collector {label} did not finish within {int(timeout)} s")
+            if connection.poll(min(remaining, 0.1)):
+                break
+        if self._stopping.is_set():
+            raise CollectorStopped("Collector is stopped")
+        return connection.recv()
+
+    def reload_pricing(self, timeout: float = 15.0) -> dict:
+        """Reload pricing in a live worker process, restarting it if IPC fails or times out."""
+        if self._stopping.is_set():
+            return {"ok": False, "stopped": True}
+        acquire_timeout = min(max(0.1, float(timeout)), 5.0)
+        if not self._lock.acquire(timeout=acquire_timeout):
+            self._pricing_reload_needed.set()
+            return {"ok": True, "deferred": True}
+        try:
+            self._pricing_reload_needed.clear()
+            if self._stopping.is_set():
+                return {"ok": False, "stopped": True}
+            with self._state_lock:
+                connection = (
+                    self._connection
+                    if self._process is not None and self._process.is_alive()
+                    else None
+                )
+            if connection is None:
+                return {"ok": True, "restarted": False, "workerActive": False}
+            try:
+                reply = self._exchange_locked(
+                    connection,
+                    {"op": "reload_pricing"},
+                    timeout=timeout,
+                    label="pricing reload",
+                )
+                if isinstance(reply, dict) and reply.get("ok") is True:
+                    return {**reply, "restarted": False}
+            except CollectorStopped:
+                self._close(connection)
+                return {"ok": False, "stopped": True}
+            except (EOFError, OSError, TimeoutError):
+                pass
+            LOG.warning("collector worker pricing reload failed; restarting worker")
+            self._close(connection)
+            if self._stopping.is_set():
+                return {"ok": False, "stopped": True}
+            try:
+                self._ensure()
+            except CollectorStopped:
+                return {"ok": False, "stopped": True}
+            return {"ok": True, "restarted": True}
+        finally:
+            self._lock.release()
+
     def run_pass(self, timeout: float = PASS_TIMEOUT_SECONDS) -> dict:
         with self._lock:
+            with self._state_lock:
+                was_alive = self._process is not None and self._process.is_alive()
             connection = self._ensure()
+            if self._pricing_reload_needed.is_set():
+                self._pricing_reload_needed.clear()
+                if was_alive:
+                    try:
+                        reload_reply = self._exchange_locked(
+                            connection,
+                            {"op": "reload_pricing"},
+                            timeout=min(15.0, float(timeout)),
+                            label="pricing reload",
+                        )
+                        reloaded = isinstance(reload_reply, dict) and reload_reply.get("ok") is True
+                    except CollectorStopped:
+                        self._close(connection)
+                        raise
+                    except (EOFError, OSError, TimeoutError):
+                        reloaded = False
+                    if not reloaded:
+                        LOG.warning("deferred collector pricing reload failed; restarting worker")
+                        self._close(connection)
+                        connection = self._ensure()
             try:
-                if self._stopping.is_set():
-                    raise CollectorStopped("Collector is stopped")
-                connection.send({"op": "pass"})
-                deadline = time.monotonic() + timeout
-                while True:
-                    if self._stopping.is_set():
-                        raise CollectorStopped("Collector is stopped")
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(f"collector pass did not finish within {int(timeout)} s")
-                    if connection.poll(min(remaining, 0.1)):
-                        break
-                if self._stopping.is_set():
-                    raise CollectorStopped("Collector is stopped")
-                return connection.recv()
+                return self._exchange_locked(
+                    connection,
+                    {"op": "pass"},
+                    timeout=timeout,
+                    label="pass",
+                )
             except (EOFError, OSError, TimeoutError, CollectorStopped):
                 # A dead or stuck worker is replaced on the next pass.
                 self._close(connection)

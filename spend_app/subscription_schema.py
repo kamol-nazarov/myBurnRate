@@ -4,7 +4,6 @@ epoch/progress objects (schema 11)."""
 
 import sqlite3
 import uuid
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,9 +12,12 @@ def upgrade_database(path: Path, initialize_base):
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
+        _is_readonly_recovery_error,
+        _is_sqlite_corruption_error,
         backfill_event_epochs,
         backup_database,
         connect,
+        connect_readonly,
         ensure_local_usage_history_indexes,
         ensure_quota_pace_table,
         migrate_release_a,
@@ -29,17 +31,22 @@ def upgrade_database(path: Path, initialize_base):
     local_history_ready = False
     existing = path.is_file() and path.stat().st_size > 0
     if path.is_file():
-        with closing(
-            sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        ) as source:
-            source.execute("PRAGMA query_only=ON")
+
+        def _inspect_source(
+            source: sqlite3.Connection, *, allow_rw_fallback: bool
+        ) -> tuple[int, bool, bool, bool, bool]:
+            inspected_version = 0
+            inspected_unknown = False
+            inspected_current = False
+            inspected_pace_ready = False
+            inspected_local_history_ready = False
             try:
-                version = int(
+                inspected_version = int(
                     source.execute(
                         "SELECT value FROM app_meta WHERE key='schema_version'"
                     ).fetchone()[0]
                 )
-                if version > SCHEMA_VERSION:
+                if inspected_version > SCHEMA_VERSION:
                     raise RuntimeError(
                         "Database uses a newer schema; upgrade this application before opening it"
                     )
@@ -63,27 +70,33 @@ def upgrade_database(path: Path, initialize_base):
                     )
                 }
                 # Additive sample tables (PACE_SCHEMA_SQL): pace and balance history.
-                pace_ready = (
+                inspected_pace_ready = (
                     source.execute(
                         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
                         "AND name IN ('quota_pace_samples', 'balance_samples')"
                     ).fetchone()[0]
                     == 2
                 )
-                local_history_ready = source.execute(
+                inspected_local_history_ready = source.execute(
                     "SELECT COUNT(*) FROM sqlite_master "
                     "WHERE type='index' AND name IN (?,?)",
                     tuple(LOCAL_USAGE_HISTORY_INDEXES),
                 ).fetchone()[0] == len(LOCAL_USAGE_HISTORY_INDEXES)
-                current = (
-                    version == SCHEMA_VERSION
+                inspected_current = (
+                    inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns
                     and "end_date" in plan_columns
                     and "request_id" in mutation_columns
                     and "cost_decimal" in daily_columns
                 )
-            except (sqlite3.Error, TypeError, ValueError):
-                unknown_version = existing
+            except (sqlite3.Error, TypeError, ValueError) as exc:
+                if allow_rw_fallback and _is_readonly_recovery_error(path, exc):
+                    raise
+                if isinstance(
+                    exc, sqlite3.DatabaseError
+                ) and _is_sqlite_corruption_error(exc):
+                    raise
+                inspected_unknown = existing
                 tables = {
                     row[0]
                     for row in source.execute(
@@ -93,7 +106,39 @@ def upgrade_database(path: Path, initialize_base):
                 # Preserve the documented pre-version activity-only upgrade,
                 # but never initialize an unrelated database in place.
                 if tables - {"sqlite_sequence"} == {"quotas", "agent_runs"}:
-                    unknown_version = False
+                    inspected_unknown = False
+            return (
+                inspected_version,
+                inspected_unknown,
+                inspected_current,
+                inspected_pace_ready,
+                inspected_local_history_ready,
+            )
+
+        try:
+            with connect_readonly(path) as source:
+                (
+                    version,
+                    unknown_version,
+                    current,
+                    pace_ready,
+                    local_history_ready,
+                ) = _inspect_source(source, allow_rw_fallback=True)
+        except sqlite3.OperationalError as exc:
+            if not _is_readonly_recovery_error(path, exc):
+                raise
+            rw_conn = sqlite3.connect(path, timeout=5)
+            try:
+                rw_conn.execute("PRAGMA busy_timeout=5000")
+                (
+                    version,
+                    unknown_version,
+                    current,
+                    pace_ready,
+                    local_history_ready,
+                ) = _inspect_source(rw_conn, allow_rw_fallback=False)
+            finally:
+                rw_conn.close()
         if current:
             # A current database needs only the missing additive objects.
             if not (pace_ready and local_history_ready):
@@ -117,7 +162,7 @@ def upgrade_database(path: Path, initialize_base):
             )
             try:
                 backup_database(path, target)
-                with closing(sqlite3.connect(target)) as backup:
+                with connect_readonly(target) as backup:
                     if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise RuntimeError("Invalid backup")
             except Exception as exc:

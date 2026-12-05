@@ -260,17 +260,87 @@ def _machines(connection, now: datetime) -> list[dict]:
     return sorted(machines, key=lambda item: item["key"])
 
 
-def _sync_state(state: dict, now: datetime, heartbeat_state: dict) -> tuple[dict | None, list[dict]]:
+def _sync_state(
+    state: dict,
+    now: datetime,
+    heartbeat_state: dict,
+    *,
+    connection=None,
+    database_path=None,
+) -> tuple[dict | None, list[dict]]:
     if state.get("role") != "spoke":
         return None, []
     spoke = state.get("spokeConfig") or {}
     if not spoke.get("enabled"):
         return None, []
+    from spend_app.setup_wizard import _safe_resolve_hub_url, normalize_spoke_sync_error
+
     last = _parse(spoke.get("lastSyncAt"))
     age = None if last is None else max(0, int((now - last).total_seconds()))
-    error = bool(spoke.get("lastSyncError"))
-    sync = {"role": "spoke", "lastSyncAt": spoke.get("lastSyncAt"), "ageSeconds": age, "failing": error}
-    sync["usageChangesPending"] = bool(spoke.get("usageChangesPending"))
+    last_error = normalize_spoke_sync_error(spoke.get("lastSyncError"))
+    backoff = {
+        "consecutiveFailures": 0,
+        "circuitOpen": False,
+        "nextRetryAt": None,
+        "nextRetrySeconds": None,
+        "lastError": None,
+    }
+    resolved_hub = ""
+    if database_path is not None:
+        from spend_app.connection_secrets import MACHINE_TOKEN_VAULT_REF, read_vault_secret
+        from spend_app.hub_origin import hub_origin
+        from spend_app.sync_backoff import spoke_sync_backoff_status, token_fingerprint
+
+        raw_hub = (
+            str(spoke.get("credentialOrigin") or spoke.get("hubUrl") or "").strip()
+            or _safe_resolve_hub_url()
+        )
+        if raw_hub:
+            try:
+                resolved_hub = hub_origin(raw_hub)
+            except ValueError:
+                resolved_hub = raw_hub.rstrip("/")
+        tok = ""
+        if spoke.get("enabled") and not spoke.get("requiresHubSignIn"):
+            tok = str(spoke.get("token") or "").strip()
+            if not tok:
+                tok = read_vault_secret(database_path, MACHINE_TOKEN_VAULT_REF) or ""
+        if tok:
+            backoff = spoke_sync_backoff_status(
+                database_path,
+                hub_url=resolved_hub or None,
+                token_fingerprint=token_fingerprint(tok),
+                now=now,
+            )
+    if last_error is None and backoff["lastError"] is not None:
+        last_error = normalize_spoke_sync_error(backoff["lastError"])
+    circuit_open = bool(backoff["circuitOpen"])
+    error = bool(last_error) or circuit_open
+
+    pending_events = 0
+    if connection is not None:
+        from spend_app.sync import pending_sync_summary
+
+        pending_events = int(
+            pending_sync_summary(connection, hub_url=resolved_hub or None).get("pendingEvents") or 0
+        )
+
+    sync = {
+        "role": "spoke",
+        "lastSyncAt": spoke.get("lastSyncAt"),
+        "ageSeconds": age,
+        "failing": error,
+        "usageChangesPending": bool(spoke.get("usageChangesPending")),
+    }
+    if error or backoff["nextRetryAt"] is not None or circuit_open:
+        sync["lastError"] = last_error
+        sync["pendingEvents"] = pending_events
+        sync["nextRetryAt"] = backoff["nextRetryAt"]
+        sync["nextRetrySeconds"] = backoff["nextRetrySeconds"]
+        sync["circuitOpen"] = circuit_open
+    elif pending_events > 0:
+        sync["pendingEvents"] = pending_events
+
     issues = []
     conflicts = spoke.get("usageLegacyConflicts")
     if type(conflicts) is int and conflicts > 0:
@@ -285,10 +355,22 @@ def _sync_state(state: dict, now: datetime, heartbeat_state: dict) -> tuple[dict
     # Sync runs after each ingest pass; judge its age only once a pass could have run.
     settled = heartbeat_state["uptimeSeconds"] > SYNC_STALE_AFTER_SECONDS
     if error or (settled and (age is None or age > SYNC_STALE_AFTER_SECONDS)):
-        issues.append({"kind": "sync", "key": "hub", "name": "Hub sync", "short": "Hub sync", "state": "failed" if error else "stale",
-                       "severity": "alarm" if age is None or age > SYNC_STALE_AFTER_SECONDS else "warn", "ageSeconds": age,
-                       "detail": "This computer could not reach its hub; figures from here are not reaching the dashboard."
-                       if error else "This computer has not synced with its hub recently."})
+        if last_error == "hub_rejected":
+            detail = "This computer's sync session was rejected by its hub. Sign in again to reconnect."
+        elif error:
+            detail = "This computer could not reach its hub; figures from here are not reaching the dashboard."
+        else:
+            detail = "This computer has not synced with its hub recently."
+        issues.append({
+            "kind": "sync",
+            "key": "hub",
+            "name": "Hub sync",
+            "short": "Hub sync",
+            "state": "failed" if error else "stale",
+            "severity": "alarm" if (last_error == "hub_rejected" or age is None or age > SYNC_STALE_AFTER_SECONDS) else "warn",
+            "ageSeconds": age,
+            "detail": detail,
+        })
     return sync, issues
 
 
@@ -334,18 +416,24 @@ def report(settings, now: datetime | None = None, *, background: bool = True,
     an alarm — nothing masks it any more. ``history_active`` is accepted for
     compatibility and ignored.
     """
-    from spend_app.db import connect, initialize
+    from spend_app.db import connect_readonly, initialize
     from spend_app.setup_wizard import read_setup_state
 
     now = now or datetime.now(UTC)
     beat = heartbeat(now, cadence_seconds=settings.local_ingest_interval_seconds)
     initialize(settings.database_path)
-    with connect(settings.database_path) as connection:
+    with connect_readonly(settings.database_path) as connection:
         sources = _source_issues(connection, now) if include_history else []
         lanes = _lane_issues(connection, now)
         machines = _machines(connection, now)
         state = read_setup_state(connection)
-    sync, sync_issues = _sync_state(state, now, beat)
+        sync, sync_issues = _sync_state(
+            state,
+            now,
+            beat,
+            connection=connection,
+            database_path=settings.database_path,
+        )
     issues: list[dict] = []
     if include_history and beat["stalled"]:
         age = beat["lastPassAgeSeconds"]

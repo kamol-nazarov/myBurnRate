@@ -1,6 +1,7 @@
 """Regression tests for cloud bug fixes, performance optimizations, and security hardening."""
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import time
 from collections import OrderedDict
@@ -41,17 +42,30 @@ def _cloud_settings(tmp_path: Path) -> Settings:
     )
 
 
-def test_password_length_cap_rejects_oversized_passwords_fast(tmp_path: Path) -> None:
+def test_password_length_cap_rejects_oversized_passwords_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = CloudAuthStore(tmp_path / "auth.db")
     huge = "x" * 50_000
     over_by_one = "a" * (MAX_PASSWORD_LENGTH + 1)
+
+    pbkdf2_calls = 0
+    real_pbkdf2 = hashlib.pbkdf2_hmac
+
+    def _spy_pbkdf2(*args, **kwargs):
+        nonlocal pbkdf2_calls
+        pbkdf2_calls += 1
+        return real_pbkdf2(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "pbkdf2_hmac", _spy_pbkdf2)
 
     t0 = time.perf_counter()
     with pytest.raises(CloudAuthError) as exc_reg:
         store.start_registration("cap@example.com", huge)
     elapsed = time.perf_counter() - t0
     assert exc_reg.value.code == "AUTH-105"
-    assert elapsed < 0.25, f"Oversized password should fail before PBKDF2, took {elapsed:.3f}s"
+    assert pbkdf2_calls == 0, "Oversized password should fail before invoking PBKDF2"
+    assert elapsed < 1.0, f"Oversized password should fail before PBKDF2, took {elapsed:.3f}s"
 
     # Provision a real account so we can exercise every other password-accepting entrypoint.
     _, code = store.start_registration("cap@example.com", "strong-valid-password-1")

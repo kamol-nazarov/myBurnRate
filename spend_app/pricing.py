@@ -188,25 +188,74 @@ def _validate(prices: tuple[Price, ...]) -> None:
                 )
 
 
+@dataclass(frozen=True)
+class _PricingSnapshot:
+    prices: tuple[Price, ...]
+    index: dict[str, tuple[Price, ...]]
+    single_open: dict[str, Price]
+
+
 class PricingEngine:
     def __init__(self, prices: list[Price]) -> None:
-        self.prices = tuple(prices)
-        _validate(self.prices)
+        price_tuple = tuple(prices)
+        _validate(price_tuple)
         # Candidate index by canonical key and alias. resolve() runs once per
         # event during aggregation, so scanning every card per event dominated
         # summary latency.
         index: dict[str, list[Price]] = {}
-        for price in self.prices:
+        for price in price_tuple:
             index.setdefault(price.model_key, []).append(price)
             for alias in price.aliases:
                 index.setdefault(alias, []).append(price)
-        self._index = {key: tuple(value) for key, value in index.items()}
+        frozen_index = {key: tuple(value) for key, value in index.items()}
         # Fast path for the common case: a model key/alias with a single open-ended revision.
-        self._single_open: dict[str, Price] = {
+        single_open: dict[str, Price] = {
             key: entries[0]
-            for key, entries in self._index.items()
+            for key, entries in frozen_index.items()
             if len(entries) == 1 and entries[0].effective_to is None
         }
+        self._snapshot = _PricingSnapshot(
+            prices=price_tuple,
+            index=frozen_index,
+            single_open=single_open,
+        )
+        self._is_snapshot_view = False
+
+    @property
+    def prices(self) -> tuple[Price, ...]:
+        return self._snapshot.prices
+
+    @property
+    def _index(self) -> dict[str, tuple[Price, ...]]:
+        return self._snapshot.index
+
+    @property
+    def _single_open(self) -> dict[str, Price]:
+        return self._snapshot.single_open
+
+    def snapshot_engine(self) -> "PricingEngine":
+        """Return an immutable PricingEngine pinned to the current snapshot."""
+        snap = self._snapshot
+        cached = getattr(self, "_snapshot_view_cache", None)
+        if cached is not None and cached._snapshot is snap:
+            return cached
+        view = PricingEngine.__new__(PricingEngine)
+        view._snapshot = snap
+        view._is_snapshot_view = True
+        view._snapshot_view_cache = view
+        self._snapshot_view_cache = view
+        return view
+
+    def replace_with(self, other: "PricingEngine") -> None:
+        """Atomically swap the active pricing table with a non-empty replacement."""
+        if getattr(self, "_is_snapshot_view", False):
+            raise RuntimeError("Cannot mutate an immutable pricing snapshot view.")
+        if not isinstance(other, PricingEngine):
+            raise TypeError("other must be a PricingEngine")
+        new_snapshot = other._snapshot
+        if not new_snapshot.prices:
+            raise ValueError("Refusing to replace pricing with empty rate table.")
+        self._snapshot = new_snapshot
 
     @classmethod
     def load(cls, directory: Path) -> "PricingEngine":
@@ -307,13 +356,14 @@ class PricingEngine:
         return cls(prices)
 
     def resolve(self, model_key: str, occurred_at: datetime) -> Price:
+        snap = self._snapshot
         when = occurred_at if occurred_at.tzinfo is UTC else occurred_at.astimezone(UTC)
-        single = self._single_open.get(model_key)
+        single = snap.single_open.get(model_key)
         if single is not None:
             if single.effective_from <= when:
                 return single
             raise UnpricedModelError(f"No effective price for {model_key!r} at {when.isoformat()}")
-        entries = self._index.get(model_key)
+        entries = snap.index.get(model_key)
         if not entries:
             raise UnpricedModelError(f"No effective price for {model_key!r} at {when.isoformat()}")
         best: Price | None = None

@@ -10,6 +10,7 @@ import re
 import secrets
 import socket
 import sys
+import threading
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -19,7 +20,7 @@ from fastapi.responses import JSONResponse
 
 from spend_app import aggregate, auth_throttle
 from spend_app.config import dashboard_enabled
-from spend_app.db import connect, initialize, utc_now
+from spend_app.db import connect, connect_readonly, initialize, utc_now
 from spend_app.error_codes import (
     HUB_PROTOCOL_VERSION,
     CodedError,
@@ -225,12 +226,13 @@ def normalize_spoke_sync_error(value: object) -> str | None:
 
 def public_setup_state(state: dict, *, database_path: Path | None = None) -> dict:
     spoke = dict(state.get("spokeConfig") or {})
-    spoke.pop("credentialOrigin", None)
+    raw_origin = str(spoke.pop("credentialOrigin", "") or "").strip()
     raw_hub_url = str(spoke.pop("hubUrl", "") or "").strip()
     spoke["hubConfigured"] = bool(raw_hub_url or spoke.get("hubConfigured"))
     raw_token = str(spoke.get("token") or "")
     raw_session = spoke.pop("ownerSession", None)
-    has_token = bool(raw_token)
+    resolved_token = raw_token.strip()
+    has_token = bool(resolved_token)
     has_session = bool(raw_session)
     if database_path is not None and not spoke.get("requiresHubSignIn"):
         from spend_app.connection_secrets import (
@@ -240,7 +242,9 @@ def public_setup_state(state: dict, *, database_path: Path | None = None) -> dic
         )
 
         if not has_token:
-            has_token = bool(read_vault_secret(database_path, MACHINE_TOKEN_VAULT_REF))
+            vault_tok = read_vault_secret(database_path, MACHINE_TOKEN_VAULT_REF) or ""
+            resolved_token = vault_tok.strip()
+            has_token = bool(resolved_token)
         if not has_session and not spoke.get("signedOut"):
             has_session = bool(read_vault_secret(database_path, OWNER_SESSION_VAULT_REF))
     spoke["hasToken"] = has_token
@@ -248,6 +252,46 @@ def public_setup_state(state: dict, *, database_path: Path | None = None) -> dic
     spoke["hasOwnerSession"] = has_session
     spoke["tokenPreview"] = "configured" if has_token else ""
     spoke["lastSyncError"] = normalize_spoke_sync_error(spoke.get("lastSyncError"))
+    if database_path is not None:
+        from spend_app.hub_origin import hub_origin
+        from spend_app.sync import pending_sync_summary
+        from spend_app.sync_backoff import spoke_sync_backoff_status, token_fingerprint
+
+        candidate_hub = raw_origin or raw_hub_url or _safe_resolve_hub_url()
+        resolved_hub = ""
+        if candidate_hub:
+            try:
+                resolved_hub = hub_origin(candidate_hub)
+            except ValueError:
+                resolved_hub = candidate_hub.rstrip("/")
+        if resolved_token and spoke.get("enabled") and not spoke.get("requiresHubSignIn"):
+            backoff = spoke_sync_backoff_status(
+                database_path,
+                hub_url=resolved_hub or None,
+                token_fingerprint=token_fingerprint(resolved_token),
+            )
+        else:
+            backoff = {
+                "consecutiveFailures": 0,
+                "circuitOpen": False,
+                "nextRetryAt": None,
+                "nextRetrySeconds": None,
+            }
+        pending_events = 0
+        db_file = Path(database_path)
+        if db_file.is_file():
+            try:
+                with connect_readonly(db_file) as conn:
+                    pending_events = int(
+                        pending_sync_summary(conn, hub_url=resolved_hub or None).get("pendingEvents") or 0
+                    )
+            except (FileNotFoundError, Exception):
+                pending_events = 0
+        spoke["pendingEvents"] = pending_events
+        spoke["nextRetryAt"] = backoff["nextRetryAt"]
+        spoke["nextRetrySeconds"] = backoff["nextRetrySeconds"]
+        spoke["circuitOpen"] = bool(backoff["circuitOpen"])
+        spoke["consecutiveFailures"] = int(backoff["consecutiveFailures"])
     account = dict(state.get("account") or {})
     account.pop("serverUrl", None)
     return {**state, "account": account, "spokeConfig": spoke}
@@ -738,6 +782,9 @@ def rotate_spoke_machine_token(settings, *, client=None) -> dict | None:
         except CodedError as q_exc:
             raise q_exc from exc
         raise
+    from spend_app.sync_backoff import reset_spoke_sync_backoff
+
+    reset_spoke_sync_backoff(settings.database_path)
     return {"ok": True, "expiresAt": replacement.get("expiresAt")}
 
 
@@ -746,117 +793,181 @@ def _usage_legacy_conflicts(result: dict | None) -> int:
     return count if type(count) is int and count > 0 else 0
 
 
-def maybe_run_configured_spoke_sync(settings, pricing: PricingEngine, *, client=None) -> dict | None:
-    """Called by background scheduler or on-demand to push spoke telemetry when configured."""
-    try:
-        with connect(settings.database_path) as connection:
-            state = read_setup_state(connection)
-    except Exception:
-        return None
-    spoke = state.get("spokeConfig") or {}
-    if state.get("role") != "spoke" or not spoke.get("enabled"):
-        return None
-    from spend_app.config import resolve_hub_url
-    from spend_app.hub_origin import bound_hub_origin
-    from spend_app.sync import _vault_get_secret, migrate_legacy_spoke_secrets
-    from spend_app.connection_secrets import credential_origin_allowed
+_SPOKE_SYNC_LOCKS_GUARD = threading.Lock()
+_SPOKE_SYNC_LOCKS: dict[str, threading.Lock] = {}
 
-    migrated = migrate_legacy_spoke_secrets(settings.database_path)
-    if migrated.get("token") or migrated.get("ownerSession"):
+
+def _spoke_sync_lock(database_path: Path | str) -> threading.Lock:
+    key = os.path.normcase(str(Path(database_path).resolve()))
+    with _SPOKE_SYNC_LOCKS_GUARD:
+        lock = _SPOKE_SYNC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SPOKE_SYNC_LOCKS[key] = lock
+        return lock
+
+
+def maybe_run_configured_spoke_sync(
+    settings,
+    pricing: PricingEngine,
+    *,
+    client=None,
+    reset_backoff: bool = False,
+) -> dict | None:
+    """Called by background scheduler or on-demand to push spoke telemetry when configured."""
+    with _spoke_sync_lock(settings.database_path):
         try:
             with connect(settings.database_path) as connection:
                 state = read_setup_state(connection)
-            spoke = state.get("spokeConfig") or {}
         except Exception:
-            pass
-
-    token = str(spoke.get("token") or "").strip() or (
-        _vault_get_secret(settings.database_path, "burnrate-machine-token") or ""
-    )
-    if not token:
-        return None
-    try:
-        hub_url = bound_hub_origin(spoke, resolve_hub_url())
-    except ValueError:
-        return None
-    if not credential_origin_allowed(settings.database_path, token, hub_url, spoke):
-        return None
-    try:
-        resolved_client = client or _HUB_TEST_CLIENTS.get(hub_url)
-        result = sync_once(
-            settings,
-            pricing,
-            hub_url=hub_url,
-            token=token,
-            machine_name=state.get("computerName") or _default_computer_name(),
-            collect_local=False,
-            client=resolved_client,
+            return None
+        spoke = state.get("spokeConfig") or {}
+        if state.get("role") != "spoke" or not spoke.get("enabled"):
+            return None
+        from spend_app.config import resolve_hub_url
+        from spend_app.hub_origin import bound_hub_origin
+        from spend_app.sync import SyncPushError, _vault_get_secret, migrate_legacy_spoke_secrets
+        from spend_app.sync_backoff import (
+            record_spoke_sync_failure,
+            record_spoke_sync_success,
+            reset_spoke_sync_backoff,
+            should_skip_spoke_sync,
+            token_fingerprint,
         )
-        # A push does not make the last Hub copy wrong. Dropping it forces the
-        # next HUD poll to wait on the Hub and then fall back to this computer.
-        expire_hub_proxy_cache()
-        should_rotate = False
-        with connect(settings.database_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            latest = read_setup_state(connection)
-            latest_hub = _safe_resolve_hub_url() or str(latest["spokeConfig"].get("hubUrl") or "").strip().rstrip("/")
-            latest_tok = str(latest["spokeConfig"].get("token") or "").strip() or (
-                _vault_get_secret(settings.database_path, "burnrate-machine-token") or ""
-            )
-            if latest_tok != token or latest_hub != hub_url:
-                return {"ok": False, "error": "Hub connection changed; retry sync with the current configuration."}
-            latest["spokeConfig"]["lastSyncAt"] = utc_now()
-            latest["spokeConfig"]["lastSyncError"] = None
-            if isinstance(result.get("machineId"), str) and result["machineId"]:
-                latest["account"] = {**latest.get("account", {}), "machineId": result["machineId"]}
-            if result.get("tokenExpiresAt"):
-                latest["spokeConfig"]["tokenExpiresAt"] = result["tokenExpiresAt"]
-            if "rotationRequired" in result:
-                latest["spokeConfig"]["rotationRequired"] = bool(
-                    latest["spokeConfig"].get("rotationRequired")
-                ) or bool(result["rotationRequired"])
-            latest["spokeConfig"]["usageChangesPending"] = bool(result.get("usageChangesPending"))
-            latest["spokeConfig"]["usageLegacyConflicts"] = _usage_legacy_conflicts(result)
-            latest["spokeConfig"]["eventsPushed"] = int(
-                latest["spokeConfig"].get("eventsPushed") or 0
-            ) + int(result.get("eventsWritten") or 0)
-            write_setup_state(connection, latest)
-            should_rotate = _should_auto_rotate_token(
-                latest["spokeConfig"].get("tokenExpiresAt"),
-                bool(latest["spokeConfig"].get("rotationRequired")),
-            )
-        if should_rotate:
+        from spend_app.connection_secrets import credential_origin_allowed
+
+        migrated = migrate_legacy_spoke_secrets(settings.database_path)
+        if migrated.get("token") or migrated.get("ownerSession"):
             try:
-                rotated = rotate_spoke_machine_token(settings, client=resolved_client)
-                if isinstance(rotated, dict) and rotated.get("ok"):
-                    result["tokenRotated"] = True
-                    result["tokenExpiresAt"] = rotated.get("expiresAt")
-                    result["rotationRequired"] = False
+                with connect(settings.database_path) as connection:
+                    state = read_setup_state(connection)
+                spoke = state.get("spokeConfig") or {}
             except Exception:
                 pass
-        return result
-    except Exception as exc:
-        import httpx
 
-        msg = str(exc)
-        if isinstance(exc, (httpx.RequestError, OSError)):
-            code = "hub_unreachable"
-        elif "Sync push failed (401)" in msg or "Sync push failed (403)" in msg:
-            code = "hub_rejected"
-        else:
-            code = "sync_failed"
-        with connect(settings.database_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            latest = read_setup_state(connection)
-            latest_hub = _safe_resolve_hub_url() or str(latest["spokeConfig"].get("hubUrl") or "").strip().rstrip("/")
-            latest_tok = str(latest["spokeConfig"].get("token") or "").strip() or (
+        token = str(spoke.get("token") or "").strip() or (
+            _vault_get_secret(settings.database_path, "burnrate-machine-token") or ""
+        )
+        if not token:
+            return None
+        try:
+            hub_url = bound_hub_origin(spoke, resolve_hub_url())
+        except ValueError:
+            return None
+        if not credential_origin_allowed(settings.database_path, token, hub_url, spoke):
+            return None
+        token_fp = token_fingerprint(token)
+        if reset_backoff:
+            reset_spoke_sync_backoff(settings.database_path)
+        if should_skip_spoke_sync(settings.database_path, hub_url, token_fp):
+            return None
+
+        def _fence_matches(latest: dict) -> bool:
+            latest_spoke = latest.get("spokeConfig") or {}
+            if latest.get("role") != "spoke" or not bool(latest_spoke.get("enabled")):
+                return False
+            try:
+                latest_hub = bound_hub_origin(latest_spoke, _safe_resolve_hub_url())
+            except ValueError:
+                return False
+            latest_tok = str(latest_spoke.get("token") or "").strip() or (
                 _vault_get_secret(settings.database_path, "burnrate-machine-token") or ""
             )
-            if latest_tok != token or latest_hub != hub_url:
-                return {"ok": False, "error": "Hub connection changed; retry sync with the current configuration."}
-            latest["spokeConfig"]["lastSyncError"] = code
-            write_setup_state(connection, latest)
-        return {"ok": False, "error": code}
+            return latest_tok == token and latest_hub == hub_url
+
+        try:
+            resolved_client = client or _HUB_TEST_CLIENTS.get(hub_url)
+            result = sync_once(
+                settings,
+                pricing,
+                hub_url=hub_url,
+                token=token,
+                machine_name=state.get("computerName") or _default_computer_name(),
+                collect_local=False,
+                client=resolved_client,
+            )
+            # A push does not make the last Hub copy wrong. Dropping it forces the
+            # next HUD poll to wait on the Hub and then fall back to this computer.
+            expire_hub_proxy_cache()
+            should_rotate = False
+            with connect(settings.database_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                latest = read_setup_state(connection)
+                if not _fence_matches(latest):
+                    return {"ok": False, "error": "Hub connection changed; retry sync with the current configuration."}
+                latest["spokeConfig"]["lastSyncAt"] = utc_now()
+                latest["spokeConfig"]["lastSyncError"] = None
+                if isinstance(result.get("machineId"), str) and result["machineId"]:
+                    latest["account"] = {**latest.get("account", {}), "machineId": result["machineId"]}
+                if result.get("tokenExpiresAt"):
+                    latest["spokeConfig"]["tokenExpiresAt"] = result["tokenExpiresAt"]
+                if "rotationRequired" in result:
+                    latest["spokeConfig"]["rotationRequired"] = bool(
+                        latest["spokeConfig"].get("rotationRequired")
+                    ) or bool(result["rotationRequired"])
+                latest["spokeConfig"]["usageChangesPending"] = bool(result.get("usageChangesPending"))
+                latest["spokeConfig"]["usageLegacyConflicts"] = _usage_legacy_conflicts(result)
+                latest["spokeConfig"]["eventsPushed"] = int(
+                    latest["spokeConfig"].get("eventsPushed") or 0
+                ) + int(result.get("eventsWritten") or 0)
+                write_setup_state(connection, latest)
+                record_spoke_sync_success(settings.database_path, hub_url, token_fp)
+                should_rotate = _should_auto_rotate_token(
+                    latest["spokeConfig"].get("tokenExpiresAt"),
+                    bool(latest["spokeConfig"].get("rotationRequired")),
+                )
+            if should_rotate:
+                try:
+                    rotated = rotate_spoke_machine_token(settings, client=resolved_client)
+                    if isinstance(rotated, dict) and rotated.get("ok"):
+                        result["tokenRotated"] = True
+                        result["tokenExpiresAt"] = rotated.get("expiresAt")
+                        result["rotationRequired"] = False
+                except Exception:
+                    pass
+            return result
+        except Exception as exc:
+            import httpx
+
+            msg = str(exc)
+            if not isinstance(exc, SyncPushError) and (
+                "Usage cursor changed" in msg
+                or "Usage journal changed" in msg
+                or "Hub connection changed" in msg
+            ):
+                return {"ok": False, "error": msg}
+
+            status_code = exc.status_code if isinstance(exc, SyncPushError) else None
+            retry_after = (
+                exc.retry_after
+                if isinstance(exc, SyncPushError) and exc.status_code in {429, 503}
+                else None
+            )
+            if isinstance(exc, (httpx.RequestError, OSError)):
+                code = "hub_unreachable"
+            elif (
+                status_code in {401, 403}
+                or "Sync push failed (401)" in msg
+                or "Sync push failed (403)" in msg
+            ):
+                code = "hub_rejected"
+            else:
+                code = "sync_failed"
+            with connect(settings.database_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                latest = read_setup_state(connection)
+                if not _fence_matches(latest):
+                    return {"ok": False, "error": "Hub connection changed; retry sync with the current configuration."}
+                latest["spokeConfig"]["lastSyncError"] = code
+                write_setup_state(connection, latest)
+                record_spoke_sync_failure(
+                    settings.database_path,
+                    hub_url,
+                    token_fp,
+                    code,
+                    retry_after=retry_after,
+                )
+            return {"ok": False, "error": code}
 
 
 # Setup shows a tool as not read recently only after this long without a
@@ -1383,7 +1494,7 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
         # Readers check these switches on every poll; make the next one due now.
         from spend_app.quotas import nudge_quota_lanes
 
-        nudge_quota_lanes(settings.database_path)
+        nudge_quota_lanes(settings.database_path, reset_failure_backoff=True)
         return JSONResponse({"ok": True, "consent": consent, "warning": warning}, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/setup/notifications")
@@ -2294,6 +2405,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
                     raise q_err from exc
                 raise
 
+            from spend_app.sync_backoff import reset_spoke_sync_backoff
+
+            reset_spoke_sync_backoff(settings.database_path)
             rename_machine(settings.database_path, machine_id="local", name=computer_name)
             pending_history = bool(local_history["plans"]) and (remote_history is None or deferred_history)
             if deferred_history and remote_history is not None:
@@ -2488,7 +2602,7 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             started = utc_now()
             if collect_now is not None:
                 collect_now()
-            nudge_quota_lanes(settings.database_path)
+            nudge_quota_lanes(settings.database_path, reset_failure_backoff=True)
             # Results come from /api/setup/check and /api/setup/progress; this
             # only starts the work, so it stays fast during a busy first pass.
             return {"ok": True, "started": started, "harnesses": _build_harness_list(settings)}
@@ -2547,6 +2661,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
                 saved = write_setup_state(connection, state)
                 plans_out = effective_terms(connection)
 
+            from spend_app.sync_backoff import reset_spoke_sync_backoff
+
+            reset_spoke_sync_backoff(settings.database_path)
             if role == "spoke" and (preset_keys or custom_plans):
                 post_to_configured_hub(
                     settings,
@@ -2554,7 +2671,7 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
                     {"presetKeys": preset_keys, "customPlans": custom_plans},
                 )
             if role == "spoke":
-                maybe_run_configured_spoke_sync(settings, pricing)
+                maybe_run_configured_spoke_sync(settings, pricing, reset_backoff=True)
 
             rename_machine(settings.database_path, machine_id="local", name=computer_name)
             clear_hub_proxy_cache()

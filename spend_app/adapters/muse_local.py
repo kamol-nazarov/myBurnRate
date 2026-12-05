@@ -34,12 +34,26 @@ _FILE_COUNTS = {}
 _FILE_SIGNATURES: dict[str, tuple[int, int]] = {}
 
 
+def clear_cache(db_path: Path | str | None = None) -> None:
+    """Clear in-memory file signature/count caches without opening SQLite."""
+    if db_path is None:
+        _FILE_SIGNATURES.clear()
+        _FILE_COUNTS.clear()
+        return
+    from spend_app.connection_paths import _database_identity
+
+    db_id = _database_identity(db_path)
+    for mapping in (_FILE_SIGNATURES, _FILE_COUNTS):
+        for cache_key in list(mapping):
+            if isinstance(cache_key, tuple) and cache_key and cache_key[0] == db_id:
+                mapping.pop(cache_key, None)
+
+
 def reset_file_cache() -> None:
     from spend_app.adapters import file_cache
 
     file_cache.forget(SOURCE)
-    _FILE_SIGNATURES.clear()
-    _FILE_COUNTS.clear()
+    clear_cache()
 
 
 def _iso(value: datetime) -> str:

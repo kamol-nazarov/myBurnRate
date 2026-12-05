@@ -107,6 +107,35 @@ def forget(source: str) -> None:
             continue
 
 
+def clear_cache(db_path: Path | str | None = None) -> None:
+    """Clear in-memory warm markers without opening SQLite (e.g. after DB recovery)."""
+    if db_path is None:
+        with _LOCK:
+            _LOADED.clear()
+            _DATABASES.clear()
+        return
+    from spend_app.connection_paths import _database_identity
+
+    db_id = _database_identity(db_path)
+    targets = {str(db_path)}
+    try:
+        targets.add(str(Path(db_path).resolve()))
+    except OSError:
+        pass
+    with _LOCK:
+        _LOADED.difference_update({marker for marker in _LOADED if marker[0] == db_id})
+        for source, databases in list(_DATABASES.items()):
+            remaining = {
+                entry
+                for entry in databases
+                if entry not in targets and _database_identity(entry) != db_id
+            }
+            if remaining:
+                _DATABASES[source] = remaining
+            else:
+                _DATABASES.pop(source, None)
+
+
 def merge_results(results: list[dict]) -> dict:
     """Combine the results of a pass saved in several batches."""
     if len(results) == 1:

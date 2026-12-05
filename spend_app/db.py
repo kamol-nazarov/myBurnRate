@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
+import uuid
 from contextlib import contextmanager, closing
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -12,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
+from spend_app import connection_paths
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -346,17 +350,38 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _is_symlink_or_surrogate(path: Path) -> bool:
+    """True if ``path`` is a POSIX symlink, Windows junction/name-surrogate, or uninspectable."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    return connection_paths.is_name_surrogate(path)
+
+
 @contextmanager
 def connect(path: Path) -> Iterator[sqlite3.Connection]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=30)
+    is_memory = str(path) == ":memory:"
+    db_path = Path(path)
+    lock = None if is_memory else _recovery_lock(db_path)
+    if lock is not None:
+        lock.acquire()
     try:
-        if os.name != "nt" and str(path) != ":memory:":
+        if not is_memory:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(path, timeout=30)
+        if os.name != "nt" and not is_memory:
             try:
                 os.chmod(path, 0o600)
             except OSError:
                 pass
+    finally:
+        if lock is not None:
+            lock.release()
+    try:
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=30000")
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
@@ -368,6 +393,86 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
             raise
     finally:
         connection.close()
+
+
+@contextmanager
+def connect_readonly(
+    path: Path, *, busy_timeout_ms: int = 15000
+) -> Iterator[sqlite3.Connection]:
+    """Open an existing SQLite database strictly read-only without creating files or committing."""
+    timeout_ms = max(0, int(busy_timeout_ms))
+    is_memory = str(path) == ":memory:"
+    lock = None if is_memory else _recovery_lock(Path(path))
+    if lock is not None:
+        lock.acquire()
+    try:
+        if is_memory:
+            connection = sqlite3.connect(":memory:", timeout=timeout_ms / 1000.0)
+        else:
+            db_path = Path(path)
+            if not db_path.is_file():
+                raise FileNotFoundError(db_path)
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            connection = sqlite3.connect(uri, uri=True, timeout=timeout_ms / 1000.0)
+    finally:
+        if lock is not None:
+            lock.release()
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA foreign_keys=ON")
+        yield connection
+    finally:
+        connection.close()
+
+
+_WAL_CHECKPOINT_MODES = frozenset({"PASSIVE", "TRUNCATE"})
+
+
+def maintenance_checkpoint_and_optimize(
+    path: Path, *, mode: str = "PASSIVE", busy_timeout_ms: int = 5000
+) -> dict:
+    """Run a bounded WAL checkpoint and SQLite query-planner optimize pass."""
+    if not isinstance(mode, str) or mode not in _WAL_CHECKPOINT_MODES:
+        raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+    timeout_ms = max(0, int(busy_timeout_ms))
+    if str(path) == ":memory:":
+        return {
+            "ok": False,
+            "mode": mode,
+            "busy": 0,
+            "walPages": 0,
+            "checkpointedPages": 0,
+        }
+    db_path = Path(path)
+    with _recovery_lock(db_path):
+        if _is_symlink_or_surrogate(db_path) or not db_path.is_file():
+            return {
+                "ok": False,
+                "mode": mode,
+                "busy": 0,
+                "walPages": 0,
+                "checkpointedPages": 0,
+            }
+        connection = sqlite3.connect(db_path, timeout=timeout_ms / 1000.0)
+    try:
+        connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+        row = connection.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        busy, log_pages, checkpointed_pages = (
+            (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
+        )
+        connection.execute("PRAGMA analysis_limit=400")
+        connection.execute("PRAGMA optimize")
+    finally:
+        connection.close()
+    return {
+        "ok": True,
+        "mode": mode,
+        "busy": busy,
+        "walPages": log_pages,
+        "checkpointedPages": checkpointed_pages,
+    }
 
 
 def backup_database(src: Path, dst: Path) -> Path:
@@ -389,9 +494,14 @@ def backup_database(src: Path, dst: Path) -> Path:
         with closing(sqlite3.connect(source_path, timeout=30)) as source:
             with closing(sqlite3.connect(temporary, timeout=30)) as dest:
                 source.backup(dest)
+                # Ensure the standalone backup is in DELETE journal mode so
+                # read-only verification never spawns orphan -wal/-shm sidecars.
+                dest.execute("PRAGMA journal_mode=DELETE")
         temporary.replace(dest_path)
     finally:
         temporary.unlink(missing_ok=True)
+        Path(f"{temporary}-wal").unlink(missing_ok=True)
+        Path(f"{temporary}-shm").unlink(missing_ok=True)
     try:
         from spend_app.local_access import protect_file
 
@@ -403,6 +513,7 @@ def backup_database(src: Path, dst: Path) -> Path:
 
 BACKUP_RETENTION_DEFAULT = 5
 _AUTOMATIC_BACKUP_PREFIXES = (
+    "auto-verified-",
     "pre-cursor-removal-",
     "pre-grok-dedupe-",
     "pre-muse-rollup-cleanup-",
@@ -434,8 +545,10 @@ def prune_automatic_backups(backups_dir: Path, *, keep: int | None = None) -> in
     for entry in entries:
         if not entry.name.startswith(_AUTOMATIC_BACKUP_PREFIXES):
             continue
+        if entry.name.endswith(("-wal", "-shm")):
+            continue
         try:
-            if entry.is_symlink():
+            if _is_symlink_or_surrogate(entry):
                 continue
             mtime = entry.stat().st_mtime
         except OSError:
@@ -445,18 +558,543 @@ def prune_automatic_backups(backups_dir: Path, *, keep: int | None = None) -> in
         return 0
     candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
     removed = 0
-    import shutil
-
     for _mtime, stale in candidates[keep:]:
         try:
             if stale.is_dir():
                 shutil.rmtree(stale, ignore_errors=False)
             else:
                 stale.unlink(missing_ok=True)
+                Path(f"{stale}-wal").unlink(missing_ok=True)
+                Path(f"{stale}-shm").unlink(missing_ok=True)
             removed += 1
         except OSError:
             continue
     return removed
+
+
+def maybe_create_verified_backup(
+    path: Path,
+    *,
+    interval_seconds: float = 24 * 3600,
+    now: datetime | None = None,
+) -> Path | None:
+    """Create a verified ``auto-verified-*.db`` backup if missing or older than ``interval_seconds``."""
+    if str(path) == ":memory:":
+        return None
+    db_path = Path(path)
+    if _is_symlink_or_surrogate(db_path) or not db_path.is_file():
+        return None
+    backups_dir = db_path.parent / "backups"
+    if backups_dir.exists() and _is_symlink_or_surrogate(backups_dir):
+        return None
+    current_dt = now or datetime.now(UTC)
+    if current_dt.tzinfo is None:
+        current_dt = current_dt.replace(tzinfo=UTC)
+    else:
+        current_dt = current_dt.astimezone(UTC)
+    current_ts = current_dt.timestamp()
+    latest_mtime: float | None = None
+    if backups_dir.is_dir():
+        try:
+            entries = list(backups_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not (entry.name.startswith("auto-verified-") and entry.name.endswith(".db")):
+                continue
+            if _is_symlink_or_surrogate(entry) or not entry.is_file():
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if latest_mtime is None or mtime > latest_mtime:
+                latest_mtime = mtime
+    if latest_mtime is not None and (current_ts - latest_mtime) < float(interval_seconds):
+        return None
+    # Skip uninitialized 0-table databases (or non-BURNRATE files) so we never
+    # write useless auto-verified backups of empty files.
+    try:
+        with connect_readonly(db_path, busy_timeout_ms=5000) as probe_conn:
+            has_usage_events = probe_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events' LIMIT 1"
+            ).fetchone()
+    except (sqlite3.DatabaseError, OSError):
+        return None
+    if not has_usage_events:
+        return None
+    stamp = current_dt.strftime("%Y%m%dT%H%M%SZ")
+    target = backups_dir / f"auto-verified-{stamp}-{uuid.uuid4().hex[:8]}.db"
+    backup_database(db_path, target)
+    verified = False
+    try:
+        with connect_readonly(target, busy_timeout_ms=5000) as check_conn:
+            rows = [tuple(r) for r in check_conn.execute("PRAGMA quick_check").fetchall()]
+            verified = rows == [("ok",)]
+    except (sqlite3.DatabaseError, OSError):
+        verified = False
+    if not verified:
+        target.unlink(missing_ok=True)
+        return None
+    if now is not None:
+        try:
+            os.utime(target, (current_ts, current_ts))
+        except OSError:
+            pass
+    prune_automatic_backups(backups_dir)
+    return target
+
+
+_SQLITE_READONLY_RECOVERY_CODES = frozenset(
+    {
+        getattr(sqlite3, "SQLITE_READONLY_RECOVERY", 264),
+        getattr(sqlite3, "SQLITE_READONLY_CANTLOCK", 520),
+        getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", 776),
+        getattr(sqlite3, "SQLITE_READONLY_DBMOVED", 1032),
+        getattr(sqlite3, "SQLITE_READONLY_CANTINIT", 1288),
+    }
+)
+_SQLITE_READONLY_PRIMARY = getattr(sqlite3, "SQLITE_READONLY", 8)
+
+_RECOVERY_LOCKS_GUARD = threading.Lock()
+_RECOVERY_LOCKS: dict[str, threading.RLock] = {}
+_RECOVERY_CHECKED_LOCK = threading.Lock()
+_RECOVERY_CHECKED: set[str] = set()
+
+
+def _recovery_lock(path: Path) -> threading.RLock:
+    key = os.path.normcase(str(path.resolve()))
+    with _RECOVERY_LOCKS_GUARD:
+        lock = _RECOVERY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _RECOVERY_LOCKS[key] = lock
+        return lock
+
+
+def _is_readonly_recovery_error(db_path: Path, exc: BaseException) -> bool:
+    """True when a read-only open/query failed solely because WAL/hot-journal recovery needs RW access."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    if not db_path.is_file() or _is_symlink_or_surrogate(db_path):
+        return False
+    if not os.access(db_path, os.W_OK):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code in _SQLITE_READONLY_RECOVERY_CODES:
+        return True
+    has_recovery_sidecar = (
+        Path(f"{db_path}-wal").exists() or Path(f"{db_path}-journal").exists()
+    )
+    if not has_recovery_sidecar:
+        return False
+    if isinstance(code, int) and code == _SQLITE_READONLY_PRIMARY:
+        return True
+    return code is None and "readonly" in str(exc).lower()
+
+
+def _is_sqlite_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in {11, 26}:  # SQLITE_CORRUPT, SQLITE_NOTADB
+        return True
+    msg = str(exc).lower()
+    if any(token in msg for token in ("malformed", "not a database", "corrupt")):
+        return True
+    if type(exc) is sqlite3.DatabaseError and not any(
+        token in msg for token in ("locked", "busy", "readonly", "unable to open", "disk i/o")
+    ):
+        return True
+    return False
+
+
+def _run_health_probe(conn: sqlite3.Connection) -> bool:
+    """Return True if the connection's database fails quick_check, False if healthy."""
+    rows = [tuple(r) for r in conn.execute("PRAGMA quick_check").fetchall()]
+    if rows != [("ok",)]:
+        return True
+    conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+    return False
+
+
+def _probe_database_corrupt(db_path: Path) -> bool:
+    """Probe ``db_path`` for SQLite corruption, falling back to RW for WAL/hot-journal crash recovery."""
+    try:
+        with connect_readonly(db_path, busy_timeout_ms=5000) as probe:
+            return _run_health_probe(probe)
+    except sqlite3.OperationalError as exc:
+        if _is_readonly_recovery_error(db_path, exc):
+            conn = sqlite3.connect(db_path, timeout=5)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                return _run_health_probe(conn)
+            except sqlite3.DatabaseError as rw_exc:
+                if _is_sqlite_corruption_error(rw_exc):
+                    return True
+                raise
+            finally:
+                conn.close()
+        if _is_sqlite_corruption_error(exc):
+            return True
+        raise
+    except sqlite3.DatabaseError as exc:
+        if _is_sqlite_corruption_error(exc):
+            return True
+        raise
+
+
+def _clear_database_caches(path: Path) -> None:
+    resolved = str(Path(path).resolve())
+    targets = {resolved, str(path)}
+    with _RECOVERY_CHECKED_LOCK:
+        _RECOVERY_CHECKED.difference_update(targets)
+    with _USAGE_KEYS_LOCK:
+        _USAGE_KEYS_READY.difference_update(targets)
+        _USAGE_KEYS_DONE.difference_update(targets)
+    with _RETIRED_USAGE_LOCK:
+        _RETIRED_USAGE_CHECKED.difference_update(targets)
+    with _GROK_DEDUPE_LOCK:
+        _GROK_DEDUPE_CHECKED.difference_update(targets)
+    with _MUSE_ROLLUP_LOCK:
+        _MUSE_ROLLUP_CHECKED.difference_update(targets)
+    try:
+        from spend_app.aggregate import evict_database_memo
+
+        evict_database_memo(path)
+    except Exception:
+        pass
+    try:
+        from spend_app.plans_value_store import evict_plans_value_cache
+
+        evict_plans_value_cache(path)
+    except Exception:
+        pass
+    try:
+        from spend_app.adapters import file_cache
+
+        file_cache.clear_cache(path)
+    except Exception:
+        pass
+    try:
+        from spend_app.adapters import unchanged
+
+        unchanged.clear_cache(path)
+    except Exception:
+        pass
+    try:
+        from spend_app.adapters import codex_local
+
+        codex_local.clear_cache(path)
+    except Exception:
+        pass
+    try:
+        from spend_app.adapters import claude_local
+
+        claude_local.clear_cache(path)
+    except Exception:
+        pass
+    try:
+        from spend_app.adapters import muse_local
+
+        muse_local.clear_cache(path)
+    except Exception:
+        pass
+
+
+def _is_verified_restore_candidate(candidate: Path) -> bool:
+    if _is_symlink_or_surrogate(candidate) or not candidate.is_file():
+        return False
+    try:
+        uri = candidate.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA query_only=ON")
+            rows = [tuple(r) for r in conn.execute("PRAGMA quick_check").fetchall()]
+            if rows != [("ok",)]:
+                return False
+            has_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta'"
+            ).fetchone()
+            if not has_meta:
+                return False
+            ver_row = conn.execute(
+                "SELECT value FROM app_meta WHERE key='schema_version'"
+            ).fetchone()
+            if ver_row is None:
+                return False
+            version = int(ver_row[0])
+            return 0 <= version <= SCHEMA_VERSION
+    except (sqlite3.DatabaseError, OSError, TypeError, ValueError):
+        return False
+
+
+def _seed_fresh_database_file(target: Path) -> None:
+    """Seed a clean baseline BURNRATE schema into ``target`` via raw sqlite3 without module locks.
+
+    Called inside ``_recovery_lock(db_path)`` during ``reinitialized_fresh`` staging so
+    a concurrent ``connect()`` never observes a missing or 0-table database file once the
+    leaf recovery lock is released.
+    """
+    with closing(sqlite3.connect(target, timeout=30)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA_SQL)
+        ensure_activity_table_shapes(conn)
+        ensure_quota_pace_table(conn)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS subscription_plans("
+            "id INTEGER PRIMARY KEY, version INTEGER NOT NULL DEFAULT 1, end_date TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS subscription_mutations("
+            "request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL)"
+        )
+        sub_cols = {row[1] for row in conn.execute("PRAGMA table_info(subscriptions)")}
+        if "plan_id" not in sub_cols:
+            conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN plan_id INTEGER REFERENCES subscription_plans(id)"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subscription_terms_plan "
+            "ON subscriptions(plan_id,start_date)"
+        )
+        daily_cols = {row[1] for row in conn.execute("PRAGMA table_info(subscription_daily_costs)")}
+        if "cost_decimal" not in daily_cols:
+            conn.execute("ALTER TABLE subscription_daily_costs ADD COLUMN cost_decimal TEXT")
+        migrate_release_a(conn)
+        seed_subscriptions(conn)
+        conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(SCHEMA_VERSION),),
+        )
+        conn.commit()
+        # Keep the staged file in DELETE journal mode so atomic replace leaves no sidecars.
+        conn.execute("PRAGMA journal_mode=DELETE")
+
+
+def _find_verified_backup_candidate(backups_dir: Path) -> Path | None:
+    if not backups_dir.is_dir() or _is_symlink_or_surrogate(backups_dir):
+        return None
+    candidates: list[tuple[float, Path]] = []
+    try:
+        entries = list(backups_dir.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.name.startswith("corrupt-"):
+            continue
+        if _is_symlink_or_surrogate(entry):
+            continue
+        if not entry.is_file() or entry.suffix != ".db":
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((mtime, entry))
+    candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+    for _mtime, candidate in candidates:
+        if _is_verified_restore_candidate(candidate):
+            return candidate
+    return None
+
+
+def recover_corrupt_database(
+    path: Path,
+    *,
+    allow_fresh_reinit: bool = True,
+    now: datetime | None = None,
+) -> dict | None:
+    """Detect genuine SQLite corruption, quarantine files, and restore from a verified backup.
+
+    Healthy databases (including valid SQLite databases with unknown schemas)
+    return ``None`` untouched. Symlinks and Windows name-surrogate junctions
+    on the database or its WAL/SHM/journal sidecars are rejected immediately.
+
+    Lock-ordering invariant: ``_recovery_lock(db_path)`` is a strict leaf lock
+    (bottom of the lock hierarchy). No higher-level module locks (cache locks,
+    ``db_secret_lock``, migration locks, etc.) may ever be acquired while it is
+    held; cache eviction runs strictly after ``_recovery_lock(db_path)`` is
+    released.
+    """
+    if str(path) == ":memory:":
+        return None
+    db_path = Path(path)
+    if _is_symlink_or_surrogate(db_path):
+        raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
+
+    # Import before entering leaf _recovery_lock(db_path) to avoid acquiring
+    # Python's import lock while holding the recovery lock.
+    from spend_app.local_access import protect_file
+
+    result: dict | None = None
+    with _recovery_lock(db_path):
+        if _is_symlink_or_surrogate(db_path):
+            raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
+        if not db_path.exists():
+            return None
+        if not db_path.is_file():
+            raise RuntimeError(f"Database path is not a regular file: {db_path}")
+
+        wal_path = Path(f"{db_path}-wal")
+        shm_path = Path(f"{db_path}-shm")
+        journal_path = Path(f"{db_path}-journal")
+        for sidecar in (wal_path, shm_path, journal_path):
+            if _is_symlink_or_surrogate(sidecar):
+                raise RuntimeError(f"Refusing to access symlinked or reparse sidecar: {sidecar}")
+
+        # Re-probe corruption while holding the per-DB lock so a concurrent
+        # recovery that already restored the DB causes waiters to return None.
+        if not _probe_database_corrupt(db_path):
+            return None
+
+        backups_dir = db_path.parent / "backups"
+        if backups_dir.exists() and _is_symlink_or_surrogate(backups_dir):
+            raise RuntimeError(f"Refusing to use symlinked or reparse backups directory: {backups_dir}")
+
+        candidate = _find_verified_backup_candidate(backups_dir)
+        if candidate is None and not allow_fresh_reinit:
+            raise RuntimeError(
+                "Database is corrupted and no verified backup is available for restore."
+            )
+
+        # Stage the verified backup (or clean baseline schema when reinitializing
+        # fresh) BEFORE moving any live artifact so a transient failure never
+        # leaves db_path missing or exposes an empty 0-table DB to concurrent connect().
+        staging_path: Path | None = None
+        fd, staging_name = tempfile.mkstemp(prefix=".burnrate-restore-", dir=db_path.parent)
+        os.close(fd)
+        staging_path = Path(staging_name)
+        try:
+            if candidate is not None:
+                backup_database(candidate, staging_path)
+            else:
+                _seed_fresh_database_file(staging_path)
+        except Exception:
+            staging_path.unlink(missing_ok=True)
+            Path(f"{staging_path}-wal").unlink(missing_ok=True)
+            Path(f"{staging_path}-shm").unlink(missing_ok=True)
+            raise
+
+        moved_artifacts: list[tuple[Path, Path]] = []
+        qdir: Path | None = None
+        try:
+            current_dt = now or datetime.now(UTC)
+            if current_dt.tzinfo is None:
+                current_dt = current_dt.replace(tzinfo=UTC)
+            else:
+                current_dt = current_dt.astimezone(UTC)
+            stamp = current_dt.strftime("%Y%m%dT%H%M%SZ")
+            backups_dir.mkdir(parents=True, exist_ok=True)
+            candidate_qdir = backups_dir / f"corrupt-{stamp}"
+            if candidate_qdir.exists():
+                candidate_qdir = backups_dir / f"corrupt-{stamp}-{uuid.uuid4().hex[:8]}"
+            candidate_qdir.mkdir(parents=True, exist_ok=False)
+            qdir = candidate_qdir
+            if os.name != "nt":
+                try:
+                    os.chmod(backups_dir, 0o700)
+                except OSError:
+                    pass
+                try:
+                    os.chmod(qdir, 0o700)
+                except OSError:
+                    pass
+
+            # Quarantine sidecars BEFORE moving db_path so a concurrent connect()
+            # can never create a fresh DB file next to a still-present corrupt -wal.
+            for artifact in (wal_path, shm_path, journal_path, db_path):
+                if _is_symlink_or_surrogate(artifact):
+                    raise RuntimeError(f"Refusing to quarantine symlinked or reparse file: {artifact}")
+                if not artifact.exists():
+                    continue
+                dest = qdir / artifact.name
+                try:
+                    artifact.replace(dest)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    shutil.move(str(artifact), str(dest))
+                moved_artifacts.append((artifact, dest))
+                try:
+                    protect_file(dest)
+                except OSError:
+                    if os.name != "nt":
+                        try:
+                            os.chmod(dest, 0o600)
+                        except OSError:
+                            pass
+
+            if staging_path is not None:
+                staging_path.replace(db_path)
+                staging_path = None
+                try:
+                    protect_file(db_path)
+                except OSError:
+                    if os.name != "nt":
+                        try:
+                            os.chmod(db_path, 0o600)
+                        except OSError:
+                            pass
+        except Exception:
+            # Roll back ALL moved artifacts regardless of allow_fresh_reinit.
+            for orig, qdest in reversed(moved_artifacts):
+                if qdest.exists() and not orig.exists():
+                    try:
+                        qdest.replace(orig)
+                    except OSError as rb_exc:
+                        if rb_exc.errno == errno.EXDEV:
+                            try:
+                                shutil.move(str(qdest), str(orig))
+                            except OSError:
+                                pass
+            if qdir is not None and qdir.is_dir():
+                unrestored = {
+                    qdest
+                    for orig, qdest in moved_artifacts
+                    if qdest.exists() and not orig.exists()
+                }
+                try:
+                    for leftover in list(qdir.iterdir()):
+                        if leftover in unrestored:
+                            continue
+                        try:
+                            leftover.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+                try:
+                    qdir.rmdir()
+                except OSError:
+                    pass
+            raise
+        finally:
+            if staging_path is not None:
+                staging_path.unlink(missing_ok=True)
+                Path(f"{staging_path}-wal").unlink(missing_ok=True)
+                Path(f"{staging_path}-shm").unlink(missing_ok=True)
+
+        if candidate is not None:
+            result = {
+                "recovered": True,
+                "action": "restored_backup",
+                "quarantineDir": str(qdir),
+                "restoredFrom": candidate.name,
+            }
+        else:
+            result = {
+                "recovered": True,
+                "action": "reinitialized_fresh",
+                "quarantineDir": str(qdir),
+                "restoredFrom": None,
+            }
+
+    # Strictly AFTER releasing leaf _recovery_lock(db_path): clear higher-level caches
+    # so no lock-order inversion with file_cache._LOCK, _USAGE_KEYS_LOCK, etc. is possible.
+    _clear_database_caches(db_path)
+    return result
 
 
 def rebuild_subscriptions_for_quarterly(connection: sqlite3.Connection) -> None:
@@ -1231,7 +1869,7 @@ def migrate_setup_hub_url(path: Path) -> bool:
         return True
 
 
-def initialize(path: Path) -> None:
+def _initialize_steps(path: Path) -> None:
     from spend_app.subscription_schema import upgrade_database
     upgrade_database(path, _initialize_base)
     ensure_quota_origin_uniqueness(path)
@@ -1252,6 +1890,48 @@ def initialize(path: Path) -> None:
     ensure_schema(path)
     from spend_app.connections import Store
     Store(path).bootstrap()
+
+
+def initialize(path: Path) -> None:
+    is_memory = str(path) == ":memory:"
+    db_path = Path(path)
+    if not is_memory and _is_symlink_or_surrogate(db_path):
+        raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
+    resolved = None if is_memory else str(db_path.resolve())
+    already_checked = False
+    if resolved is not None:
+        with _RECOVERY_CHECKED_LOCK:
+            already_checked = resolved in _RECOVERY_CHECKED
+
+    recovery: dict | None = None
+    if not already_checked:
+        # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
+        # around the corruption probe + filesystem swap/fresh-seed and releases
+        # it before clearing caches or running _initialize_steps().
+        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+
+    try:
+        _initialize_steps(path)
+    except sqlite3.DatabaseError as exc:
+        if resolved is not None:
+            with _RECOVERY_CHECKED_LOCK:
+                _RECOVERY_CHECKED.discard(resolved)
+        if not _is_sqlite_corruption_error(exc):
+            raise
+        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+        _initialize_steps(path)
+
+    if recovery is not None:
+        receipt = {**recovery, "at": utc_now()}
+        with connect(db_path) as connection:
+            connection.execute(
+                "INSERT INTO app_meta(key, value) VALUES('db_recovery.last', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(receipt, sort_keys=True),),
+            )
+    if resolved is not None:
+        with _RECOVERY_CHECKED_LOCK:
+            _RECOVERY_CHECKED.add(resolved)
 
 
 def ensure_sync_storage(path: Path) -> None:

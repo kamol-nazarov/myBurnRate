@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import logging
+import math
 import os
+import queue
 import threading
 import time
 from datetime import UTC, datetime, timedelta
 
+from apscheduler.executors.base import BaseExecutor, run_job
+from apscheduler.schedulers import SchedulerNotRunningError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from spend_app.aggregate import aggregate_summary_cached, data_clock, recently_requested_summaries
 from spend_app.config import Settings
-from spend_app.db import connect, initialize, prune_ingest_runs
+from spend_app.db import connect, connect_readonly, initialize, prune_ingest_runs
 from spend_app.freshness import pass_finished, pass_started
 from spend_app.pricing import PricingEngine
 from spend_app.providers import (
@@ -58,12 +63,16 @@ _SOURCE_TO_QUOTA_PROVIDER: dict[str, str] = {
 }
 
 
+logger = logging.getLogger(__name__)
+MAINTENANCE_INTERVAL_SECONDS = 900.0
+
+
 def _failed_sources(database_path, keys) -> list[str]:
     """Sources in this pass whose latest recorded run failed."""
     if not keys:
         return []
     try:
-        with connect(database_path) as connection:
+        with connect_readonly(database_path) as connection:
             return [
                 key for key in keys
                 if (connection.execute(
@@ -165,25 +174,213 @@ class HistoryDemand:
             return activated
 
 
+class _BoundedDaemonExecutor(BaseExecutor):
+    """APScheduler executor backed by daemon worker threads (never blocks Python atexit)."""
+
+    def __init__(
+        self,
+        *,
+        max_workers: int = 10,
+        on_enter=None,
+        on_exit=None,
+        stopping: threading.Event | None = None,
+    ):
+        super().__init__()
+        self._max_workers = max(1, int(max_workers))
+        self._on_enter = on_enter
+        self._on_exit = on_exit
+        self._stopping = stopping
+        self._queue: queue.SimpleQueue[tuple | None] = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._pool_lock = threading.Lock()
+        self._accepting = True
+        self._shutting_down = False
+        self._drop_pending = False
+        self._in_flight = 0
+
+    def stop_accepting(self) -> None:
+        """Atomically block any further job admission before pause/drain begins."""
+        with self._pool_lock:
+            self._accepting = False
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            job, jobstore_alias, run_times, logger_name = item
+            try:
+                if self._drop_pending:
+                    with self._lock:
+                        self._instances[job.id] = max(0, self._instances[job.id] - 1)
+                        if self._instances[job.id] == 0:
+                            self._instances.pop(job.id, None)
+                    if self._on_exit is not None:
+                        self._on_exit()
+                    continue
+                try:
+                    events = run_job(job, jobstore_alias, run_times, logger_name)
+                except BaseException as exc:
+                    self._run_job_error(job.id, exc, exc.__traceback__)
+                else:
+                    self._run_job_success(job.id, events)
+            finally:
+                with self._pool_lock:
+                    self._in_flight = max(0, self._in_flight - 1)
+
+    def _do_submit_job(self, job, run_times) -> None:
+        with self._pool_lock:
+            if (
+                self._shutting_down
+                or not self._accepting
+                or (self._stopping is not None and self._stopping.is_set())
+            ):
+                raise RuntimeError("Executor is stopping; refusing new job")
+            if self._on_enter is not None:
+                self._on_enter()
+            self._in_flight += 1
+            self._queue.put((job, job._jobstore_alias, run_times, self._logger.name))
+            if self._in_flight > len(self._threads) and len(self._threads) < self._max_workers:
+                idx = len(self._threads) + 1
+                thread = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"burnrate-sched-{idx}",
+                    daemon=True,
+                )
+                self._threads.append(thread)
+                thread.start()
+
+    def _run_job_success(self, job_id, events) -> None:
+        try:
+            super()._run_job_success(job_id, events)
+        finally:
+            if self._on_exit is not None:
+                self._on_exit()
+
+    def _run_job_error(self, job_id, exc, traceback=None) -> None:
+        try:
+            super()._run_job_error(job_id, exc, traceback=traceback)
+        finally:
+            if self._on_exit is not None:
+                self._on_exit()
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self._pool_lock:
+            self._accepting = False
+            if not wait:
+                self._drop_pending = True
+            if not self._shutting_down:
+                self._shutting_down = True
+                threads = list(self._threads)
+                for _ in threads:
+                    self._queue.put(None)
+            else:
+                threads = list(self._threads)
+        if wait:
+            for thread in threads:
+                thread.join()
+
+
 class CollectionScheduler(BackgroundScheduler):
     """Own the collector for the same lifetime as its scheduled jobs."""
 
-    def __init__(self, *, worker=None):
-        super().__init__(timezone="UTC")
-        self.collector_worker = worker
+    def __init__(self, *, worker=None, database_path=None):
+        self._jobs_lock = threading.Lock()
+        self._active_jobs = 0
+        self._idle_event = threading.Event()
+        self._idle_event.set()
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_started = False
+        self._shutdown_done = threading.Event()
         self.collection_stopping = threading.Event()
+        executor = _BoundedDaemonExecutor(
+            max_workers=10,
+            on_enter=self._job_started,
+            on_exit=self._job_finished,
+            stopping=self.collection_stopping,
+        )
+        self._executor = executor
+        super().__init__(timezone="UTC", executors={"default": executor})
+        self.collector_worker = worker
+        self.database_path = database_path
 
-    def shutdown(self, wait=True):
-        # Stop admission before interrupting a running collection. A queued
-        # local job also checks the event and cannot resurrect the worker.
+    def _job_started(self) -> None:
+        with self._jobs_lock:
+            self._active_jobs += 1
+            self._idle_event.clear()
+
+    def _job_finished(self) -> None:
+        with self._jobs_lock:
+            self._active_jobs = max(0, self._active_jobs - 1)
+            if self._active_jobs == 0:
+                self._idle_event.set()
+
+    def shutdown(self, wait=True, *, timeout: float | None = None):
+        # Stop admission atomically BEFORE pause() and drain so APScheduler's
+        # _main_loop cannot submit new jobs while we wait on _idle_event.
         self.collection_stopping.set()
-        if self.running:
-            self.pause()
+        self._executor.stop_accepting()
+        is_owner = False
+        with self._shutdown_lock:
+            if not self._shutdown_started:
+                self._shutdown_started = True
+                is_owner = True
+        if not is_owner:
+            if wait:
+                if timeout is None:
+                    self._shutdown_done.wait()
+                else:
+                    wait_timeout = max(0.0, float(timeout))
+                    if math.isfinite(wait_timeout):
+                        self._shutdown_done.wait(timeout=wait_timeout)
+                    else:
+                        self._shutdown_done.wait()
+            return
         try:
-            if self.collector_worker is not None:
-                self.collector_worker.stop()
+            if self.running:
+                try:
+                    self.pause()
+                except SchedulerNotRunningError:
+                    pass
+            jobstores_lock = getattr(self, "_jobstores_lock", None)
+            if jobstores_lock is not None:
+                with jobstores_lock:
+                    pass
+            try:
+                if self.collector_worker is not None:
+                    self.collector_worker.stop()
+            finally:
+                try:
+                    if self.running:
+                        if wait and timeout is not None:
+                            wait_timeout = max(0.0, float(timeout))
+                            if not math.isfinite(wait_timeout):
+                                super().shutdown(wait=True)
+                            else:
+                                if not self._idle_event.wait(timeout=wait_timeout):
+                                    logger.warning(
+                                        "Scheduler shutdown timed out after %.1fs with %d active job(s)",
+                                        wait_timeout,
+                                        self._active_jobs,
+                                    )
+                                super().shutdown(wait=False)
+                        else:
+                            super().shutdown(wait=wait)
+                except SchedulerNotRunningError:
+                    pass
+                finally:
+                    db_path = getattr(self, "database_path", None)
+                    if db_path is not None and self._idle_event.is_set():
+                        try:
+                            from spend_app.db import maintenance_checkpoint_and_optimize
+
+                            maintenance_checkpoint_and_optimize(
+                                db_path, mode="PASSIVE", busy_timeout_ms=1000
+                            )
+                        except Exception:
+                            logger.warning("SQLite shutdown checkpoint failed", exc_info=True)
         finally:
-            super().shutdown(wait=wait)
+            self._shutdown_done.set()
 
 
 def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_active=None) -> BackgroundScheduler:
@@ -193,7 +390,8 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     # The windowless service reads transcripts in a worker process so a long
     # pass cannot starve the web server (see spend_app.collector).
     worker = collector.CollectorWorker(settings) if collector.enabled() else None
-    scheduler = CollectionScheduler(worker=worker)
+    scheduler = CollectionScheduler(worker=worker, database_path=settings.database_path)
+    last_maintenance_mono = float("-inf")
 
     local_ingest_interval = {
         "seconds": settings.local_ingest_interval_seconds,
@@ -203,6 +401,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     }
 
     def local_ingest_jobs() -> None:
+        nonlocal last_maintenance_mono
         if scheduler.collection_stopping.is_set():
             return
         # Collection is not gated on viewers: an unwatched machine keeps its
@@ -274,6 +473,21 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
             prune_automatic_backups(settings.database_path.parent / "backups")
         except Exception as exc:
             errors.append(exc)
+        now_mono = time.monotonic()
+        if now_mono - last_maintenance_mono >= MAINTENANCE_INTERVAL_SECONDS:
+            last_maintenance_mono = now_mono
+            try:
+                from spend_app.db import maintenance_checkpoint_and_optimize
+
+                maintenance_checkpoint_and_optimize(settings.database_path, mode="PASSIVE")
+            except Exception:
+                logger.warning("Periodic SQLite WAL checkpoint/optimize failed", exc_info=True)
+            try:
+                from spend_app.db import maybe_create_verified_backup
+
+                maybe_create_verified_backup(settings.database_path)
+            except Exception:
+                logger.warning("Periodic verified SQLite backup failed", exc_info=True)
         warm_summaries()
         if not is_central:
             maybe_run_configured_spoke_sync(settings, pricing)
@@ -373,6 +587,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         kwargs={"database_path": settings.database_path, "settings": settings, "pricing": pricing},
         id="quota-poll",
         next_run_time=datetime.now(UTC) + timedelta(seconds=3),
+        misfire_grace_time=max(15, settings.quota_poll_seconds * 2),
         **poller_opts,
     )
     scheduler.add_job(
@@ -382,6 +597,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         kwargs={"database_path": settings.database_path, "settings": settings, "pricing": pricing},
         id="activity",
         next_run_time=datetime.now(UTC) + timedelta(seconds=1),
+        misfire_grace_time=max(10, settings.activity_poll_seconds * 2),
         **poller_opts,
     )
     from spend_app.attention_store import register

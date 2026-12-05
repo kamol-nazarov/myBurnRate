@@ -1523,6 +1523,9 @@ def publish_spoke_credentials(
 
                 saved = write_setup_state(connection, state)
                 connection.commit()
+                from spend_app.sync_backoff import reset_spoke_sync_backoff
+
+                reset_spoke_sync_backoff(db_file)
                 active_tokens = tuple(
                     t for t in (clean_owner or prev_owner, clean_machine or prev_machine) if t
                 )
@@ -1783,6 +1786,10 @@ def clear_spoke_credentials(
                             pass
                         _delete_origin_refs(use_vault, removed_machine)
 
+            if db_file is not None:
+                from spend_app.sync_backoff import reset_spoke_sync_backoff
+
+                reset_spoke_sync_backoff(db_file)
             return True, {
                 "ownerTokens": removed_owner,
                 "machineTokens": removed_machine,

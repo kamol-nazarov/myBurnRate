@@ -7,9 +7,14 @@ request runs on a worker; only the Tk thread reads or changes widgets.
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import os
 import queue
+import re
+import shlex
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -20,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+_DEFAULT_HTTPX_CLIENT = httpx.Client
 
 from spend_app import native_theme as theme
 from spend_app.config import Settings, load_settings, load_user_env
@@ -28,6 +34,10 @@ from spend_app.native_frame import NativeFrame
 from spend_app.native_prefs import store_for
 from spend_app.platform_paths import NO_WINDOW
 from spend_app.timeutil import parse_utc
+
+LOGGER = logging.getLogger(__name__)
+FALLBACK_PORT_START = 17332
+FALLBACK_PORT_END = 17350
 
 PERIOD_LABELS = {
     "today": "Today",
@@ -87,28 +97,727 @@ class SourceMutation:
         )
 
 
+def _pid_is_running(pid: int) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => live protected process
+        try:
+            code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except OSError:
+            pass
+    return True
+
+
+def _read_process_command_line(pid: int) -> str | None:
+    if type(pid) is not int or pid <= 1:
+        return None
+    if sys.platform == "win32":
+        from spend_app.platform_paths import _windows_command_line
+
+        try:
+            return _windows_command_line(pid)
+        except (OSError, AttributeError, ValueError):
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+        if not raw:
+            return None
+        parts = [
+            chunk.decode("utf-8", errors="replace")
+            for chunk in raw.split(b"\x00")
+            if chunk
+        ]
+        return " ".join(shlex.quote(part) for part in parts) if parts else None
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    text = completed.stdout.strip()
+    return text or None
+
+
+_DEFAULT_READ_CMDLINE = _read_process_command_line
+
+_PYTHON_EXE_RE = re.compile(r"pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?")
+_SERVICE_SCRIPT_RE = re.compile(r"(^|/)spend_app/service\.py$")
+
+
+def _windows_command_line_from_handle(handle) -> str | None:
+    """Query a process command line using an already-open Windows handle (no PID-reuse TOCTOU)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", ctypes.c_ushort),
+            ("MaximumLength", ctypes.c_ushort),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    buffer = ctypes.create_string_buffer(ctypes.sizeof(UnicodeString) + 65_536)
+    written = wintypes.ULONG(0)
+    status = ntdll.NtQueryInformationProcess(
+        handle, 60, buffer, len(buffer), ctypes.byref(written)
+    )
+    if status != 0:  # 60 = ProcessCommandLineInformation
+        return None
+    text = UnicodeString.from_buffer(buffer)
+    return ctypes.wstring_at(text.Buffer, text.Length // 2) if text.Buffer else ""
+
+
+def _is_burnrate_service_cmdline(cmdline: str | None) -> bool:
+    if not cmdline or not isinstance(cmdline, str):
+        return False
+    text = cmdline.strip()
+    if not text:
+        return False
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        tokens = text.split()
+    cleaned = [tok.strip("\"'") for tok in tokens if tok.strip("\"'")]
+    if not cleaned:
+        return False
+    lowered = [tok.lower() for tok in cleaned]
+    exe_name = Path(cleaned[0].replace("\\", "/")).name.lower()
+    raw_args = cleaned[1:]
+    args = lowered[1:]
+
+    if _PYTHON_EXE_RE.fullmatch(exe_name):
+        idx = 0
+        while idx < len(args):
+            raw_tok = raw_args[idx]
+            tok = args[idx]
+            if raw_tok in {"-", "--"}:
+                return False
+            if raw_tok.startswith("--"):
+                if tok == "--check-hash-based-pycs":
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if raw_tok.startswith("-"):
+                step = 1
+                pos = 1
+                while pos < len(raw_tok):
+                    ch = raw_tok[pos]
+                    if ch == "c":
+                        return False
+                    if ch == "m":
+                        rest = raw_tok[pos + 1 :]
+                        if rest:
+                            mod = rest.lower()
+                            next_idx = idx + 1
+                        else:
+                            if idx + 1 >= len(args):
+                                return False
+                            mod = args[idx + 1]
+                            next_idx = idx + 2
+                        if mod == "spend_app.service":
+                            return True
+                        if mod in {"spend_app", "spend_app.cli"}:
+                            return bool(
+                                next_idx < len(args) and args[next_idx] == "serve"
+                            )
+                        return False
+                    if ch in {"W", "X"}:
+                        if pos + 1 >= len(raw_tok):
+                            step = 2
+                        break
+                    pos += 1
+                idx += step
+                continue
+            norm_script = tok.replace("\\", "/")
+            if _SERVICE_SCRIPT_RE.search(norm_script):
+                return True
+            if (
+                Path(norm_script).name in {"burnrate", "burnrate.exe"}
+                and idx + 1 < len(args)
+                and args[idx + 1] == "serve"
+            ):
+                return True
+            return False
+        return False
+
+    allowed_exes = {"burnrate", "burnrate.exe"}
+    if getattr(sys, "frozen", False):
+        allowed_exes.add(Path(sys.executable.replace("\\", "/")).name.lower())
+    if exe_name in allowed_exes:
+        if "--service" in args:
+            return True
+        if args and args[0] == "serve":
+            return True
+    return False
+
+
+def _pid_is_verified_burnrate_service(pid: int | None) -> bool:
+    """True when ``pid`` is a live non-self process running BURNRATE's service."""
+    if type(pid) is not int or pid <= 1 or pid == os.getpid():
+        return False
+    if not _pid_is_running(pid):
+        return False
+    return _is_burnrate_service_cmdline(_read_process_command_line(pid))
+
+
+_IPV4_LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_PORT_CLI_FLAGS = frozenset({"--p", "--po", "--por", "--port"})
+_HOST_CLI_FLAGS = frozenset({"--h", "--ho", "--hos", "--host"})
+_PROC_ENVIRON_MAX_BYTES = 256 * 1024
+
+
+def _normalize_bind_host_token(host: str) -> str:
+    cleaned = (host or "").strip().strip("\"'").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.lower()
+
+
+def _proc_environ_path(pid: int) -> Path:
+    return Path(f"/proc/{pid}/environ")
+
+
+def _read_process_environ(pid: int) -> dict[str, str] | None:
+    """Read ``BURNRATE_PORT`` / ``BURNRATE_HOST`` from Linux ``/proc/<pid>/environ`` (bounded 256 KiB)."""
+    if type(pid) is not int or pid <= 1 or not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open(_proc_environ_path(pid), "rb") as stream:
+            raw = stream.read(_PROC_ENVIRON_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _PROC_ENVIRON_MAX_BYTES:
+        raw = raw[:_PROC_ENVIRON_MAX_BYTES]
+        if b"\x00" in raw:
+            raw = raw.rsplit(b"\x00", 1)[0]
+        else:
+            return {}
+    env: dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if b"=" not in entry:
+            continue
+        key_b, val_b = entry.split(b"=", 1)
+        try:
+            key = key_b.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if key in {"BURNRATE_PORT", "BURNRATE_HOST"}:
+            env[key] = val_b.decode("utf-8", errors="replace")
+    return env
+
+
+def _windows_pid_listens_on_ipv4_loopback_port(pid: int, port: int) -> bool | None:
+    """Return True if ``pid`` exclusively owns IPv4 loopback ``port`` in the Windows TCP table.
+
+    Scans the entire ``GetExtendedTcpTable`` snapshot before deciding: if any other PID
+    owns a specific ``127.0.0.1:port`` LISTEN socket, returns ``False`` (since a specific
+    listener beats a wildcard ``0.0.0.0:port`` listener on Windows).
+    Uses a private ``ctypes.WinDLL("iphlpapi")`` handle so global WinDLL state is untouched.
+    Returns ``None`` on non-Windows or if ``GetExtendedTcpTable`` cannot be queried.
+    """
+    if sys.platform != "win32":
+        return None
+    if type(pid) is not int or pid <= 1 or type(port) is not int or not (1 <= port <= 65535):
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    AF_INET = 2
+    TCP_TABLE_OWNER_PID_LISTENER = 3
+    MIB_TCP_STATE_LISTEN = 2
+    NO_ERROR = 0
+    ERROR_INSUFFICIENT_BUFFER = 122
+    MAX_TABLE_BYTES = 16 * 1024 * 1024
+
+    class MibTcpRowOwnerPid(ctypes.Structure):
+        _fields_ = [
+            ("dwState", ctypes.c_uint32),
+            ("dwLocalAddr", ctypes.c_uint32),
+            ("dwLocalPort", ctypes.c_uint32),
+            ("dwRemoteAddr", ctypes.c_uint32),
+            ("dwRemotePort", ctypes.c_uint32),
+            ("dwOwningPid", ctypes.c_uint32),
+        ]
+
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        get_table = iphlpapi.GetExtendedTcpTable
+        get_table.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            wintypes.BOOL,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        get_table.restype = ctypes.c_uint32
+    except (OSError, AttributeError):
+        return None
+
+    size = ctypes.c_uint32(0)
+    rc = get_table(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    if rc not in {NO_ERROR, ERROR_INSUFFICIENT_BUFFER} or size.value <= 0:
+        return None
+
+    buf = None
+    for _ in range(3):
+        if size.value <= 0 or size.value > MAX_TABLE_BYTES:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        rc = get_table(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc == NO_ERROR:
+            break
+        if rc != ERROR_INSUFFICIENT_BUFFER:
+            return None
+    else:
+        return None
+
+    assert buf is not None
+    header_size = ctypes.sizeof(ctypes.c_uint32)
+    row_size = ctypes.sizeof(MibTcpRowOwnerPid)
+    if len(buf) < header_size:
+        return None
+    num_entries = ctypes.c_uint32.from_buffer(buf, 0).value
+    max_rows = (len(buf) - header_size) // row_size
+    count = min(num_entries, max_rows)
+
+    own_specific_loopback = False
+    other_specific_loopback = False
+
+    for idx in range(count):
+        offset = header_size + idx * row_size
+        row = MibTcpRowOwnerPid.from_buffer(buf, offset)
+        if row.dwState != MIB_TCP_STATE_LISTEN:
+            continue
+        local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+        if local_port != port:
+            continue
+        addr_bytes = int(row.dwLocalAddr).to_bytes(4, byteorder=sys.byteorder)
+        if addr_bytes == b"\x7f\x00\x00\x01":
+            if row.dwOwningPid == pid:
+                own_specific_loopback = True
+            else:
+                other_specific_loopback = True
+
+    return own_specific_loopback and not other_specific_loopback
+
+
+def _parse_service_cmdline_host_port(cmdline: str) -> tuple[bool, str | None, int | None]:
+    """Extract ``--host`` and ``--port`` (including legacy argparse prefix abbreviations)."""
+    text = cmdline.strip()
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        tokens = text.split()
+    cleaned = [tok.strip("\"'") for tok in tokens if tok.strip("\"'")]
+
+    parsed_host: str | None = None
+    parsed_port: int | None = None
+    idx = 1
+    while idx < len(cleaned):
+        tok = cleaned[idx]
+        lowered = tok.lower()
+        if lowered == "--":
+            break
+        if lowered == "--app":
+            idx += 2
+            continue
+        if "=" in tok:
+            flag_name, raw_val = tok.split("=", 1)
+            flag_lower = flag_name.lower()
+            val_str = raw_val.strip().strip("\"'").strip()
+            if flag_lower in _PORT_CLI_FLAGS:
+                if not (val_str.isascii() and val_str.isdigit()):
+                    return False, None, None
+                val = int(val_str)
+                if not (1 <= val <= 65535):
+                    return False, None, None
+                parsed_port = val
+                idx += 1
+                continue
+            if flag_lower in _HOST_CLI_FLAGS:
+                if not val_str:
+                    return False, None, None
+                parsed_host = val_str
+                idx += 1
+                continue
+            idx += 1
+            continue
+        if lowered in _PORT_CLI_FLAGS:
+            if idx + 1 >= len(cleaned):
+                return False, None, None
+            raw_val = cleaned[idx + 1].strip()
+            if not (raw_val.isascii() and raw_val.isdigit()):
+                return False, None, None
+            val = int(raw_val)
+            if not (1 <= val <= 65535):
+                return False, None, None
+            parsed_port = val
+            idx += 2
+            continue
+        if lowered in _HOST_CLI_FLAGS:
+            if idx + 1 >= len(cleaned):
+                return False, None, None
+            raw_val = cleaned[idx + 1].strip()
+            if not raw_val:
+                return False, None, None
+            parsed_host = raw_val
+            idx += 2
+            continue
+        idx += 1
+    return True, parsed_host, parsed_port
+
+
+def _pid_bind_host_allows_ipv4_loopback(pid: int) -> bool:
+    """Return False when ``pid`` explicitly binds a non-IPv4-loopback host."""
+    cmdline = _read_process_command_line(pid)
+    if not _is_burnrate_service_cmdline(cmdline):
+        return False
+    assert cmdline is not None
+    ok, parsed_host, _parsed_port = _parse_service_cmdline_host_port(cmdline)
+    if not ok:
+        return False
+    if parsed_host is None:
+        proc_env = _read_process_environ(pid)
+        if proc_env:
+            env_host = proc_env.get("BURNRATE_HOST", "").strip()
+            if env_host:
+                parsed_host = env_host
+    if parsed_host is not None:
+        return _normalize_bind_host_token(parsed_host) in _IPV4_LOOPBACK_BIND_HOSTS
+    return True
+
+
+def _verified_service_port_from_pid(pid: int) -> int | None:
+    """Infer the listening port of a live verified BURNRATE service from its command line/env.
+
+    Supports live in-place upgrades from older BURNRATE services (e.g. v0.6.15) that wrote
+    ``burnrate.pid`` without ``burnrate.port``. Parses both full flags and legacy argparse
+    prefix abbreviations (``--p``..``--port``, ``--h``..``--host``), plus Linux
+    ``/proc/<pid>/environ`` ``BURNRATE_PORT``/``BURNRATE_HOST``. Returns ``None`` if the
+    resolved host is specified and not in ``{"127.0.0.1", "localhost"}`` or if
+    the port is invalid.
+    """
+    from spend_app import service
+
+    if type(pid) is not int or pid <= 1 or pid == os.getpid():
+        return None
+    if not _pid_is_running(pid):
+        return None
+    cmdline = _read_process_command_line(pid)
+    if not _is_burnrate_service_cmdline(cmdline):
+        return None
+    assert cmdline is not None
+    ok, parsed_host, parsed_port = _parse_service_cmdline_host_port(cmdline)
+    if not ok:
+        return None
+    if parsed_host is None or parsed_port is None:
+        proc_env = _read_process_environ(pid)
+        if proc_env:
+            if parsed_host is None:
+                env_host = proc_env.get("BURNRATE_HOST", "").strip()
+                if env_host:
+                    parsed_host = env_host
+            if parsed_port is None:
+                env_port = proc_env.get("BURNRATE_PORT", "").strip()
+                if env_port:
+                    if not (env_port.isascii() and env_port.isdigit()):
+                        return None
+                    val = int(env_port)
+                    if not (1 <= val <= 65535):
+                        return None
+                    parsed_port = val
+    if parsed_host is not None:
+        if _normalize_bind_host_token(parsed_host) not in _IPV4_LOOPBACK_BIND_HOSTS:
+            return None
+    return parsed_port if parsed_port is not None else service.DEFAULT_PORT
+
+
+def _verified_service_owns_ipv4_loopback_port(pid: int, port: int) -> bool:
+    """Verify live BURNRATE service ``pid`` owns IPv4 loopback ``port`` when ``burnrate.port`` is absent."""
+    if type(pid) is not int or pid <= 1 or pid == os.getpid():
+        return False
+    if type(port) is not int or not (1 <= port <= 65535):
+        return False
+    if not _pid_is_verified_burnrate_service(pid):
+        return False
+    if not _pid_bind_host_allows_ipv4_loopback(pid):
+        return False
+    if sys.platform == "win32":
+        listening = _windows_pid_listens_on_ipv4_loopback_port(pid, port)
+        if listening is not None:
+            return listening
+    inferred_port = _verified_service_port_from_pid(pid)
+    return inferred_port is not None and inferred_port == port
+
+
+def _terminate_verified_pid(pid: int, timeout: float = 10.0, *, proc=None) -> bool:
+    if type(pid) is not int or pid <= 1 or pid == os.getpid():
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_TERMINATE = 0x0001
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0x00000000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            False,
+            pid,
+        )
+        if not handle:
+            if ctypes.get_last_error() == 5:  # ERROR_ACCESS_DENIED
+                return False
+            return not _pid_is_running(pid)
+        try:
+            # Query and verify cmdline on the exact handle we will terminate (no PID-reuse TOCTOU).
+            if _read_process_command_line is not _DEFAULT_READ_CMDLINE:
+                cmdline = _read_process_command_line(pid)
+            else:
+                try:
+                    cmdline = _windows_command_line_from_handle(handle)
+                except (OSError, AttributeError, ValueError):
+                    cmdline = None
+            if not _is_burnrate_service_cmdline(cmdline):
+                code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    if code.value != STILL_ACTIVE:
+                        return True
+                return False
+            if not kernel32.TerminateProcess(handle, 1):
+                code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value != STILL_ACTIVE
+                return kernel32.WaitForSingleObject(handle, 0) == WAIT_OBJECT_0
+            wait_ms = max(0, int(max(0.0, timeout) * 1000))
+            return kernel32.WaitForSingleObject(handle, wait_ms) == WAIT_OBJECT_0
+        finally:
+            kernel32.CloseHandle(handle)
+
+    # Verify ownership immediately before SIGTERM as well as before SIGKILL.
+    initial_cmd = _read_process_command_line(pid)
+    if not _is_burnrate_service_cmdline(initial_cmd):
+        return not _pid_is_running(pid)
+
+    total_timeout = max(0.0, float(timeout))
+    term_wait = min(5.0, total_timeout / 2.0) if total_timeout < 10.0 else 5.0
+    kill_wait = min(5.0, max(0.0, total_timeout - term_wait))
+
+    def _wait_exit(seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while True:
+            if proc is not None and getattr(proc, "pid", None) == pid:
+                try:
+                    proc.poll()
+                except Exception:  # noqa: BLE001
+                    pass
+            if not _pid_is_running(pid):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    if _wait_exit(term_wait):
+        return True
+
+    # Re-verify ownership before escalating to SIGKILL so a recycled PID is never killed.
+    recheck_cmd = _read_process_command_line(pid)
+    if not _is_burnrate_service_cmdline(recheck_cmd):
+        return not _pid_is_running(pid)
+    try:
+        os.kill(pid, getattr(signal, "SIGKILL", 9))
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return _wait_exit(kill_wait)
+
+
 class NativeClient:
-    def __init__(self, settings: Settings, port=17331):
+    def __init__(self, settings: Settings, port=17331, *, allow_port_fallback: bool = False):
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Invalid local tracker port")
         self.settings = settings
         self.base_url = f"http://127.0.0.1:{port}"
         self.port = port
+        self.allow_port_fallback = bool(allow_port_fallback)
         self.process = None
         self._session_token = None
+        self._state_lock = threading.Lock()
         self._auth_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
 
-    def _recovery_session(self, client, token: str, headers: dict) -> str:
+    def _set_port(self, port: int) -> None:
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("Invalid local tracker port")
+        with self._state_lock:
+            self.port = port
+            self.base_url = f"http://127.0.0.1:{port}"
+            self._session_token = None
+
+    def _recovery_session(
+        self, client, token: str, headers: dict, *, base_url: str | None = None
+    ) -> str:
+        from urllib.parse import urlsplit
         from spend_app.auth_model import extract_cookie
 
         with self._auth_lock:
-            if self._session_token is not None:
-                return self._session_token
+            with self._state_lock:
+                target_base = base_url if base_url is not None else self.base_url
+                cached = (
+                    self._session_token
+                    if self._session_token is not None and self.base_url == target_base
+                    else None
+                )
+                fallback_port = self.port
+            parsed_port = urlsplit(target_base).port
+            target_port = parsed_port if parsed_port is not None else fallback_port
+            real_http = isinstance(client, _DEFAULT_HTTPX_CLIENT)
+            if cached is not None:
+                bearer_ok = (
+                    self._pid_file_allows_bearer(target_port)
+                    if real_http
+                    else self._allow_bearer_for_port(target_port)
+                )
+                if not bearer_ok:
+                    with self._state_lock:
+                        if self.base_url == target_base and self._session_token == cached:
+                            self._session_token = None
+                    raise DesktopError(
+                        "Local BURNRATE service identity could not be verified.",
+                        code="APP-901",
+                    )
+                return cached
+
+            if real_http:
+                if not self._pid_file_allows_bearer(target_port):
+                    raise DesktopError(
+                        "Local BURNRATE service identity could not be verified.",
+                        code="APP-901",
+                    )
+                unauth = self._unauthenticated_burnrate_check(
+                    client, target_port, check_protocol=False
+                )
+                if unauth is None:
+                    raise DesktopError(
+                        format_error("APP-901"),
+                        503,
+                        code="APP-901",
+                    )
+                if not unauth:
+                    raise DesktopError(
+                        "Local BURNRATE service identity could not be verified.",
+                        code="APP-901",
+                    )
+            else:
+                if not self._allow_bearer_for_port(target_port):
+                    raise DesktopError(
+                        "Local BURNRATE service identity could not be verified.",
+                        code="APP-901",
+                    )
+                if self._has_ownership_files():
+                    unauth = self._unauthenticated_burnrate_check(
+                        client, target_port, check_protocol=False
+                    )
+                    if unauth is None:
+                        raise DesktopError(
+                            format_error("APP-901"),
+                            503,
+                            code="APP-901",
+                        )
+                    if not unauth:
+                        raise DesktopError(
+                            "Local BURNRATE service identity could not be verified.",
+                            code="APP-901",
+                        )
+
             path = "/api/auth/bootstrap"
             bootstrap = client.post(
-                self.base_url + path,
+                target_base + path,
                 json={},
-                headers={**headers, "Authorization": "Bearer " + token},
+                headers={**headers, "Origin": target_base, "Authorization": "Bearer " + token},
             )
             if bootstrap.status_code != 200:
                 try:
@@ -135,13 +844,17 @@ class NativeClient:
                     bootstrap.status_code,
                     code="APP-901",
                 )
-            self._session_token = session_token
+            with self._state_lock:
+                if self.base_url == target_base:
+                    self._session_token = session_token
             return session_token
 
     def request(self, path: str, body: dict | None = None) -> dict:
         if not path.startswith("/api/"):
             raise ValueError("Only local BURNRATE API paths are supported")
-        headers = {"Origin": self.base_url, "X-BURNRATE-Request": "1"}
+        with self._state_lock:
+            base_url = self.base_url
+        headers = {"Origin": base_url, "X-BURNRATE-Request": "1"}
         from spend_app.local_access import read_local_key
 
         token = read_local_key(self.settings.database_path) or os.getenv("BURNRATE_ACCESS_TOKEN", "").strip()
@@ -166,24 +879,35 @@ class NativeClient:
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
-                session = self._recovery_session(client, token, headers) if token else None
+                session = (
+                    self._recovery_session(client, token, headers, base_url=base_url)
+                    if token
+                    else None
+                )
                 if session:
                     headers["Authorization"] = "Bearer " + session
                 response = (
-                    client.get(self.base_url + path, headers=headers)
+                    client.get(base_url + path, headers=headers)
                     if body is None
-                    else client.post(self.base_url + path, json=body, headers=headers)
+                    else client.post(base_url + path, json=body, headers=headers)
                 )
                 if response.status_code == 401 and session:
-                    with self._auth_lock:
+                    with self._state_lock:
                         # An earlier response can arrive after another worker renewed.
                         if self._session_token == session:
                             self._session_token = None
+                        retry_base_url = self.base_url
                     if body is None:
-                        session = self._recovery_session(client, token, headers)
+                        retry_headers = {
+                            "Origin": retry_base_url,
+                            "X-BURNRATE-Request": "1",
+                        }
+                        session = self._recovery_session(
+                            client, token, retry_headers, base_url=retry_base_url
+                        )
                         response = client.get(
-                            self.base_url + path,
-                            headers={**headers, "Authorization": "Bearer " + session},
+                            retry_base_url + path,
+                            headers={**retry_headers, "Authorization": "Bearer " + session},
                         )
                 try:
                     data = response.json()
@@ -236,99 +960,576 @@ class NativeClient:
                 raise DesktopError("The tracker returned an invalid model result.")
         return data
 
-    def ensure_service(self) -> None:
+    def _run_dir(self) -> Path:
+        return self.settings.database_path.parent / "run"
+
+    def _port_file(self) -> Path:
+        from spend_app import service
+
+        return self._run_dir() / service.PORT_NAME
+
+    def _pid_file(self) -> Path:
+        from spend_app import service
+
+        return self._run_dir() / service.PID_NAME
+
+    def _stopped_file(self) -> Path:
+        return self._run_dir() / "stopped"
+
+    def _has_ownership_files(self) -> bool:
+        pid_path = self._pid_file()
+        port_path = self._port_file()
+        return (
+            pid_path.exists()
+            or pid_path.is_symlink()
+            or port_path.exists()
+            or port_path.is_symlink()
+        )
+
+    def _unauthenticated_burnrate_probe(
+        self, client, port: int
+    ) -> tuple[bool | None, int | None]:
+        """Probe ``/healthz`` and ``/api/hub/info`` WITHOUT presenting ``access.key``.
+
+        Returns ``(None, None)`` when nothing is listening, ``(False, None)`` for
+        foreign listeners, and ``(True, protocol_version)`` for BURNRATE responses.
+        """
+        base = f"http://127.0.0.1:{port}"
+        try:
+            health = client.get(base + "/healthz")
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return None, None
+        if health.status_code != 200:
+            return False, None
+        try:
+            hdata = health.json()
+        except ValueError:
+            return False, None
+        if not isinstance(hdata, dict) or hdata.get("status") != "ok":
+            return False, None
+        if len(hdata) > 1 and hdata.get("application") != "burnrate":
+            return False, None
+
+        try:
+            info = client.get(base + "/api/hub/info")
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return None, None
+        if info.status_code != 200:
+            return False, None
+        try:
+            idata = info.json()
+        except ValueError:
+            return False, None
+        if not isinstance(idata, dict) or idata.get("service") != "burnrate":
+            return False, None
+        protocol = idata.get("protocolVersion")
+        return True, (protocol if type(protocol) is int else None)
+
+    @staticmethod
+    def _validate_protocol_version(protocol: int | None) -> None:
+        if type(protocol) is not int or protocol != HUB_PROTOCOL_VERSION:
+            if type(protocol) is int and protocol > HUB_PROTOCOL_VERSION:
+                raise DesktopError(
+                    format_error("APP-902"),
+                    426,
+                    code="APP-902",
+                )
+            raise DesktopError(
+                "An older BURNRATE background service is still running. "
+                "Quit the old app and stop the old service, then reopen BURNRATE.",
+                code="APP-901",
+            )
+
+    def _unauthenticated_burnrate_check(
+        self, client, port: int, *, check_protocol: bool = True
+    ) -> bool | None:
+        """Verify ``port`` answers as BURNRATE WITHOUT presenting ``access.key``.
+
+        Returns ``None`` when nothing is listening, ``True`` when both ``/healthz``
+        and ``/api/hub/info`` identify BURNRATE, and ``False`` for foreign listeners.
+        """
+        status, protocol = self._unauthenticated_burnrate_probe(client, port)
+        if status is not True:
+            return status
+        if check_protocol:
+            self._validate_protocol_version(protocol)
+        return True
+
+    def _pid_file_allows_bearer(self, port: int) -> bool:
+        """Verify local ``burnrate.pid`` and ``burnrate.port`` ownership before sending Bearer.
+
+        Fail-closed: requires a live verified BURNRATE PID in ``burnrate.pid`` whose bind
+        host allows IPv4 loopback AND either ``burnrate.port == port`` or (when
+        ``burnrate.port`` is absent during an in-place upgrade from an older service) a
+        verified listening port match via kernel TCP table (Windows) or cmdline/environ.
+        """
+        from spend_app import service
+
+        file_pid = self._read_pid_file()
+        if file_pid is None or not _pid_is_verified_burnrate_service(file_pid):
+            return False
+        if not _pid_bind_host_allows_ipv4_loopback(file_pid):
+            return False
+        port_path = self._port_file()
+        recorded_port = service.read_port(port_path)
+        if recorded_port is not None:
+            return recorded_port == port
+        if (
+            port_path.exists()
+            or port_path.is_symlink()
+            or service._is_link_or_surrogate(port_path)
+        ):
+            return False
+        return _verified_service_owns_ipv4_loopback_port(file_pid, port)
+
+    def _allow_bearer_for_port(self, port: int) -> bool:
+        """Fail-closed Bearer gate for all real loopback HTTP calls.
+
+        For real ``httpx.Client`` calls, always requires ``_pid_file_allows_bearer(port)``.
+        For in-memory unit-test transports that monkeypatch ``httpx.Client`` without
+        creating ``run/burnrate.pid`` or ``run/burnrate.port``, permit the injected
+        mock only when neither ownership file is present on disk.
+        """
+        if self._pid_file_allows_bearer(port):
+            return True
+        if httpx.Client is _DEFAULT_HTTPX_CLIENT:
+            return False
+        return not self._has_ownership_files()
+
+    def _health_check_pid(self, port: int) -> int | None:
         from spend_app.local_access import read_local_key
 
-        def health():
-            try:
-                key = read_local_key(self.settings.database_path)
-                options = {"headers": {"Authorization": "Bearer " + key}} if key else {}
-                with httpx.Client(
-                    timeout=2, trust_env=False, follow_redirects=False
-                ) as client:
-                    result = client.get(self.base_url + "/healthz?supervisor=1", **options)
-                    if result.status_code != 200:
+        url = f"http://127.0.0.1:{port}/healthz?supervisor=1"
+        try:
+            key = read_local_key(self.settings.database_path)
+            with httpx.Client(
+                timeout=2, trust_env=False, follow_redirects=False
+            ) as client:
+                if key:
+                    unauth, protocol = self._unauthenticated_burnrate_probe(
+                        client, port
+                    )
+                    if unauth is None:
+                        return None
+                    if not unauth:
                         raise DesktopError(
                             "Another service is using BURNRATE's local port."
                         )
-                    data = result.json()
-                    if (
-                        not isinstance(data, dict)
-                        or data.get("application") != "burnrate"
-                        or data.get("status") != "ok"
-                        or type(data.get("pid")) is not int
-                        or data["pid"] <= 0
-                    ):
+                    self._validate_protocol_version(protocol)
+                    if not self._allow_bearer_for_port(port):
                         raise DesktopError(
                             "Another service is using BURNRATE's local port."
                         )
-                    protocol = data.get("protocolVersion")
-                    if type(protocol) is not int or protocol != HUB_PROTOCOL_VERSION:
-                        if type(protocol) is int and protocol > HUB_PROTOCOL_VERSION:
-                            raise DesktopError(
-                                format_error("APP-902"),
-                                426,
-                                code="APP-902",
-                            )
-                        raise DesktopError(
-                            "An older BURNRATE background service is still running. "
-                            "Quit the old app and stop the old service, then reopen BURNRATE.",
-                            code="APP-901",
-                        )
-                    return True
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                return False
-            except (httpx.HTTPError, ValueError):
-                raise DesktopError(
-                    "BURNRATE's local tracker is not answering correctly."
-                ) from None
+                    options = {"headers": {"Authorization": "Bearer " + key}}
+                else:
+                    options = {}
+                result = client.get(url, **options)
+                if result.status_code != 200:
+                    raise DesktopError(
+                        "Another service is using BURNRATE's local port."
+                    )
+                data = result.json()
+                if (
+                    not isinstance(data, dict)
+                    or data.get("application") != "burnrate"
+                    or data.get("status") != "ok"
+                    or type(data.get("pid")) is not int
+                    or data["pid"] <= 0
+                ):
+                    raise DesktopError(
+                        "Another service is using BURNRATE's local port."
+                    )
+                self._validate_protocol_version(data.get("protocolVersion"))
+                return data["pid"]
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return None
+        except DesktopError:
+            raise
+        except (httpx.HTTPError, ValueError):
+            raise DesktopError(
+                "BURNRATE's local tracker is not answering correctly."
+            ) from None
 
-        if health():
-            return
-        env = dict(
-            os.environ,
-            BURNRATE_PORT=str(self.port),
-            SPEND_DATABASE_PATH=str(self.settings.database_path),
-        )
-        if getattr(sys, "frozen", False):
-            command = [sys.executable, "--service", "--port", str(self.port)]
-        else:
-            python = Path(sys.executable)
-            windowless = (
-                python.with_name("pythonw.exe") if sys.platform == "win32" else python
+    def _health_check(self, port: int) -> bool:
+        return self._health_check_pid(port) is not None
+
+    def _read_supervisor_pid(self, port: int) -> int | None:
+        from spend_app.local_access import read_local_key
+
+        url = f"http://127.0.0.1:{port}/healthz?supervisor=1"
+        try:
+            key = read_local_key(self.settings.database_path)
+            if key and not self._allow_bearer_for_port(port):
+                return None
+            with httpx.Client(
+                timeout=2, trust_env=False, follow_redirects=False
+            ) as client:
+                if key:
+                    unauth = self._unauthenticated_burnrate_check(
+                        client, port, check_protocol=False
+                    )
+                    if unauth is not True:
+                        return None
+                    options = {"headers": {"Authorization": "Bearer " + key}}
+                else:
+                    options = {}
+                result = client.get(url, **options)
+                if result.status_code != 200:
+                    return None
+                data = result.json()
+                if (
+                    isinstance(data, dict)
+                    and data.get("application") == "burnrate"
+                    and type(data.get("pid")) is int
+                    and data["pid"] > 0
+                ):
+                    return data["pid"]
+        except (httpx.HTTPError, ValueError, OSError):
+            return None
+        return None
+
+    def _read_pid_file(self) -> int | None:
+        from spend_app import service
+
+        return service.read_pid(self._pid_file())
+
+    def _adopt_recorded_port(self) -> bool:
+        from spend_app import service
+
+        recorded = service.read_port(self._port_file())
+        if recorded is None or recorded == self.port:
+            return False
+        if not self._pid_file_allows_bearer(recorded):
+            LOGGER.warning(
+                "Ignoring recorded port %s: burnrate.pid is missing or not a verified BURNRATE service.",
+                recorded,
             )
-            command = [
-                str(windowless if windowless.is_file() else python),
-                "-m",
-                "spend_app.service",
-                "--port",
-                str(self.port),
-            ]
-        self.process = subprocess.Popen(
-            command,
-            env=env,
-            cwd=str(Path(__file__).resolve().parents[1]),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW,
-            start_new_session=sys.platform != "win32",
-        )
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            if health():
-                return
-            if self.process.poll() is not None:
-                # An existing service can have won its startup mutex.
-                if health():
+            return False
+        try:
+            pid = self._health_check_pid(recorded)
+            if pid is not None:
+                if not _pid_is_verified_burnrate_service(pid):
+                    LOGGER.warning(
+                        "Refusing to adopt recorded port %s: PID %s is not a verified BURNRATE service.",
+                        recorded,
+                        pid,
+                    )
+                    return False
+                self._set_port(recorded)
+                return True
+        except DesktopError as exc:
+            if exc.code in {"APP-901", "APP-902"}:
+                raise
+        return False
+
+    def _terminate_spawned_child(self) -> None:
+        """Terminate and reap ``self.process`` cleanly before retrying a fallback port."""
+        proc = self.process
+        self.process = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                terminate = getattr(proc, "terminate", None)
+                if callable(terminate):
+                    terminate()
+                wait = getattr(proc, "wait", None)
+                if callable(wait):
+                    try:
+                        wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        kill = getattr(proc, "kill", None)
+                        if callable(kill):
+                            kill()
+                        try:
+                            wait(timeout=2.0)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
+            else:
+                wait = getattr(proc, "wait", None)
+                if callable(wait):
+                    try:
+                        wait(timeout=0.5)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def _is_loopback_port_available(port: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if sys.platform == "win32":
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    except OSError:
+                        pass
+            else:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                except OSError:
+                    pass
+            try:
+                sock.bind(("127.0.0.1", port))
+                return True
+            except OSError:
+                return False
+
+    def _find_available_fallback_port(
+        self, *, exclude: set[int] | None = None
+    ) -> int | None:
+        excluded = exclude or set()
+        for candidate in range(FALLBACK_PORT_START, FALLBACK_PORT_END + 1):
+            if candidate == self.port or candidate in excluded:
+                continue
+            if self._is_loopback_port_available(candidate):
+                return candidate
+        return None
+
+    def ensure_service(self) -> None:
+        with self._lifecycle_lock:
+            original_port = self.port
+            foreign_error: DesktopError | None = None
+            try:
+                if self._health_check(self.port):
                     return
-                raise DesktopError(
-                    "The tracker could not start. See BURNRATE's dashboard.log."
+            except DesktopError as exc:
+                # Never fall back when an actual BURNRATE service has a protocol mismatch.
+                if exc.code in {"APP-901", "APP-902"} or not self.allow_port_fallback:
+                    raise
+                foreign_error = exc
+
+            if self.allow_port_fallback and self._adopt_recorded_port():
+                return
+
+            tried_ports: set[int] = set()
+            if foreign_error is not None:
+                tried_ports.add(original_port)
+                candidate = self._find_available_fallback_port(exclude=tried_ports)
+                if candidate is None:
+                    raise foreign_error
+                LOGGER.warning(
+                    "Local port %s is occupied by another service; falling back to port %s",
+                    self.port,
+                    candidate,
                 )
-            time.sleep(0.25)
-        raise DesktopError(
-            "The tracker is taking longer to start. Please retry shortly."
-        )
+                self._set_port(candidate)
+
+            overall_deadline = time.monotonic() + 45
+            while True:
+                tried_ports.add(self.port)
+                env = dict(
+                    os.environ,
+                    BURNRATE_PORT=str(self.port),
+                    BURNRATE_DATA_ROOT=str(self.settings.database_path.parent),
+                    SPEND_DATABASE_PATH=str(self.settings.database_path),
+                )
+                if getattr(sys, "frozen", False):
+                    command = [sys.executable, "--service", "--port", str(self.port)]
+                else:
+                    python = Path(sys.executable)
+                    windowless = (
+                        python.with_name("pythonw.exe")
+                        if sys.platform == "win32"
+                        else python
+                    )
+                    command = [
+                        str(windowless if windowless.is_file() else python),
+                        "-m",
+                        "spend_app.service",
+                        "--port",
+                        str(self.port),
+                    ]
+                self.process = subprocess.Popen(
+                    command,
+                    env=env,
+                    cwd=str(Path(__file__).resolve().parents[1]),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                    start_new_session=sys.platform != "win32",
+                )
+
+                port_contested = False
+                while time.monotonic() < overall_deadline:
+                    try:
+                        if self._health_check(self.port):
+                            return
+                    except DesktopError as exc:
+                        if exc.code in {"APP-901", "APP-902"}:
+                            self._terminate_spawned_child()
+                            raise
+                        if self.allow_port_fallback:
+                            foreign_error = exc
+                            port_contested = True
+                            break
+                        self._terminate_spawned_child()
+                        raise
+                    if self.process.poll() is not None:
+                        # An existing service can have won its startup mutex.
+                        try:
+                            if self._health_check(self.port):
+                                return
+                        except DesktopError as exc:
+                            if exc.code in {"APP-901", "APP-902"}:
+                                raise
+                            if self.allow_port_fallback:
+                                foreign_error = exc
+                                port_contested = True
+                                break
+                            raise
+                        if self.allow_port_fallback and self._adopt_recorded_port():
+                            return
+                        if self.allow_port_fallback and not self._is_loopback_port_available(
+                            self.port
+                        ):
+                            port_contested = True
+                            break
+                        if self.port != original_port:
+                            self._set_port(original_port)
+                        raise DesktopError(
+                            "The tracker could not start. See BURNRATE's dashboard.log."
+                        )
+                    time.sleep(0.25)
+
+                if port_contested and self.allow_port_fallback:
+                    self._terminate_spawned_child()
+                    if time.monotonic() >= overall_deadline:
+                        break
+                    next_candidate = self._find_available_fallback_port(exclude=tried_ports)
+                    if next_candidate is not None:
+                        LOGGER.warning(
+                            "Fallback port %s became occupied during startup; retrying on port %s",
+                            self.port,
+                            next_candidate,
+                        )
+                        self._set_port(next_candidate)
+                        continue
+                    if self.port != original_port:
+                        self._set_port(original_port)
+                    raise foreign_error or DesktopError(
+                        "Another service is using BURNRATE's local port."
+                    )
+
+                break
+
+            if self.port != original_port:
+                self._set_port(original_port)
+            raise DesktopError(
+                "The tracker is taking longer to start. Please retry shortly."
+            )
+
+    def restart_service(self) -> dict:
+        from spend_app import service
+        from spend_app.connection_paths import is_name_surrogate
+
+        with self._lifecycle_lock:
+            live_health_pids: list[int] = []
+            health_pid = self._read_supervisor_pid(self.port)
+            if health_pid is not None:
+                live_health_pids.append(health_pid)
+            if self.allow_port_fallback:
+                recorded = service.read_port(self._port_file())
+                if recorded is not None and recorded != self.port:
+                    recorded_pid = self._read_supervisor_pid(recorded)
+                    if recorded_pid is not None and recorded_pid not in live_health_pids:
+                        live_health_pids.append(recorded_pid)
+
+            for pid in live_health_pids:
+                if type(pid) is not int or pid <= 1 or pid == os.getpid():
+                    LOGGER.warning(
+                        "Refusing to terminate PID %s: invalid or current process.",
+                        pid,
+                    )
+                    return {
+                        "ok": False,
+                        "error": "Could not verify the running service process; refusing to terminate it.",
+                    }
+                cmdline = _read_process_command_line(pid)
+                if _is_burnrate_service_cmdline(cmdline):
+                    stopped = _terminate_verified_pid(
+                        pid, timeout=10.0, proc=self.process
+                    )
+                    if not stopped and _pid_is_running(pid):
+                        LOGGER.warning(
+                            "Verified BURNRATE service PID %s did not exit within timeout.",
+                            pid,
+                        )
+                        return {
+                            "ok": False,
+                            "error": "The existing BURNRATE service did not stop in time.",
+                        }
+                else:
+                    if cmdline is None and not _pid_is_running(pid):
+                        continue
+                    LOGGER.warning(
+                        "Refusing to terminate PID %s: process could not be verified as a BURNRATE service.",
+                        pid,
+                    )
+                    return {
+                        "ok": False,
+                        "error": "Could not verify the running service process; refusing to terminate an unrelated process.",
+                    }
+
+            file_pid = self._read_pid_file()
+            if file_pid is not None and file_pid not in live_health_pids:
+                if type(file_pid) is not int or file_pid <= 1 or file_pid == os.getpid():
+                    LOGGER.warning(
+                        "Ignoring stale burnrate.pid PID %s: invalid or current process.",
+                        file_pid,
+                    )
+                else:
+                    cmdline = _read_process_command_line(file_pid)
+                    if _is_burnrate_service_cmdline(cmdline):
+                        stopped = _terminate_verified_pid(
+                            file_pid, timeout=10.0, proc=self.process
+                        )
+                        if not stopped and _pid_is_running(file_pid):
+                            LOGGER.warning(
+                                "Verified BURNRATE service PID %s did not exit within timeout.",
+                                file_pid,
+                            )
+                            return {
+                                "ok": False,
+                                "error": "The existing BURNRATE service did not stop in time.",
+                            }
+                    else:
+                        if cmdline is not None or _pid_is_running(file_pid):
+                            LOGGER.warning(
+                                "Ignoring stale burnrate.pid PID %s: process could not be verified as a BURNRATE service.",
+                                file_pid,
+                            )
+
+            stopped_path = self._stopped_file()
+            try:
+                if (
+                    not stopped_path.parent.is_symlink()
+                    and not is_name_surrogate(stopped_path.parent)
+                    and not stopped_path.is_symlink()
+                    and not is_name_surrogate(stopped_path)
+                ):
+                    stopped_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+            with self._auth_lock:
+                self._session_token = None
+            self.process = None
+
+            try:
+                self.ensure_service()
+            except DesktopError as exc:
+                result: dict = {"ok": False, "error": str(exc)}
+                if exc.code:
+                    result["code"] = exc.code
+                return result
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "error": str(exc) or "Could not restart the local service.",
+                }
+            return {"ok": True, "port": self.port}
 
 
 def demo_report(period="today", machine="all") -> dict:
@@ -1066,6 +2267,9 @@ def demo_entity(
 class DemoClient:
     def ensure_service(self):
         pass
+
+    def restart_service(self) -> dict:
+        return {"ok": False, "error": "Service restart is disabled in demo mode."}
 
     def snapshot(self, period, machine):
         return copy.deepcopy(demo_report(period, machine))
@@ -2240,7 +3444,10 @@ def main(
     if not demo:
         load_user_env()
     settings = settings or load_settings()
-    port = port if port is not None else int(os.getenv("BURNRATE_PORT", "17331"))
+    env_port = (os.getenv("BURNRATE_PORT") or "").strip()
+    explicit_port = port is not None or bool(env_port)
+    port = port if port is not None else int(env_port or "17331")
+    allow_fallback = not explicit_port
     if os.getenv("BURNRATE_TK_FALLBACK") != "1":
         if smoke_test and os.getenv("GITHUB_ACTIONS") == "true":
             # GitHub Actions Windows runners execute in headless Session 0 where
@@ -2254,7 +3461,12 @@ def main(
             if '<symbol id="claude"' not in load_tab_html():
                 return 1
             bridge = DesktopBridge(
-                DemoClient() if demo else NativeClient(settings, port), demo=demo
+                DemoClient()
+                if demo
+                else NativeClient(
+                    settings, port, allow_port_fallback=allow_fallback
+                ),
+                demo=demo,
             )
             probe = bridge.fetch_usage("today", "all")
             if (
@@ -2275,7 +3487,11 @@ def main(
             if run_webview is not None:
                 try:
                     return run_webview(
-                        DemoClient() if demo else NativeClient(settings, port),
+                        DemoClient()
+                        if demo
+                        else NativeClient(
+                            settings, port, allow_port_fallback=allow_fallback
+                        ),
                         preferences=None
                         if demo
                         else settings.database_path.parent / "native-window.json",
@@ -2300,7 +3516,9 @@ def main(
         ) from exc
     window = UsageWindow(
         root,
-        DemoClient() if demo else NativeClient(settings, port),
+        DemoClient()
+        if demo
+        else NativeClient(settings, port, allow_port_fallback=allow_fallback),
         preferences=None
         if demo
         else settings.database_path.parent / "native-window.json",

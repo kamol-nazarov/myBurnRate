@@ -11,6 +11,7 @@ Claude Desktop and Claude Code cache on disk, or from Traycer.
 
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import os
@@ -965,11 +966,14 @@ def _zai_coding_plan_keys() -> list[str]:
         read(home / ".config" / "glm-acp-agent" / "credentials.json", "z_ai_api_key"),
     ]
     keys = list(dict.fromkeys(key.strip() for key in keys if isinstance(key, str) and key.strip()))
-    keys.sort(key=lambda key: key != _ZAI_ACCEPTED_KEY["key"])
+    with _ZAI_ACCEPTED_KEY_LOCK:
+        accepted_key = _ZAI_ACCEPTED_KEY["key"]
+    keys.sort(key=lambda key: key != accepted_key)
     return keys
 
 
 _ZAI_ACCEPTED_KEY: dict = {"key": None}
+_ZAI_ACCEPTED_KEY_LOCK = threading.Lock()
 
 
 def _zai_rejected(response: httpx.Response, payload) -> bool:
@@ -1004,7 +1008,8 @@ def _zai_limits_uncached() -> dict:
                 continue
             response.raise_for_status()
             payload = body if isinstance(body, dict) else {}
-            _ZAI_ACCEPTED_KEY["key"] = token
+            with _ZAI_ACCEPTED_KEY_LOCK:
+                _ZAI_ACCEPTED_KEY["key"] = token
             break
     except Exception as exc:
         return {"key": "opencode", "name": "Z.AI Coding Plan", "status": "error", "windows": [], "detail": f"Z.AI quota lookup failed ({type(exc).__name__}).", **_throttle_fields(exc)}
@@ -1326,8 +1331,21 @@ def _traycer_sender() -> tuple[str, str] | None:
 
 
 TRAYCER_PROFILE_RETRY_SECONDS = 15 * 60
+TRAYCER_PROFILE_WAIT_OTHER_TIMEOUT_SECONDS = 10.0
 _TRAYCER_PROFILE_BREAKER: dict[str, float] = {"until": 0.0}
 _TRAYCER_PROFILE_LOCK = threading.Lock()
+
+
+class _TraycerInFlight:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: dict | None = None
+        self.error: BaseException | None = None
+
+
+_TRAYCER_PROFILE_IN_FLIGHT: dict[str, _TraycerInFlight] = {}
 
 
 def reset_traycer_profile_breaker() -> None:
@@ -1336,21 +1354,61 @@ def reset_traycer_profile_breaker() -> None:
 
 
 def _traycer_profile_rate_limits(harness: str) -> dict:
-    # Circuit breaker: while Traycer is unavailable (it is intentionally
-    # disabled on this machine) every 90-second poll would otherwise spawn
-    # the CLI twice and, when it hangs, block the poll for up to 40 s. After
-    # a failure the CLI path is skipped for 15 minutes; the collectors fall
-    # through to their other sources immediately, and the path is retried
-    # automatically so it recovers as soon as Traycer returns.
-    with _TRAYCER_PROFILE_LOCK:
-        if time.monotonic() < _TRAYCER_PROFILE_BREAKER["until"]:
-            raise RuntimeError("Experimental Traycer CLI profile-rate-limits is paused after a failure")
-    try:
-        return _traycer_profile_rate_limits_uncached(harness)
-    except Exception:
+    # Circuit breaker + single-flight coalescing: while Traycer is unavailable
+    # (it is intentionally disabled on this machine) every 90-second poll would
+    # otherwise spawn the CLI twice and, when it hangs, block the poll for up
+    # to 40 s. After a failure the CLI path is skipped for 15 minutes; the
+    # collectors fall through to their other sources immediately, and the path
+    # is retried automatically so it recovers as soon as Traycer returns.
+    # Concurrent callers for the same harness share one in-flight invocation,
+    # and callers for another harness wait (bounded) for the active probe to
+    # complete so claude-code and grok never spawn duplicate 20 s subprocesses
+    # at once and any failure opens the breaker before a second subprocess can
+    # launch.
+    while True:
+        wait_same: _TraycerInFlight | None = None
+        wait_other: _TraycerInFlight | None = None
+        flight: _TraycerInFlight | None = None
         with _TRAYCER_PROFILE_LOCK:
-            _TRAYCER_PROFILE_BREAKER["until"] = time.monotonic() + TRAYCER_PROFILE_RETRY_SECONDS
-        raise
+            if time.monotonic() < _TRAYCER_PROFILE_BREAKER["until"]:
+                raise RuntimeError("Experimental Traycer CLI profile-rate-limits is paused after a failure")
+            existing = _TRAYCER_PROFILE_IN_FLIGHT.get(harness)
+            if existing is not None:
+                wait_same = existing
+            elif _TRAYCER_PROFILE_IN_FLIGHT:
+                wait_other = next(iter(_TRAYCER_PROFILE_IN_FLIGHT.values()))
+            else:
+                flight = _TraycerInFlight()
+                _TRAYCER_PROFILE_IN_FLIGHT[harness] = flight
+
+        if wait_same is not None:
+            if not wait_same.event.wait(timeout=TRAYCER_PROFILE_WAIT_OTHER_TIMEOUT_SECONDS):
+                raise TimeoutError("Traycer profile rate-limit probe timed out.")
+            if wait_same.error is not None:
+                raise wait_same.error
+            return copy.deepcopy(wait_same.result) if wait_same.result is not None else {}
+
+        if wait_other is not None:
+            if not wait_other.event.wait(timeout=TRAYCER_PROFILE_WAIT_OTHER_TIMEOUT_SECONDS):
+                raise TimeoutError("Traycer profile rate-limit probe timed out.")
+            continue
+
+        assert flight is not None
+        try:
+            result = _traycer_profile_rate_limits_uncached(harness)
+            flight.result = result
+            return copy.deepcopy(result)
+        except BaseException as exc:
+            flight.error = exc
+            if isinstance(exc, Exception):
+                with _TRAYCER_PROFILE_LOCK:
+                    _TRAYCER_PROFILE_BREAKER["until"] = time.monotonic() + TRAYCER_PROFILE_RETRY_SECONDS
+            raise
+        finally:
+            with _TRAYCER_PROFILE_LOCK:
+                if _TRAYCER_PROFILE_IN_FLIGHT.get(harness) is flight:
+                    _TRAYCER_PROFILE_IN_FLIGHT.pop(harness, None)
+            flight.event.set()
 
 
 def traycer_cli_enabled(environ=None) -> bool:
@@ -1420,6 +1478,19 @@ def _claude_limits_via_traycer() -> dict:
         pass
     try:
         return _claude_from_traycer_result(_traycer_profile_rate_limits("claude"))
+    except TimeoutError as exc:
+        cached = _claude_limits_uncached()
+        if cached.get("status") == "exact":
+            return cached
+        return {
+            **cached,
+            "status": "error",
+            "timedOut": True,
+            "detail": (
+                "Experimental Traycer CLI profile-rate-limits Claude quota lookup "
+                f"timed out ({type(exc).__name__}); it will retry after backoff."
+            ),
+        }
     except Exception:
         return _claude_limits_uncached()
 
@@ -1564,6 +1635,19 @@ def _grok_limits_uncached(log_path: Path | None = None, *, now: datetime | None 
         if payload.get("status") != "exact":
             payload["detail"] = f"{local.get('detail')} {payload.get('detail')}"
         return payload
+    except TimeoutError as exc:
+        return {
+            "key": "grok",
+            "name": "Grok Build",
+            "status": "error",
+            "timedOut": True,
+            "windows": [],
+            "detail": (
+                f"{local.get('detail')} Experimental Traycer CLI profile-rate-limits "
+                f"Grok Build quota lookup timed out ({type(exc).__name__}); "
+                "it will retry after backoff."
+            ),
+        }
     except Exception as exc:
         return {
             "key": "grok",

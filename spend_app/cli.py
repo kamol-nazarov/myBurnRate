@@ -239,17 +239,79 @@ def _cmd_serve(host: str, port: int) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if type(port) is not int or not (1 <= port <= 65535):
+        print(f"invalid port {port}", file=sys.stderr)
+        return 2
     import uvicorn
 
-    print(f"BURNRATE listening on http://{host}:{port}/", flush=True)
-    uvicorn.run(
-        "spend_app.api:app",
+    from spend_app import service
+
+    uvicorn_kwargs = dict(
         host=host,
         port=port,
         log_level="info",
         proxy_headers=bool(proxies),
         forwarded_allow_ips=list(proxies) if proxies else None,
+        timeout_graceful_shutdown=25,
     )
+    cleaned_host = service._clean_host(host).lower()
+    if cleaned_host in {"127.0.0.1", "localhost"} and service._is_real_uvicorn_run(uvicorn):
+        sockets = service.bind_listen_sockets(host, port)
+        mutex = False
+        pid_path: Path | None = None
+        port_path: Path | None = None
+        try:
+            if service.sockets_bind_ipv4_loopback(sockets):
+                try:
+                    mutex = service.acquire_mutex(service.mutex_name())
+                except OSError:
+                    mutex = False
+                if mutex:
+                    port_path = service.write_port(port)
+                    pid_path = service.write_pid()
+            print(f"BURNRATE listening on http://{host}:{port}/", flush=True)
+            config = uvicorn.Config("spend_app.api:app", **uvicorn_kwargs)
+            try:
+                uvicorn.Server(config).run(sockets=sockets)
+            except KeyboardInterrupt:
+                pass
+        finally:
+            for sock in sockets:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            try:
+                if mutex:
+                    rdir = service.run_dir()
+                    if not service._is_link_or_surrogate(rdir):
+                        if pid_path is not None:
+                            if (
+                                not service._is_link_or_surrogate(pid_path)
+                                and service.read_pid(pid_path) == os.getpid()
+                            ):
+                                pid_path.unlink(missing_ok=True)
+                                if (
+                                    port_path is not None
+                                    and not service._is_link_or_surrogate(port_path)
+                                    and service.read_port(port_path) == port
+                                ):
+                                    port_path.unlink(missing_ok=True)
+                        elif (
+                            port_path is not None
+                            and not service._is_link_or_surrogate(port_path)
+                            and service.read_port(port_path) == port
+                        ):
+                            port_path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+            finally:
+                if mutex:
+                    service.release_mutex(mutex)
+        return 0
+
+    print(f"BURNRATE listening on http://{host}:{port}/", flush=True)
+    uvicorn.run("spend_app.api:app", **uvicorn_kwargs)
     return 0
 
 
@@ -265,7 +327,7 @@ def main() -> int:
 
 
 def _main() -> int:
-    parser = argparse.ArgumentParser(prog="burnrate")
+    parser = argparse.ArgumentParser(prog="burnrate", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("init", aliases=["init-db"], help="Create the local database")
@@ -273,7 +335,11 @@ def _main() -> int:
         "doctor",
         help="Check Python, timezone data, existing database, pricing, desktop assets, and localhost bind",
     )
-    serve = subparsers.add_parser("serve", help="Run the local API service on 127.0.0.1")
+    serve = subparsers.add_parser(
+        "serve",
+        help="Run the local API service on 127.0.0.1",
+        allow_abbrev=False,
+    )
     serve.add_argument("--host", default=os.environ.get("BURNRATE_HOST") or DEFAULT_SERVE_HOST)
     serve.add_argument("--port", default=DEFAULT_SERVE_PORT, type=int)
     backfill = subparsers.add_parser(
