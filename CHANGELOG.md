@@ -9,6 +9,23 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.16] - Unreleased
+
+### Added
+
+- **Broader first-run local harness detection, one-click Connect All & inline plan confirmation.** First-run onboarding now probes 8 local harnesses with strict existence-only checks (no credential reads or network calls), separates default-folder connections from non-default profile candidates and manual-only tools, supports one-click **Connect all detected**, and adds inline plan confirmation with strict `Decimal` validation and dirty-input preservation.
+- **Actionable one-click recovery buttons & live pricing refresh.** Added direct recovery CTAs across the HUD and Settings for `hub_rejected` (Sign in again), `hub_unreachable` (Retry sync now with pending unsynced event counts and next-retry ETA), `APP-901` (Restart service), rejected or expired API keys (Update API key), and unpriced models (`POST /api/spend/pricing/refresh` with immutable `PricingEngine` snapshots, atomic table swaps, cache invalidation, and `CollectorWorker` pricing reload).
+- **Opt-in global quick-peek hotkey, Diagnostics repair & redacted support bundle export.** Added an opt-in (off by default) global quick-peek shortcut (`spend_app/native_hotkey.py`), one-click Diagnostics health checks and safe repair actions (`spend_app/diagnostics_repair.py`), and a strictly read-only, offline `.zip` support bundle export with symlink/traversal guards and percent-decoded cross-line, prefixed environment variable, camelCase auth field, and self-hosted hub URL redaction.
+- **Cloud `/readyz` readiness probe & graceful pre-drain shutdown.** Added `GET`/`HEAD /readyz` verifying strict read-only non-empty `auth.db` schema, `spend_app.cloud.serve` (`DrainingServer`) for `SIGTERM` pre-drain with `503 Retry-After: 5` on non-probe traffic, Caddy `/readyz` health checks, `stop_grace_period: 45s`, and bounded idempotent `CollectionScheduler.shutdown()`.
+
+### Changed
+
+- **Sync backoff & circuit breaker.** Added exponential backoff (`30s`–`900s`) with jitter, strict `429`/`503 Retry-After` honoring, `hub_rejected` circuit breaking with token-fingerprinted state and automatic reset on credential updates or `POST /api/sync/backoff/reset`, and lock-protected manual sync backoff resets.
+- **Parallel quota polling & thread-safe caching.** Moved quota polling to per-lane daemon threads with per-provider deadlines, hung-lane deduplication, healthy overlap coalescing, exponential failure backoff preserved across automatic background nudges and cleared on manual refreshes, lock-free profile lookups, and bounded Traycer/Z.AI caching.
+- **SQLite read/write separation, WAL maintenance & corrupt-DB recovery.** Added `connect_readonly()` with post-crash WAL/hot-journal fallback, periodic `PASSIVE` WAL checkpoints + `PRAGMA optimize`, verified daily backups skipping empty databases, leaf-locked atomic corrupt-DB quarantine/backup restore with baseline schema seeding, and mid-process adapter cache invalidation.
+- **Desktop self-healing & local listener security.** Added pre-bound dual-stack socket ownership (`SO_REUSEADDR` on POSIX, `SO_EXCLUSIVEADDRUSE` on Windows, IPv6-disabled `localhost` fallback), dynamic loopback port discovery (`run/burnrate.port`) with non-IPv4-loopback `"0"` sentinel, default-root-normalized service mutexes, fail-closed PID + explicit `127.0.0.1` + Windows `iphlpapi` verification before sending local Bearer tokens, verified-PID `restart_service()`, Windows `PowerResumeWatcher`, `WebViewCrashGuard`, and 64-bit Win32 `WinDLL` prototypes.
+- **Modularized UI & desktop window monoliths and parallel CI tests.** Decomposed `spend_app/wealthfront_ui.html` into 27 LF-enforced partials under `spend_app/ui/` with a deterministic `spend_app/ui/build.py --check` bundler, modularized `spend_app/wealthfront_window.py` into `spend_app/wealthfront/*` with a monkeypatch-safe façade, and parallelized CI pytest with `pytest-xdist` (`-n auto --dist loadscope`).
+
 ## [0.6.15] - 2026-12-04
 
 ### Fixed
