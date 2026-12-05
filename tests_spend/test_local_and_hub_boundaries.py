@@ -116,9 +116,21 @@ def test_benchmark_uses_authorized_json_api(tmp_path):
     script = Path(__file__).resolve().parents[1] / "scripts" / "Bench-Burnrate.ps1"
     fixture_env = {
         name: os.environ[name]
-        for name in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "COMSPEC", "ProgramFiles", "USERPROFILE")
+        for name in (
+            "PATH",
+            "SYSTEMROOT",
+            "WINDIR",
+            "SystemDrive",
+            "TEMP",
+            "TMP",
+            "COMSPEC",
+            "ProgramFiles",
+            "USERPROFILE",
+        )
         if name in os.environ
     }
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
+    fixture_env["PSModulePath"] = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
     fixture_env["BURNRATE_DATA_ROOT"] = str(tmp_path)
     with FastThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
         serving = Thread(target=server.serve_forever, daemon=True)

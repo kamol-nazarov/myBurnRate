@@ -12,7 +12,13 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from spend_app import native_geometry, native_glass, native_hotkey, native_recovery
+from spend_app import (
+    native_geometry,
+    native_glass,
+    native_hotkey,
+    native_memory,
+    native_recovery,
+)
 from spend_app.native_activation import ActivationListener, signal_running_instance
 from spend_app.native_alerts import QuotaWatcher
 from spend_app.native_autoupdate import UpdateChecker
@@ -217,6 +223,11 @@ class WindowHost:
             on_recover=self._on_webview_crash,
             run_on_ui_fn=_wf_attr("run_on_ui", run_on_ui),
         )
+        self.memory_manager = native_memory.WebViewMemoryManager(
+            label="main",
+            run_on_ui_fn=_wf_attr("run_on_ui", run_on_ui),
+            is_hidden_fn=lambda: not self.quitting and not self.is_visible(),
+        )
 
     # -- state -------------------------------------------------------------
 
@@ -262,6 +273,11 @@ class WindowHost:
     # -- show / hide / quit ------------------------------------------------
 
     def show(self) -> None:
+        if self.memory_manager is not None:
+            try:
+                self.memory_manager.resume(getattr(self.window, "native", None))
+            except Exception:
+                LOGGER.debug("Main WebView2 resume skipped", exc_info=True)
         try:
             self.window.show()
             if sys.platform == "win32" and self.hwnd:
@@ -279,6 +295,11 @@ class WindowHost:
             self.window.hide()
         except Exception:
             LOGGER.debug("Hide skipped", exc_info=True)
+        if self.memory_manager is not None and not self.quitting:
+            try:
+                self.memory_manager.schedule_suspend(getattr(self.window, "native", None))
+            except Exception:
+                LOGGER.debug("Main WebView2 suspend schedule skipped", exc_info=True)
 
     def open_full(self) -> None:
         """Bring up the full window, putting the tab away."""
@@ -439,6 +460,8 @@ class WindowHost:
             self.power_resume.dispose()
         if self.crash_guard is not None:
             self.crash_guard.dispose()
+        if self.memory_manager is not None:
+            self.memory_manager.dispose()
         if self.tray is not None:
             self.tray.dispose()
 
@@ -499,6 +522,11 @@ class WindowHost:
                 self.crash_guard.attach(getattr(self.window, "native", None))
             except Exception:
                 LOGGER.debug("Post-crash WebView2 guard re-attach skipped", exc_info=True)
+        if self.memory_manager is not None:
+            try:
+                self.memory_manager.attach(getattr(self.window, "native", None))
+            except Exception:
+                LOGGER.debug("Post-crash WebView2 memory attach skipped", exc_info=True)
         if self.bridge.glass_enabled:
             try:
                 self.set_glass(True)
@@ -672,6 +700,11 @@ class WindowHost:
                 self.crash_guard.attach(native)
             except Exception:
                 LOGGER.debug("Main WebView2 crash guard attach skipped", exc_info=True)
+        if self.memory_manager is not None:
+            try:
+                self.memory_manager.attach(native)
+            except Exception:
+                LOGGER.debug("Main WebView2 memory manager attach skipped", exc_info=True)
 
     def _create_tray(self, native) -> None:
         tooltip = "BURNRATE" + (" · Sample data" if self.bridge.demo else "")
@@ -759,13 +792,17 @@ class WindowHost:
                 self.power_resume.start()
             except Exception:
                 LOGGER.debug("Power resume watcher start skipped", exc_info=True)
-        if self.crash_guard is not None:
-            native = getattr(self.window, "native", None)
-            if native is not None:
-                try:
-                    self.crash_guard.attach(native)
-                except Exception:
-                    LOGGER.debug("Main WebView2 crash guard attach skipped", exc_info=True)
+        native = getattr(self.window, "native", None)
+        if self.crash_guard is not None and native is not None:
+            try:
+                self.crash_guard.attach(native)
+            except Exception:
+                LOGGER.debug("Main WebView2 crash guard attach skipped", exc_info=True)
+        if self.memory_manager is not None and native is not None:
+            try:
+                self.memory_manager.attach(native)
+            except Exception:
+                LOGGER.debug("Main WebView2 memory manager attach skipped", exc_info=True)
 
     def _notify_update(self, version: str) -> None:
         if self.tray is not None:
@@ -1189,6 +1226,8 @@ def run_webview(
     storage_dir.mkdir(parents=True, exist_ok=True)
 
     gui_backend = "edgechromium" if sys.platform == "win32" else None
+    if sys.platform == "win32":
+        native_memory.configure_webview2_browser_args()
     try:
         webview.start(
             gui=gui_backend,

@@ -1,12 +1,10 @@
 import pytest
 import json
 import sqlite3
-from datetime import UTC, datetime
 from pathlib import Path
 
 from spend_app.adapters.zcode_local import ingest, parse_database
 from spend_app.db import connect
-from spend_app.limits import _zcode_active_sessions
 from spend_app.pricing import PricingEngine
 
 
@@ -176,47 +174,6 @@ def test_prompt_tables_are_not_queried_and_content_is_not_stored(tmp_path: Path)
         ]
     assert all("SECRET_PROMPT_DO_NOT_STORE" not in blob for blob in blobs)
     assert all("C:/Dev/ExampleProject" not in blob for blob in blobs)
-
-
-def test_completed_or_stale_zcode_turn_is_not_live(tmp_path: Path) -> None:
-    path = tmp_path / "zcode.sqlite"
-    now = datetime(2026, 9, 4, 12, tzinfo=UTC)
-    current_ms = int(now.timestamp() * 1000)
-    stale_ms = current_ms - 7 * 3600 * 1000
-    with sqlite3.connect(path) as connection:
-        connection.executescript(
-            """
-            CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT,time_updated INTEGER,time_archived INTEGER);
-            CREATE TABLE turn_usage(session_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER);
-            CREATE TABLE model_usage(session_id TEXT,turn_id TEXT,model_id TEXT,status TEXT,started_at INTEGER);
-            """
-        )
-        connection.executemany(
-            "INSERT INTO session VALUES(?,?,?,?)",
-            (
-                ("live", "Live ZCode task", current_ms - 1_000, None),
-                ("done", "Completed ZCode task", current_ms - 1_000, None),
-                ("stale", "Stale ZCode task", stale_ms, None),
-            ),
-        )
-        connection.executemany(
-            "INSERT INTO turn_usage VALUES(?,?,?,?,?)",
-            (
-                ("live", "turn-1", "running", current_ms - 60_000, None),
-                ("done", "turn-2", "completed", current_ms - 60_000, current_ms - 10_000),
-                ("stale", "turn-3", "running", stale_ms - 60_000, None),
-            ),
-        )
-        connection.executemany(
-            "INSERT INTO model_usage VALUES(?,?,?,?,?)",
-            (
-                ("live", "turn-1", "glm-5.3-flash", "running", current_ms - 59_000),
-                ("done", "turn-2", "glm-5.3-flash", "completed", current_ms - 59_000),
-                ("stale", "turn-3", "glm-5.3-flash", "running", stale_ms),
-            ),
-        )
-    sessions = _zcode_active_sessions(path, now=now)
-    assert [row["sessionId"] for row in sessions] == ["live:turn-1"]
 
 
 def test_zcode_account_plan_counts_and_foreign_cli_does_not() -> None:

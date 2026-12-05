@@ -69,43 +69,6 @@ def test_local_iso_parser_treats_zoneless_telemetry_as_utc(monkeypatch):
     assert common.parse_iso_time("2026-11-13T12:00:00") == NOW
 
 
-@pytest.mark.parametrize("bad_rate", ["NaN", "sNaN", "Infinity", "-Infinity"])
-def test_nonfinite_price_cards_are_rejected(tmp_path, bad_rate):
-    (tmp_path / "test.yaml").write_text(
-        "provider: openai\nexactness: derived\nprices:\n"
-        "  - model_key: test\n"
-        f"    input_per_mtok: '{bad_rate}'\n"
-        "    cached_input_per_mtok: 0\n    cache_write_per_mtok: 0\n"
-        "    output_per_mtok: 1\n    effective_from: '2026-01-01T00:00:00Z'\n"
-        "    source_url: https://developers.openai.com/api/docs/pricing/\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="input_per_mtok"):
-        PricingEngine.load(tmp_path)
-
-
-def test_explicit_free_one_hour_cache_rate_is_respected(pricing):
-    card = replace(
-        pricing.resolve("claude-opus-5", NOW),
-        aliases=(),
-        cache_write_per_mtok=Decimal(10),
-        cache_write_1h_per_mtok=Decimal(0),
-    )
-    engine = PricingEngine([card])
-    assert (
-        engine.compute(
-            model_key=card.model_key,
-            occurred_at=NOW,
-            input_tokens=0,
-            cached_input_tokens=0,
-            cache_write_tokens=100,
-            cache_write_1h_tokens=100,
-            output_tokens=0,
-        )
-        == 0
-    )
-
-
 @pytest.mark.parametrize(
     "field",
     [

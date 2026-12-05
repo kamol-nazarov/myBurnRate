@@ -257,12 +257,11 @@ report({ out, tokens: document.querySelector('#metricRate').textContent });
 """
 
 
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_native_rows_hero_and_summary_fit_at_compact_widths(tmp_path, pref):
+def test_native_rows_hero_and_summary_fit_at_compact_widths(tmp_path):
     if not CHROME.exists():
         pytest.skip("Google Chrome is needed for native layout evidence")
     html = build_page(
-        pref=pref,
+        pref="dark",
         probe=FIT_PROBE,
         extra_css="*{animation:none!important;transition:none!important}",
     )

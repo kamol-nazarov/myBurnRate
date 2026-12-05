@@ -54,21 +54,17 @@ COMPLETE = dict(input_tokens=100, cache_read_input_tokens=20, cache_creation_inp
 
 @pytest.mark.parametrize('reverse', [False, True])
 def test_r3_separate_partial_files_share_known_components(reverse):
-    observations = claude(COMPLETE) + claude({'output_tokens': 40}, 2)
+    groups = [claude(COMPLETE), claude({'output_tokens': 40}, 2)]
+    if reverse:
+        groups.reverse()
     db = FakeEventDB()
-    save(db, reconcile(db, list(reversed(observations)) if reverse else observations))
-    assert total(db) == 210
-    assert next(iter(db.events.values()))['telemetry_complete']
-
-
-def test_r5_omitted_one_hour_duration_survives_restart():
-    db = FakeEventDB()
-    save(db, reconcile(db, claude(COMPLETE)))
-    db = copy.deepcopy(db)
-    save(db, reconcile(db, claude({'output_tokens': 40}, 2)))
+    for batch in groups:
+        save(db, reconcile(db, batch))
+        db = copy.deepcopy(db)  # simulate process restart between partial files
     row = next(iter(db.events.values()))
-    assert row['cache_write_tokens'] == row['cache_write_1h_tokens'] == 50
     assert total(db) == 210
+    assert row['telemetry_complete']
+    assert row['cache_write_tokens'] == row['cache_write_1h_tokens'] == 50
 
 
 class OpenCodeDB(FakeEventDB):

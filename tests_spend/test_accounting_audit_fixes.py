@@ -117,3 +117,33 @@ def test_repository_calendar_day_is_not_truncated_to_24_hours(tmp_path):
     persist_rows(database_path=config.database_path, pricing=engine, source=row.source, usage_rows=[row])
     hud = recorded_usage(config, engine, now=now)
     assert hud["navigation"]["todayUsd"] == hud["repos"]["totalUsd"] == 0.24
+
+
+def test_hud_revalues_previously_unpriced_models_without_reingest(tmp_path, pricing_engine):
+    when = datetime(2026, 11, 9, 12, tzinfo=UTC)
+    models = (
+        "antigravity:claude-opus-5-5-high",
+        "antigravity:gemini-4-argon",
+        "antigravity:gemini-4-argon-high",
+        "claude-fable-5-2",
+        "muse:muse-ember-1.0",
+    )
+    config = replace(settings(tmp_path), timezone="UTC")
+    rows = [
+        observation(
+            model_key=model,
+            occurred_at=when,
+            input_tokens=100_000,
+            cached_input_tokens=80_000,
+            output_tokens=1_000,
+            raw_id=f"reval-{index}",
+        )
+        for index, model in enumerate(models)
+    ]
+    persist_rows(database_path=config.database_path, pricing=PricingEngine([]), source="codex_local", usage_rows=rows)
+    nav = recorded_usage(config, pricing_engine, now=NOW)["navigation"]
+    # Opus 0.116 + Argon 0.058 x 2 + Fable 0.216 + Ember 0.00282 = 0.45082.
+    assert Decimal(str(nav["todayUsd"])) == Decimal("0.45082")
+    assert nav["todayUnpricedModels"] == []
+    assert nav["todayUnpricedTokens"] == 0
+    assert nav["todayComplete"] is True

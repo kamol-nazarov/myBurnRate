@@ -56,7 +56,7 @@ from spend_app.sync import (
 )
 
 
-SETUP_META_KEY = "app_setup.v1"
+from spend_app.db import SETUP_META_KEY
 ACCOUNTS_META_KEY = "accounts.v1"
 SETUP_TOKEN_ENV = "BURNRATE_SETUP_TOKEN"
 PBKDF2_ITERATIONS = 600_000

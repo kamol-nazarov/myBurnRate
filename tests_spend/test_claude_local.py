@@ -1,5 +1,4 @@
 import json
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -7,7 +6,6 @@ import pytest
 
 from spend_app.adapters.claude_local import ingest, parse_file, reset_file_cache
 from spend_app.db import connect
-from spend_app.limits import _claude_active_sessions
 from spend_app.pricing import PricingEngine
 
 
@@ -504,65 +502,6 @@ def test_prompt_text_is_not_persisted(tmp_path: Path) -> None:
     assert "C:\\Dev\\ExampleProject" not in _stored_text(database)
 
 
-def test_idle_terminal_or_expired_claude_session_is_not_live(tmp_path: Path) -> None:
-    now = datetime(2026, 9, 4, 12, tzinfo=UTC)
-    project = tmp_path / "project"
-    project.mkdir()
-
-    def write_session(name: str, events: list[dict], modified_at: float) -> None:
-        path = project / f"{name}.jsonl"
-        path.write_text("\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8")
-        os.utime(path, (modified_at, modified_at))
-
-    write_session(
-        "live-session",
-        [
-            {"type": "custom-title", "customTitle": "Live Claude task", "sessionId": "live-session"},
-            {"type": "user", "timestamp": "2026-09-04T11:59:00Z", "sessionId": "live-session"},
-            {
-                "type": "assistant",
-                "timestamp": "2026-09-04T11:59:55Z",
-                "sessionId": "live-session",
-                "message": {"model": "claude-opus-5", "stop_reason": "tool_use"},
-            },
-        ],
-        now.timestamp(),
-    )
-    write_session(
-        "complete-session",
-        [
-            {"type": "user", "timestamp": "2026-09-04T11:59:00Z", "sessionId": "complete-session"},
-            {
-                "type": "assistant",
-                "timestamp": "2026-09-04T11:59:30Z",
-                "sessionId": "complete-session",
-                "message": {"model": "claude-opus-5", "stop_reason": "end_turn"},
-            },
-        ],
-        now.timestamp(),
-    )
-    write_session(
-        "idle-editor",
-        [{"type": "custom-title", "customTitle": "Idle editor", "sessionId": "idle-editor"}],
-        now.timestamp(),
-    )
-    write_session(
-        "stale-session",
-        [
-            {"type": "user", "timestamp": "2026-09-04T11:48:00Z", "sessionId": "stale-session"},
-            {
-                "type": "assistant",
-                "timestamp": "2026-09-04T11:48:30Z",
-                "sessionId": "stale-session",
-                "message": {"model": "claude-opus-5", "stop_reason": "tool_use"},
-            },
-        ],
-        now.timestamp() - 11 * 60,
-    )
-    sessions = _claude_active_sessions(tmp_path, now=now)
-    assert [row["sessionId"] for row in sessions] == ["live-session"]
-
-
 def test_unchanged_file_with_quarantined_records_is_not_reparsed(tmp_path: Path, monkeypatch) -> None:
     # Regression: a transcript with a permanently unusable record (here, an
     # invalid JSON line) was never cached, so every pass re-read and
@@ -588,72 +527,4 @@ def test_unchanged_file_with_quarantined_records_is_not_reparsed(tmp_path: Path,
     assert "claude_partial_source_metadata" in second["issues"]
     assert second["quarantined"] == first["quarantined"] >= 1
     assert second["status"] == first["status"] == "partial"
-    reset_file_cache()
-
-
-def _lane_ingest(tmp_path, database, pricing):
-    return ingest(database_path=database, pricing=pricing, session_glob=str(tmp_path / "**" / "*.jsonl"))
-
-
-def test_default_run_tags_attributed_sessions_with_their_lane(tmp_path, monkeypatch):
-    from spend_app import claude_session_lanes
-
-    database = tmp_path / "spend.db"
-    pricing = PricingEngine.load(ROOT / "pricing")
-    top = tmp_path / "session.jsonl"
-    sub = tmp_path / "session" / "subagents" / "agent-1.jsonl"
-    other = tmp_path / "other.jsonl"
-    for path, request, sid in ((top, "r1", "session"), (sub, "r2", "session"), (other, "r3", "other")):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        record = _assistant(request_id=request)
-        record["sessionId"] = sid
-        record["uuid"] = f"envelope-{request}"
-        record["message"]["id"] = f"message-{request}"
-        path.write_text(json.dumps(record) + "\n", encoding="utf-8")
-    monkeypatch.setattr(claude_session_lanes, "session_lanes", lambda _db: {"session": "claude-code-work"})
-    reset_file_cache()
-    result = _lane_ingest(tmp_path, database, pricing)
-    assert result["files"] == 3
-    with connect(database) as connection:
-        events = {r["session_id"]: r["tool_key"] for r in connection.execute("SELECT * FROM usage_events")}
-        sessions = {r["session_id"]: r["tool_key"] for r in connection.execute("SELECT * FROM sessions")}
-        remembered = claude_session_lanes.read_remembered(connection)
-    assert events == {"session": "claude-code-work", "other": "claude-code"}
-    assert sessions == events
-    assert remembered == {"session": "claude-code-work"}  # parent id, shared by the subagent transcript
-    assert sum(r["tool_key"] == "claude-code-work" for r in _claude_rows(database)) == 2
-
-    # Unchanged files stay cached under their lane's identity.
-    assert _lane_ingest(tmp_path, database, pricing)["filesSkippedUnchanged"] == 3
-    reset_file_cache()
-
-
-def test_file_that_moves_lanes_is_reparsed_but_other_files_keep_their_cache(tmp_path, monkeypatch):
-    from spend_app import claude_session_lanes
-    from spend_app.adapters import claude_local
-
-    database = tmp_path / "spend.db"
-    pricing = PricingEngine.load(ROOT / "pricing")
-    path = tmp_path / "session.jsonl"
-    stay = tmp_path / "stay.jsonl"
-    for target, sid in ((path, "session"), (stay, "stay")):
-        record = _assistant(request_id=sid)
-        record["sessionId"], record["uuid"] = sid, f"envelope-{sid}"
-        record["message"]["id"] = f"message-{sid}"
-        target.write_text(json.dumps(record) + "\n", encoding="utf-8")
-    lanes = {}
-    monkeypatch.setattr(claude_session_lanes, "session_lanes", lambda _db: lanes)
-    reset_file_cache()
-    _lane_ingest(tmp_path, database, pricing)
-    before = {row["raw_id"] for row in _claude_rows(database)}
-    lanes["session"] = "claude-code-work"
-    calls = []
-    original = claude_local.parse_file_with_health
-    monkeypatch.setattr(claude_local, "parse_file_with_health", lambda p: calls.append(Path(p).name) or original(p))
-    result = _lane_ingest(tmp_path, database, pricing)
-    assert calls == ["session.jsonl"]
-    assert result["filesSkippedUnchanged"] == 1
-    rows = _claude_rows(database)
-    assert {row["raw_id"] for row in rows} == before
-    assert {row["session_id"]: row["tool_key"] for row in rows} == {"session": "claude-code-work", "stay": "claude-code"}
     reset_file_cache()

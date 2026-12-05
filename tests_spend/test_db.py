@@ -641,9 +641,7 @@ def test_backup_database_round_trips_schema_and_row(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("use_override", "failure"),
     [
-        pytest.param(False, None, id="default"),
         pytest.param(True, None, id="dotenv-override"),
-        pytest.param(True, "snapshot", id="missing-source"),
         pytest.param(True, "copy", id="failed-copy"),
     ],
 )

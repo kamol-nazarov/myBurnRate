@@ -116,6 +116,62 @@ exit $LASTEXITCODE
     return _ps_run(shell, script, env=env)
 
 
+def _installer_guard_batch(shell: str, cases: list[dict[str, str]]) -> list[dict[str, object]]:
+    """Run multiple native-install-guard.ps1 invocations inside a single PowerShell process."""
+    helper = _ps_quote(ROOT / "packaging" / "native-install-guard.ps1")
+    cases_json = json.dumps(cases)
+    script = rf"""
+function Get-ItemProperty {{
+    param([string]$LiteralPath)
+    if ($LiteralPath.EndsWith('\BURNRATE Native')) {{
+        return @{{ InstallDir=$env:BR_TEST_REGISTERED_DIR; Version='0.5.9' }}
+    }}
+    if ($LiteralPath.EndsWith('\BURNRATENative')) {{
+        return @{{ InstallLocation=$env:BR_TEST_REGISTERED_DIR; DisplayVersion='0.5.9' }}
+    }}
+    throw "Unexpected registry lookup"
+}}
+$cases = ConvertFrom-Json -InputObject {_ps_quote(cases_json)}
+$results = @()
+foreach ($c in $cases) {{
+    $env:BURNRATE_NSIS_PROGRAM_DIR = $c.program
+    $env:BURNRATE_NSIS_DATA_DIR = $c.data
+    $env:BR_TEST_REGISTERED_DIR = $c.registered
+    $origErr = [Console]::Error
+    $errBuf = New-Object System.IO.StringWriter
+    $stderr = @()
+    $global:LASTEXITCODE = 0
+    $code = 0
+    [Console]::SetError($errBuf)
+    try {{
+        & {helper} -Action $c.action 2>&1 | ForEach-Object {{
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {{
+                $stderr += $_.ToString()
+            }}
+        }}
+        $code = [int]$LASTEXITCODE
+    }} finally {{
+        [Console]::SetError($origErr)
+    }}
+    $consoleErr = $errBuf.ToString().Trim()
+    $errBuf.Dispose()
+    if ($consoleErr) {{
+        $stderr += $consoleErr
+    }}
+    $results += [pscustomobject]@{{
+        id = $c.id
+        code = $code
+        stderr = ($stderr -join "`n")
+    }}
+}}
+ConvertTo-Json -InputObject $results -Compress
+"""
+    res = _ps_run(shell, script)
+    assert res.returncode == 0, res.stdout + res.stderr
+    parsed = json.loads(res.stdout.strip())
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
 def _mark_installed(directory, version="0.5.9"):
     directory.mkdir(exist_ok=True)
     for name in ("BURNRATE.exe", "uninstall.exe"):
@@ -139,37 +195,49 @@ def test_nsis_guard_checks_ownership_before_program_file_changes():
 
 def test_nsis_guard_fresh_registered_and_foreign_paths(tmp_path):
     ps = _require_ps5()
-    program = tmp_path / "BURNRATE Custom Install"
     data = tmp_path / "Data"
-    result = _installer_guard(ps, program, data, program, "Install")
-    assert result.returncode == 0, result.stderr
-    assert not program.exists()
-    result = _installer_guard(ps, program, data, program, "Update")
-    assert result.returncode == 1
-    program.mkdir()
-    result = _installer_guard(ps, program, data, program, "Install")
-    assert result.returncode == 0, result.stderr
-    _mark_installed(program)
-    for action in ("Install", "Update", "Uninstall"):
-        result = _installer_guard(ps, program, data, program, action)
-        assert result.returncode == 2, result.stderr
-
+    absent = tmp_path / "BURNRATE Absent"
+    empty = tmp_path / "BURNRATE Empty"
+    empty.mkdir()
+    registered = tmp_path / "BURNRATE Custom Install"
+    _mark_installed(registered)
+    mismatch = tmp_path / "BURNRATE Version Mismatch"
+    _mark_installed(mismatch, version="0.5.8")
     foreign = tmp_path / "Foreign"
     (foreign / "_internal").mkdir(parents=True)
     sentinel = foreign / "_internal" / "other-program.dll"
     sentinel.write_bytes(b"unchanged")
-    for action in ("Install", "Update"):
-        result = _installer_guard(ps, foreign, data, program, action)
-        assert result.returncode == 1
-        assert sentinel.read_bytes() == b"unchanged"
-    _mark_installed(foreign)
-    result = _installer_guard(ps, foreign, data, program, "Uninstall")
-    assert result.returncode == 1
+    foreign_marked = tmp_path / "Foreign Marked"
+    (foreign_marked / "_internal").mkdir(parents=True)
+    sentinel2 = foreign_marked / "_internal" / "other-program.dll"
+    sentinel2.write_bytes(b"unchanged")
+    _mark_installed(foreign_marked)
+
+    cases = [
+        {"id": "absent_install", "program": str(absent), "data": str(data), "registered": str(absent), "action": "Install"},
+        {"id": "absent_update", "program": str(absent), "data": str(data), "registered": str(absent), "action": "Update"},
+        {"id": "empty_install", "program": str(empty), "data": str(data), "registered": str(empty), "action": "Install"},
+        {"id": "reg_install", "program": str(registered), "data": str(data), "registered": str(registered), "action": "Install"},
+        {"id": "reg_update", "program": str(registered), "data": str(data), "registered": str(registered), "action": "Update"},
+        {"id": "reg_uninstall", "program": str(registered), "data": str(data), "registered": str(registered), "action": "Uninstall"},
+        {"id": "foreign_install", "program": str(foreign), "data": str(data), "registered": str(registered), "action": "Install"},
+        {"id": "foreign_update", "program": str(foreign), "data": str(data), "registered": str(registered), "action": "Update"},
+        {"id": "foreign_uninstall", "program": str(foreign_marked), "data": str(data), "registered": str(registered), "action": "Uninstall"},
+        {"id": "mismatch_update", "program": str(mismatch), "data": str(data), "registered": str(mismatch), "action": "Update"},
+    ]
+    by_id = {row["id"]: row for row in _installer_guard_batch(ps, cases)}
+    assert by_id["absent_install"]["code"] == 0, by_id["absent_install"]["stderr"]
+    assert not absent.exists()
+    assert by_id["absent_update"]["code"] == 1
+    assert by_id["empty_install"]["code"] == 0, by_id["empty_install"]["stderr"]
+    for key in ("reg_install", "reg_update", "reg_uninstall"):
+        assert by_id[key]["code"] == 2, (key, by_id[key]["stderr"])
+    for key in ("foreign_install", "foreign_update", "foreign_uninstall"):
+        assert by_id[key]["code"] == 1, key
     assert sentinel.read_bytes() == b"unchanged"
-    _mark_installed(program, version="0.5.8")
-    result = _installer_guard(ps, program, data, program, "Update")
-    assert result.returncode == 1
-    assert "marker" in result.stderr
+    assert sentinel2.read_bytes() == b"unchanged"
+    assert by_id["mismatch_update"]["code"] == 1
+    assert "marker" in str(by_id["mismatch_update"]["stderr"])
 
 
 def test_nsis_guard_rejects_data_alias_and_nested_reparse_points(tmp_path):
@@ -187,14 +255,21 @@ def test_nsis_guard_rejects_data_alias_and_nested_reparse_points(tmp_path):
     sentinel.write_bytes(b"keep")
     alias = tmp_path / "data-alias"
     _winapi.CreateJunction(str(data), str(alias))
-    for target in (data, data / "nested", alias, alias / "nested"):
-        result = _installer_guard(ps, target, data, program, "Install")
-        assert result.returncode == 1
     _winapi.CreateJunction(str(foreign), str(program / "_internal"))
+
+    cases = [
+        {"id": f"target_{idx}", "program": str(target), "data": str(data), "registered": str(program), "action": "Install"}
+        for idx, target in enumerate((data, data / "nested", alias, alias / "nested"))
+    ] + [
+        {"id": f"junction_{action}", "program": str(program), "data": str(data), "registered": str(program), "action": action}
+        for action in ("Update", "Uninstall")
+    ]
+    by_id = {row["id"]: row for row in _installer_guard_batch(ps, cases)}
+    for idx in range(4):
+        assert by_id[f"target_{idx}"]["code"] == 1
     for action in ("Update", "Uninstall"):
-        result = _installer_guard(ps, program, data, program, action)
-        assert result.returncode == 1
-        assert "junction" in result.stderr
+        assert by_id[f"junction_{action}"]["code"] == 1
+        assert "junction" in str(by_id[f"junction_{action}"]["stderr"])
     assert sentinel.read_bytes() == b"keep"
 
 
@@ -278,7 +353,7 @@ def test_httpx_fetch_disables_trust_env_and_redirects(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------------------
-# PowerShell syntax parsing (5.1 + pwsh)
+# PowerShell syntax parsing (5.1 + pwsh) across ALL repository .ps1 scripts
 # ---------------------------------------------------------------------------------------
 
 
@@ -286,15 +361,29 @@ def test_all_trust_powershell_scripts_parse_in_available_shells() -> None:
     shells = _available_shells()
     if not shells:
         pytest.skip("PowerShell is not available")
+    all_ps1 = sorted(
+        {
+            *PS_TRUST_FILES,
+            *SCRIPTS.glob("*.ps1"),
+            *(ROOT / "packaging").glob("*.ps1"),
+            *(ROOT / "spend_app").glob("*.ps1"),
+        }
+    )
+    paths_array = ", ".join(_ps_quote(p) for p in all_ps1)
+    cmd = (
+        f"$files = @({paths_array}); "
+        "$failed = @(); "
+        "foreach ($f in $files) { "
+        "$errors = $null; "
+        "[void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$errors); "
+        "if ($errors -and $errors.Count -gt 0) { "
+        "$failed += ($f + ': ' + (($errors | ForEach-Object { $_.ToString() }) -join '; ')) "
+        "} } "
+        "if ($failed.Count -gt 0) { $failed -join \"`n\"; exit 1 }"
+    )
     for label, shell in shells:
-        for script_path in PS_TRUST_FILES:
-            cmd = (
-                "$errors = $null; "
-                f"[void][System.Management.Automation.Language.Parser]::ParseFile({_ps_quote(script_path)}, [ref]$null, [ref]$errors); "
-                "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { $_.ToString() }; exit 1 }"
-            )
-            res = _ps_run(shell, cmd)
-            assert res.returncode == 0, f"{label} failed to parse {script_path.name}: {res.stdout}{res.stderr}"
+        res = _ps_run(shell, cmd)
+        assert res.returncode == 0, f"{label} failed to parse .ps1 files:\n{res.stdout}{res.stderr}"
 
 
 # ---------------------------------------------------------------------------------------
@@ -326,69 +415,70 @@ def test_embedded_minisign_verifier_matches_minisign_verify_ps1() -> None:
     assert installer_wrapper == verifier_wrapper
 
 
-@pytest.mark.parametrize("alg", [b"ED", b"Ed"])
-def test_minisign_verify_ps1_verifies_real_signatures_in_ps5_and_pwsh(tmp_path: Path, alg: bytes) -> None:
+def test_minisign_verify_ps1_accepts_valid_and_rejects_tampered_in_ps5_and_pwsh(tmp_path: Path) -> None:
     shells = _available_shells()
     if not shells:
         pytest.skip("PowerShell is not available")
-    pub, sig = tnu.ossl_files(alg)
-    payload = tmp_path / "fixture-setup.exe"
-    payload.write_bytes(tnu.OSSL_DATA)
-    sig_path = tmp_path / "fixture-setup.exe.sig"
-    sig_path.write_text(sig, encoding="utf-8")
     verifier = SCRIPTS / "minisign-verify.ps1"
 
-    for label, shell in shells:
-        ok_cmd = (
-            f". {_ps_quote(verifier)}; "
-            f"Test-MinisignFile -Path {_ps_quote(payload)} "
-            f"-SignaturePath {_ps_quote(sig_path)} "
-            "-ExpectedFile 'fixture-setup.exe' "
-            f"-PublicKey {_ps_quote(pub)}"
-        )
-        ok_res = _ps_run(shell, ok_cmd)
-        assert ok_res.returncode == 0, f"{label} ({alg!r}): {ok_res.stdout}{ok_res.stderr}"
+    # Real OpenSSL fixtures (ED and Ed)
+    ossl_payload = tmp_path / "fixture-setup.exe"
+    ossl_payload.write_bytes(tnu.OSSL_DATA)
+    ossl_cases = []
+    for alg in (b"ED", b"Ed"):
+        pub, sig = tnu.ossl_files(alg)
+        sig_path = tmp_path / f"fixture-{alg.decode()}.sig"
+        sig_path.write_text(sig, encoding="utf-8")
+        ossl_cases.append((f"ossl_{alg.decode()}", ossl_payload, sig_path, "fixture-setup.exe", pub, True))
 
-
-def test_minisign_verify_ps1_rejects_tampered_file_wrong_name_and_wrong_pubkey(tmp_path: Path) -> None:
-    shells = _available_shells()
-    if not shells:
-        pytest.skip("PowerShell is not available")
+    # Synthetic valid + tampered / wrong-name / wrong-key cases
     seed = bytes(range(20, 52))
     data = b"MZ" + b"burnrate-installer" * 50
     pub, sig = tnu.minisign(seed, data, alg=b"ED", trusted=b"timestamp:1\tfile:myBurnRate_1.0.0_x64-setup.exe")
     other_pub, _ = tnu.minisign(bytes(range(60, 92)), data, alg=b"ED", trusted=b"timestamp:1\tfile:myBurnRate_1.0.0_x64-setup.exe")
-
     good_file = tmp_path / "good.exe"
     good_file.write_bytes(data)
     tampered_file = tmp_path / "tampered.exe"
     tampered_file.write_bytes(data[:-1] + b"\x00")
-    sig_path = tmp_path / "good.exe.sig"
-    sig_path.write_text(sig, encoding="utf-8")
-    verifier = SCRIPTS / "minisign-verify.ps1"
+    good_sig = tmp_path / "good.exe.sig"
+    good_sig.write_text(sig, encoding="utf-8")
 
-    for label, shell in shells:
-        # Sanity check that the un-tampered fixture passes in this shell
-        ok_cmd = (
-            f". {_ps_quote(verifier)}; "
-            f"Test-MinisignFile -Path {_ps_quote(good_file)} -SignaturePath {_ps_quote(sig_path)} "
-            f"-ExpectedFile 'myBurnRate_1.0.0_x64-setup.exe' -PublicKey {_ps_quote(pub)}"
-        )
-        assert _ps_run(shell, ok_cmd).returncode == 0, label
-
-        bad_cases = [
-            ("tampered file", tampered_file, "myBurnRate_1.0.0_x64-setup.exe", pub),
-            ("wrong filename", good_file, "other_1.0.0_x64-setup.exe", pub),
-            ("wrong pubkey", good_file, "myBurnRate_1.0.0_x64-setup.exe", other_pub),
+    all_cases = ossl_cases + [
+        ("valid_synthetic", good_file, good_sig, "myBurnRate_1.0.0_x64-setup.exe", pub, True),
+        ("tampered_file", tampered_file, good_sig, "myBurnRate_1.0.0_x64-setup.exe", pub, False),
+        ("wrong_filename", good_file, good_sig, "other_1.0.0_x64-setup.exe", pub, False),
+        ("wrong_pubkey", good_file, good_sig, "myBurnRate_1.0.0_x64-setup.exe", other_pub, False),
+    ]
+    cases_json = json.dumps(
+        [
+            {"id": cid, "path": str(p), "sig": str(s), "expected": exp, "pub": k, "wantOk": ok}
+            for cid, p, s, exp, k, ok in all_cases
         ]
-        for case_name, target_file, expected_file, key in bad_cases:
-            bad_cmd = (
-                f". {_ps_quote(verifier)}; "
-                f"Test-MinisignFile -Path {_ps_quote(target_file)} -SignaturePath {_ps_quote(sig_path)} "
-                f"-ExpectedFile {_ps_quote(expected_file)} -PublicKey {_ps_quote(key)}"
-            )
-            res = _ps_run(shell, bad_cmd)
-            assert res.returncode != 0, f"{label} unexpectedly accepted {case_name}"
+    )
+    script = rf"""
+$ErrorActionPreference = 'Stop'
+. {_ps_quote(verifier)}
+$cases = ConvertFrom-Json -InputObject {_ps_quote(cases_json)}
+$results = @()
+foreach ($c in $cases) {{
+    $ok = $true
+    $err = ''
+    try {{
+        Test-MinisignFile -Path $c.path -SignaturePath $c.sig -ExpectedFile $c.expected -PublicKey $c.pub | Out-Null
+    }} catch {{
+        $ok = $false
+        $err = $_.Exception.Message
+    }}
+    $results += [pscustomobject]@{{ id = $c.id; ok = $ok; wantOk = [bool]$c.wantOk; err = $err }}
+}}
+ConvertTo-Json -InputObject $results -Compress
+"""
+    for label, shell in shells:
+        res = _ps_run(shell, script)
+        assert res.returncode == 0, f"{label}: {res.stdout}{res.stderr}"
+        rows = json.loads(res.stdout.strip())
+        for row in rows:
+            assert row["ok"] is row["wantOk"], f"{label} case {row['id']}: ok={row['ok']} err={row['err']}"
 
 
 # ---------------------------------------------------------------------------------------
@@ -625,67 +715,49 @@ def _isolated_runtime(tmp_path: Path, *, install_native_body: str | None = None)
     return repo, local_app_data, env
 
 
-def test_resolve_desktop_binary_returns_programs_exe_when_present(tmp_path: Path) -> None:
+def test_resolve_desktop_binary_and_dev_switch_contracts(tmp_path: Path) -> None:
     shell = _require_ps5()
-    repo, local_app_data, env = _isolated_runtime(
-        tmp_path, install_native_body="throw 'must not be invoked'"
+    # Prepare 4 isolated runtime scenarios and run all + -Dev switch contract in ONE PowerShell spawn.
+    repo_present, lad_present, _ = _isolated_runtime(
+        tmp_path / "present", install_native_body="throw 'must not be invoked'"
     )
-    programs_exe = local_app_data / "Programs" / "BURNRATE" / "BURNRATE.exe"
+    programs_exe = lad_present / "Programs" / "BURNRATE" / "BURNRATE.exe"
     programs_exe.parent.mkdir(parents=True)
     programs_exe.write_bytes(b"MZ")
 
-    runtime = repo / "scripts" / "BurnrateRuntime.ps1"
-    res = _ps_run(shell, f". {_ps_quote(runtime)}; Resolve-BurnrateDesktopBinary", env=env)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert res.stdout.strip() == str(programs_exe)
+    repo_throw, lad_throw, _ = _isolated_runtime(tmp_path / "legacy_throw", install_native_body="throw 'offline in test'")
+    (lad_throw / "BURNRATE").mkdir(parents=True, exist_ok=True)
+    (lad_throw / "BURNRATE" / "BURNRATE.exe").write_bytes(b"MZ")
 
+    repo_exit, lad_exit, _ = _isolated_runtime(tmp_path / "legacy_exit", install_native_body="exit 1")
+    (lad_exit / "BURNRATE").mkdir(parents=True, exist_ok=True)
+    (lad_exit / "BURNRATE" / "BURNRATE.exe").write_bytes(b"MZ")
 
-def test_resolve_desktop_binary_ignores_legacy_and_cleans_no_binary_on_installer_failure(tmp_path: Path) -> None:
-    shell = _require_ps5()
-    for index, body in enumerate(("throw 'offline in test'", "exit 1")):
-        case_dir = tmp_path / f"case_{index}"
-        repo, local_app_data, env = _isolated_runtime(case_dir, install_native_body=body)
-        legacy = local_app_data / "BURNRATE" / "BURNRATE.exe"
-        legacy.parent.mkdir(parents=True, exist_ok=True)
-        legacy.write_bytes(b"MZ")
+    repo_clean, lad_clean, _ = _isolated_runtime(tmp_path / "clean", install_native_body="throw 'offline in test'")
 
-        runtime = repo / "scripts" / "BurnrateRuntime.ps1"
-        cmd = (
-            f". {_ps_quote(runtime)}; "
-            "$resolved = Resolve-BurnrateDesktopBinary; "
-            "if ($null -eq $resolved) { 'NULL' } else { $resolved }"
-        )
-        res = _ps_run(shell, cmd, env=env)
-        assert res.returncode == 0, res.stdout + res.stderr
-        assert res.stdout.strip().splitlines()[-1] == "NULL"
-        assert not (local_app_data / "Programs" / "BURNRATE" / "BURNRATE.exe").exists()
-
-    # Without any legacy file either, failed install-native leaves neither folder/binary populated.
-    clean_dir = tmp_path / "clean"
-    repo, local_app_data, env = _isolated_runtime(clean_dir, install_native_body="throw 'offline in test'")
-    runtime = repo / "scripts" / "BurnrateRuntime.ps1"
-    cmd = (
-        f". {_ps_quote(runtime)}; "
-        "$resolved = Resolve-BurnrateDesktopBinary; "
-        "if ($null -eq $resolved) { 'NULL' } else { $resolved }"
-    )
-    res = _ps_run(shell, cmd, env=env)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert res.stdout.strip().splitlines()[-1] == "NULL"
-    assert not (local_app_data / "Programs" / "BURNRATE").exists()
-    assert not (local_app_data / "BURNRATE" / "BURNRATE.exe").exists()
-
-
-def test_dev_switch_exists_on_installers_and_runtime_functions() -> None:
-    shell = _require_ps5()
-    runtime = SCRIPTS / "BurnrateRuntime.ps1"
-    top_install = ROOT / "install.ps1"
-    sub_install = SCRIPTS / "install-burnrate.ps1"
-    cmd = f"""
-. {_ps_quote(runtime)}
+    scenarios = [
+        {"id": "present", "runtime": str(repo_present / "scripts" / "BurnrateRuntime.ps1"), "lad": str(lad_present)},
+        {"id": "legacy_throw", "runtime": str(repo_throw / "scripts" / "BurnrateRuntime.ps1"), "lad": str(lad_throw)},
+        {"id": "legacy_exit", "runtime": str(repo_exit / "scripts" / "BurnrateRuntime.ps1"), "lad": str(lad_exit)},
+        {"id": "clean", "runtime": str(repo_clean / "scripts" / "BurnrateRuntime.ps1"), "lad": str(lad_clean)},
+    ]
+    cmd = rf"""
+$ErrorActionPreference = 'Stop'
+$scenarios = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(scenarios))}
+$out = @{{}}
+foreach ($s in $scenarios) {{
+    $env:LOCALAPPDATA = $s.lad
+    $env:BURNRATE_DATA_ROOT = Join-Path $s.lad 'BURNRATE'
+    $resolved = & {{
+        . $s.runtime
+        Resolve-BurnrateDesktopBinary
+    }}
+    $out[$s.id] = if ($null -eq $resolved) {{ 'NULL' }} else {{ [string]$resolved }}
+}}
+. {_ps_quote(SCRIPTS / 'BurnrateRuntime.ps1')}
 $targets = @(
-    {_ps_quote(top_install)},
-    {_ps_quote(sub_install)},
+    {_ps_quote(ROOT / 'install.ps1')},
+    {_ps_quote(SCRIPTS / 'install-burnrate.ps1')},
     'Install-BurnrateDashboard',
     'Install-BurnrateShortcuts',
     'Start-BurnrateDesktopWindow',
@@ -693,15 +765,22 @@ $targets = @(
 )
 foreach ($t in $targets) {{
     $info = Get-Command $t -ErrorAction Stop
-    if (-not $info.Parameters.ContainsKey('Dev')) {{
-        throw "Missing -Dev on $t"
-    }}
-    if (-not $info.Parameters['Dev'].SwitchParameter) {{
-        throw "-Dev on $t is not a [switch]"
+    if (-not $info.Parameters.ContainsKey('Dev') -or -not $info.Parameters['Dev'].SwitchParameter) {{
+        throw "Missing [switch]-Dev on $t"
     }}
 }}
-'OK'
+$out['devSwitch'] = 'OK'
+ConvertTo-Json -InputObject $out -Compress
 """
     res = _ps_run(shell, cmd)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert res.stdout.strip() == "OK"
+    parsed = json.loads(res.stdout.strip().splitlines()[-1])
+    assert parsed["present"] == str(programs_exe)
+    assert parsed["legacy_throw"] == "NULL"
+    assert parsed["legacy_exit"] == "NULL"
+    assert parsed["clean"] == "NULL"
+    assert parsed["devSwitch"] == "OK"
+    assert not (lad_throw / "Programs" / "BURNRATE" / "BURNRATE.exe").exists()
+    assert not (lad_exit / "Programs" / "BURNRATE" / "BURNRATE.exe").exists()
+    assert not (lad_clean / "Programs" / "BURNRATE").exists()
+    assert not (lad_clean / "BURNRATE" / "BURNRATE.exe").exists()

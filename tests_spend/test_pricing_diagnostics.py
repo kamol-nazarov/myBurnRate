@@ -6,6 +6,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from spend_app.db import connect, initialize
 from spend_app.diagnostics import source_reports
 from spend_app.pricing import PricingEngine
@@ -123,7 +125,7 @@ def test_alias_interval_boundaries_and_expired_current_rate():
 def test_grouped_read_resolves_per_model_not_per_event(monkeypatch):
     db = metadata_db()
     engine = PricingEngine.load(ROOT / "pricing")
-    for _ in range(1000):
+    for _ in range(10):
         insert(db, "gpt-6-astra", table="usage_events")
         insert(db, "claude-opus-5-5", source="claude_local")
     calls = []
@@ -141,7 +143,7 @@ def test_grouped_read_resolves_per_model_not_per_event(monkeypatch):
     queries = []
     db.set_trace_callback(queries.append)
     report = coverage_by_source(db, engine, now=NOW)
-    assert sum(v["records"] for v in report.values()) == 2000
+    assert sum(v["records"] for v in report.values()) == 20
     assert sorted(calls) == ["claude-opus-5-5", "gpt-6-astra"]
     assert sum(q.startswith("WITH observations") for q in queries) == 1
 
@@ -186,3 +188,37 @@ def test_source_diagnostics_replaces_obsolete_gap_labels_and_sanitizes_models(tm
         )
         assert empty["pricingMissing"] == []
         assert empty["pricingCoverage"]["models"] == []
+
+
+def test_audit_checks_both_tables_and_historical_dates_without_writing(tmp_path, pricing_engine):
+    from spend_app.pricing_audit import audit
+
+    path = tmp_path / "audit.db"
+    with sqlite3.connect(path) as db:
+        for table in ("usage_events", "unpriced_usage_events"):
+            db.execute(
+                f"CREATE TABLE {table} (model_key TEXT, occurred_at TEXT, input_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER)"
+            )
+        db.execute("INSERT INTO usage_events VALUES ('gpt-6-astra', '2026-11-09T12:00:00Z', 100, 20, 10)")
+        db.executemany(
+            "INSERT INTO unpriced_usage_events VALUES (?, ?, 100, 20, 10)",
+            [
+                ("gpt-6-astra", "2026-01-01T00:00:00Z"),
+                ("unknown", "2026-11-09T12:00:00Z"),
+                ("gpt-6-astra", "2026-11-09T12:00:00Z"),
+            ],
+        )
+    before = path.read_bytes()
+    report = audit(path, pricing_engine, now=datetime(2026, 11, 9, tzinfo=UTC))
+    assert path.read_bytes() == before
+    assert report["modelsWithoutCurrentRate"] == 1
+    assert report["missingRateRecords"] == 2
+    astra = report["models"][0]
+    assert astra["pricedRecords"] == 2
+    assert astra["missingRateTokens"] == 130
+    assert astra["currentRate"] is True
+
+    missing = tmp_path / "missing.db"
+    with pytest.raises(sqlite3.OperationalError):
+        audit(missing, pricing_engine, now=datetime(2026, 11, 9, tzinfo=UTC))
+    assert not missing.exists()

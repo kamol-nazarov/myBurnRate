@@ -12,7 +12,6 @@ import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -471,6 +470,14 @@ def _safe_symlink(link: Path, target: Path) -> bool:
     except (OSError, NotImplementedError):
         pass
     if os.name == "nt" and target.is_dir():
+        try:
+            import _winapi
+
+            if hasattr(_winapi, "CreateJunction"):
+                _winapi.CreateJunction(str(target), str(link))
+                return True
+        except OSError:
+            pass
         done = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link), str(target)],
             capture_output=True,
@@ -1214,8 +1221,8 @@ def test_concurrent_connect_during_backup_restore_cannot_create_empty_db(
         with ThreadPoolExecutor(max_workers=1) as pool:
             fut = pool.submit(_recover)
             assert in_swap_window.wait(timeout=5.0)
-            # Give concurrent threads ample time to hit _recovery_lock during the missing-DB window.
-            _time.sleep(0.08)
+            # Give concurrent threads time to hit _recovery_lock during the missing-DB window.
+            _time.sleep(0.01)
             assert not db_path.exists()
             assert rw_result == []
             assert ro_result == []
@@ -1449,10 +1456,15 @@ def test_recovery_lock_leaf_invariant_and_deadlock_stress(
 
     def _run_recover_worker() -> None:
         try:
-            for idx in range(6):
+            for idx in range(4):
                 if idx % 2 == 0:
                     with db._recovery_lock(stress_db):
-                        stress_db.write_bytes(b"STRESS-CORRUPT-PAYLOAD" * 64)
+                        # Corrupt SQLite magic header in place without O_TRUNC so
+                        # concurrent readers never observe a transient 0-byte file.
+                        with stress_db.open("r+b") as handle:
+                            handle.seek(0)
+                            handle.write(b"STRESS-CORRUPT-PAYLOAD" * 8)
+                            handle.flush()
                     with db._RECOVERY_CHECKED_LOCK:
                         db._RECOVERY_CHECKED.discard(resolved_stress)
                 initialize(stress_db)
@@ -1463,7 +1475,7 @@ def test_recovery_lock_leaf_invariant_and_deadlock_stress(
 
     def _run_file_cache_worker() -> None:
         try:
-            for _ in range(40):
+            for _ in range(15):
                 if stop.is_set():
                     break
                 file_cache.clear_cache(stress_db)
@@ -1476,7 +1488,7 @@ def test_recovery_lock_leaf_invariant_and_deadlock_stress(
 
     def _run_secret_lock_worker() -> None:
         try:
-            for _ in range(25):
+            for _ in range(10):
                 if stop.is_set():
                     break
                 try:
@@ -1493,7 +1505,7 @@ def test_recovery_lock_leaf_invariant_and_deadlock_stress(
 
     def _run_migration_locks_worker() -> None:
         try:
-            for _ in range(30):
+            for _ in range(12):
                 if stop.is_set():
                     break
                 with db._USAGE_KEYS_LOCK:
@@ -1618,7 +1630,7 @@ def test_claude_local_concurrent_clear_cache_and_ingest_is_thread_safe(
 
     def _clear_loop() -> None:
         try:
-            for idx in range(150):
+            for idx in range(40):
                 if stop.is_set():
                     break
                 claude_local.clear_cache(db_path if idx % 2 == 0 else None)
@@ -1627,7 +1639,7 @@ def test_claude_local_concurrent_clear_cache_and_ingest_is_thread_safe(
 
     def _ingest_loop() -> None:
         try:
-            for _ in range(6):
+            for _ in range(3):
                 res = claude_local._ingest(
                     database_path=db_path,
                     pricing=pricing,

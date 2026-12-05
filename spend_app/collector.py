@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import sys
 import threading
 import time
 
@@ -39,8 +40,17 @@ def enabled() -> bool:
 def run_local_pass(settings, pricing) -> dict:
     """One local collection pass; runs in the worker (or in-process for tests)."""
     from spend_app.db import migrate_usage_keys_step
+    from spend_app.ingest_runner import run_ingest_specs
     from spend_app.providers import REGISTRY
-    from spend_app.scheduler import _run_ingest_specs
+
+    scheduler_mod = sys.modules.get("spend_app.scheduler")
+    runner = (
+        getattr(scheduler_mod, "_run_ingest_specs", None)
+        if scheduler_mod is not None
+        else None
+    )
+    if not callable(runner):
+        runner = run_ingest_specs
 
     timings: dict[str, float] = {}
     results: dict[str, dict] = {}
@@ -52,7 +62,7 @@ def run_local_pass(settings, pricing) -> dict:
         errors.append(f"identity migration step failed ({type(exc).__name__})")
     run_profile_pass(settings, pricing, timings, results, errors)
     try:
-        _run_ingest_specs(
+        runner(
             [(spec, {}) for spec in REGISTRY if spec.kind in {"local", "manual"}],
             settings, pricing, timings=timings, results=results, side_effects=False,
         )
@@ -78,6 +88,25 @@ def run_profile_pass(settings, pricing, timings: dict, results: dict, errors: li
         timings[profiles_local.NAME] = time.perf_counter() - began
 
 
+def _trim_process_memory() -> None:
+    """Reclaim Python cyclic garbage and (on glibc/Linux) unused heap pages."""
+    import gc
+
+    gc.collect()
+    if os.name == "posix" and os.uname().sysname.lower() == "linux":
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            libc.malloc_trim(0)
+        except Exception:
+            pass
+
+
+_WORKER_TRIM_PASS_INTERVAL = 20
+_WORKER_TRIM_WRITTEN_THRESHOLD = 500
+
+
 def _worker_main(connection, settings) -> None:
     import logging.handlers
 
@@ -95,6 +124,7 @@ def _worker_main(connection, settings) -> None:
     except Exception:
         pass
     pricing = PricingEngine.load(settings.pricing_path)
+    passes = 0
     while True:
         try:
             message = connection.recv()
@@ -104,10 +134,18 @@ def _worker_main(connection, settings) -> None:
             return
         op = message.get("op")
         if op == "pass":
+            passes += 1
             try:
                 reply = run_local_pass(settings, pricing)
             except Exception as exc:  # never leave the web process waiting
                 reply = {"timings": {}, "results": {}, "errors": [f"collector pass failed ({type(exc).__name__})"]}
+            written_total = sum(
+                int(item.get("written") or 0)
+                for item in (reply.get("results") or {}).values()
+                if isinstance(item, dict)
+            )
+            if passes % _WORKER_TRIM_PASS_INTERVAL == 0 or written_total >= _WORKER_TRIM_WRITTEN_THRESHOLD:
+                _trim_process_memory()
         elif op == "reload_pricing":
             try:
                 fresh = PricingEngine.load(settings.pricing_path)

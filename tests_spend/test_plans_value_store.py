@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-import types
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -30,77 +28,7 @@ TODAY = date(2026, 9, 8)
 AS_OF = datetime(2026, 9, 9, 4, 0, 0, tzinfo=UTC)  # Sep 9 00:00 America/New_York
 
 
-def _ensure_plans_value_module() -> types.ModuleType:
-    """Prefer the real valuation module; stub only if it is unavailable."""
-    try:
-        import spend_app.plans_value as real  # noqa: WPS433
-
-        return real
-    except ImportError:
-        pass
-
-    module = types.ModuleType("spend_app.plans_value")
-
-    def assemble_group_valuation(
-        group, events, unpriced_events, source_health, *, pricing=None
-    ):
-        priced = sum(Decimal(str(e.get("computed_cost_usd") or 0)) for e in events)
-        return {
-            "groupId": getattr(group, "group_id", None) or group["group_id"],
-            "name": getattr(group, "name", None) or group["name"],
-            "configuredCostUsd": str(
-                getattr(group, "accrued_cost", group.get("accrued_cost"))
-            ),
-            "usageValueUsd": str(priced) if events or unpriced_events else None,
-            "events": len(events),
-            "unpricedTokens": sum(
-                int(e.get("input_tokens") or 0) for e in (unpriced_events or [])
-            ),
-            "sourceHealth": source_health,
-        }
-
-    def assemble_unassigned_summary(unassigned_events, unassigned_unpriced, *, pricing=None):
-        return {
-            "usageValueUsd": None
-            if not unassigned_events
-            else str(
-                sum(Decimal(str(e.get("computed_cost_usd") or 0)) for e in unassigned_events)
-            ),
-            "events": len(unassigned_events),
-        }
-
-    def assemble_plans_value_report(
-        period_key,
-        as_of,
-        zone,
-        groups_data,
-        unassigned_data,
-        sources_data,
-        from_utc,
-        to_utc,
-    ):
-        return {
-            "schemaVersion": 1,
-            "period": period_key,
-            "timezone": getattr(zone, "key", str(zone)),
-            "generatedAt": iso_utc(as_of),
-            "fromUtc": iso_utc(from_utc),
-            "toUtc": iso_utc(to_utc),
-            "groups": groups_data,
-            "unassigned": unassigned_data,
-            "sources": sources_data,
-        }
-
-    module.assemble_group_valuation = assemble_group_valuation
-    module.assemble_unassigned_summary = assemble_unassigned_summary
-    module.assemble_plans_value_report = assemble_plans_value_report
-    sys.modules["spend_app.plans_value"] = module
-    return module
-
-
-_ensure_plans_value_module()
-
-from spend_app import plans_value_store as store  # noqa: E402
+from spend_app import plans_value_store as store
 
 
 def _correct_amount(db: Path, *, amount_usd: str) -> None:

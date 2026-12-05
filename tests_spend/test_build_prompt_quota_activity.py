@@ -1,29 +1,24 @@
-"""Quota grouping, PAYG, pressure colors, and live-activity derivation."""
+"""Quota grouping, PAYG, and live-activity end-to-end API contract."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import pytest
 
-from spend_app.quotas import (
-    agent_run_records,
-    is_live_run,
-    openrouter_quota_samples,
-    order_capacity_rows,
-    pressure_color,
-)
-from tests_spend.test_build_prompt_harness import CONTRACT, client_for, complete_world
+from tests_spend.test_build_prompt_harness import client_for, complete_world
 
 
-REQUIRED = CONTRACT["requiredLimits"]
+@pytest.fixture(scope="module")
+def summary_payload(tmp_path_factory) -> dict:
+    database, _pricing = complete_world(tmp_path_factory.mktemp("bp_quota_activity"))
+    with client_for(database) as client:
+        response = client.get("/api/spend/summary", params={"window": "1d"})
+        assert response.status_code == 200
+        return response.json()
 
 
-def test_capacity_is_grouped_by_provider_with_prompt_limit_inventory(
-    tmp_path: Path, monkeypatch
-) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
-    body = client.get("/api/spend/summary", params={"window": "1d"}).json()
-    by_key = {card["providerKey"]: card for card in body["capacity"]}
+def test_capacity_inventory_ordering_payg_and_activity_states(summary_payload: dict) -> None:
+    cards = summary_payload["capacity"]
+    by_key = {card["providerKey"]: card for card in cards}
     for provider in ("claude-code", "grok", "codex", "opencode", "openrouter"):
         assert provider in by_key, provider
     assert "cursor" not in by_key
@@ -32,121 +27,22 @@ def test_capacity_is_grouped_by_provider_with_prompt_limit_inventory(
     assert by_key["codex"]["plan"] == "ChatGPT Pro"
     assert by_key["opencode"]["plan"] == "Max"
     assert by_key["openrouter"]["plan"] in {"Pay as you go", "Pay-as-you-go", "pay as you go"}
+
     claude_keys = {row["limitKey"] for row in by_key["claude-code"]["rows"]}
     assert any(key in claude_keys for key in ("5h", "session", "five_hour"))
     assert "weekly" in claude_keys
     zai_labels = " ".join(row["label"] for row in by_key["opencode"]["rows"]).lower()
-    assert "5-hour" in zai_labels or "5h" in zai_labels
-    assert "weekly" in zai_labels
+    assert ("5-hour" in zai_labels or "5h" in zai_labels) and "weekly" in zai_labels
 
-
-def test_providers_sort_by_peak_and_openrouter_is_pinned_last(
-    tmp_path: Path, monkeypatch
-) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
-    body = client.get("/api/spend/summary", params={"window": "1d"}).json()
-    cards = body["capacity"]
-    assert cards[-1]["providerKey"] == "openrouter"
-    assert cards[-1]["isPayg"] is True
+    # Providers sort by peak descending with OpenRouter PAYG pinned last.
+    assert cards[-1]["providerKey"] == "openrouter" and cards[-1]["isPayg"] is True
+    assert by_key["openrouter"]["rows"][0]["resetsAt"] is None
     peaks = [card["peakPct"] for card in cards if not card["isPayg"] and card["peakPct"] is not None]
     assert peaks == sorted(peaks, reverse=True)
-    expected_primary = {
-        "claude-code": "5h",
-        "opencode": "5h",
-    }
-    for card in cards:
-        if card["providerKey"] in expected_primary:
-            assert card["rows"][0]["limitKey"] == expected_primary[card["providerKey"]]
-            assert card["rows"][0]["isPrimary"] is True
+    for provider_key, primary_limit in (("claude-code", "5h"), ("opencode", "5h")):
+        assert by_key[provider_key]["rows"][0]["limitKey"] == primary_limit
+        assert by_key[provider_key]["rows"][0]["isPrimary"] is True
 
-
-def test_openrouter_payg_displays_remaining_funds(
-    tmp_path: Path, monkeypatch
-) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
-    body = client.get("/api/spend/summary", params={"window": "1d"}).json()
-    card = next(item for item in body["capacity"] if item["providerKey"] == "openrouter")
-    row = card["rows"][0]
-    assert row["resetsAt"] is None
-    samples = openrouter_quota_samples(
-        collector=lambda: {
-            "status": "exact",
-            "windows": [{"key": "balance", "remainingUsd": 42.5}],
-        }
-    )
-    assert samples
-    assert samples[0].is_payg is True
-    assert samples[0].used == 42.5
-
-
-def test_pressure_colors_follow_the_instrument_meter_scale() -> None:
-    import inspect
-
-    source = inspect.getsource(pressure_color)
-    assert "85" in source and "60" in source and "30" in source, (
-        "Quota pressure colors are <30 green, <60 blue, <85 amber, else red. "
-        f"Helper disagrees:\n{source}"
-    )
-
-
-def test_activity_states_match_backend_rows(
-    tmp_path: Path, monkeypatch
-) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
-    body = client.get("/api/spend/summary", params={"window": "1d"}).json()
-    states = {row["id"]: row["state"] for row in body["activity"]}
+    states = {row["id"]: row["state"] for row in summary_payload["activity"]}
     assert states["run-live"].upper() in {"LIVE", "RUNNING"}
     assert states["run-idle"].upper().replace("_", " ") in {"NO DATA", "NODATA"}
-
-
-def test_poller_state_vocabulary_must_drive_the_same_live_count() -> None:
-    """Traycer poller writes running/no_data; helper aligns with LIVE/RUNNING."""
-    records = agent_run_records(
-        {
-            "activeAgents": [
-                {
-                    "chatId": "abc",
-                    "title": "Orchestrator",
-                    "model": "claude-opus-5",
-                    "startedAt": "2026-08-30T20:00:00Z",
-                }
-            ],
-            "unmeteredTurns": [
-                {
-                    "chatId": "def",
-                    "title": "Idle",
-                    "model": "grok-4.6",
-                    "startedAt": "2026-08-30T18:00:00Z",
-                    "stoppedAt": "2026-08-30T18:10:00Z",
-                }
-            ],
-        }
-    )
-    assert len(records) == 2
-    live = [row for row in records if is_live_run(row.state)]
-    nodata = [row for row in records if not is_live_run(row.state)]
-    assert len(live) == 1
-    assert len(nodata) == 1
-    assert is_live_run("live") is True
-    assert is_live_run("running") is True
-    assert is_live_run("LIVE") is True
-    assert is_live_run("RUNNING") is True
-    assert is_live_run("no_data") is False
-
-
-def test_order_capacity_rows_pins_openrouter_last() -> None:
-    from spend_app.quotas import QuotaSample
-
-    rows = [
-        QuotaSample("openrouter", "balance", "Balance", "usd", "x", is_payg=True),
-        QuotaSample("codex", "weekly", "Weekly", "pct", "x", pct=23),
-        QuotaSample("claude-code", "weekly", "Weekly", "pct", "x", pct=43),
-        QuotaSample("claude-code", "5h", "5h", "pct", "x", pct=9),
-    ]
-    ordered = order_capacity_rows(rows)
-    assert ordered[-1].provider_key == "openrouter"
-    claude = [row for row in ordered if row.provider_key == "claude-code"]
-    assert [row.limit_key for row in claude] == ["5h", "weekly"]

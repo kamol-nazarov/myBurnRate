@@ -2176,24 +2176,28 @@ def migrate_legacy_spoke_secrets(database_path: Path, *, vault=None) -> dict[str
     return outcome
 
 
+_HUB_TEST_CLIENT_LOCK = threading.RLock()
+
+
 def _hub_post_with_cookie_isolation(hub_url: str, path: str, headers: dict, *, json_body: dict | None = None, client=None, timeout: float = 8.0):
     resolved_client = client if client is not None else _HUB_TEST_CLIENTS.get(hub_url)
     if resolved_client is not None:
-        cookies = getattr(resolved_client, "cookies", None)
-        saved_jar = list(cookies.jar) if cookies is not None and hasattr(cookies, "jar") else None
-        if cookies is not None:
-            cookies.clear()
-        try:
-            payload = json_body if json_body is not None else {}
-            try:
-                return resolved_client.post(path, json=payload, headers=headers, follow_redirects=False)
-            except TypeError:
-                return resolved_client.post(path, json=payload, headers=headers)
-        finally:
-            if cookies is not None and saved_jar is not None:
+        with _HUB_TEST_CLIENT_LOCK:
+            cookies = getattr(resolved_client, "cookies", None)
+            saved_jar = list(cookies.jar) if cookies is not None and hasattr(cookies, "jar") else None
+            if cookies is not None:
                 cookies.clear()
-                for cookie in saved_jar:
-                    cookies.jar.set_cookie(cookie)
+            try:
+                payload = json_body if json_body is not None else {}
+                try:
+                    return resolved_client.post(path, json=payload, headers=headers, follow_redirects=False)
+                except TypeError:
+                    return resolved_client.post(path, json=payload, headers=headers)
+            finally:
+                if cookies is not None and saved_jar is not None:
+                    cookies.clear()
+                    for cookie in saved_jar:
+                        cookies.jar.set_cookie(cookie)
     import httpx
     from spend_app.hub_response import bounded_request
     with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as http:

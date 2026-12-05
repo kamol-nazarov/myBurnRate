@@ -6,7 +6,7 @@ import logging
 import pytest
 
 from spend_app import native_geometry, wealthfront_window as ww
-from spend_app.native_geometry import Monitor, Rect
+from spend_app.native_geometry import Rect
 from spend_app.wealthfront_window import FadeTarget, WindowOpacityController
 from tests_spend.browser_runtime import CHROME
 from tests_spend.test_tab_page import run_page
@@ -606,9 +606,10 @@ needs_chrome = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is 
 
 @needs_chrome
 @pytest.mark.browser
-def test_a_press_that_moves_more_than_4_px_starts_a_native_drag_and_no_click_follows(tmp_path):
+def test_drag_threshold_click_vs_drag_and_all_pill_targets(tmp_path):
     out = run_page(tmp_path, f"""{STUB}
       window.burnrateTab.update({demo_json()});
+      // 1) Press + >4px drag suppresses trailing browser click but keeps keyboard click
       mouse('mousedown', P, 100, 20, 1);
       mouse('mousemove', P, 103, 22, 1);            // 3 px: still a click
       report.presses = count('press');
@@ -622,44 +623,25 @@ def test_a_press_that_moves_more_than_4_px_starts_a_native_drag_and_no_click_fol
       report.clickAfterDrag = count('open_full');
       mouse('click', P, 140, 20, 0, 0);             // a keyboard click is still honoured
       report.keyboardClick = count('open_full');
-      """)
-    assert "error" not in out, out.get("error")
-    assert out["presses"] == 1
-    assert out["afterSmall"] == 0 and out["afterBig"] == 1 and out["afterMore"] == 1
-    assert out["clickAfterDrag"] == 0 and out["keyboardClick"] == 1
 
-
-@needs_chrome
-@pytest.mark.browser
-def test_a_press_and_release_without_moving_stays_a_click_and_refresh_stays_in_place(tmp_path):
-    out = run_page(tmp_path, f"""{STUB}
-      window.burnrateTab.update({demo_json()});
+      // 2) Small press+release stays a click; refresh stays in place
+      var openBase = count('open_full'), dragBase = count('begin_drag');
       var home = document.getElementById('home'), refresh = document.getElementById('refresh');
       [P, home].forEach(function (el) {{
         mouse('mousedown', el, 50, 20, 1); mouse('mousemove', el, 52, 21, 1);
         mouse('mouseup', el, 52, 21, 0); mouse('click', el, 52, 21, 0, 1);
       }});
-      report.opened = count('open_full'); report.drags = count('begin_drag');
-      // clicking refresh refreshes in place without opening the full window
+      report.opened = count('open_full') - openBase;
+      report.dragsAfterSmallMove = count('begin_drag') - dragBase;
       mouse('mousedown', refresh, 240, 20, 1); mouse('mouseup', refresh, 240, 20, 0);
       mouse('click', refresh, 240, 20, 0, 1);
       report.refreshed = count('refresh_now');
-      report.openedAfterRefresh = count('open_full');
-      // a drag, then later a normal click works again
+      report.openedAfterRefresh = count('open_full') - openBase;
       mouse('mousedown', P, 50, 20, 1); mouse('mousemove', P, 90, 20, 1);
       mouse('mousedown', P, 50, 20, 1); mouse('mouseup', P, 50, 20, 0); mouse('click', P, 50, 20, 0, 1);
-      report.openedAfter = count('open_full');
-      """)
-    assert "error" not in out, out.get("error")
-    assert out["opened"] == 2 and out["drags"] == 0
-    assert out["refreshed"] == 1 and out["openedAfterRefresh"] == 2
-    assert out["openedAfter"] == 3
+      report.openedAfter = count('open_full') - openBase;
 
-
-@needs_chrome
-@pytest.mark.browser
-def test_a_drag_can_start_on_any_part_of_the_corner_pill(tmp_path):
-    out = run_page(tmp_path, f"""{STUB}
+      // 3) Drag can start on any part of the corner pill
       window.burnrateTab.update({fit_json()});
       var targets = {{ pill: document.getElementById('pillMain'), spend: document.getElementById('spend'),
         primary: document.getElementById('primary'), more: document.getElementById('more'),
@@ -676,21 +658,34 @@ def test_a_drag_can_start_on_any_part_of_the_corner_pill(tmp_path):
       }});
       """)
     assert "error" not in out, out.get("error")
+    assert out["presses"] == 1
+    assert out["afterSmall"] == 0 and out["afterBig"] == 1 and out["afterMore"] == 1
+    assert out["clickAfterDrag"] == 0 and out["keyboardClick"] == 1
+    assert out["opened"] == 2 and out["dragsAfterSmallMove"] == 0
+    assert out["refreshed"] == 1 and out["openedAfterRefresh"] == 2 and out["openedAfter"] == 3
     assert out["started"] and all(v == 1 for v in out["started"].values()), out["started"]
     assert {"pill", "spend", "primary", "more", "home", "brand", "refresh", "strip", "chip"} <= set(out["started"])
 
 
 @needs_chrome
 @pytest.mark.browser
-def test_no_hover_card_opens_during_a_drag_and_an_open_one_closes_when_it_starts(tmp_path):
+def test_hover_card_suppression_during_drag_press_and_keyboard_actions(tmp_path):
     out = run_page(tmp_path, f"""{STUB}
       window.burnrateTab.update({demo_json()});
+      // 1) Press+focus does not pop card before drag
+      mouse('mousedown', P, 100, 20, 1);
+      P().dispatchEvent(new FocusEvent('focus', {{ bubbles: false }}));
+      await tick(300);
+      report.expandsOnPress = count('expand');
+      mouse('mouseup', P, 100, 20, 0);
+
+      // 2) Hover opens card, drag closes it and blocks reopen until release
       mouse('mouseenter', P, 100, 20, 0);
       await tick(300);
       report.cardOpened = count('expand') > 0 && !document.getElementById('cardWrap').hidden;
       var collapsesBefore = count('collapse');
       mouse('mousedown', P, 100, 20, 1);
-      mouse('mousemove', P, 120, 20, 1);                            // the drag starts
+      mouse('mousemove', P, 120, 20, 1);
       report.cardClosed = document.getElementById('cardWrap').hidden;
       report.collapsedOnStart = count('collapse') - collapsesBefore;
       var expands = count('expand');
@@ -702,32 +697,9 @@ def test_no_hover_card_opens_during_a_drag_and_an_open_one_closes_when_it_starts
       mouse('mouseenter', P, 100, 20, 0);
       await tick(350);
       report.cardAfterDrag = !document.getElementById('cardWrap').hidden;
-      """)
-    assert "error" not in out, out.get("error")
-    assert out["cardOpened"] is True and out["cardClosed"] is True and out["collapsedOnStart"] == 1
-    assert out["expandsDuringDrag"] == 0 and out["cardDuringDrag"] is False
-    assert out["cardAfterDrag"] is True
 
-
-@needs_chrome
-@pytest.mark.browser
-def test_a_mouse_press_does_not_pop_the_card_before_it_becomes_a_drag(tmp_path):
-    out = run_page(tmp_path, f"""{STUB}
-      window.burnrateTab.update({demo_json()});
-      mouse('mousedown', P, 100, 20, 1);
-      P().dispatchEvent(new FocusEvent('focus', {{ bubbles: false }}));
-      await tick(300);
-      report.expandsOnPress = count('expand');
-      """)
-    assert "error" not in out, out.get("error")
-    assert out["expandsOnPress"] == 0
-
-
-@needs_chrome
-@pytest.mark.browser
-def test_keyboard_behaviour_and_card_actions_work_and_focus_is_reported_to_the_host(tmp_path):
-    out = run_page(tmp_path, f"""{STUB}
-      window.burnrateTab.update({demo_json()});
+      // 3) Keyboard focus/Escape/Enter + card refresh action
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
       P().focus();
       await tick(100);
       report.cardOnFocus = !document.getElementById('cardWrap').hidden;
@@ -743,6 +715,10 @@ def test_keyboard_behaviour_and_card_actions_work_and_focus_is_reported_to_the_h
       report.focusFalse = count('focus:false');
       """)
     assert "error" not in out, out.get("error")
+    assert out["expandsOnPress"] == 0
+    assert out["cardOpened"] is True and out["cardClosed"] is True and out["collapsedOnStart"] == 1
+    assert out["expandsDuringDrag"] == 0 and out["cardDuringDrag"] is False
+    assert out["cardAfterDrag"] is True
     assert out["cardOnFocus"] is True and out["cardRefresh"] == 1
     assert out["escapeClosed"] is True and out["enterOpens"] == 1
     assert out["focusTrue"] >= 1 and out["focusFalse"] >= 1

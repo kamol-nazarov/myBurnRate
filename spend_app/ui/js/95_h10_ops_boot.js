@@ -60,7 +60,12 @@ async function boot() {
   }
   reportEffectiveTheme();
   await loadUsage(false, true);
-  setInterval(() => loadUsage(false, false), 15000);
+  setInterval(() => {
+    if (!document.hidden) loadUsage(false, false);
+  }, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) loadUsage(false, false);
+  });
 }
 
 /* H10 ops/hud */

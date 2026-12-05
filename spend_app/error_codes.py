@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import ssl
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
-from fastapi.responses import JSONResponse
+if TYPE_CHECKING:
+    from fastapi.responses import JSONResponse
 
 HUB_PROTOCOL_VERSION = 2
 
@@ -181,6 +182,8 @@ def error_response(
         except (TypeError, ValueError):
             seconds = 1
         merged_headers["Retry-After"] = str(seconds)
+    from fastapi.responses import JSONResponse
+
     return JSONResponse(
         error_payload(resolved, retry_after=retry_after, include_message=include_message),
         status_code=status,

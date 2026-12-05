@@ -11,24 +11,58 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import importlib
 from pathlib import Path
 import os
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from spend_app.adapters.anthropic_admin import ingest as ingest_anthropic_admin
-from spend_app.adapters.antigravity_local import ingest as ingest_antigravity_local
-from spend_app.adapters.claude_local import ingest as ingest_claude_local
-from spend_app.adapters.codex_local import ingest as ingest_codex_local
-from spend_app.adapters.grok_local import coverage_start as grok_coverage_start
-from spend_app.adapters.grok_local import ingest as ingest_grok_local
-from spend_app.adapters.opencode_local import ingest as ingest_opencode_local
-from spend_app.adapters.openai_admin import ingest as ingest_openai_admin
-from spend_app.adapters.traycer_local import ingest as ingest_traycer_local
-from spend_app.adapters.zcode_local import ingest as ingest_zcode_local
-from spend_app.adapters.muse_local import ingest as ingest_muse_local
 from spend_app.config import Settings
 from spend_app.db import RETIRED_SOURCES
 from spend_app.pricing import PricingEngine
+
+if TYPE_CHECKING:
+    from spend_app.adapters.anthropic_admin import ingest as ingest_anthropic_admin
+    from spend_app.adapters.antigravity_local import ingest as ingest_antigravity_local
+    from spend_app.adapters.claude_local import ingest as ingest_claude_local
+    from spend_app.adapters.codex_local import ingest as ingest_codex_local
+    from spend_app.adapters.grok_local import ingest as ingest_grok_local
+    from spend_app.adapters.muse_local import ingest as ingest_muse_local
+    from spend_app.adapters.opencode_local import ingest as ingest_opencode_local
+    from spend_app.adapters.openai_admin import ingest as ingest_openai_admin
+    from spend_app.adapters.traycer_local import ingest as ingest_traycer_local
+    from spend_app.adapters.zcode_local import ingest as ingest_zcode_local
+
+
+def _resolve_import_callable(import_path: str) -> IngestFn | None:
+    if not import_path or ":" not in import_path:
+        return None
+    module_name, attr_name = import_path.split(":", 1)
+    module = importlib.import_module(module_name)
+    return getattr(module, attr_name)
+
+
+_LAZY_EXPORT_IMPORTS: dict[str, str] = {
+    "grok_coverage_start": "spend_app.adapters.grok_local:coverage_start",
+    "ingest_anthropic_admin": "spend_app.adapters.anthropic_admin:ingest",
+    "ingest_antigravity_local": "spend_app.adapters.antigravity_local:ingest",
+    "ingest_claude_local": "spend_app.adapters.claude_local:ingest",
+    "ingest_codex_local": "spend_app.adapters.codex_local:ingest",
+    "ingest_grok_local": "spend_app.adapters.grok_local:ingest",
+    "ingest_muse_local": "spend_app.adapters.muse_local:ingest",
+    "ingest_opencode_local": "spend_app.adapters.opencode_local:ingest",
+    "ingest_openai_admin": "spend_app.adapters.openai_admin:ingest",
+    "ingest_traycer_local": "spend_app.adapters.traycer_local:ingest",
+    "ingest_zcode_local": "spend_app.adapters.zcode_local:ingest",
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORT_IMPORTS.get(name)
+    if target is not None:
+        fn = _resolve_import_callable(target)
+        globals()[name] = fn
+        return fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 Capability = Literal["usage", "quota", "activity", "admin"]
 Stability = Literal["official", "experimental"]
@@ -98,10 +132,12 @@ def _muse_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> dic
 
 
 def _traycer_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> dict:
+    coverage_fn = globals().get("grok_coverage_start") or __getattr__("grok_coverage_start")
+
     return {
         **_base_kwargs(settings, pricing),
         "database_glob": default_traycer_glob(),
-        "grok_covered_from": grok_coverage_start(
+        "grok_covered_from": coverage_fn(
             default_grok_log(), settings.database_path
         ),
     }
@@ -179,6 +215,9 @@ CONNECTION_SPECS = {
 }
 
 
+_LAZY_INGEST: object = object()
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     """One ingest source (or quota-only lane) and its capability report."""
@@ -200,6 +239,22 @@ class ProviderSpec:
     # metadata for source health and Plans & Value; it does not identify an
     # account and is never used by collectors or dispatch.
     tool_keys: tuple[str, ...] = ()
+
+    def __getattribute__(self, name: str):
+        value = object.__getattribute__(self, name)
+        if name == "ingest" and value is _LAZY_INGEST:
+            import_path = object.__getattribute__(self, "ingest_import")
+            resolved = _resolve_import_callable(import_path)
+            object.__setattr__(self, "ingest", resolved)
+            return resolved
+        return value
+
+    @property
+    def has_ingest(self) -> bool:
+        raw = object.__getattribute__(self, "ingest")
+        if raw is _LAZY_INGEST:
+            return bool(object.__getattribute__(self, "ingest_import"))
+        return raw is not None
 
     def __post_init__(self) -> None:
         caps = frozenset(self.capabilities)
@@ -253,13 +308,18 @@ def _spec(
     exactness: str,
     enabled_by_default: bool,
     tool_keys: Iterable[str] = (),
-    ingest: IngestFn | None = None,
+    ingest: IngestFn | None | object = _LAZY_INGEST,
     kind: str | None = None,
     scheduler_alias: str | None = None,
     ingest_kwargs: KwargsFn | None = None,
     skip_if: SkipFn | None = None,
     capability_exactness: Mapping[str, str] | None = None,
 ) -> ProviderSpec:
+    resolved_ingest = (
+        (_LAZY_INGEST if ingest_import else None)
+        if ingest is _LAZY_INGEST
+        else ingest
+    )
     return ProviderSpec(
         key=key,
         connection=CONNECTION_SPECS.get(key),
@@ -269,7 +329,7 @@ def _spec(
         exactness=exactness,
         enabled_by_default=enabled_by_default,
         tool_keys=tuple(tool_keys),
-        ingest=ingest,
+        ingest=resolved_ingest,  # type: ignore[arg-type]
         kind=kind,
         scheduler_alias=scheduler_alias,
         ingest_kwargs=ingest_kwargs,
@@ -290,7 +350,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="exact",
         enabled_by_default=True,
         tool_keys=("codex",),
-        ingest=ingest_codex_local,
         kind="local",
         scheduler_alias="ingest_codex_local",
         ingest_kwargs=_codex_kwargs,
@@ -303,7 +362,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="exact",
         enabled_by_default=True,
         tool_keys=("claude-code",),
-        ingest=ingest_claude_local,
         kind="local",
         scheduler_alias="ingest_claude_local",
         ingest_kwargs=_claude_kwargs,
@@ -316,7 +374,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="partial",
         enabled_by_default=True,
         tool_keys=("claude-code", "codex", "grok", "opencode", "openrouter", "antigravity"),
-        ingest=ingest_traycer_local,
         kind="local",
         scheduler_alias="ingest_traycer_local",
         ingest_kwargs=_traycer_kwargs,
@@ -329,7 +386,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="partial",
         enabled_by_default=True,
         tool_keys=("opencode",),
-        ingest=ingest_opencode_local,
         kind="local",
         scheduler_alias="ingest_opencode_local",
         ingest_kwargs=_opencode_kwargs,
@@ -343,7 +399,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="derived",
         enabled_by_default=True,
         tool_keys=("opencode",),
-        ingest=ingest_zcode_local,
         kind="local",
         scheduler_alias="ingest_zcode_local",
         ingest_kwargs=_zcode_kwargs,
@@ -357,7 +412,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="derived",
         enabled_by_default=True,
         tool_keys=("grok",),
-        ingest=ingest_grok_local,
         kind="local",
         scheduler_alias="ingest_grok_local",
         ingest_kwargs=_grok_kwargs,
@@ -371,7 +425,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="derived",
         enabled_by_default=True,
         tool_keys=("antigravity",),
-        ingest=ingest_antigravity_local,
         kind="local",
         scheduler_alias="ingest_antigravity_local",
         ingest_kwargs=_pricing_only_kwargs,
@@ -385,7 +438,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="partial",
         enabled_by_default=True,
         tool_keys=("muse",),
-        ingest=ingest_muse_local,
         kind="local",
         scheduler_alias="ingest_muse_local",
         ingest_kwargs=_muse_kwargs,
@@ -399,7 +451,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="exact",
         enabled_by_default=True,
         tool_keys=("codex",),
-        ingest=ingest_openai_admin,
         kind="admin",
         scheduler_alias="ingest_openai_admin",
         ingest_kwargs=_openai_admin_kwargs,
@@ -412,7 +463,6 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         exactness="exact",
         enabled_by_default=True,
         tool_keys=("claude-code",),
-        ingest=ingest_anthropic_admin,
         kind="admin",
         scheduler_alias="ingest_anthropic_admin",
         ingest_kwargs=_anthropic_admin_kwargs,
@@ -463,10 +513,10 @@ class ProviderRegistry:
         return None
 
     def local_ingest(self) -> tuple[ProviderSpec, ...]:
-        return tuple(spec for spec in PROVIDERS if spec.kind == "local" and spec.ingest is not None)
+        return tuple(spec for spec in PROVIDERS if spec.kind == "local" and spec.has_ingest)
 
     def admin_ingest(self) -> tuple[ProviderSpec, ...]:
-        return tuple(spec for spec in PROVIDERS if spec.kind == "admin" and spec.ingest is not None)
+        return tuple(spec for spec in PROVIDERS if spec.kind == "admin" and spec.has_ingest)
 
     def reports(self) -> list[dict]:
         return [spec.as_report() for spec in PROVIDERS]

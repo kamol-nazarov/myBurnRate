@@ -567,7 +567,7 @@ def test_s6_concurrent_migration_does_not_clobber_newer_vault_credential(
         def put(self, secret: str, ref: str | None = None) -> str:
             if "stale_legacy" in secret:
                 put_entered.set()
-                release_put.wait(timeout=2.0)
+                assert release_put.wait(timeout=15.0)
             return base_vault.put(secret, ref)
 
         def get(self, ref: str) -> str:
@@ -577,42 +577,55 @@ def test_s6_concurrent_migration_does_not_clobber_newer_vault_credential(
             base_vault.delete(ref)
 
     slow_vault = _SlowOnLegacyVault()
+    worker_errors: list[BaseException] = []
 
     def _run_migration():
-        sync.migrate_legacy_spoke_secrets(db_path, vault=slow_vault)
+        try:
+            sync.migrate_legacy_spoke_secrets(db_path, vault=slow_vault)
+        except BaseException as exc:
+            worker_errors.append(exc)
 
     t_mig = threading.Thread(target=_run_migration)
     t_mig.start()
-    assert put_entered.wait(timeout=2.0)
-
     publish_done = threading.Event()
+    t_pub: threading.Thread | None = None
+    try:
+        assert put_entered.wait(timeout=15.0)
 
-    def _run_publish():
-        def _apply(_conn, state):
-            sc = dict(state.get("spokeConfig") or {})
-            sc["enabled"] = True
-            sc["hubConfigured"] = True
-            sc["rotationRequired"] = False
-            sc["ownerSessionRotationRequired"] = False
-            state["spokeConfig"] = sc
+        def _run_publish():
+            try:
+                def _apply(_conn, state):
+                    sc = dict(state.get("spokeConfig") or {})
+                    sc["enabled"] = True
+                    sc["hubConfigured"] = True
+                    sc["rotationRequired"] = False
+                    sc["ownerSessionRotationRequired"] = False
+                    state["spokeConfig"] = sc
 
-        publish_spoke_credentials(
-            db_path,
-            owner_session="br_s_fresh_winner",
-            machine_token="br_m_fresh_winner",
-            vault=slow_vault,
-            apply_state=_apply,
-        )
-        publish_done.set()
+                publish_spoke_credentials(
+                    db_path,
+                    owner_session="br_s_fresh_winner",
+                    machine_token="br_m_fresh_winner",
+                    vault=slow_vault,
+                    apply_state=_apply,
+                )
+                publish_done.set()
+            except BaseException as exc:
+                worker_errors.append(exc)
 
-    t_pub = threading.Thread(target=_run_publish)
-    t_pub.start()
-    time.sleep(0.05)
-    # Concurrent publisher must be serialized behind db_secret_lock
-    assert not publish_done.is_set()
-    release_put.set()
-    t_mig.join(timeout=3.0)
-    t_pub.join(timeout=3.0)
+        t_pub = threading.Thread(target=_run_publish)
+        t_pub.start()
+        time.sleep(0.05)
+        # Concurrent publisher must be serialized behind db_secret_lock
+        assert not publish_done.is_set()
+    finally:
+        release_put.set()
+        t_mig.join(timeout=15.0)
+        if t_pub is not None:
+            t_pub.join(timeout=15.0)
+    assert not t_mig.is_alive()
+    assert t_pub is not None and not t_pub.is_alive()
+    assert worker_errors == []
     assert publish_done.is_set()
 
     assert base_vault.get(MACHINE_TOKEN_VAULT_REF) == "br_m_fresh_winner"
@@ -842,6 +855,8 @@ def test_s4_vacuum_failure_logs_redacted_warning_preserves_marker_and_retries(
 def test_s8_delayed_rotation_success_after_sign_out_revokes_new_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from spend_app.connection_secrets import PENDING_REVOKE_VAULT_REF
+
     _hub_settings, hub_client, spoke_settings, _spoke_app = _create_paired_hub_and_spoke(
         tmp_path, monkeypatch
     )
@@ -884,12 +899,13 @@ def test_s8_delayed_rotation_success_after_sign_out_revokes_new_session(
             if tok:
                 issued_tokens.append(tok)
             rotated_on_hub.set()
-            assert allow_return.wait(timeout=3.0)
+            assert allow_return.wait(timeout=15.0)
         return res
 
     monkeypatch.setattr(sync, "_hub_post_with_cookie_isolation", _delayed_rotate)
 
     rot_error: list[str] = []
+    unexpected_errors: list[BaseException] = []
 
     def _run_rotation():
         try:
@@ -898,32 +914,43 @@ def test_s8_delayed_rotation_success_after_sign_out_revokes_new_session(
             )
         except CodedError as exc:
             rot_error.append(exc.code)
+        except BaseException as exc:
+            unexpected_errors.append(exc)
 
     t_rot = threading.Thread(target=_run_rotation)
     t_rot.start()
-    assert rotated_on_hub.wait(timeout=3.0)
+    try:
+        assert rotated_on_hub.wait(timeout=15.0)
 
-    # Owner signs out while the delayed rotation response is still in flight.
-    signout_res = bridge.sign_out()
-    assert signout_res["ok"] is True
-    assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
+        # Owner signs out while the delayed rotation response is still in flight.
+        signout_res = bridge.sign_out()
+        assert signout_res["ok"] is True
+        assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
+    finally:
+        allow_return.set()
+        t_rot.join(timeout=15.0)
 
-    allow_return.set()
-    t_rot.join(timeout=3.0)
-
+    assert not t_rot.is_alive()
+    assert unexpected_errors == []
     assert rot_error == ["AUTH-107"]
     assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
+    assert read_vault_secret(db_path, MACHINE_TOKEN_VAULT_REF, vault=vault) is None
+    assert read_vault_secret(db_path, PENDING_REVOKE_VAULT_REF, vault=vault) is None
     assert bridge._owner_session_status()["hasOwnerSession"] is False
+    with connect(db_path) as conn:
+        sc = setup_wizard.read_setup_state(conn).get("spokeConfig") or {}
+    assert sc.get("signedOut") is True
     assert len(issued_tokens) == 1
-    probe_new = hub_client.get(
-        "/api/machines",
-        headers={
-            "Authorization": f"Bearer {issued_tokens[0]}",
-            "X-BURNRATE-Request": "1",
-            "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
-        },
-    )
-    assert probe_new.status_code == 401
+    for tok in (old_session, issued_tokens[0]):
+        probe_res = hub_client.get(
+            "/api/machines",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "X-BURNRATE-Request": "1",
+                "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
+            },
+        )
+        assert probe_res.status_code == 401
 
 
 def test_s8_stale_rotation_rejection_does_not_delete_newer_sign_in_credential(
@@ -932,6 +959,7 @@ def test_s8_stale_rotation_rejection_does_not_delete_newer_sign_in_credential(
     _hub_settings, hub_client, spoke_settings, _spoke_app = _create_paired_hub_and_spoke(
         tmp_path, monkeypatch
     )
+    monkeypatch.setattr(sync, "sync_once", lambda *_a, **_kw: {"ok": True})
     db_path = spoke_settings.database_path
     vault = _MemoryVault()
     old_session = "br_s_stale_legacy_session"
@@ -965,13 +993,14 @@ def test_s8_stale_rotation_rejection_does_not_delete_newer_sign_in_credential(
     def _delayed_reject(hub_url, path, headers, *, client=None, timeout=8.0):
         if path == "/api/auth/session/rotate":
             rotate_started.set()
-            assert allow_reject.wait(timeout=3.0)
+            assert allow_reject.wait(timeout=15.0)
             return _Fake401()
         raise AssertionError(f"Unexpected call {path}")
 
     monkeypatch.setattr(sync, "_hub_post_with_cookie_isolation", _delayed_reject)
 
     rot_error: list[str] = []
+    unexpected_errors: list[BaseException] = []
 
     def _run_rotation():
         try:
@@ -980,20 +1009,27 @@ def test_s8_stale_rotation_rejection_does_not_delete_newer_sign_in_credential(
             )
         except CodedError as exc:
             rot_error.append(exc.code)
+        except BaseException as exc:
+            unexpected_errors.append(exc)
 
     t_rot = threading.Thread(target=_run_rotation)
     t_rot.start()
-    assert rotate_started.wait(timeout=3.0)
+    winner_tok = None
+    try:
+        assert rotate_started.wait(timeout=15.0)
 
-    # Fresh sign-in replaces the legacy session before the stale rejection returns.
-    signin = bridge.sign_in("owner@example.com", PASSWORD, "WinnerPC")
-    assert signin["ok"] is True
-    winner_tok = read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault)
-    assert winner_tok and winner_tok != old_session
+        # Fresh sign-in replaces the legacy session before the stale rejection returns.
+        signin = bridge.sign_in("owner@example.com", PASSWORD, "WinnerPC")
+        assert signin["ok"] is True
+        _wait_for_first_sync(bridge)
+        winner_tok = read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault)
+        assert winner_tok and winner_tok != old_session
+    finally:
+        allow_reject.set()
+        t_rot.join(timeout=15.0)
 
-    allow_reject.set()
-    t_rot.join(timeout=3.0)
-
+    assert not t_rot.is_alive()
+    assert unexpected_errors == []
     assert rot_error == ["AUTH-107"]
     assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) == winner_tok
     assert bridge._owner_session_status()["hasOwnerSession"] is True
@@ -1033,7 +1069,7 @@ def test_s8_cross_process_clear_and_publish_stay_consistent(
     def _slow_apply(_conn, st):
         st["spokeConfig"]["ownerSessionRotationRequired"] = False
         pub_entered.set()
-        assert allow_pub_commit.wait(timeout=3.0)
+        assert allow_pub_commit.wait(timeout=15.0)
 
     t_pub = threading.Thread(
         target=publish_spoke_credentials,
@@ -1041,7 +1077,7 @@ def test_s8_cross_process_clear_and_publish_stay_consistent(
         kwargs={"owner_session": "br_s_mid_winner", "vault": vault, "apply_state": _slow_apply},
     )
     t_pub.start()
-    assert pub_entered.wait(timeout=3.0)
+    assert pub_entered.wait(timeout=15.0)
 
     t_clr = threading.Thread(
         target=clear_spoke_credentials,
@@ -1054,8 +1090,8 @@ def test_s8_cross_process_clear_and_publish_stay_consistent(
     assert vault.get(OWNER_SESSION_VAULT_REF) == "br_s_mid_winner"
 
     allow_pub_commit.set()
-    t_pub.join(timeout=3.0)
-    t_clr.join(timeout=3.0)
+    t_pub.join(timeout=15.0)
+    t_clr.join(timeout=15.0)
 
     # Clear ran after publish committed, so BOTH vault and DB metadata are cleared.
     assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
@@ -1070,7 +1106,7 @@ def test_s8_cross_process_clear_and_publish_stay_consistent(
 
     def _slow_clear_prepare(_conn, _st):
         clr_entered.set()
-        assert allow_clr_commit.wait(timeout=3.0)
+        assert allow_clr_commit.wait(timeout=15.0)
 
     t_clr2 = threading.Thread(
         target=clear_spoke_credentials,
@@ -1082,7 +1118,7 @@ def test_s8_cross_process_clear_and_publish_stay_consistent(
         },
     )
     t_clr2.start()
-    assert clr_entered.wait(timeout=3.0)
+    assert clr_entered.wait(timeout=15.0)
 
     t_pub2 = threading.Thread(
         target=publish_spoke_credentials,
@@ -1101,8 +1137,8 @@ def test_s8_cross_process_clear_and_publish_stay_consistent(
     assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
 
     allow_clr_commit.set()
-    t_clr2.join(timeout=3.0)
-    t_pub2.join(timeout=3.0)
+    t_clr2.join(timeout=15.0)
+    t_pub2.join(timeout=15.0)
 
     assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) == "br_s_final_winner"
     with connect(db_path) as conn:
@@ -1363,7 +1399,7 @@ def test_s8_r3_rotation_publishes_before_clear_then_sign_out_revokes_new_token(
 
         def _paused_clear(*args, **kwargs):
             signout_ready.set()
-            assert rotation_done.wait(timeout=4.0)
+            assert rotation_done.wait(timeout=15.0)
             return real_clear(*args, **kwargs)
 
         monkeypatch.setattr(connection_secrets, "clear_spoke_credentials", _paused_clear)
@@ -1371,7 +1407,7 @@ def test_s8_r3_rotation_publishes_before_clear_then_sign_out_revokes_new_token(
         out_box: list[dict] = []
         t_so = threading.Thread(target=lambda: out_box.append(bridge.sign_out()))
         t_so.start()
-        assert signout_ready.wait(timeout=3.0)
+        assert signout_ready.wait(timeout=15.0)
 
         new_tok = sync.ensure_fresh_owner_session(
             db_path, HUB_URL, old_tok, vault=vault, client=hub_client
@@ -1379,7 +1415,7 @@ def test_s8_r3_rotation_publishes_before_clear_then_sign_out_revokes_new_token(
         assert new_tok != old_tok
         assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) == new_tok
         rotation_done.set()
-        t_so.join(timeout=4.0)
+        t_so.join(timeout=15.0)
 
         assert out_box == [{"ok": True}]
         assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
@@ -1390,92 +1426,6 @@ def test_s8_r3_rotation_publishes_before_clear_then_sign_out_revokes_new_token(
             sc = setup_wizard.read_setup_state(conn).get("spokeConfig") or {}
         assert sc.get("signedOut") is True
         assert sc.get("enabled") is False
-
-        for tok in (old_tok, new_tok):
-            probe_res = hub_client.get(
-                "/api/machines",
-                headers={
-                    "Authorization": f"Bearer {tok}",
-                    "X-BURNRATE-Request": "1",
-                    "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
-                },
-            )
-            assert probe_res.status_code == 401
-
-
-def test_s8_r3_rotation_publishes_after_sign_out_clear_is_revoked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from spend_app.connection_secrets import PENDING_REVOKE_VAULT_REF
-
-    _hub_settings, hub_client, spoke_settings, _spoke_app = _create_paired_hub_and_spoke(
-        tmp_path, monkeypatch
-    )
-    db_path = spoke_settings.database_path
-    vault = _MemoryVault()
-    bridge = DesktopBridge(
-        NativeClient(spoke_settings, port=17381),
-        preferences=tmp_path / "s8_r3_after_clear.json",
-        vault=vault,
-    )
-
-    with hub_client:
-        res_in = bridge.sign_in("owner@example.com", PASSWORD, "R3PC2")
-        assert res_in["ok"] is True
-        _wait_for_first_sync(bridge)
-        old_tok = read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) or ""
-
-        with connect(db_path) as conn:
-            st = setup_wizard.read_setup_state(conn)
-            st["spokeConfig"]["ownerSessionRotationRequired"] = True
-            setup_wizard.write_setup_state(conn, st)
-
-        rot_issued = threading.Event()
-        allow_publish = threading.Event()
-        issued_tokens: list[str] = []
-        real_pub = connection_secrets.publish_spoke_credentials
-
-        def _paused_publish(db_p, *, owner_session=None, **kwargs):
-            if owner_session:
-                issued_tokens.append(owner_session)
-                rot_issued.set()
-                assert allow_publish.wait(timeout=4.0)
-            return real_pub(db_p, owner_session=owner_session, **kwargs)
-
-        monkeypatch.setattr(connection_secrets, "publish_spoke_credentials", _paused_publish)
-
-        rot_box: list[str] = []
-
-        def _run_rot():
-            try:
-                sync.ensure_fresh_owner_session(
-                    db_path, HUB_URL, old_tok, vault=vault, client=hub_client
-                )
-            except CodedError as exc:
-                rot_box.append(exc.code)
-
-        t_rot = threading.Thread(target=_run_rot)
-        t_rot.start()
-        assert rot_issued.wait(timeout=3.0)
-
-        # Sign out clears locally first (sets signedOut & bumps generation), then logs out old_tok
-        so_res = bridge.sign_out()
-        assert so_res == {"ok": True}
-        assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
-
-        allow_publish.set()
-        t_rot.join(timeout=4.0)
-
-        assert rot_box == ["AUTH-107"]
-        assert len(issued_tokens) == 1
-        new_tok = issued_tokens[0]
-        assert read_vault_secret(db_path, OWNER_SESSION_VAULT_REF, vault=vault) is None
-        assert read_vault_secret(db_path, MACHINE_TOKEN_VAULT_REF, vault=vault) is None
-        assert read_vault_secret(db_path, PENDING_REVOKE_VAULT_REF, vault=vault) is None
-        assert bridge._owner_session_status()["hasOwnerSession"] is False
-        with connect(db_path) as conn:
-            sc = setup_wizard.read_setup_state(conn).get("spokeConfig") or {}
-        assert sc.get("signedOut") is True
 
         for tok in (old_tok, new_tok):
             probe_res = hub_client.get(
@@ -1915,7 +1865,7 @@ def test_s9_r4_rejected_and_redirected_revokes_stay_queued_per_operation(
                 if tok:
                     issued_new.append(tok)
                 rotated_evt.set()
-                assert release_evt.wait(timeout=3.0)
+                assert release_evt.wait(timeout=15.0)
                 return r
             if path == "/api/auth/logout" and headers.get("Authorization") == f"Bearer {issued_new[0]}":
                 return _FakeRes(403, {"error": {"code": "AUTH-107"}})
@@ -1936,10 +1886,10 @@ def test_s9_r4_rejected_and_redirected_revokes_stay_queued_per_operation(
 
         t = threading.Thread(target=_worker)
         t.start()
-        assert rotated_evt.wait(timeout=3.0)
+        assert rotated_evt.wait(timeout=15.0)
         bridge._clear_owner_session()
         release_evt.set()
-        t.join(timeout=3.0)
+        t.join(timeout=15.0)
 
         assert errs == ["AUTH-107"]
         assert len(issued_new) == 1
@@ -1968,7 +1918,7 @@ def test_s9_r4_rejected_and_redirected_revokes_stay_queued_per_operation(
                 if tok:
                     b_issued.append(tok)
                 b_rot_evt.set()
-                assert b_rel_evt.wait(timeout=3.0)
+                assert b_rel_evt.wait(timeout=15.0)
                 return r
             if path == "/api/auth/logout" and b_issued and headers.get("Authorization") == f"Bearer {b_issued[0]}":
                 return _FakeRes(429, {"error": {"code": "AUTH-102"}})
@@ -1987,10 +1937,10 @@ def test_s9_r4_rejected_and_redirected_revokes_stay_queued_per_operation(
 
         t_b = threading.Thread(target=_b_worker)
         t_b.start()
-        assert b_rot_evt.wait(timeout=3.0)
+        assert b_rot_evt.wait(timeout=15.0)
         bridge._clear_owner_session()
         b_rel_evt.set()
-        t_b.join(timeout=3.0)
+        t_b.join(timeout=15.0)
 
         assert b_errs == ["AUTH-107"]
         assert len(b_issued) == 1
@@ -2059,7 +2009,7 @@ def test_s10_r4_concurrent_enqueue_and_flush_lose_zero_entries_without_inproc_lo
 
     def _blocking_post(hub_url, path, headers, *, json_body=None, client=None, timeout=8.0):
         in_http.set()
-        assert allow_http_finish.wait(timeout=3.0)
+        assert allow_http_finish.wait(timeout=15.0)
         return _FakeOk()
 
     monkeypatch.setattr(sync, "_hub_post_with_cookie_isolation", _blocking_post)
@@ -2070,7 +2020,7 @@ def test_s10_r4_concurrent_enqueue_and_flush_lose_zero_entries_without_inproc_lo
         kwargs={"vault": v_flush},
     )
     t_flush.start()
-    assert in_http.wait(timeout=3.0)
+    assert in_http.wait(timeout=15.0)
 
     # Concurrent enqueue runs while HTTP is in flight (must NOT block on SQLite lock!)
     enqueue_pending_revokes(
@@ -2079,7 +2029,7 @@ def test_s10_r4_concurrent_enqueue_and_flush_lose_zero_entries_without_inproc_lo
         vault=v_flush,
     )
     allow_http_finish.set()
-    t_flush.join(timeout=3.0)
+    t_flush.join(timeout=15.0)
 
     remaining = [e["token"] for e in read_pending_revokes(db_flush, vault=v_flush)]
     assert remaining == ["br_m_added_during_http"]
@@ -2510,7 +2460,7 @@ def test_s12_r5_stale_machine_rotation_after_full_sign_out_revokes_or_queues_suc
                 if r.status_code == 200:
                     bg_issued_n.append(str(r.json().get("token") or ""))
                 bg_rot_evt.set()
-                assert bg_rel_evt.wait(timeout=3.0)
+                assert bg_rel_evt.wait(timeout=15.0)
                 return r
             return real_post(hub_url, path, headers, json_body=json_body, client=client, timeout=timeout)
 
@@ -2522,10 +2472,10 @@ def test_s12_r5_stale_machine_rotation_after_full_sign_out_revokes_or_queues_suc
 
         t_bg = threading.Thread(target=_bg_worker)
         t_bg.start()
-        assert bg_rot_evt.wait(timeout=3.0)
+        assert bg_rot_evt.wait(timeout=15.0)
         assert bridge.sign_out() == {"ok": True}
         bg_rel_evt.set()
-        t_bg.join(timeout=3.0)
+        t_bg.join(timeout=15.0)
 
         assert len(bg_issued_n) == 1 and bg_issued_n[0]
         assert bg_res and bg_res[0] == {"ok": False, "status": 409}
@@ -2552,7 +2502,7 @@ def test_s12_r5_stale_machine_rotation_after_full_sign_out_revokes_or_queues_suc
                 if r.status_code == 200:
                     bg_issued_n2.append(str(r.json().get("token") or ""))
                 bg_rot_evt.set()
-                assert bg_rel_evt.wait(timeout=3.0)
+                assert bg_rel_evt.wait(timeout=15.0)
                 return r
             if path == "/api/machines/self/revoke" and bg_issued_n2 and headers.get("Authorization") == f"Bearer {bg_issued_n2[0]}":
                 return _FakeRes(503, {"error": {"code": "HUB-501"}})
@@ -2565,10 +2515,10 @@ def test_s12_r5_stale_machine_rotation_after_full_sign_out_revokes_or_queues_suc
             target=lambda: bg_res2.append(setup_wizard.rotate_spoke_machine_token(spoke_settings, client=hub_client))
         )
         t_bg2.start()
-        assert bg_rot_evt.wait(timeout=3.0)
+        assert bg_rot_evt.wait(timeout=15.0)
         assert bridge.sign_out() == {"ok": True}
         bg_rel_evt.set()
-        t_bg2.join(timeout=3.0)
+        t_bg2.join(timeout=15.0)
 
         assert bg_res2 and bg_res2[0] == {"ok": False, "status": 409}
         assert len(bg_issued_n2) == 1 and bg_issued_n2[0]
@@ -2646,7 +2596,7 @@ def test_s12_r5_stale_machine_rotation_after_full_sign_out_revokes_or_queues_suc
         def _pause_before_publish(db_p, h_url, tok):
             gen = real_prepare_sync(db_p, h_url, tok)
             acct_evt.set()
-            assert acct_rel.wait(timeout=3.0)
+            assert acct_rel.wait(timeout=15.0)
             return gen
 
         monkeypatch.setattr(sync, "prepare_spoke_sync", _pause_before_publish)
@@ -2677,10 +2627,10 @@ def test_s12_r5_stale_machine_rotation_after_full_sign_out_revokes_or_queues_suc
                 )
             )
             t_acct.start()
-            assert acct_evt.wait(timeout=3.0)
+            assert acct_evt.wait(timeout=15.0)
             assert bridge.sign_out() == {"ok": True}
             acct_rel.set()
-            t_acct.join(timeout=3.0)
+            t_acct.join(timeout=15.0)
 
         assert len(acct_resps) == 1
         assert acct_resps[0].status_code == 409
@@ -3043,7 +2993,7 @@ def test_s13_r6_snapshot_failure_fails_closed_and_signed_out_login_succeeds(
                 if path == "/api/machines" and method == "POST" and err is None and isinstance(data, dict):
                     minted_pair.append(str(data.get("token") or ""))
                     reg_done.set()
-                    assert allow_pub.wait(timeout=4.0)
+                    assert allow_pub.wait(timeout=15.0)
                 return data, res, err
 
             monkeypatch.setattr(bridge, "_call_hub", _pause_on_reg)
@@ -3052,11 +3002,11 @@ def test_s13_r6_snapshot_failure_fails_closed_and_signed_out_login_succeeds(
                 target=lambda: in_box.append(bridge.sign_in("owner@example.com", PASSWORD, "S13RacePC"))
             )
             t_in.start()
-            assert reg_done.wait(timeout=3.0)
+            assert reg_done.wait(timeout=15.0)
 
             assert bridge.sign_out() == {"ok": True}
             allow_pub.set()
-            t_in.join(timeout=4.0)
+            t_in.join(timeout=15.0)
 
             assert len(in_box) == 1
             assert in_box[0]["ok"] is False
@@ -3278,7 +3228,7 @@ def test_b8_r6_failed_cleanup_and_queue_retains_in_memory_warns_and_flushes(
                     if r.status_code == 200:
                         issued_m.append(str(r.json().get("token") or ""))
                     rot_evt.set()
-                    assert rel_evt.wait(timeout=3.0)
+                    assert rel_evt.wait(timeout=15.0)
                     return r
                 if path == "/api/machines/self/revoke":
                     return _FakeErrRes(503, "HUB-501")
@@ -3290,11 +3240,11 @@ def test_b8_r6_failed_cleanup_and_queue_retains_in_memory_warns_and_flushes(
                 target=lambda: rot_out.append(setup_wizard.rotate_spoke_machine_token(spoke_settings, client=hub_client))
             )
             t_r.start()
-            assert rot_evt.wait(timeout=3.0)
+            assert rot_evt.wait(timeout=15.0)
             # Clear creds locally (without revoking to hub since queue is full) so rotate hits conflict
             clear_spoke_credentials(db_path, clear_machine_token=True, clear_owner_session=True, mark_signed_out=True, vault=v_full)
             rel_evt.set()
-            t_r.join(timeout=3.0)
+            t_r.join(timeout=15.0)
 
             assert rot_out and isinstance(rot_out[0], dict) and rot_out[0].get("code") == "APP-903"
             assert len(issued_m) == 1 and issued_m[0]

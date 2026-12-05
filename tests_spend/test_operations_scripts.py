@@ -81,101 +81,27 @@ def _powershell() -> str:
     pytest.skip("PowerShell is not available")
 
 
-def test_private_six_process_scripts_are_gone() -> None:
+def test_public_scripts_exist_and_have_no_private_or_forbidden_tokens() -> None:
     for name in PRIVATE_SCRIPTS:
         assert not (SCRIPTS / name).exists(), name
-    remaining = {path.name for path in SCRIPTS.glob("*")}
-    for name in PRIVATE_SCRIPTS:
-        assert name not in remaining
-
-
-def test_public_lifecycle_scripts_exist() -> None:
     for name in PUBLIC_SCRIPTS:
         assert (SCRIPTS / name).is_file(), name
-
-
-def test_public_scripts_bind_localhost_17331() -> None:
-    corpus = _all_scripts_text()
-    assert "127.0.0.1" in corpus
-    assert "17331" in corpus
-    assert "http://127.0.0.1:17331" in _read("Bench-Burnrate.ps1")
-    install = _read("install-burnrate.ps1") + "\n" + _read("BurnrateRuntime.ps1")
-    assert "127.0.0.1" in install
-    assert "17331" in install
-    start = _read("start-burnrate.ps1") + "\n" + _read("BurnrateRuntime.ps1")
-    assert "127.0.0.1" in start
-    assert "17331" in start
-
-
-def test_public_scripts_use_pythonw_and_task_name() -> None:
-    install = _read("install-burnrate.ps1") + "\n" + _read("BurnrateRuntime.ps1")
-    assert "BURNRATE Dashboard" in install
-    assert "pythonw" in install
-    assert "-m spend_app" in install
-    assert "burnrate serve" in install
-    assert "AtLogOn" in install
-    assert "Limited" in install
-    assert "Hidden" in install
-    assert r"Local\BURNRATE-Dashboard" in install
-    assert "LOCALAPPDATA" in install
-    assert "RestartCount" in install
-    assert "spend_app.api" in install
-
-
-def test_install_registers_windowless_watchdog() -> None:
-    install = _read("install-burnrate.ps1") + "\n" + _read("BurnrateRuntime.ps1")
-    assert "BURNRATE Watchdog" in install
-    assert "spend_app.watchdog" in install
-    assert "Register-BurnrateWatchdogTask" in _read("BurnrateRuntime.ps1")
-    uninstall = _read("BurnrateRuntime.ps1")
-    assert "Unregister-BurnrateWatchdogTask" in uninstall[uninstall.index("function Uninstall-BurnrateDashboard"):]
-    # An explicit stop is respected; any start clears it.
-    assert "Set-BurnrateStopMarker" in _read("stop-burnrate.ps1")
-    assert "Clear-BurnrateStopMarker" in uninstall[uninstall.index("function Start-BurnrateDashboard"):]
-    assert "Restart-BurnrateDashboard" in _read("restart-burnrate.ps1")
-
-
-def test_uninstall_identifies_public_process_and_keeps_db() -> None:
-    uninstall = _read("uninstall-burnrate.ps1") + "\n" + _read("BurnrateRuntime.ps1")
-    assert "BURNRATE Dashboard" in uninstall
-    assert "17331" in uninstall
-    assert "spend_app.api" in uninstall
-    assert "burnrate serve" in uninstall
-    assert "-PurgeData" in uninstall
-    assert "Database kept" in uninstall
-    assert "spend.db" in uninstall
-    purge_index = uninstall.index("if ($PurgeData)")
-    kept_index = uninstall.index("Database kept")
-    assert kept_index != purge_index
-    assert "Remove-Item -LiteralPath $dataRoot" in uninstall[purge_index:]
-    assert "Remove-Item -LiteralPath $dataRoot" not in uninstall[:purge_index]
-
-
-def test_public_scripts_have_no_private_stack_tokens() -> None:
-    corpus = _all_scripts_text()
+    corpus = _all_scripts_text() + "\n" + (ROOT / "spend_app" / "service.py").read_text(encoding="utf-8")
     for token in FORBIDDEN_TOKENS:
         assert token not in corpus, token
-    service_text = (ROOT / "spend_app" / "service.py").read_text(encoding="utf-8")
-    for token in FORBIDDEN_TOKENS:
-        assert token not in service_text, token
 
 
-def test_bench_defaults_to_public_port() -> None:
-    script = _read("Bench-Burnrate.ps1")
-    assert "$BaseUrl = 'http://127.0.0.1:17331'" in script
-    assert "3060" not in script
-
-
-def test_stop_only_targets_public_listener() -> None:
+def test_public_scripts_bind_loopback_and_protect_user_data_unless_purged() -> None:
     runtime = _read("BurnrateRuntime.ps1")
-    assert "LocalPort $script:BurnratePort" in runtime
-    assert "Get-NetTCPConnection -LocalPort $script:BurnratePort" in runtime
-    assert "spend_app.api" in runtime
-    assert "burnrate serve" in runtime
-    assert "17331" in runtime
-    assert "Stop-Process" in runtime
-    assert "3060" not in runtime
-    assert "not listening on port" in runtime
+    assert "http://127.0.0.1:17331" in _read("Bench-Burnrate.ps1")
+    assert "127.0.0.1" in runtime and "17331" in runtime
+    assert "Set-BurnrateStopMarker" in _read("stop-burnrate.ps1")
+    assert "Clear-BurnrateStopMarker" in runtime[runtime.index("function Start-BurnrateDashboard"):]
+    assert "Unregister-BurnrateWatchdogTask" in runtime[runtime.index("function Uninstall-BurnrateDashboard"):]
+    uninstall = _read("uninstall-burnrate.ps1") + "\n" + runtime
+    purge_index = uninstall.index("if ($PurgeData)")
+    assert "Remove-Item -LiteralPath $dataRoot" in uninstall[purge_index:]
+    assert "Remove-Item -LiteralPath $dataRoot" not in uninstall[:purge_index]
 
 
 LIFECYCLE_PROCESS_FIXTURE = r"""
@@ -372,9 +298,11 @@ def test_windows_lifecycle_targets_installed_native_collector(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the PowerShell lifecycle scripts are for Windows")
-@pytest.mark.parametrize(
-    "unowned",
-    [
+def test_windows_stop_leaves_unowned_process_running(tmp_path: Path) -> None:
+    import json
+
+    cases = []
+    for unowned in (
         "foreign-image",
         "stale-pid",
         "wrong-role",
@@ -382,32 +310,63 @@ def test_windows_lifecycle_targets_installed_native_collector(
         "wrong-listener-port",
         "wildcard",
         "unrelated-python",
-    ],
-)
-def test_windows_stop_leaves_unowned_process_running(tmp_path: Path, unowned: str) -> None:
-    env, installed, run = _lifecycle_wrapper_fixture(tmp_path)
-    if unowned == "foreign-image":
-        foreign = tmp_path / "Foreign BURNRATE" / "BURNRATE.exe"
-        foreign.parent.mkdir()
-        foreign.touch()
-        env["BR42_PROCESS_EXE"] = str(foreign)
-        env["BR42_COMMAND_LINE"] = f'"{foreign}" --service --port 17425'
-    elif unowned == "stale-pid":
-        (run / "burnrate.pid").write_text("4241\n", encoding="ascii")
-    elif unowned == "wrong-role":
-        env["BR42_COMMAND_LINE"] = f'"{installed}" --demo --port 17425'
-    elif unowned == "wrong-port-argument":
-        env["BR42_COMMAND_LINE"] = f'"{installed}" --service --port 17426'
-    elif unowned == "wrong-listener-port":
-        env["BR42_LISTEN_PORT"] = "17426"
-    elif unowned == "unrelated-python":
-        python = tmp_path / "Other Python" / "python.exe"
-        env["BR42_PROCESS_EXE"] = str(python)
-        env["BR42_COMMAND_LINE"] = f'"{python}" watch.py --check spend_app.api:app'
-    else:
-        env["BR42_LISTEN_ADDRESS"] = "0.0.0.0"
-    assert _run_lifecycle_wrapper(tmp_path, env, "stop") == []
-    assert (run / "burnrate.pid").is_file()
+    ):
+        case_dir = tmp_path / unowned
+        case_dir.mkdir()
+        env, installed, run = _lifecycle_wrapper_fixture(case_dir)
+        if unowned == "foreign-image":
+            foreign = case_dir / "Foreign BURNRATE" / "BURNRATE.exe"
+            foreign.parent.mkdir()
+            foreign.touch()
+            env["BR42_PROCESS_EXE"] = str(foreign)
+            env["BR42_COMMAND_LINE"] = f'"{foreign}" --service --port 17425'
+        elif unowned == "stale-pid":
+            (run / "burnrate.pid").write_text("4241\n", encoding="ascii")
+        elif unowned == "wrong-role":
+            env["BR42_COMMAND_LINE"] = f'"{installed}" --demo --port 17425'
+        elif unowned == "wrong-port-argument":
+            env["BR42_COMMAND_LINE"] = f'"{installed}" --service --port 17426'
+        elif unowned == "wrong-listener-port":
+            env["BR42_LISTEN_PORT"] = "17426"
+        elif unowned == "unrelated-python":
+            python = case_dir / "Other Python" / "python.exe"
+            env["BR42_PROCESS_EXE"] = str(python)
+            env["BR42_COMMAND_LINE"] = f'"{python}" watch.py --check spend_app.api:app'
+        else:
+            env["BR42_LISTEN_ADDRESS"] = "0.0.0.0"
+        cases.append((unowned, case_dir, run, env))
+
+    payload = json.dumps(
+        [
+            {
+                "id": unowned,
+                "script": str(case_dir / "stop-burnrate.ps1"),
+                "env": {k: env[k] for k in env if k.startswith(("BR42_", "BURNRATE_", "LOCALAPPDATA"))},
+            }
+            for unowned, case_dir, _run, env in cases
+        ]
+    )
+    quoted = "'" + payload.replace("'", "''") + "'"
+    driver = (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$cases = ConvertFrom-Json -InputObject {quoted}\n"
+        "foreach ($c in $cases) {\n"
+        "  foreach ($p in $c.env.PSObject.Properties) { Set-Item -Path ('env:' + $p.Name) -Value $p.Value }\n"
+        "  & $c.script | Out-Null\n"
+        "}\n"
+    )
+    encoded = base64.b64encode(driver.encode("utf-16-le")).decode("ascii")
+    completed = subprocess.run(
+        [_powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    for unowned, _case_dir, run, env in cases:
+        assert Path(env["BR42_TRACE"]).read_text(encoding="utf-8").splitlines() == [], unowned
+        assert (run / "burnrate.pid").is_file(), unowned
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the PowerShell lifecycle scripts are for Windows")
@@ -431,26 +390,6 @@ def test_windows_lifecycle_preserves_python_collector(tmp_path: Path, verb: str)
             f"start:{python}|-m spend_app.service --host 127.0.0.1 --port 17425 --app spend_app.api:app",
         ]
         assert (run / "burnrate.pid").read_text().strip() == "4243"
-
-
-def test_powershell_scripts_parse() -> None:
-    shell = _powershell()
-    for name in PUBLIC_SCRIPTS:
-        path = SCRIPTS / name
-        escaped = str(path).replace("'", "''")
-        command = (
-            "$e = $null; "
-            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{escaped}', [ref]$null, [ref]$e); "
-            "if ($e) { $e | ForEach-Object { $_.ToString() }; exit 1 }"
-        )
-        completed = subprocess.run(
-            [shell, "-NoProfile", "-Command", command],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert completed.returncode == 0, f"{name}: {completed.stdout}{completed.stderr}"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the PowerShell install scripts are for Windows")

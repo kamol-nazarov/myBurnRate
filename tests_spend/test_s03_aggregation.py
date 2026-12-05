@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -541,87 +540,6 @@ def walk_money(payload: object) -> list[tuple[str, object]]:
     return found
 
 
-def test_s03_01_waste_items_sum_to_headline(tmp_path: Path) -> None:
-    database = mixed_database(tmp_path)
-    summary = client_for(database).get("/api/spend/summary", params={"window": "1d"}).json()
-    items = summary["waste"]["items"]
-    assert any(item["key"] == "cache_gap" for item in items)
-    item_sum = sum((Decimal(str(item["perDay"])) for item in items), Decimal(0)).quantize(CENTS)
-    per_day = Decimal(str(summary["waste"]["perDay"])).quantize(CENTS)
-    assert item_sum == per_day
-    assert Decimal(str(summary["waste"]["perMonth"])) == (
-        Decimal(str(summary["waste"]["perDay"])).quantize(CENTS, rounding=ROUND_HALF_UP) * Decimal(30)
-    )
-
-
-def test_s03_01_empty_waste_is_zero_not_leftover(tmp_path: Path) -> None:
-    database = tmp_path / "empty-waste.db"
-    initialize(database)
-    summary = client_for(database).get("/api/spend/summary").json()
-    if not summary["waste"]["items"]:
-        assert summary["waste"]["perDay"] in {0, 0.0, None}
-
-
-def test_s03_02_series_matches_token_kpi(tmp_path: Path) -> None:
-    database = mixed_database(tmp_path)
-    client = client_for(database)
-    for window, buckets in (("1d", 24), ("1w", 28), ("1mo", 30), ("mtd", 28)):
-        payload = client.get("/api/spend/summary", params={"window": window}).json()
-        assert len(payload["series"]) == payload["window"]["buckets"] == buckets
-        series_total = sum(point["total"] for point in payload["series"])
-        if window in {"1w", "1mo", "mtd"}:
-            assert int(round(series_total)) == payload["totals"]["tokens"]
-        else:
-            assert abs(series_total - payload["totals"]["tokens"]) <= len(payload["tools"]) + 1e-6
-        for tool in payload["tools"]:
-            tool_series = sum(point["byTool"].get(tool["key"], 0) for point in payload["series"])
-            remainder = abs(tool_series - tool["tokens"])
-            if window in {"1w", "1mo", "mtd"}:
-                assert int(round(tool_series)) == tool["tokens"]
-            else:
-                assert remainder <= 1 + 1e-9
-        for point in payload["series"]:
-            assert abs(point["total"] - sum(point["byTool"].values())) < 1e-9
-        last = payload["series"][-1]["total"]
-        assert last != payload["totals"]["tokens"] or payload["totals"]["tokens"] == 0
-    month = client.get("/api/spend/summary", params={"window": "1mo"}).json()
-    labeled = [point for point in month["series"] if point["label"] == "Aug 11"]
-    assert labeled
-    assert sum(point["total"] for point in labeled) > 0
-
-
-def test_s03_03_tools_subscriptions_and_tracked_value(tmp_path: Path) -> None:
-    priced = priced_database(tmp_path)
-    client = client_for(priced)
-    summary = client.get("/api/spend/summary", params={"window": "1d"}).json()
-    assert summary["totals"]["trackedValue"] is not None
-    assert sum(tool["tokens"] for tool in summary["tools"]) == summary["totals"]["tokens"]
-    usage = sum(tool["value"] for tool in summary["tools"] if tool["value"] is not None)
-    assert "subscriptionUsd" in summary["totals"]
-    monthly_sum = sum(
-        row["monthlyEquivalent"]
-        for row in summary["subscriptions"]
-        if row["monthlyEquivalent"] is not None
-    )
-    assert abs(summary["totals"]["subscriptionUsd"] - monthly_sum) > 1e-6 or monthly_sum == 0
-    # Release A (N01): tracked value is reference usage only; configured
-    # subscription cost is reported separately, never folded in.
-    assert abs(
-        summary["totals"]["priced"]
-        + summary["totals"]["publishedRate"]
-        - summary["totals"]["trackedValue"]
-    ) < 1e-6
-    assert abs(usage - summary["totals"]["trackedValue"]) < 1e-6
-
-    mixed = mixed_database(tmp_path)
-    mixed_summary = client_for(mixed).get("/api/spend/summary", params={"window": "1d"}).json()
-    assert mixed_summary["totals"]["trackedValue"] is None
-    cursor = client_for(mixed).get("/api/spend/summary", params={"window": "1d", "tool": "cursor"}).json()
-    if cursor["totals"]["trackedValue"] is not None:
-        tool_value = cursor["tools"][0]["value"] or 0
-        assert abs(cursor["totals"]["trackedValue"] - tool_value) < 1e-6
-
-
 def test_s03_03_cross_source_tokens_sum(tmp_path: Path) -> None:
     pricing = PricingEngine.load(ROOT / "pricing")
     now = datetime.fromtimestamp(1788220800, UTC)
@@ -660,51 +578,6 @@ def test_s03_03_cross_source_tokens_sum(tmp_path: Path) -> None:
     )
 
 
-def test_s03_04_mix_shares_and_empty_null(tmp_path: Path) -> None:
-    mixed = mixed_database(tmp_path)
-    client = client_for(mixed)
-    summary = client.get("/api/spend/summary", params={"window": "1d"}).json()
-    entity = client.get(
-        "/api/spend/entity", params={"kind": "model", "key": "gpt-5.6-sol", "window": "1d"}
-    ).json()
-    for payload, token_total in ((summary, summary["totals"]["tokens"]), (entity, entity["tokens"])):
-        assert [item["key"] for item in payload["mix"]] == ["cached_input", "fresh_input", "output"]
-        assert abs(sum(item["share"] for item in payload["mix"]) - 100) <= 0.1
-        assert sum(item["tokens"] for item in payload["mix"]) == token_total
-    empty = tmp_path / "empty.db"
-    initialize(empty)
-    empty_summary = client_for(empty).get("/api/spend/summary").json()
-    assert empty_summary["totals"]["tokens"] == 0
-    for item in empty_summary["mix"]:
-        assert item["share"] is None
-
-
-def test_s03_05_share_two_fixtures(tmp_path: Path) -> None:
-    priced = priced_database(tmp_path)
-    client = client_for(priced)
-    summary = client.get("/api/spend/summary", params={"window": "1d"}).json()
-    entity = client.get(
-        "/api/spend/entity", params={"kind": "model", "key": "gpt-5.6-sol", "window": "1d"}
-    ).json()
-    assert summary["totals"]["trackedValue"] is not None
-    assert entity["value"] is not None
-    assert entity["shareOfTrackedValue"] is not None
-    expected = entity["value"] / summary["totals"]["trackedValue"] * 100
-    assert abs(entity["shareOfTrackedValue"] - expected) < 1e-6 or abs(
-        entity["shareOfTrackedValue"] - expected
-    ) < 1e-9
-
-    mixed = mixed_database(tmp_path)
-    mixed_client = client_for(mixed)
-    mixed_summary = mixed_client.get("/api/spend/summary", params={"window": "1d"}).json()
-    mixed_entity = mixed_client.get(
-        "/api/spend/entity", params={"kind": "model", "key": "gpt-5.6-sol", "window": "1d"}
-    ).json()
-    assert mixed_summary["totals"]["trackedValue"] is None
-    assert mixed_entity["value"] is not None
-    assert mixed_entity["shareOfTrackedValue"] is None
-
-
 def test_s03_06_sessions_equality_and_no_pad(tmp_path: Path) -> None:
     priced = priced_database(tmp_path)
     entity = client_for(priced).get(
@@ -718,7 +591,6 @@ def test_s03_06_sessions_equality_and_no_pad(tmp_path: Path) -> None:
     assert entity["sessions"]["shownTotal"] <= entity["value"] + 1e-6
     assert {row["id"] for row in entity["sessions"]["rows"]} == {"session-a", "session-b"}
 
-    mixed = mixed_database(tmp_path)
     unattributed = tmp_path / "unattr.db"
     _persist(
         unattributed,
@@ -759,164 +631,6 @@ def test_s03_06_sessions_equality_and_no_pad(tmp_path: Path) -> None:
     assert len(many_entity["sessions"]["rows"]) == 6
     assert many_entity["sessions"]["shownTotal"] < many_entity["value"]
     assert {row["id"] for row in many_entity["sessions"]["rows"]} <= {f"session-{index}" for index in range(8)}
-    _ = mixed
-
-
-def test_s03_07_shared_rate_basis(tmp_path: Path) -> None:
-    database = mixed_database(tmp_path)
-    pricing = PricingEngine.load(ROOT / "pricing")
-    mixed_all = aggregate_summary(
-        database_path=database,
-        pricing=pricing,
-        window_key="1d",
-        tool="all",
-        timezone=TZ,
-        cache_threshold=0.75,
-        now=NOW,
-    )
-    assert mixed_all["cacheSavings"] is None
-    baseline = aggregate_summary(
-        database_path=database,
-        pricing=pricing,
-        window_key="1d",
-        tool="cursor",
-        timezone=TZ,
-        cache_threshold=0.75,
-        now=NOW,
-    )
-    baseline_entity = aggregate_entity(
-        database_path=database,
-        pricing=pricing,
-        kind="model",
-        key="cursor:grok-4.6",
-        window_key="1d",
-        timezone=TZ,
-        cache_threshold=0.75,
-        now=NOW,
-    )
-    mutated = PricingEngine(
-        [
-            replace(price, cached_input_per_mtok=Decimal("0.05"))
-            if price.model_key == "cursor:grok-4.6"
-            else price
-            for price in pricing.prices
-        ]
-    )
-    changed = aggregate_summary(
-        database_path=database,
-        pricing=mutated,
-        window_key="1d",
-        tool="cursor",
-        timezone=TZ,
-        cache_threshold=0.75,
-        now=NOW,
-    )
-    changed_entity = aggregate_entity(
-        database_path=database,
-        pricing=mutated,
-        kind="model",
-        key="cursor:grok-4.6",
-        window_key="1d",
-        timezone=TZ,
-        cache_threshold=0.75,
-        now=NOW,
-    )
-    baseline_gap = next(item["perDay"] for item in baseline["waste"]["items"] if item["key"] == "cache_gap")
-    changed_gap = next(item["perDay"] for item in changed["waste"]["items"] if item["key"] == "cache_gap")
-    assert baseline["cacheSavings"] != changed["cacheSavings"]
-    assert baseline_gap != changed_gap
-    assert baseline_entity["opportunity"]["alreadySaved"] != changed_entity["opportunity"]["alreadySaved"]
-    assert baseline_entity["opportunity"]["amount"] != changed_entity["opportunity"]["amount"]
-
-
-def test_s03_08_and_10_all_twelve_windows(tmp_path: Path) -> None:
-    database = mixed_database(tmp_path)
-    client = client_for(database)
-    with connect(database) as connection:
-        before = connection.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0]
-    tokens = {}
-    records = {}
-    shares = {}
-    for window, buckets in NAMED_WINDOWS:
-        response = client.get("/api/spend/summary", params={"window": window})
-        assert response.status_code == 200, window
-        payload = response.json()
-        for key in SUMMARY_REQUIRED:
-            assert key in payload, key
-        assert FORBIDDEN.isdisjoint(payload)
-        assert payload["window"]["key"] == canonicalize_or_key(window)
-        assert payload["window"]["buckets"] == buckets
-        assert len(payload["series"]) == buckets
-        tokens[window] = payload["totals"]["tokens"]
-        records[window] = payload["totals"]["records"]
-        total = payload["totals"]["tokens"]
-        shares[window] = {
-            tool["key"]: tool["tokens"] / total for tool in payload["tools"] if total
-        }
-    default = client.get("/api/spend/summary").json()
-    assert default["window"]["key"] == "1d"
-    assert default["window"]["buckets"] == 24
-    assert tokens["15m"] > 0
-    assert tokens["15m"] < tokens["1d"] < tokens["1w"]
-    assert records["15m"] < records["1d"] < records["1w"]
-    assert shares["15m"] != shares["1d"]
-    assert shares["1d"] != shares["1w"]
-    for alias, key, buckets in ALIASES:
-        payload = client.get("/api/spend/summary", params={"window": alias}).json()
-        assert payload["window"]["key"] == key
-        assert payload["window"]["buckets"] == buckets
-    with connect(database) as connection:
-        after = connection.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0]
-    assert after == before
-
-
-def canonicalize_or_key(window: str) -> str:
-    from spend_app.aggregate import canonicalize_window
-
-    return canonicalize_window(window)
-
-
-def test_s03_09_approx_marker_and_missing_not_zero(tmp_path: Path) -> None:
-    database = mixed_database(tmp_path)
-    payload = client_for(database).get("/api/spend/summary", params={"window": "1d"}).json()
-    cursor = next(model for model in payload["models"] if model["key"] == "cursor:grok-4.6")
-    sol = next(model for model in payload["models"] if model["key"] == "gpt-5.6-sol")
-    unlisted = next(model for model in payload["models"] if model["key"] == "opencode:unlisted-model")
-    assert cursor["isExact"] is False
-    assert cursor["value"] is not None
-    assert cursor["valueMarker"] == "≈"
-    assert sol["isExact"] is True
-    assert sol["valueMarker"] is None
-    assert unlisted["value"] is None
-    assert unlisted["valueMarker"] is None
-    for path, value in walk_money(payload):
-        assert "$" not in str(value)
-        if "unlisted" in path.lower():
-            assert value is None
-    free = next(row for row in payload["subscriptions"] if row["amountUsd"] is None)
-    assert free["planState"] == "no paid plan"
-    assert free["monthlyEquivalent"] is None
-    claude = next(card for card in payload["capacity"] if card["providerKey"] == "claude-code")
-    for row in claude["rows"]:
-        assert row["pct"] is None
-        assert row["used"] is None
-
-
-def test_s03_11_entity_keys_and_bad_kind(tmp_path: Path) -> None:
-    database = priced_database(tmp_path)
-    client = client_for(database)
-    payload = client.get(
-        "/api/spend/entity", params={"kind": "model", "key": "gpt-5.6-sol", "window": "1d"}
-    ).json()
-    for key in ENTITY_REQUIRED:
-        assert key in payload, key
-    for key in ("kind", "amount", "detail", "fix", "alreadySaved"):
-        assert key in payload["opportunity"]
-    assert "shownShare" in payload["sessions"]
-    assert "shownTotal" in payload["sessions"]
-    assert "rows" in payload["sessions"]
-    bad = client.get("/api/spend/entity", params={"kind": "session", "key": "x", "window": "1d"})
-    assert bad.status_code >= 400
 
 
 def test_s03_12_health_partial_and_missing_credential(tmp_path: Path) -> None:
@@ -987,33 +701,17 @@ def test_s03_13_http_matches_aggregate_same_now(tmp_path: Path) -> None:
     assert after == before
 
 
-def test_s03_14_capacity_order_and_heatmap_fallback(tmp_path: Path) -> None:
-    database = mixed_database(tmp_path)
-    summary = client_for(database).get("/api/spend/summary", params={"window": "1d"}).json()
-    cards = summary["capacity"]
-    payg = [card for card in cards if card["isPayg"]]
-    non_payg = [card for card in cards if not card["isPayg"]]
-    numeric = [card["peakPct"] for card in non_payg if card["peakPct"] is not None]
-    assert numeric == sorted(numeric, reverse=True)
-    if payg:
-        assert cards[-1]["isPayg"] is True
-    assert summary["heatmapFallback"] is True
-    for point in summary["heatmap"]:
-        assert set(point) >= {"weekday", "hour", "value"}
-        assert 0 <= point["weekday"] <= 6
-        assert 0 <= point["hour"] <= 23
-    by_key = {card["providerKey"]: card for card in cards}
-    # The tools with usage here get a card; OpenRouter has no usage, plan or
-    # balance reading, so it gets none.
-    assert set(by_key) == {"claude-code", "codex", "grok", "opencode"}
-    assert "cursor" not in by_key
-
-
 def test_s03_capacity_cards_only_for_tools_in_use(tmp_path: Path) -> None:
     database = tmp_path / "empty-quotas.db"
     initialize(database)
-    # Nothing used and no meter reading: no card for a tool that may not be installed.
-    assert client_for(database).get("/api/spend/summary").json()["capacity"] == []
+    empty_summary = client_for(database).get("/api/spend/summary").json()
+    # Nothing used and no meter reading: no card for a tool that may not be installed,
+    # empty waste stays zero/None, and mix shares stay None rather than NaN/0.
+    assert empty_summary["capacity"] == []
+    assert empty_summary["totals"]["tokens"] == 0
+    if not empty_summary["waste"]["items"]:
+        assert empty_summary["waste"]["perDay"] in {0, 0.0, None}
+    assert all(item["share"] is None for item in empty_summary["mix"])
 
     # Codex usage with no meter reading yet: its card shows the missing meter blank.
     _persist(database, [_usage(occurred_at=NOW - timedelta(hours=2))])

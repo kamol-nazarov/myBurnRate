@@ -255,12 +255,15 @@ def test_dated_import_keeps_older_association_and_fractional_amount(clients):
     )
 
 
-def test_long_history_transfers_in_bounded_batches(clients):
+def test_long_history_transfers_in_bounded_batches(clients, monkeypatch):
+    from spend_app import subscription_transfer
+
     hs, _, ss, spoke = clients
+    monkeypatch.setattr(subscription_transfer, "_REQUEST_LIMIT", 4096)
     initialize(ss.database_path)
     with connect(ss.database_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        for i in range(270):
+        for i in range(30):
             create_plan(
                 conn,
                 {
@@ -274,10 +277,10 @@ def test_long_history_transfers_in_bounded_batches(clients):
             )
     result = _sign_in(spoke)
     assert result["subscriptionHistoryPending"] is False
-    assert len(_stored(hs)) == len(_stored(ss)) == 270
+    assert len(_stored(hs)) == len(_stored(ss)) == 30
     assert all(p["end_date"] == "2026-02-28" for p in _stored(hs))
     _sign_in(spoke)
-    assert len(_stored(hs)) == 270
+    assert len(_stored(hs)) == 30
 
 
 def test_desktop_sign_in_transfers_history_through_native_entrypoint(

@@ -241,8 +241,11 @@ def test_verify_false_is_restricted_to_antigravity_loopback_client() -> None:
             self.generic_visit(node)
 
     for py_file in sorted(spend_app_dir.rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        if "verify" not in text:
+            continue
         rel = py_file.relative_to(spend_app_dir).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        tree = ast.parse(text, filename=str(py_file))
         Visitor(rel).visit(tree)
 
     assert found, "Expected verify=False in _antigravity_loopback_client"
@@ -250,3 +253,212 @@ def test_verify_false_is_restricted_to_antigravity_loopback_client() -> None:
         entry for entry in found if (entry[0], entry[1]) != ("limits.py", "_antigravity_loopback_client")
     ]
     assert not disallowed, f"Disallowed verify=False occurrences: {disallowed}"
+
+
+def test_parse_trajectory_additive_cache_and_incomplete_skip() -> None:
+    from datetime import UTC, datetime
+    from spend_app.adapters.antigravity_local import canonical_model, parse_trajectory
+
+    assert canonical_model("gemini-3.8-flash") == "antigravity:gemini-3.8-flash"
+    payload = {
+        "trajectory": {
+            "cascadeId": "conversation-1",
+            "steps": [
+                {},
+                {},
+                {"metadata": {"createdAt": "2026-09-02T17:30:13Z", "completedAt": "2026-09-02T17:30:20Z"}},
+            ],
+            "executorMetadatas": [
+                {"executionId": "execution-1", "cascadeConfig": {"plannerConfig": {"modelName": "gemini-3.8-flash-high"}}}
+            ],
+            "generatorMetadata": [
+                {"chatModel": {"usage": {}}},
+                {
+                    "executionId": "execution-1",
+                    "stepIndices": [2],
+                    "chatModel": {
+                        "responseModel": "gemini-3.8-flash",
+                        "usage": {
+                            "inputTokens": "4068",
+                            "cacheReadTokens": "16428",
+                            "outputTokens": "131",
+                            "thinkingOutputTokens": "56",
+                            "responseId": "response-1",
+                        },
+                    },
+                },
+                {
+                    "chatModel": {
+                        "responseModel": "claude-sonnet-4-6",
+                        "usage": {"inputTokens": "10", "outputTokens": "2", "messageId": "m-2"},
+                    }
+                },
+            ],
+        }
+    }
+    rows = parse_trajectory(
+        payload,
+        summary={
+            "lastModifiedTime": "2026-09-02T17:31:00Z",
+            "workspaces": [{"workspaceFolderAbsoluteUri": "file:///C:/Dev/ExampleProject"}],
+        },
+    )
+    assert len(rows) == 2
+    first, second = rows
+    assert (first.source, first.tool_key, first.model_key) == ("antigravity_local", "antigravity", "antigravity:gemini-3.8-flash-high")
+    assert first.occurred_at == datetime(2026, 9, 2, 17, 30, 20, tzinfo=UTC)
+    assert (first.session_id, first.project) == ("conversation-1", "ExampleProject")
+    assert (first.input_tokens, first.cached_input_tokens, first.output_tokens, first.reasoning_tokens, first.cache_write_tokens) == (
+        4068 + 16428, 16428, 131, 56, 0
+    )
+    assert (second.model_key, second.input_tokens, second.cached_input_tokens) == ("antigravity:claude-sonnet-4-6", 10, 0)
+
+
+def test_gemini_38_flash_published_rate_uses_distinct_cache_price(pricing_engine) -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    cost = pricing_engine.compute(
+        model_key="antigravity:gemini-3.8-flash-high",
+        occurred_at=datetime(2026, 9, 2, 17, 30, tzinfo=UTC),
+        input_tokens=4068 + 16428,
+        cached_input_tokens=16428,
+        cache_write_tokens=0,
+        output_tokens=131,
+    )
+    assert cost == Decimal("0.00477435")
+
+
+def _mock_ag_history(monkeypatch, count: int):
+    from contextlib import nullcontext
+    from spend_app.adapters import antigravity_local as adapter
+
+    adapter.reset_state()
+    monkeypatch.setattr(adapter, "_TRAJECTORY_SIGNATURES", {})
+    monkeypatch.setattr(adapter, "_antigravity_local_connection", lambda: ("https://127.0.0.1:1234", "fixture"))
+    monkeypatch.setattr(adapter.httpx, "Client", lambda **kwargs: nullcontext(object()))
+    clock = [0.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    summaries = {
+        str(i): {"trajectoryId": str(i), "lastModifiedTime": "2026-11-01T12:00:00Z", "stepCount": 1}
+        for i in range(count)
+    }
+    fetched: list[str] = []
+
+    def rpc(client, *, method, payload, **kwargs):
+        if method == "GetAllCascadeTrajectories":
+            return {"trajectorySummaries": summaries}
+        sid = payload["cascadeId"]
+        fetched.append(sid)
+        return {
+            "trajectory": {
+                "cascadeId": sid,
+                "generatorMetadata": [
+                    {
+                        "chatModel": {
+                            "responseModel": "gemini-3.8-flash-high",
+                            "usage": {
+                                "inputTokens": 100,
+                                "cacheReadTokens": 200,
+                                "outputTokens": 10,
+                                "responseId": f"response-{sid}",
+                            },
+                        }
+                    }
+                ],
+            }
+        }
+
+    monkeypatch.setattr(adapter, "_rpc_json", rpc)
+    return adapter, fetched, clock, rpc
+
+
+def _ag_saved_history(database: Path):
+    from spend_app.db import connect
+
+    with connect(database) as connection:
+        return tuple(
+            connection.execute("SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens) FROM usage_events").fetchone()
+        )
+
+
+def test_history_larger_than_one_batch_resumes_without_losing_or_duplicating_usage(
+    tmp_path: Path, monkeypatch, pricing_engine
+) -> None:
+    adapter, fetched, _, _ = _mock_ag_history(monkeypatch, 4)
+    monkeypatch.setattr(adapter, "MAX_TRAJECTORIES_PER_PASS", 3)
+    database = tmp_path / "spend.db"
+
+    first = adapter.ingest(database_path=database, pricing=pricing_engine)
+    assert first["status"] == "partial"
+    assert first["trajectoriesFetched"] == 3
+    assert _ag_saved_history(database) == (3, 900, 30)
+    second = adapter.ingest(database_path=database, pricing=pricing_engine)
+    assert second["status"] == "success"
+    assert second["trajectoriesFetched"] == 1
+    assert fetched == ["0", "1", "2", "3"]
+    assert _ag_saved_history(database) == (4, 1_200, 40)
+
+    # Restarting drops the optimization cache, but stable response IDs keep
+    # persisted requests and their cost from being counted twice.
+    adapter.reset_state()
+    adapter.ingest(database_path=database, pricing=pricing_engine)
+    adapter.ingest(database_path=database, pricing=pricing_engine)
+    assert _ag_saved_history(database) == (4, 1_200, 40)
+
+
+def test_reporting_deadline_and_rpc_failure_preserve_progress_and_resume(
+    tmp_path: Path, monkeypatch, pricing_engine
+) -> None:
+    import httpx
+
+    # Deadline partial resume
+    adapter, fetched, clock, rpc = _mock_ag_history(monkeypatch, 2)
+    db_deadline = tmp_path / "deadline.db"
+
+    def slow_rpc(*args, **kwargs):
+        result = rpc(*args, **kwargs)
+        if kwargs["method"] == "GetCascadeTrajectory":
+            clock[0] += adapter.REPORTING_TIMEOUT_SECONDS
+        return result
+
+    monkeypatch.setattr(adapter, "_rpc_json", slow_rpc)
+    assert adapter.ingest(database_path=db_deadline, pricing=pricing_engine)["status"] == "partial"
+    assert _ag_saved_history(db_deadline) == (1, 300, 10)
+    assert adapter.ingest(database_path=db_deadline, pricing=pricing_engine)["status"] == "success"
+    assert fetched == ["0", "1"]
+    assert _ag_saved_history(db_deadline) == (2, 600, 20)
+
+    # Single-trajectory RPC timeout keeps completed histories and retries failed one
+    adapter, fetched, _, rpc = _mock_ag_history(monkeypatch, 2)
+    db_retry = tmp_path / "retry.db"
+
+    def failing_rpc(*args, **kwargs):
+        if kwargs["method"] == "GetCascadeTrajectory" and kwargs["payload"]["cascadeId"] == "1":
+            raise httpx.ReadTimeout("synthetic timeout")
+        return rpc(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_rpc_json", failing_rpc)
+    assert adapter.ingest(database_path=db_retry, pricing=pricing_engine)["status"] == "partial"
+    assert _ag_saved_history(db_retry) == (1, 300, 10)
+    monkeypatch.setattr(adapter, "_rpc_json", rpc)
+    assert adapter.ingest(database_path=db_retry, pricing=pricing_engine)["status"] == "success"
+    assert fetched == ["0", "1"]
+    assert _ag_saved_history(db_retry) == (2, 600, 20)
+
+
+def test_failed_persistence_does_not_advance_history_cache(
+    tmp_path: Path, monkeypatch, pricing_engine
+) -> None:
+    adapter, fetched, _, _ = _mock_ag_history(monkeypatch, 1)
+    persist = adapter.persist_rows
+    monkeypatch.setattr(
+        adapter, "persist_rows", lambda **_kw: (_ for _ in ()).throw(OSError("synthetic database error"))
+    )
+    with pytest.raises(OSError, match="synthetic database error"):
+        adapter.ingest(database_path=tmp_path / "spend.db", pricing=None)
+    assert not adapter._TRAJECTORY_SIGNATURES
+    monkeypatch.setattr(adapter, "persist_rows", persist)
+    result = adapter.ingest(database_path=tmp_path / "spend.db", pricing=pricing_engine)
+    assert result["status"] == "success"
+    assert fetched == ["0", "0"]

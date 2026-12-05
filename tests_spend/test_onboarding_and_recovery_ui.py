@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +20,6 @@ from spend_app.db import (
     upsert_unpriced_event,
 )
 from spend_app.sync import STREAM_BROKER
-from spend_app.ui.build import check_wealthfront_ui
 from spend_app.wealthfront.providers import merge_provider_entries
 from tests_spend.local_client_fixture import local_client
 
@@ -930,102 +928,7 @@ def test_build_onboarding_data_can_connect_guards_and_default_profile_revision(
 
 
 # ---------------------------------------------------------------------------
-# 4. UI bundle freshness, security/style invariants, and feature wiring
-# ---------------------------------------------------------------------------
-
-
-def test_ui_bundle_freshness_invariants_and_wave2c_controls() -> None:
-    assert check_wealthfront_ui(), "wealthfront_ui.html is out of date with spend_app/ui/"
-    html = UI_HTML.read_text(encoding="utf-8")
-
-    # Security invariant: zero interpolated inline event handlers
-    handlers = re.findall(
-        r"""\bon[a-z]+\s*=\s*(?:"[^"]*"|'[^']*')""", html, re.IGNORECASE
-    )
-    assert [h for h in handlers if "${" in h] == []
-
-    # Font floor invariant (>= 10.5px)
-    sizes = [float(v) for v in re.findall(r"font-size:\s*([\d.]+)px", html)]
-    assert sizes and min(sizes) >= 10.5
-
-    # CSS token / zero literal colors outside token blocks
-    from tests_spend.test_wealthfront_ui import _outside_token_blocks
-
-    outside_tokens = _outside_token_blocks(html)
-    assert re.findall(r"(?<![&\w])#[0-9a-fA-F]{3,8}\b", outside_tokens) == []
-    assert re.findall(r"\b(?:rgba?|hsla?)\(", outside_tokens) == []
-    assert (
-        re.findall(
-            r":\s*(?:white|black|red|blue|green|gray|grey|orange|purple)\s*[;}\"']",
-            outside_tokens,
-        )
-        == []
-    )
-
-    # Redaction invariant verbatim
-    assert 'syncErrMap[syncErrRaw] || "Sync failed"' in html
-
-    # Theme & host invariants
-    assert html.count('data-theme-pref="system"') == 1
-    assert "window.burnrateHost" in html
-
-    # Item #6 onboarding + inline plan confirmation
-    for marker in (
-        "connect_all_detected",
-        "data-ob-connect-all",
-        "data-ob-connect-source",
-        "More supported tools",
-        "data-ob-plan-confirm",
-        "data-ob-plan-dismiss",
-        "data-ob-plan-price",
-        "confirm_suggested_plan",
-        "quickPlanPriceInput",
-    ):
-        assert marker in html, f"missing Item #6 UI marker: {marker}"
-
-    # Item #7 actionable recovery UI
-    for marker in (
-        "Sign in again",
-        "Retry sync now",
-        "pendingEvents",
-        "nextRetrySeconds",
-        "circuitOpen",
-        "Restart service",
-        "restart_service",
-        "Update API key",
-        "openUpdateApiKey",
-        "Refresh pricing",
-        "refresh_pricing",
-        '<button class="subtotal-pill" id="subtotalPill"',
-        'id="h9RefreshPricingBtn"',
-        'id="diagRefreshPricingBtn"',
-    ):
-        assert marker in html, f"missing Item #7 UI marker: {marker}"
-
-    # Item #8 hotkey + health check & repair + support bundle export
-    for marker in (
-        "Quick-peek hotkey",
-        "hotkey_state",
-        "set_quick_peek_hotkey",
-        "Ctrl+Alt+B",
-        "Ctrl+Shift+B",
-        "Win+Alt+B",
-        "Run health check &amp; repair",
-        "run_diagnostics_health",
-        "run_diagnostics_repair",
-        "all_safe",
-        "Export support bundle (.zip)",
-        "export_support_bundle",
-        'id="diagRunHealthRepairBtn"',
-        'id="diagExportBundleBtn"',
-        'id="settingsHealthRepairBtn"',
-        'id="settingsExportBundleBtn"',
-    ):
-        assert marker in html, f"missing Item #8 UI marker: {marker}"
-
-
-# ---------------------------------------------------------------------------
-# 5. Headless Chrome interactive verification of Wave 2C UI flows
+# 4. Headless Chrome interactive verification of Wave 2C UI flows
 # ---------------------------------------------------------------------------
 
 

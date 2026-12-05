@@ -2,8 +2,6 @@ import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from spend_app.adapters.claude_local import ingest as ingest_claude
-from spend_app.adapters.claude_local import reset_file_cache as reset_claude_cache
 from spend_app.adapters.codex_local import ingest as ingest_codex
 from spend_app.adapters.codex_local import reset_file_cache as reset_codex_cache
 from spend_app.adapters.common import CostRow, UsageRow, persist_rows
@@ -11,7 +9,6 @@ from spend_app.aggregate import aggregate_entity, aggregate_health, aggregate_na
 from spend_app.db import SCHEMA_VERSION, connect, initialize
 from spend_app.pricing import PricingEngine
 from spend_app.subscriptions import add_subscription, materialize_subscription_days
-from tests_spend.test_claude_local import write_fixture as write_claude_fixture
 from tests_spend.test_codex_local import write_session as write_codex_session
 
 
@@ -120,27 +117,49 @@ def test_s01_01_unpriced_tokens_are_staged(tmp_path: Path) -> None:
         gaps = [
             row[0] for row in connection.execute("SELECT model_key FROM pricing_gaps")
         ]
+        union = connection.execute(
+            """
+            SELECT
+                (SELECT COALESCE(SUM(input_tokens + cache_write_tokens + output_tokens), 0) FROM usage_events)
+              + (SELECT COALESCE(SUM(input_tokens + cache_write_tokens + output_tokens), 0) FROM unpriced_usage_events)
+            """
+        ).fetchone()[0]
+        priced_only = connection.execute(
+            "SELECT COALESCE(SUM(input_tokens + cache_write_tokens + output_tokens), 0) FROM usage_events"
+        ).fetchone()[0]
     assert tuple(staged) == (500, 100, 50, 1)
     assert gaps == ["unpriced-model"]
 
-
-def test_s01_04_health_treats_partial_as_healthy_with_gap(tmp_path: Path) -> None:
-    database = tmp_path / "spend.db"
-    persist_rows(
-        database_path=database,
-        pricing=PricingEngine.load(ROOT / "pricing"),
-        source="codex_local",
-        usage_rows=[
-            _usage_row(),
-            _usage_row(model_key="unpriced-model", raw_id="codex-local:s01:gap"),
-        ],
-    )
+    # Partial ingest still counts as healthy with pricing gap recorded.
     health = aggregate_health(database_path=database, now=NOW, timezone=TZ)
     ingest = next(item for item in health["ingest"] if item["source"] == "codex_local")
     assert ingest["status"] == "partial"
-    assert ingest["status"] != "failed"
     assert ingest["lastSuccess"]
     assert "unpriced-model" in health["pricingGaps"]
+
+    # Summary and entity token totals reflect the union of priced + staged unpriced rows.
+    summary = aggregate_summary(
+        database_path=database,
+        pricing=pricing,
+        window_key="1d",
+        tool="all",
+        timezone="UTC",
+        cache_threshold=0.75,
+        now=datetime(2026, 8, 30, 21, tzinfo=UTC),
+    )
+    entity = aggregate_entity(
+        database_path=database,
+        pricing=pricing,
+        kind="tool",
+        key="codex",
+        window_key="1d",
+        timezone="UTC",
+        cache_threshold=0.75,
+        now=datetime(2026, 8, 30, 21, tzinfo=UTC),
+    )
+    assert summary["totals"]["tokens"] == union
+    assert entity["tokens"] == union
+    assert union != priced_only
 
 
 def test_s01_08_malformed_row_is_quarantined_and_does_not_raise(tmp_path: Path) -> None:
@@ -621,63 +640,6 @@ def test_s01_16_legacy_identity_converges(tmp_path: Path) -> None:
     assert custom == ("Custom Plan", 31.0, "monthly")
 
 
-def test_s01_17_token_totals_are_union(tmp_path: Path) -> None:
-    database = tmp_path / "spend.db"
-    pricing = PricingEngine.load(ROOT / "pricing")
-    persist_rows(
-        database_path=database,
-        pricing=pricing,
-        source="codex_local",
-        usage_rows=[
-            _usage_row(),
-            _usage_row(
-                model_key="unpriced-model",
-                raw_id="codex-local:s01:unpriced",
-                input_tokens=500,
-                cached_input_tokens=0,
-                cache_write_tokens=0,
-                output_tokens=50,
-            ),
-        ],
-    )
-    summary = aggregate_summary(
-        database_path=database,
-        pricing=pricing,
-        window_key="1d",
-        tool="all",
-        timezone="UTC",
-        cache_threshold=0.75,
-        now=datetime(2026, 8, 30, 21, tzinfo=UTC),
-    )
-    entity = aggregate_entity(
-        database_path=database,
-        pricing=pricing,
-        kind="tool",
-        key="codex",
-        window_key="1d",
-        timezone="UTC",
-        cache_threshold=0.75,
-        now=datetime(2026, 8, 30, 21, tzinfo=UTC),
-    )
-    with connect(database) as connection:
-        union = connection.execute(
-            """
-            SELECT
-                (SELECT COALESCE(SUM(input_tokens - cached_input_tokens + cached_input_tokens
-                    + cache_write_tokens + output_tokens),0) FROM usage_events)
-              + (SELECT COALESCE(SUM(input_tokens - cached_input_tokens + cached_input_tokens
-                    + cache_write_tokens + output_tokens),0) FROM unpriced_usage_events)
-            """
-        ).fetchone()[0]
-        priced_only = connection.execute(
-            "SELECT COALESCE(SUM(input_tokens - cached_input_tokens + cached_input_tokens "
-            "+ cache_write_tokens + output_tokens),0) FROM usage_events"
-        ).fetchone()[0]
-    assert summary["totals"]["tokens"] == union
-    assert entity["tokens"] == union
-    assert union != priced_only
-
-
 def test_s01_18_v7_to_v9_preserves_listed_tables(tmp_path: Path) -> None:
     database = tmp_path / "legacy.db"
     with sqlite3.connect(database) as raw:
@@ -828,23 +790,3 @@ def test_s01_19_codex_desktop_originator_filter(tmp_path: Path) -> None:
     assert events == 2
     assert sessions == 1
     assert projects == {"session-fixture"}
-
-
-def test_s01_01_claude_unpriced_is_staged(tmp_path: Path) -> None:
-    fixture = tmp_path / "claude.jsonl"
-    write_claude_fixture(fixture)
-    text = fixture.read_text(encoding="utf-8").replace("claude-opus-5", "claude-unlisted")
-    fixture.write_text(text, encoding="utf-8")
-    database = tmp_path / "spend.db"
-    reset_claude_cache()
-    result = ingest_claude(
-        database_path=database,
-        pricing=PricingEngine.load(ROOT / "pricing"),
-        session_glob=str(fixture),
-    )
-    assert result["status"] == "partial"
-    with connect(database) as connection:
-        count = connection.execute("SELECT COUNT(*) FROM unpriced_usage_events").fetchone()[0]
-        priced = connection.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0]
-    assert count == 1
-    assert priced == 0
