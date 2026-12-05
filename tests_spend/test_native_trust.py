@@ -137,16 +137,30 @@ foreach ($c in $cases) {{
     $env:BURNRATE_NSIS_PROGRAM_DIR = $c.program
     $env:BURNRATE_NSIS_DATA_DIR = $c.data
     $env:BR_TEST_REGISTERED_DIR = $c.registered
+    $origErr = [Console]::Error
+    $errBuf = New-Object System.IO.StringWriter
     $stderr = @()
     $global:LASTEXITCODE = 0
-    & {helper} -Action $c.action 2>&1 | ForEach-Object {{
-        if ($_ -is [System.Management.Automation.ErrorRecord]) {{
-            $stderr += $_.ToString()
+    $code = 0
+    [Console]::SetError($errBuf)
+    try {{
+        & {helper} -Action $c.action 2>&1 | ForEach-Object {{
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {{
+                $stderr += $_.ToString()
+            }}
         }}
+        $code = [int]$LASTEXITCODE
+    }} finally {{
+        [Console]::SetError($origErr)
+    }}
+    $consoleErr = $errBuf.ToString().Trim()
+    $errBuf.Dispose()
+    if ($consoleErr) {{
+        $stderr += $consoleErr
     }}
     $results += [pscustomobject]@{{
         id = $c.id
-        code = [int]$LASTEXITCODE
+        code = $code
         stderr = ($stderr -join "`n")
     }}
 }}
