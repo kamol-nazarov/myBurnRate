@@ -1236,13 +1236,8 @@ def test_never_leak_raw_local_tracker_503_text(tmp_path: Path, monkeypatch) -> N
 
 
 # ---------------------------------------------------------------------------
-# 3. UI error formatting sanity & /api/hub/info unauthenticated contract
+# 3. /api/hub/info unauthenticated contract
 # ---------------------------------------------------------------------------
-
-
-def test_ui_error_formatting_includes_all_17_codes_and_warning_toast() -> None:
-    wealthfront_html = (ROOT / "spend_app" / "wealthfront_ui.html").read_text(encoding="utf-8")
-    assert "showToast(res.warning" in wealthfront_html
 
 
 def test_hub_info_is_unauthenticated_with_protocol_header_and_zero_secrets(

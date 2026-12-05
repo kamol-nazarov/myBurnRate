@@ -698,3 +698,113 @@ def test_classify_traycer_usage_preserves_incomplete_honesty() -> None:
     assert incomplete.telemetry_complete is False
     assert incomplete.input_tokens == 0
     assert incomplete.unclassified_tokens == 167_790
+
+
+def test_muse_msp_record_does_not_double_count_cached_tokens_or_rollups(pricing_engine, tmp_path) -> None:
+    from decimal import Decimal
+    from spend_app import db as db_mod
+    from spend_app.adapters.muse_records import reduce_records
+    from spend_app.db import UnpricedUsageEvent, initialize, retire_muse_rollup_events, upsert_unpriced_event
+
+    records = [
+        {
+            "recorded_at": 1794355200000000,
+            "payload_type": "runtime.session",
+            "stream": {"id": "sess-rollup"},
+            "payload": {
+                "event": {
+                    "id": "turn-real",
+                    "kind": "model_completed",
+                    "model": "muse-ember-1.0",
+                    "cwd": "C:/Dev/ProjectA",
+                    "usage": {
+                        "input_tokens": 150_000,
+                        "cached_tokens": 149_000,
+                        "cache_read_tokens": 149_000,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 1_000,
+                        "reasoning_tokens": 200,
+                    },
+                }
+            },
+        },
+        {
+            "recorded_at": 1794355210000000,
+            "payload_type": "runtime.session",
+            "stream": {"id": "sess-rollup"},
+            "payload": {
+                "event": {
+                    "id": "checkpoint-1",
+                    "kind": "context_projection_checkpoint",
+                    "usage": {
+                        "input_tokens": 24_546_060,
+                        "cached_tokens": 24_399_336,
+                        "cache_read_tokens": 24_399_336,
+                        "output_tokens": 41_915,
+                    },
+                }
+            },
+        },
+        {
+            "recorded_at": 1794355220000000,
+            "payload_type": "runtime.session",
+            "stream": {"id": "sess-rollup"},
+            "payload": {
+                "event": {
+                    "id": "child-1",
+                    "kind": "workflow_child_lifecycle",
+                    "usage": {
+                        "input_tokens": 500_000,
+                        "cached_tokens": 480_000,
+                        "output_tokens": 2_000,
+                    },
+                }
+            },
+        },
+    ]
+    rows, _ = reduce_records(records, file_key="sess-rollup")
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.model_key == "muse:muse-ember-1.0"
+    assert row.input_tokens == 150_000
+    assert row.cached_input_tokens == 149_000
+    cost = pricing_engine.compute(
+        model_key=row.model_key,
+        occurred_at=row.occurred_at,
+        input_tokens=row.input_tokens,
+        cached_input_tokens=row.cached_input_tokens,
+        cache_write_tokens=row.cache_write_tokens,
+        output_tokens=row.output_tokens,
+    )
+    assert cost == Decimal("0.001196")
+
+    db = tmp_path / "muse-repair.db"
+    initialize(db)
+    with connect(db) as conn:
+        conn.execute("DELETE FROM app_meta WHERE key = 'repair.muse_rollup_cleanup.v1'")
+        upsert_unpriced_event(
+            conn,
+            UnpricedUsageEvent(
+                source="muse_local",
+                tool_key="muse",
+                model_key="muse:unknown",
+                occurred_at="2026-11-10T10:00:00Z",
+                session_id="sess-rollup",
+                project="ProjectA",
+                input_tokens=48_945_396,
+                cached_input_tokens=24_399_336,
+                cache_write_tokens=0,
+                cache_write_1h_tokens=0,
+                output_tokens=41_915,
+                reasoning_tokens=0,
+                unclassified_tokens=0,
+                telemetry_complete=True,
+                cost_usd=None,
+                raw_id="muse-rollup-stale",
+                ingested_at="2026-11-10T10:01:00Z",
+            ),
+        )
+    db_mod._MUSE_ROLLUP_CHECKED.discard(str(db.resolve()))
+    assert retire_muse_rollup_events(db) == 1
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM unpriced_usage_events WHERE model_key='muse:unknown'").fetchone()[0] == 0

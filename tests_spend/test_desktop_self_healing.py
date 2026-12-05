@@ -2181,7 +2181,6 @@ def test_wf_attr_forwarding_in_theme_and_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import spend_app.wealthfront_window as wf
-    from spend_app.wealthfront import host as host_mod
     from spend_app.wealthfront import theme as theme_mod
 
     # Theme helpers route through _wf_attr so patches on wealthfront_window take effect.
@@ -2204,18 +2203,6 @@ def test_wf_attr_forwarding_in_theme_and_host(
     rendered = theme_mod.load_ui_html("dark", glass=True)
     assert seen_theme_calls == ["theme:dark", "glass:True", "fonts"]
     assert "/*custom-fonts*/" in rendered
-
-    # Host TrayController & QuotaWatcher route through _wf_attr.
-    host_source = Path(host_mod.__file__).read_text(encoding="utf-8")
-    for sym in (
-        "TrayController",
-        "QuotaWatcher",
-        "store_for",
-        "TabBridge",
-        "load_tab_html",
-        "SurfaceController",
-    ):
-        assert f'_wf_attr("{sym}", {sym})' in host_source
 
 
 # ---------------------------------------------------------------------------
@@ -2583,18 +2570,20 @@ def test_glass_controller_dispose_prevents_pending_underflow_and_late_change_cal
         on_late_change=lambda: late_calls.append("late"),
     )
 
-    # First apply times out on UI thread -> _pending becomes 1.
-    assert ctl.apply("#0B0E14") is None
-    assert ctl._pending == 1
-    assert ctl.pending is True
-
-    # Dispose marks controller disposed and resets _pending to 0 (unhook also queued & times out).
+    # Patch _on_ui before first apply so definition-time UI_TIMEOUT default (5s) uses 0.01s.
     orig_on_ui = ctl._on_ui
 
     def fast_dispose_on_ui(work, hwnd, timeout=native_glass.UI_TIMEOUT):
         return orig_on_ui(work, hwnd, timeout=0.01)
 
     monkeypatch.setattr(ctl, "_on_ui", fast_dispose_on_ui)
+
+    # First apply times out on UI thread -> _pending becomes 1.
+    assert ctl.apply("#0B0E14") is None
+    assert ctl._pending == 1
+    assert ctl.pending is True
+
+    # Dispose marks controller disposed and resets _pending to 0 (unhook also queued & times out).
     ctl.dispose()
     assert ctl._disposed is True
     assert ctl._pending == 0

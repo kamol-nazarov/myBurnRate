@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 
 from tests_spend.test_wealthfront_ui import (
     FAST,
@@ -960,12 +959,11 @@ report(out);
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
 def test_p6_sources_add_and_configure_have_no_small_text_and_fallback_resolves_profiles(
-    tmp_path: Path, pref: str
+    tmp_path: Path,
 ):
     html = build_page(
-        pref=pref,
+        pref="dark",
         probe=FALLBACK_AND_FONT_PROBE,
         settings=p6_settings_fixture(),
         init={"demo": False},

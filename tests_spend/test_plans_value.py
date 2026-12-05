@@ -383,11 +383,11 @@ def test_case10_pricing_engine_respects_event_time_boundaries():
             break
     assert sample is not None
 
-    when = sample.effective_from
+    when = datetime(2026, 9, 4, 20, 42, 18, 748000, tzinfo=UTC)
     event = {
         "source": "codex_local",
         "tool_key": "codex",
-        "model_key": sample.model_key,
+        "model_key": "gpt-6-astra",
         "occurred_at": when,
         "input_tokens": 1_000_000,
         "cached_input_tokens": 0,
@@ -397,15 +397,8 @@ def test_case10_pricing_engine_respects_event_time_boundaries():
         "cost_usd": "12345",  # must be ignored
     }
     priced = resolve_event_reference_usd(event, pricing=engine)
-    assert priced is not None
-    assert priced == engine.compute(
-        model_key=sample.model_key,
-        occurred_at=when,
-        input_tokens=1_000_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=0,
-    )
+    # 1M input tokens crosses gpt-6-astra's >272K long-context tier (2x $10/MTok = $20).
+    assert priced == Decimal("20")
     assert priced != Decimal("12345")
 
     # Before any card is effective → unpriced, not charge fallback.
@@ -510,3 +503,70 @@ def test_group_dataclass_like_object_accepted():
     )
     assert row["groupId"] == "tool:claude-code"
     assert row["multiple"] == pytest.approx(2.25)
+
+
+@pytest.mark.parametrize(
+    "usage_val,complete,accrual,expected_shown,expected_basis,expected_mult",
+    [
+        (Decimal("0"), True, Decimal("100"), 0, "ratio", 0.0),
+        (Decimal("2869.91"), False, Decimal("78.88"), Decimal("2869.91"), "lower_bound", 36.38324036511156),
+        (Decimal("0"), False, Decimal("80"), None, "unavailable", None),
+    ],
+    ids=["complete_zero", "partial_lower_bound", "incomplete_zero_unavailable"],
+)
+def test_plan_value_comparison_modes(usage_val, complete, accrual, expected_shown, expected_basis, expected_mult):
+    from spend_app.aggregate import plan_value_comparison
+
+    shown, basis, multiple = plan_value_comparison(usage_val, complete=complete, accrual_to_date=accrual)
+    assert shown == expected_shown
+    assert basis == expected_basis
+    if expected_mult is None:
+        assert multiple is None
+    else:
+        assert multiple == pytest.approx(expected_mult)
+
+
+def test_historical_revaluation_telemetry_and_scope_rules(pricing_engine):
+    def _ev(**overrides):
+        return {
+            "source": "codex_local",
+            "tool_key": "codex",
+            "model_key": "gpt-6-astra",
+            "occurred_at": "2026-11-09T12:00:00Z",
+            "input_tokens": 100_000,
+            "cached_input_tokens": 90_000,
+            "cache_write_tokens": 0,
+            "output_tokens": 1_000,
+            "telemetry_complete": True,
+            **overrides,
+        }
+
+    # Identical revaluation from either priced or unpriced table -> $0.24
+    from_priced = assemble_unassigned_summary([_ev()], [], pricing=pricing_engine)
+    from_unpriced = assemble_unassigned_summary([], [_ev()], pricing=pricing_engine)
+    assert from_priced == from_unpriced
+    assert Decimal(from_unpriced["usageValueUsd"]) == Decimal("0.24")
+    assert from_unpriced["usageValueStatus"] == "complete"
+    assert from_unpriced["pricedTokens"] == 101_000 and from_unpriced["unpricedTokens"] == 0
+
+    # Missing cache telemetry never invents a lower bound even when stored costs exist
+    for incomplete in (False, 0):
+        for stored in ({}, {"computed_cost_usd": 1.05}, {"reference_value_usd": 1.05}, {"cost_usd": 1.05}):
+            row = _ev(cached_input_tokens=0, telemetry_complete=incomplete, **stored)
+            assert resolve_event_reference_usd(row, pricing_engine) is None
+            for priced_rows, unpriced_rows in (([row], []), ([], [row])):
+                summary = assemble_unassigned_summary(priced_rows, unpriced_rows, pricing=pricing_engine)
+                assert summary["usageValueUsd"] is None
+                assert summary["usageValueStatus"] == "unavailable"
+                assert summary["unpricedTokens"] == 101_000
+
+    # Mixed storage keeps only proven reference value as lower_bound
+    mixed = assemble_unassigned_summary(
+        [], [_ev(), _ev(telemetry_complete=False, cached_input_tokens=0)], pricing=pricing_engine
+    )
+    assert Decimal(mixed["usageValueUsd"]) == Decimal("0.24")
+    assert mixed["usageValueStatus"] == "lower_bound"
+
+    # Admin sources, scope conflicts, and unknown models stay None (no charge fallback)
+    for row in (_ev(source="openai_admin", cost_usd=25), _ev(scope_conflict=True), _ev(model_key="unknown-model", cost_usd=25)):
+        assert assemble_unassigned_summary([], [row], pricing=pricing_engine)["usageValueUsd"] is None

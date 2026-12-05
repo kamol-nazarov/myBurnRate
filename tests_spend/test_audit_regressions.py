@@ -13,16 +13,13 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from spend_app import aggregate, limits
 from spend_app.adapters import claude_local, codex_local, opencode_local, traycer_local
-from spend_app.adapters.common import UsageRow, persist_rows
 from spend_app.aggregate import _bucket_plan, aggregate_entity, aggregate_health, resolve_window
 from spend_app.db import (
-    INGEST_RUN_KEEP_PER_SOURCE,
     SCHEMA_VERSION,
     UsageEvent,
     connect,
@@ -31,7 +28,6 @@ from spend_app.db import (
     upsert_quota,
     upsert_usage_event,
 )
-from spend_app.pricing import PricingEngine
 from spend_app.quotas import grok_quota_samples, normalize_reset, poll_quotas
 from tests_spend.test_aggregation import NOW, TZ, fixture_database, summarize
 
@@ -253,13 +249,13 @@ def test_prune_ingest_runs_bounds_history_but_keeps_latest_status(tmp_path: Path
     now = datetime(2026, 9, 1, 20, 0, tzinfo=UTC)
     stamp = lambda moment: moment.isoformat().replace("+00:00", "Z")  # noqa: E731
     with connect(database) as connection:
-        for index in range(INGEST_RUN_KEEP_PER_SOURCE + 300):
+        for index in range(20):
             started = now - timedelta(days=2) + timedelta(seconds=15 * index)
             connection.execute(
                 "INSERT INTO ingest_runs(source,started_at,finished_at,status,events_written) VALUES(?,?,?,?,?)",
                 ("codex_local", stamp(started), stamp(started + timedelta(seconds=1)), "success", 0),
             )
-        for index in range(5):
+        for index in range(3):
             started = now - timedelta(days=3) + timedelta(minutes=15 * index)
             connection.execute(
                 "INSERT INTO ingest_runs(source,started_at,finished_at,status,events_written,error) VALUES(?,?,?,?,?,?)",
@@ -269,7 +265,7 @@ def test_prune_ingest_runs_bounds_history_but_keeps_latest_status(tmp_path: Path
             "INSERT INTO ingest_runs(source,started_at,status,events_written) VALUES(?,?,?,?)",
             ("cursor_local", stamp(now - timedelta(days=5)), "running", 0),
         )
-        deleted = prune_ingest_runs(connection, now=stamp(now))
+        deleted = prune_ingest_runs(connection, keep_per_source=5, now=stamp(now))
         per_source = {
             row[0]: row[1]
             for row in connection.execute("SELECT source, COUNT(*) FROM ingest_runs GROUP BY source")
@@ -277,9 +273,9 @@ def test_prune_ingest_runs_bounds_history_but_keeps_latest_status(tmp_path: Path
         newest = connection.execute(
             "SELECT MAX(started_at) FROM ingest_runs WHERE source='codex_local'"
         ).fetchone()[0]
-    assert deleted == 300
-    assert per_source == {"codex_local": INGEST_RUN_KEEP_PER_SOURCE, "openai_admin": 5, "cursor_local": 1}
-    assert newest == stamp(now - timedelta(days=2) + timedelta(seconds=15 * (INGEST_RUN_KEEP_PER_SOURCE + 299)))
+    assert deleted == 15
+    assert per_source == {"codex_local": 5, "openai_admin": 3, "cursor_local": 1}
+    assert newest == stamp(now - timedelta(days=2) + timedelta(seconds=15 * 19))
     health = aggregate_health(database_path=database, now=now, timezone=TZ)
     assert {row["source"]: row["status"] for row in health["ingest"]}["openai_admin"] == "unavailable"
 
@@ -514,75 +510,6 @@ def test_reasoning_detail_absent_from_source_is_stored_as_null(tmp_path: Path) -
     )
     _session, codex_events = codex_local.parse_file(codex_file)
     assert [event.reasoning_tokens for event in codex_events] == [None, 0]
-
-
-# --------------------------------------------------------------------------
-# Pricing
-# --------------------------------------------------------------------------
-
-
-def test_claude_fable_5_1_is_priced_from_the_official_card_and_promotes(tmp_path: Path) -> None:
-    pricing = PricingEngine.load(ROOT / "pricing")
-    when = datetime(2026, 9, 1, 19, 50, 41, tzinfo=UTC)
-    price = pricing.resolve("claude-fable-5-1", when)
-    assert price.is_exact is True
-    assert price.source_url.startswith("https://platform.claude.com/")
-    assert (price.input_per_mtok, price.cached_input_per_mtok, price.output_per_mtok) == (
-        Decimal("10.00"),
-        Decimal("0.25"),
-        Decimal("50.00"),
-    )
-    database = tmp_path / "spend.db"
-    initialize(database)
-    row = UsageRow(
-        source="claude_local",
-        tool_key="claude-code",
-        model_key="claude-fable-5-1",
-        occurred_at=when,
-        session_id="s",
-        project="p",
-        input_tokens=39_302,
-        cached_input_tokens=39_300,
-        cache_write_tokens=22_799,
-        cache_write_1h_tokens=22_799,
-        output_tokens=167,
-        reasoning_tokens=34,
-        cost_usd=None,
-        raw_id="claude-local:s:msg_1",
-    )
-    result = persist_rows(database_path=database, pricing=pricing, source="claude_local", usage_rows=[row])
-    assert result["status"] == "success"
-    assert result["unpricedModels"] == []
-    with connect(database) as connection:
-        computed = connection.execute("SELECT computed_cost_usd, is_exact FROM usage_events").fetchone()
-        assert connection.execute("SELECT COUNT(*) FROM unpriced_usage_events").fetchone()[0] == 0
-        assert connection.execute("SELECT COUNT(*) FROM pricing_gaps").fetchone()[0] == 0
-    expected = Decimal(2) / Decimal(1_000_000) * Decimal(10) + Decimal(39_300) / Decimal(1_000_000) * Decimal("0.25")
-    expected += Decimal(22_799) / Decimal(1_000_000) * Decimal(20) + Decimal(167) / Decimal(1_000_000) * Decimal(50)
-    assert abs(Decimal(str(computed[0])) - expected) < Decimal("1e-9")
-    assert computed[1] == 1
-
-
-def test_pricing_index_resolves_exactly_like_a_linear_scan() -> None:
-    pricing = PricingEngine.load(ROOT / "pricing")
-    probes = [datetime(2026, 1, 15, tzinfo=UTC), datetime(2026, 7, 1, tzinfo=UTC), datetime(2026, 9, 1, tzinfo=UTC)]
-    keys = {price.model_key for price in pricing.prices} | {alias for price in pricing.prices for alias in price.aliases}
-    for key in sorted(keys):
-        for when in probes:
-            linear = [
-                price
-                for price in pricing.prices
-                if (key == price.model_key or key in price.aliases)
-                and price.effective_from <= when
-                and (price.effective_to is None or when < price.effective_to)
-            ]
-            if not linear:
-                try:
-                    pricing.resolve(key, when)
-                except LookupError:
-                    continue
-                raise AssertionError(f"{key} resolved without a candidate at {when}")
-            assert pricing.resolve(key, when) == max(linear, key=lambda price: price.effective_from)
 
 
 # --------------------------------------------------------------------------

@@ -156,197 +156,81 @@ def test_term_window_single_day():
 
 
 # ---------------------------------------------------------------------------
-# Case 1 — September monthly $300, asOf Sep 9 00:00 NY → $80
+# Consolidated accrual table (independently specified literal expected Decimals)
 # ---------------------------------------------------------------------------
 
+ACCRUAL_CASES = [
+    # (id, amount, cadence, term_start, term_end, win_start_utc, win_end_utc, tz, expected_decimal)
+    ("sep_8d_monthly", "300", "monthly", date(2026, 9, 1), None, datetime(2026, 9, 1, 4, tzinfo=UTC), datetime(2026, 9, 9, 4, tzinfo=UTC), NY, Decimal("80")),
+    ("aug_3d_monthly", "310", "monthly", date(2026, 8, 1), None, datetime(2026, 8, 1, 4, tzinfo=UTC), datetime(2026, 8, 4, 4, tzinfo=UTC), NY, Decimal("30")),
+    ("q3_3d_quarterly", "400", "quarterly", date(2026, 8, 1), None, datetime(2026, 8, 1, 4, tzinfo=UTC), datetime(2026, 8, 4, 4, tzinfo=UTC), NY, Decimal("1200") / Decimal(92)),
+    ("nonleap_3d_annual", "365", "annual", date(2026, 1, 1), None, datetime(2026, 8, 1, 4, tzinfo=UTC), datetime(2026, 8, 4, 4, tzinfo=UTC), NY, Decimal("3")),
+    ("leap_feb29_annual", "366", "annual", date(2024, 1, 1), None, datetime(2024, 2, 29, 5, tzinfo=UTC), datetime(2024, 3, 1, 5, tzinfo=UTC), NY, Decimal("1")),
+    ("leap_feb29_monthly", "29", "monthly", date(2024, 2, 1), None, datetime(2024, 2, 29, 0, tzinfo=UTC), datetime(2024, 3, 1, 0, tzinfo=UTC), UTC, Decimal("1")),
+    ("nonleap_feb_monthly", "28", "monthly", date(2026, 2, 1), None, datetime(2026, 2, 1, 0, tzinfo=UTC), datetime(2026, 2, 2, 0, tzinfo=UTC), UTC, Decimal("1")),
+    ("partial_half_day", "300", "monthly", date(2026, 9, 1), None, datetime(2026, 9, 1, 16, tzinfo=UTC), datetime(2026, 9, 2, 4, tzinfo=UTC), NY, Decimal("5")),
+    ("dst_23h_full", "310", "monthly", date(2026, 3, 1), None, datetime(2026, 3, 8, 5, tzinfo=UTC), datetime(2026, 3, 9, 4, tzinfo=UTC), NY, Decimal("10")),
+    ("dst_23h_half", "310", "monthly", date(2026, 3, 1), None, datetime(2026, 3, 8, 5, tzinfo=UTC), datetime(2026, 3, 8, 16, 30, tzinfo=UTC), NY, Decimal("5")),
+    ("dst_25h_full", "300", "monthly", date(2026, 11, 1), None, datetime(2026, 11, 1, 4, tzinfo=UTC), datetime(2026, 11, 2, 5, tzinfo=UTC), NY, Decimal("10")),
+    ("dst_25h_half", "300", "monthly", date(2026, 11, 1), None, datetime(2026, 11, 1, 4, tzinfo=UTC), datetime(2026, 11, 1, 16, 30, tzinfo=UTC), NY, Decimal("5")),
+    ("ended_5d_overlap", "300", "monthly", date(2026, 8, 1), date(2026, 9, 5), datetime(2026, 9, 1, 4, tzinfo=UTC), datetime(2026, 9, 10, 4, tzinfo=UTC), NY, Decimal("50")),
+    ("future_term_inert", "300", "monthly", date(2026, 10, 1), None, datetime(2026, 9, 1, 4, tzinfo=UTC), datetime(2026, 9, 9, 4, tzinfo=UTC), NY, Decimal("0")),
+    ("before_term_start", "300", "monthly", date(2026, 9, 2), None, datetime(2026, 9, 1, 4, tzinfo=UTC), datetime(2026, 9, 2, 4, tzinfo=UTC), NY, Decimal("0")),
+    ("empty_window", "300", "monthly", date(2026, 9, 1), None, datetime(2026, 9, 1, 4, tzinfo=UTC), datetime(2026, 9, 1, 4, tzinfo=UTC), NY, Decimal("0")),
+]
 
-def test_case1_september_monthly_eight_complete_days():
-    """Acceptance Case 1: Sep 1–8 inclusive at $300/30 = $80."""
-    as_of = datetime(2026, 9, 9, 0, 0, tzinfo=NY).astimezone(UTC)
-    start, end, _, _ = resolve_period_bounds("this_month", as_of, NY)
 
+@pytest.mark.parametrize(
+    "case_id,amount,cadence,term_start,term_end,win_start,win_end,tz,expected",
+    ACCRUAL_CASES,
+    ids=[row[0] for row in ACCRUAL_CASES],
+)
+def test_accrue_term_cost_table(
+    case_id, amount, cadence, term_start, term_end, win_start, win_end, tz, expected
+):
+    accrued = accrue_term_cost(Decimal(amount), cadence, term_start, term_end, win_start, win_end, tz)
+    assert accrued == expected, case_id
+
+
+def test_dst_local_day_durations_and_unrounded_intermediate_precision():
+    assert local_day(date(2026, 3, 8), NY).duration == timedelta(hours=23)
+    assert local_day(date(2026, 11, 1), NY).duration == timedelta(hours=25)
+    # 3 days of $100/30 keeps full Decimal precision (not rounded per day to $3.33 x 3 = $9.99).
     accrued = accrue_term_cost(
-        Decimal("300"),
+        Decimal("100"),
         "monthly",
         date(2026, 9, 1),
         None,
+        datetime(2026, 9, 1, 4, tzinfo=UTC),
+        datetime(2026, 9, 4, 4, tzinfo=UTC),
+        NY,
+    )
+    assert abs(accrued - Decimal("10")) < Decimal("1e-25")
+    assert accrued != Decimal("9.99")
+    assert daily_cost(366, "annual", date(2024, 2, 29)) == Decimal("1")
+    assert daily_cost(28, "monthly", date(2026, 2, 1)) == Decimal("1")
+    assert daily_cost(29, "monthly", date(2024, 2, 29)) == Decimal("1")
+
+
+def test_case1_and_case6_accrue_plans_cost_across_price_change():
+    as_of = datetime(2026, 9, 9, 0, 0, tzinfo=NY).astimezone(UTC)
+    start, end, _, _ = resolve_period_bounds("this_month", as_of, NY)
+    assert accrue_plans_cost(
+        [{"amount_usd": 300, "cadence": "monthly", "start_date": "2026-09-01", "end_date": None}],
         start,
         end,
         NY,
-    )
-    assert accrued == Decimal("80")
-    # Independent expectation: 8 full days * ($300 / 30)
-    assert accrued == daily_cost(300, "monthly", date(2026, 9, 1)) * 8
+    ) == Decimal("80")
 
-
-def test_case1_via_accrue_plans_cost():
-    as_of = datetime(2026, 9, 9, 0, 0, tzinfo=NY).astimezone(UTC)
-    start, end, _, _ = resolve_period_bounds("this_month", as_of, NY)
+    # $200/30 x 15 (= $100) + $300/30 x 5 (= $50) = $150 exact literal total.
     terms = [
-        {
-            "amount_usd": 300,
-            "cadence": "monthly",
-            "start_date": "2026-09-01",
-            "end_date": None,
-        }
+        {"amount_usd": "200", "cadence": "monthly", "start_date": date(2026, 9, 1), "end_date": date(2026, 9, 15)},
+        {"amount_usd": Decimal("300"), "cadence": "monthly", "start_date": "2026-09-16", "end_date": None},
     ]
-    assert accrue_plans_cost(terms, start, end, NY) == Decimal("80")
-
-
-# ---------------------------------------------------------------------------
-# Case 6 — cadence variants, leap day, partial days, DST, price changes
-# ---------------------------------------------------------------------------
-
-
-def test_case6_monthly_quarterly_annual_full_days_match_calendar():
-    window_start = datetime(2026, 8, 1, 4, tzinfo=UTC)  # Aug 1 NY
-    window_end = datetime(2026, 8, 4, 4, tzinfo=UTC)  # Aug 4 NY → 3 full days
-
-    monthly = accrue_term_cost(310, "monthly", date(2026, 8, 1), None, window_start, window_end, NY)
-    assert monthly == daily_cost(310, "monthly", date(2026, 8, 1)) * 3
-    assert monthly == Decimal("30")  # 310/31 * 3
-
-    quarterly = accrue_term_cost(
-        400, "quarterly", date(2026, 8, 1), None, window_start, window_end, NY
-    )
-    # Q3 2026 = Jul(31)+Aug(31)+Sep(30) = 92 days
-    assert quarterly == Decimal("400") / Decimal(92) * 3
-
-    annual = accrue_term_cost(365, "annual", date(2026, 1, 1), None, window_start, window_end, NY)
-    assert annual == Decimal("1") * 3  # 2026 not leap → 365 days
-
-
-def test_case6_leap_year_feb29_annual_uses_366():
-    # Full Feb 29 2024 in America/New_York
-    day = local_day(date(2024, 2, 29), NY)
-    accrued = accrue_term_cost(
-        Decimal("366"),
-        "annual",
-        date(2024, 1, 1),
-        None,
-        day.start,
-        day.end,
+    accrued = accrue_plans_cost(
+        terms,
+        datetime(2026, 9, 1, 4, tzinfo=UTC),
+        datetime(2026, 9, 21, 4, tzinfo=UTC),
         NY,
     )
-    assert accrued == Decimal("1")
-    assert daily_cost(366, "annual", date(2024, 2, 29)) == Decimal("1")
-
-
-def test_case6_partial_day_half_of_daily_rate():
-    # Window covers noon→midnight on Sep 1 NY (half of a normal 24h day)
-    day = local_day(date(2026, 9, 1), NY)
-    noon_local = datetime(2026, 9, 1, 12, 0, tzinfo=NY).astimezone(UTC)
-    accrued = accrue_term_cost(
-        300, "monthly", date(2026, 9, 1), None, noon_local, day.end, NY
-    )
-    expected = daily_cost(300, "monthly", date(2026, 9, 1)) * Decimal("0.5")
-    assert accrued == expected
-
-
-def test_case6_dst_spring_forward_23_hour_day():
-    # 2026-03-08 America/New_York: clocks spring forward → 23-hour local day
-    day = local_day(date(2026, 3, 8), NY)
-    assert day.duration == timedelta(hours=23)
-
-    full = accrue_term_cost(
-        310, "monthly", date(2026, 3, 1), None, day.start, day.end, NY
-    )
-    assert full == daily_cost(310, "monthly", date(2026, 3, 8))
-
-    # First 11.5 hours of the 23-hour day → half day
-    mid = day.start + timedelta(hours=11, minutes=30)
-    half = accrue_term_cost(
-        310, "monthly", date(2026, 3, 1), None, day.start, mid, NY
-    )
-    assert half == daily_cost(310, "monthly", date(2026, 3, 8)) * Decimal("0.5")
-
-
-def test_case6_dst_fall_back_25_hour_day():
-    # 2026-11-01 America/New_York: clocks fall back → 25-hour local day
-    day = local_day(date(2026, 11, 1), NY)
-    assert day.duration == timedelta(hours=25)
-
-    full = accrue_term_cost(
-        300, "monthly", date(2026, 11, 1), None, day.start, day.end, NY
-    )
-    assert full == daily_cost(300, "monthly", date(2026, 11, 1))
-
-    # First 12.5 hours of the 25-hour day → half day
-    mid = day.start + timedelta(hours=12, minutes=30)
-    half = accrue_term_cost(
-        300, "monthly", date(2026, 11, 1), None, day.start, mid, NY
-    )
-    assert half == daily_cost(300, "monthly", date(2026, 11, 1)) * Decimal("0.5")
-
-
-def test_case6_price_change_across_terms():
-    # $200 monthly through Sep 15 inclusive, then $300 from Sep 16
-    window_start = datetime(2026, 9, 1, 4, tzinfo=UTC)
-    window_end = datetime(2026, 9, 21, 4, tzinfo=UTC)  # through Sep 20 inclusive
-
-    terms = [
-        {
-            "amount_usd": "200",
-            "cadence": "monthly",
-            "start_date": date(2026, 9, 1),
-            "end_date": date(2026, 9, 15),
-        },
-        {
-            "amount_usd": Decimal("300"),
-            "cadence": "monthly",
-            "start_date": "2026-09-16",
-            "end_date": None,
-        },
-    ]
-    accrued = accrue_plans_cost(terms, window_start, window_end, NY)
-    expected = daily_cost(200, "monthly", date(2026, 9, 1)) * 15 + daily_cost(
-        300, "monthly", date(2026, 9, 16)
-    ) * 5
-    assert accrued == expected
-
-
-def test_ended_plan_still_accrues_inside_overlap():
-    window_start = datetime(2026, 9, 1, 4, tzinfo=UTC)
-    window_end = datetime(2026, 9, 10, 4, tzinfo=UTC)
-    # Plan ended Sep 5 inclusive → accrues Sep 1–5 (5 days)
-    accrued = accrue_term_cost(
-        300, "monthly", date(2026, 8, 1), date(2026, 9, 5), window_start, window_end, NY
-    )
-    assert accrued == daily_cost(300, "monthly", date(2026, 9, 1)) * 5
-
-
-def test_future_only_plan_accrues_nothing():
-    window_start = datetime(2026, 9, 1, 4, tzinfo=UTC)
-    window_end = datetime(2026, 9, 9, 4, tzinfo=UTC)
-    accrued = accrue_term_cost(
-        300, "monthly", date(2026, 10, 1), None, window_start, window_end, NY
-    )
-    assert accrued == Decimal(0)
-
-
-def test_no_accrual_outside_effective_term_before_start():
-    day = local_day(date(2026, 9, 1), NY)
-    accrued = accrue_term_cost(
-        300, "monthly", date(2026, 9, 2), None, day.start, day.end, NY
-    )
-    assert accrued == Decimal(0)
-
-
-def test_empty_window_returns_zero():
-    moment = datetime(2026, 9, 1, 4, tzinfo=UTC)
-    assert (
-        accrue_term_cost(300, "monthly", date(2026, 9, 1), None, moment, moment, NY)
-        == Decimal(0)
-    )
-
-
-def test_intermediate_days_not_rounded():
-    # 3 days of $100/30 should keep full Decimal precision (not rounded per day)
-    window_start = datetime(2026, 9, 1, 4, tzinfo=UTC)
-    window_end = datetime(2026, 9, 4, 4, tzinfo=UTC)
-    accrued = accrue_term_cost(
-        Decimal("100"), "monthly", date(2026, 9, 1), None, window_start, window_end, NY
-    )
-    assert accrued == Decimal("100") / Decimal(30) * 3
-    # Not rounded to cents
-    assert accrued != accrued.quantize(Decimal("0.01"))
+    assert abs(accrued - Decimal("150")) < Decimal("1e-25")

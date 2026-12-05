@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -223,9 +222,13 @@ def _link(link: Path, target: Path) -> None:
     except (OSError, NotImplementedError):
         pass
     if os.name == "nt" and target.is_dir():
-        done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
-        if done.returncode == 0:
+        from tests_spend.conftest import make_junction
+
+        try:
+            make_junction(target, link)
             return
+        except OSError:
+            pass
     pytest.skip("cannot create a symlink or junction here")
 
 

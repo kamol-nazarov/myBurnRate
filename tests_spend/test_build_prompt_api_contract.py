@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import pytest
 
 from spend_app.config import LOCAL_INGEST_INTERVAL_SECONDS
 from tests_spend.test_build_prompt_harness import (
@@ -13,11 +13,15 @@ from tests_spend.test_build_prompt_harness import (
 )
 
 
-def test_summary_entity_health_carry_every_required_key(tmp_path: Path, monkeypatch) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
+@pytest.fixture(scope="module")
+def world_client(tmp_path_factory):
+    database, _pricing = complete_world(tmp_path_factory.mktemp("bp_api_contract"))
+    with client_for(database) as client:
+        yield client
 
-    summary = client.get("/api/spend/summary", params={"window": "1d", "tool": "all"})
+
+def test_summary_entity_health_carry_every_required_key(world_client) -> None:
+    summary = world_client.get("/api/spend/summary", params={"window": "1d", "tool": "all"})
     assert summary.status_code == 200
     body = summary.json()
     spec = CONTRACT["summaryRequired"]
@@ -29,8 +33,7 @@ def test_summary_entity_health_carry_every_required_key(tmp_path: Path, monkeypa
     require_keys(body["waste"], spec["waste"], where="summary.waste")
     require_keys(body["projected"], spec["projected"], where="summary.projected")
     assert body["generatedAt"]
-    assert body["window"]["from"]
-    assert body["window"]["to"]
+    assert body["window"]["from"] and body["window"]["to"]
     assert body["cadenceSeconds"] == LOCAL_INGEST_INTERVAL_SECONDS
     assert body["cadenceMinutes"] == LOCAL_INGEST_INTERVAL_SECONDS / 60
     assert isinstance(body["capacity"], list) and body["capacity"]
@@ -48,7 +51,7 @@ def test_summary_entity_health_carry_every_required_key(tmp_path: Path, monkeypa
     require_keys(body["subscriptions"][0], spec["subscription"], where="subscriptions[0]")
     require_keys(body["heatmap"][0], spec["heatmap"], where="heatmap[0]")
 
-    entity = client.get(
+    entity = world_client.get(
         "/api/spend/entity",
         params={"kind": "model", "key": "gpt-5.6-sol", "window": "1d"},
     )
@@ -62,8 +65,9 @@ def test_summary_entity_health_carry_every_required_key(tmp_path: Path, monkeypa
     require_keys(payload["sessions"]["rows"][0], espec["sessionRow"], where="entity.sessions.rows[0]")
     assert payload["generatedAt"]
     assert payload["window"]["from"] and payload["window"]["to"]
+    assert world_client.get("/api/spend/entity", params={"kind": "session", "key": "x", "window": "1d"}).status_code >= 400
 
-    health = client.get("/api/spend/health")
+    health = world_client.get("/api/spend/health")
     assert health.status_code == 200
     hbody = health.json()
     hspec = CONTRACT["healthRequired"]
@@ -74,43 +78,37 @@ def test_summary_entity_health_carry_every_required_key(tmp_path: Path, monkeypa
     require_keys(hbody["quotas"][0], hspec["quota"], where="health.quotas[0]")
 
 
-def test_all_twelve_windows_resolve_with_prompt_bucket_counts(tmp_path: Path, monkeypatch) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
+def test_all_twelve_windows_resolve_with_prompt_bucket_counts(world_client) -> None:
     for spec in CONTRACT["windows"]:
-        response = client.get("/api/spend/summary", params={"window": spec["key"]})
+        response = world_client.get("/api/spend/summary", params={"window": spec["key"]})
         assert response.status_code == 200, spec["key"]
-        window = response.json()["window"]
+        body = response.json()
+        window = body["window"]
         assert window["key"] == spec["key"]
         assert window["label"] == spec["label"]
         assert window["buckets"] == spec["buckets"], spec
-        series = response.json()["series"]
-        assert len(series) == spec["buckets"]
+        assert len(body["series"]) == spec["buckets"]
         assert window["from"] and window["to"]
-        entity = client.get(
+        entity = world_client.get(
             "/api/spend/entity",
             params={"kind": "tool", "key": "codex", "window": spec["key"]},
         )
         assert entity.status_code == 200, spec["key"]
-        assert entity.json()["window"]["buckets"] == spec["buckets"]
-        assert len(entity.json()["series"]) == spec["buckets"]
+        epayload = entity.json()
+        assert epayload["window"]["buckets"] == spec["buckets"]
+        assert len(epayload["series"]) == spec["buckets"]
 
 
-def test_window_aliases_and_display_labels_match_the_attached_file(tmp_path: Path, monkeypatch) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
+def test_window_aliases_and_display_labels_match_the_attached_file(world_client) -> None:
     for alias, canonical in CONTRACT["windowAliases"].items():
-        response = client.get("/api/spend/summary", params={"window": alias})
+        response = world_client.get("/api/spend/summary", params={"window": alias})
         assert response.status_code == 200, alias
         assert response.json()["window"]["key"] == canonical
-    unknown = client.get("/api/spend/summary", params={"window": "24h"})
-    assert unknown.status_code == 400
+    assert world_client.get("/api/spend/summary", params={"window": "24h"}).status_code == 400
 
 
-def test_money_over_the_wire_is_numeric_usd_not_formatted_strings(tmp_path: Path, monkeypatch) -> None:
-    database, _pricing = complete_world(tmp_path)
-    client = client_for(database, monkeypatch)
-    body = client.get("/api/spend/summary", params={"window": "1d"}).json()
+def test_money_over_the_wire_is_numeric_usd_not_formatted_strings(world_client) -> None:
+    body = world_client.get("/api/spend/summary", params={"window": "1d"}).json()
     for field in ("trackedValue", "priced", "publishedRate", "meanSessionValue"):
         value = body["totals"][field]
         assert value is None or isinstance(value, (int, float))
@@ -119,7 +117,7 @@ def test_money_over_the_wire_is_numeric_usd_not_formatted_strings(tmp_path: Path
     assert isinstance(body["waste"]["perDay"], (int, float))
     assert isinstance(body["waste"]["perMonth"], (int, float))
     assert "$" not in str(body["navigation"]["todayUsd"])
-    entity = client.get(
+    entity = world_client.get(
         "/api/spend/entity",
         params={"kind": "model", "key": "gpt-5.6-sol", "window": "1d"},
     ).json()

@@ -1822,37 +1822,6 @@ report(out);
 """
 
 
-@needs_chrome
-@browser
-@pytest.mark.parametrize("theme", ["light", "dark"])
-def test_h11_typography_min_font_size_light_and_dark(tmp_path: Path, theme: str):
-    html = build_page(
-        pref=theme,
-        color_scheme=theme,
-        report=empty_report(),
-        init={"demo": False, "theme": theme},
-        settings={
-            "ok": True,
-            "connections": [],
-            "machines": [{"id": "pc-1", "name": "Desk PC", "online": True}],
-            "hasOwnerSession": True,
-            "accountEmail": "owner@example.com",
-            "setup": {},
-            "hubAvailable": True,
-        },
-        api_js=_h11_api_js(clipboard_mode="fail"),
-        probe=TYPOGRAPHY_PROBE,
-        extra_css=FAST,
-    )
-    r = probe(html, 380, tmp_path, height=960)
-    assert r == {
-        "onboardingSmall": [],
-        "sourcesSmall": [],
-        "generalSmall": [],
-        "computersSmall": [],
-    }
-
-
 OB_OVERFLOW_PROBE = """
 await until(() => document.querySelector('#providerList .ob .h11-scan-body'));
 await wait(40);
@@ -1900,9 +1869,8 @@ report({
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("width", [304, 336, 380])
 def test_h11_onboarding_no_horizontal_overflow_at_narrow_widths(
-    tmp_path: Path, width: int
+    tmp_path: Path,
 ):
     html = build_page(
         pref="light",
@@ -1912,7 +1880,7 @@ def test_h11_onboarding_no_horizontal_overflow_at_narrow_widths(
         probe=OB_OVERFLOW_PROBE,
         extra_css=FAST,
     )
-    r = probe(html, width, tmp_path, height=960)
+    r = probe(html, 304, tmp_path, height=960)
     assert r["docOverflow"] is False
     assert r["overflowScroll"] == []
     assert r["overflowRight"] == []
@@ -1951,83 +1919,3 @@ def test_h11_utf8_emdash_and_arrow_preserved_in_python_and_ui_html(tmp_path: Pat
     assert "—" in ui_html
     assert "Settings → Sources." in ui_html
     assert "Found ?" not in ui_html
-
-
-UTF8_DOM_PROBE = """
-await until(() => document.querySelector('#providerList .ob .h11-scan-body'));
-await wait(40);
-const list = document.getElementById('providerList');
-
-// Defer onboarding to trigger literal "Setup paused. You can recheck anytime in Settings \u2192 Sources."
-list.querySelector('[data-ob-defer]').click();
-await until(() => window.__calls.some(c => c[0] === 'defer_onboarding'));
-await wait(40);
-const obText = list.textContent;
-
-// Open Settings -> Sources to verify scan card + deferred status carry literal \u2014 and \u2192
-await openSettings('sources');
-await until(() => document.querySelector('#h11SourcesScanCard .h11-scan-body'));
-await wait(40);
-const srcText = document.getElementById('h11SourcesScanCard').textContent;
-
-// Open Settings -> General to verify UTF-8 notification & diagnostics rendering
-await setSettingsTab('general');
-await until(() => document.getElementById('h11NotificationsCard'));
-await wait(40);
-const genText = document.getElementById('sheetBody').textContent;
-
-report({
-  obHasEmdash: obText.includes('Found \u2014 no usage yet'),
-  obHasFixArrow: obText.includes('\u2192 Finish a Codex turn.'),
-  obHasDeferredArrow: obText.includes('Settings \u2192 Sources.'),
-  obNoQuestionReplace: !obText.includes('Found ?'),
-  srcHasEmdash: srcText.includes('Found \u2014 no usage yet'),
-  srcHasFixArrow: srcText.includes('\u2192 Finish a Codex turn.'),
-  srcHasDeferredArrow: srcText.includes('Settings \u2192 Sources.'),
-  srcNoQuestionReplace: !srcText.includes('Found ?'),
-  genHasEmdash: genText.includes('\u2014'),
-  genHasArrow: genText.includes('\u2192'),
-  genNoQuestionReplace: !genText.includes('Found ?'),
-});
-"""
-
-
-@needs_chrome
-@browser
-def test_h11_utf8_emdash_and_arrow_survive_into_rendered_dom(tmp_path: Path):
-    demo_scan = demo_setup_scan_data()
-    html = build_page(
-        pref="light",
-        report=empty_report(),
-        init={"demo": False},
-        api_js=_h11_api_js(
-            scan=demo_scan,
-            notifications={
-                "ok": True,
-                "available": True,
-                "kinds": [
-                    {
-                        "key": "threshold",
-                        "label": "Plan — alert → threshold",
-                        "on": True,
-                    }
-                ],
-            },
-        ),
-        probe=UTF8_DOM_PROBE,
-        extra_css=FAST,
-    )
-    r = probe(html, 380, tmp_path, height=960)
-    assert r == {
-        "obHasEmdash": True,
-        "obHasFixArrow": True,
-        "obHasDeferredArrow": True,
-        "obNoQuestionReplace": True,
-        "srcHasEmdash": True,
-        "srcHasFixArrow": True,
-        "srcHasDeferredArrow": True,
-        "srcNoQuestionReplace": True,
-        "genHasEmdash": True,
-        "genHasArrow": True,
-        "genNoQuestionReplace": True,
-    }

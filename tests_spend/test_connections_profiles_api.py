@@ -7,8 +7,6 @@ import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -1807,7 +1805,6 @@ def test_retargeted_root_keeps_stored_digest_on_get(
     client: TestClient, settings: Settings, isolated_env: Path, tmp_path: Path
 ):
     import os
-    import subprocess
     from spend_app import connection_paths
 
     if os.name != "nt":
@@ -1840,13 +1837,13 @@ def test_retargeted_root_keeps_stored_digest_on_get(
     evil_target = _make_codex_folder(tmp_path / "evil-target", account_id="account-B")
     moved = tmp_path / "work-moved"
     work.rename(moved)
-    res = subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(work), str(evil_target)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0 or not connection_paths.is_junction(work):
+    from tests_spend.conftest import make_junction
+
+    try:
+        make_junction(evil_target, work)
+    except OSError:
+        pytest.skip("Windows junction creation not supported here")
+    if not connection_paths.is_junction(work):
         pytest.skip("Windows junction creation not supported here")
 
     profile_detect.reset_cache()

@@ -27,9 +27,18 @@ def _settings(database: Path) -> Settings:
     )
 
 
-def test_seed_prices_every_row_and_spreads_them_over_two_computers(tmp_path: Path) -> None:
-    database = tmp_path / "spend.db"
+import pytest
+
+
+@pytest.fixture(scope="module")
+def seeded_demo(tmp_path_factory):
+    database = tmp_path_factory.mktemp("demo_shared") / "spend.db"
     info = demo.seed(database, now=NOW)
+    return database, info
+
+
+def test_seed_prices_every_row_and_spreads_them_over_two_computers(seeded_demo) -> None:
+    database, info = seeded_demo
     with connect(database) as connection:
         events = connection.execute("SELECT COUNT(*), COUNT(DISTINCT project) FROM usage_events").fetchone()
         unpriced = connection.execute("SELECT COUNT(*) FROM unpriced_usage_events").fetchone()[0]
@@ -43,20 +52,20 @@ def test_seed_prices_every_row_and_spreads_them_over_two_computers(tmp_path: Pat
     assert running == len(demo.AGENTS)
 
 
-def test_the_same_seed_draws_the_same_month(tmp_path: Path) -> None:
+def test_the_same_seed_draws_the_same_month(seeded_demo, tmp_path: Path) -> None:
+    first_db, _ = seeded_demo
+    second_db = tmp_path / "b" / "spend.db"
+    second_db.parent.mkdir()
+    demo.seed(second_db, now=NOW)
     totals = []
-    for name in ("a", "b"):
-        database = tmp_path / name / "spend.db"
-        database.parent.mkdir()
-        demo.seed(database, now=NOW)
+    for database in (first_db, second_db):
         with connect(database) as connection:
             totals.append(connection.execute("SELECT COUNT(*), SUM(output_tokens) FROM usage_events").fetchone())
     assert totals[0] == totals[1]
 
 
-def test_the_demo_hud_shows_meters_repos_and_a_week_worth_more_than_its_plans(tmp_path: Path) -> None:
-    database = tmp_path / "spend.db"
-    demo.seed(database, now=NOW)
+def test_the_demo_hud_shows_meters_repos_and_a_week_worth_more_than_its_plans(seeded_demo) -> None:
+    database, _ = seeded_demo
     client = local_client(create_app(_settings(database), enable_scheduler=False, now=NOW), database)
     hud = client.get("/api/spend/hud", params={"machine": "all"}).json()
     meters = {(card["providerKey"], row["limitKey"]): row["pct"] for card in hud["capacity"] for row in card["rows"]}
@@ -70,13 +79,12 @@ def test_the_demo_hud_shows_meters_repos_and_a_week_worth_more_than_its_plans(tm
     assert setup["completed"] and setup["computerName"] == "Studio PC"
 
 
-def test_demo_mode_reads_and_moves_nothing_on_this_computer(tmp_path: Path, monkeypatch) -> None:
+def test_demo_mode_reads_and_moves_nothing_on_this_computer(seeded_demo, monkeypatch) -> None:
     from spend_app import quotas
 
     monkeypatch.setenv("BURNRATE_DEMO", "1")
     monkeypatch.setattr(quotas, "poll_quotas", lambda **_: (_ for _ in ()).throw(AssertionError("polled")))
-    database = tmp_path / "spend.db"
-    demo.seed(database, now=NOW)
+    database, _ = seeded_demo
     client = local_client(create_app(_settings(database), enable_scheduler=False, now=NOW), database)
     assert client.post("/api/hud/native", json={"action": "resize"}).json() == {"ok": False, "reason": "demo"}
     assert client.post("/api/spend/quotas/refresh").json()["providersPolled"] == 0

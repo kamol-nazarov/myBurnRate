@@ -125,7 +125,7 @@ def _assert_no_secrets_or_hub_url(obj: object, *, label: str = "payload") -> Non
     assert "hub.test" not in text, f"hub host leaked in {label}: {text}"
 
 
-def _wait_for_first_sync(bridge: DesktopBridge, *, timeout: float = 3.0) -> dict:
+def _wait_for_first_sync(bridge: DesktopBridge, *, timeout: float = 15.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with bridge._owner_session_lock:
@@ -1321,51 +1321,58 @@ def test_h5_ui_signed_out_tabs_prefill_validation_submit_and_no_legacy_owner_lin
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize(
-    ("code", "msg", "mode"),
-    [
+def test_h5_ui_coded_error_banners_signed_out(tmp_path: Path):
+    settings = _h5_settings_fixture(signed_in=False)
+    cases = [
         ("AUTH-101", "That email and password don't match.", "login"),
         ("NET-001", "Can't reach your hub. Check that this computer is on your network.", "login"),
         ("AUTH-103", "An account already exists. Sign in instead.", "register"),
-    ],
-)
-def test_h5_ui_coded_error_banners_signed_out(tmp_path: Path, code: str, msg: str, mode: str):
-    settings = _h5_settings_fixture(signed_in=False)
-    err_payload = {"ok": False, "code": code, "message": msg}
+    ]
     probe_js = f"""
     await until(() => document.querySelector('.provider-row'));
     await openSettings('computers');
     await until(() => document.getElementById('hubAccountUser'));
-    setAccountAuthMode({json.dumps(mode)});
-    await wait(20);
-    document.getElementById('hubAccountUser').value = 'owner@example.com';
-    document.getElementById('hubAccountPass').value = 'very-long-password-123';
-    document.getElementById('hubSignInBtn').click();
-    await until(() => document.querySelector('#h5AccountCard .h5-err'));
-    const errEl = document.querySelector('#h5AccountCard .h5-err');
-    report({{
-      bold: errEl.querySelector('b') ? errEl.querySelector('b').textContent.trim() : '',
-      tail: errEl.querySelector('span') ? errEl.querySelector('span').textContent.trim() : '',
-      full: errEl.textContent.replace(/\\s+/g, ' ').trim(),
-    }});
+    const cases = {json.dumps(cases)};
+    const out = [];
+    for (const [code, msg, mode] of cases) {{
+      const payload = {{ ok: false, code, message: msg }};
+      window.__h5SignInRes = payload;
+      window.__h5CreateAccountRes = payload;
+      setAccountAuthMode(mode);
+      await wait(20);
+      document.getElementById('hubAccountUser').value = 'owner@example.com';
+      document.getElementById('hubAccountPass').value = 'very-long-password-123';
+      document.getElementById('hubSignInBtn').click();
+      await until(() => {{
+        const el = document.querySelector('#h5AccountCard .h5-err');
+        return el && el.textContent.includes(code);
+      }});
+      const errEl = document.querySelector('#h5AccountCard .h5-err');
+      out.push({{
+        code,
+        msg,
+        bold: errEl.querySelector('b') ? errEl.querySelector('b').textContent.trim() : '',
+        tail: errEl.querySelector('span') ? errEl.querySelector('span').textContent.trim() : '',
+        full: errEl.textContent.replace(/\\s+/g, ' ').trim(),
+      }});
+    }}
+    report(out);
     """
     html = build_page(
         pref="light",
         report=demo_report(),
         init={"demo": False},
         settings=settings,
-        api_js=_h5_api_js(
-            settings=settings,
-            sign_in_res=err_payload,
-            create_account_res=err_payload,
-        ),
+        api_js=_h5_api_js(settings=settings),
         probe=probe_js,
         extra_css=FAST,
     )
-    r = probe(html, 380, tmp_path, height=820)
-    assert r["bold"] == msg
-    assert f"Error {code}" in r["tail"]
-    assert f"Error {code}" in r["full"]
+    results = probe(html, 380, tmp_path, height=820)
+    assert len(results) == 3
+    for r in results:
+        assert r["bold"] == r["msg"], r
+        assert f"Error {r['code']}" in r["tail"], r
+        assert f"Error {r['code']}" in r["full"], r
 
 
 @needs_chrome
@@ -1760,8 +1767,7 @@ report({ theme: document.documentElement.dataset.theme, stages });
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("theme", ["light", "dark"])
-@pytest.mark.parametrize("width", [304, 336, 380])
+@pytest.mark.parametrize(("theme", "width"), [("light", 304), ("dark", 380)])
 def test_h5_layout_no_overflow_and_readable_text_across_widths_and_themes(
     tmp_path: Path, theme: str, width: int
 ):

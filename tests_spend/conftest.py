@@ -9,12 +9,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+import hashlib
 import os
+import subprocess
 import tempfile
 
 import pytest
 
 FROZEN_NOW = datetime(2026, 8, 30, 23, tzinfo=UTC)
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_REPO_PRICING_DIR = (_REPO_ROOT / "pricing").resolve()
+_CACHED_REPO_PRICING_SNAPSHOT = None
+_ORIG_PBKDF2_HMAC = hashlib.pbkdf2_hmac
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
 _FAKE_TRANSPORTS = frozenset(
     {
@@ -25,6 +31,61 @@ _FAKE_TRANSPORTS = frozenset(
         "_TestClientTransport",
     }
 )
+
+
+def make_junction(target: Path, link: Path) -> None:
+    """Create a directory junction on Windows (in-process when possible) or symlink on POSIX."""
+    target = Path(target)
+    link = Path(link)
+    if os.name == "nt":
+        try:
+            import _winapi
+
+            if hasattr(_winapi, "CreateJunction"):
+                _winapi.CreateJunction(str(target), str(link))
+                return
+        except OSError:
+            pass
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def _install_repo_pricing_cache() -> None:
+    """Cache the immutable repo pricing/ snapshot once per pytest worker.
+
+    Each PricingEngine.load(ROOT / 'pricing') call still returns a fresh
+    mutable PricingEngine wrapper sharing the frozen _PricingSnapshot, while
+    loads of temporary or custom directories always parse from disk.
+    """
+    from spend_app.pricing import PricingEngine
+
+    if getattr(PricingEngine.load, "_burnrate_test_cached", False):
+        return
+    original_load = PricingEngine.load.__func__
+
+    def _cached_load(cls, directory: Path):
+        global _CACHED_REPO_PRICING_SNAPSHOT
+        try:
+            resolved = Path(directory).resolve()
+        except OSError:
+            resolved = None
+        if cls is PricingEngine and resolved == _REPO_PRICING_DIR:
+            if _CACHED_REPO_PRICING_SNAPSHOT is None:
+                loaded = original_load(cls, directory)
+                _CACHED_REPO_PRICING_SNAPSHOT = loaded._snapshot
+            clone = cls.__new__(cls)
+            clone._snapshot = _CACHED_REPO_PRICING_SNAPSHOT
+            clone._is_snapshot_view = False
+            return clone
+        return original_load(cls, directory)
+
+    _cached_load._burnrate_test_cached = True  # type: ignore[attr-defined]
+    PricingEngine.load = classmethod(_cached_load)  # type: ignore[method-assign]
 
 
 class FrozenDateTime(datetime):
@@ -46,6 +107,11 @@ def pytest_configure(config) -> None:
         "markers",
         "isolated_home: set HOME/USERPROFILE to a tmp_path (does not patch Path.home)",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_pbkdf2: runs production PBKDF2 work factor (600,000 iterations) without synthetic test scaling",
+    )
+    _install_repo_pricing_cache()
 
 
 def pytest_unconfigure(config) -> None:
@@ -56,6 +122,31 @@ def pytest_unconfigure(config) -> None:
     else:
         os.environ["SPEND_DATABASE_PATH"] = config._burnrate_previous_db
     config._burnrate_test_data.cleanup()
+
+
+@pytest.fixture(scope="session")
+def pricing_engine():
+    """Immutable snapshot PricingEngine loaded once per pytest worker."""
+    from spend_app.pricing import PricingEngine
+
+    return PricingEngine.load(_REPO_PRICING_DIR).snapshot_engine()
+
+
+@pytest.fixture(autouse=True)
+def _scale_pbkdf2_for_synthetic_tests(request, monkeypatch):
+    """Scale PBKDF2 iterations for synthetic tests while preserving iteration-count distinctness.
+
+    Tests marked @pytest.mark.real_pbkdf2 run the full production 600,000-iteration work factor.
+    """
+    if request.node.get_closest_marker("real_pbkdf2"):
+        return
+
+    def _fast_pbkdf2(hash_name, password, salt, iterations, dklen=None):
+        n = int(iterations)
+        scaled = n if n <= 1_000 else 1_000 + (n // 1_000)
+        return _ORIG_PBKDF2_HMAC(hash_name, password, salt, scaled, dklen)
+
+    monkeypatch.setattr(hashlib, "pbkdf2_hmac", _fast_pbkdf2)
 
 
 def pytest_ignore_collect(collection_path, config) -> bool | None:

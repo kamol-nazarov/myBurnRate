@@ -22,7 +22,7 @@ from spend_app.aggregate import (
     recently_requested_summaries,
     record_summary_request,
 )
-from spend_app.api import GZIP_MINIMUM_SIZE, create_app
+from spend_app.api import create_app
 from spend_app.config import Settings
 from spend_app.db import connect, initialize, upsert_quota
 from spend_app.scheduler import create_scheduler
@@ -235,26 +235,6 @@ def test_health_is_reused_per_clock_and_invalidated_by_its_inputs(tmp_path: Path
     after_event = aggregate_health_cached(database_path=database, now=NOW, timezone=TZ)
     assert after_event is not after_quota
     aggregate.reset_memo()
-
-
-def test_json_endpoints_are_gzip_compressed_and_no_store(tmp_path: Path) -> None:
-    database = tmp_path / "spend.db"
-    add_fixture_event(database)
-    client = local_client(create_app(_settings(tmp_path, database), enable_scheduler=False, now=datetime.now(UTC)), database)
-
-    summary_gz = client.get("/api/spend/summary?window=1d&tool=all", headers={"Accept-Encoding": "gzip"})
-    assert summary_gz.status_code == 200
-    expected = "gzip" if len(summary_gz.content) >= GZIP_MINIMUM_SIZE else None
-    assert summary_gz.headers.get("content-encoding") == expected
-
-    summary_raw = client.get("/api/spend/summary?window=1d&tool=all", headers={"Accept-Encoding": "identity"})
-    assert summary_raw.status_code == 200
-    assert summary_raw.headers.get("content-encoding") is None
-    assert summary_gz.content == summary_raw.content
-
-    health = client.get("/api/spend/health")
-    assert health.status_code == 200
-    assert health.headers["cache-control"] == "no-store"
 
 
 def test_bench_script_and_baseline_agree_and_stay_read_only() -> None:

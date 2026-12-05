@@ -14,6 +14,7 @@ def upgrade_database(path: Path, initialize_base):
         SCHEMA_VERSION,
         _is_readonly_recovery_error,
         _is_sqlite_corruption_error,
+        _recovery_lock,
         backfill_event_epochs,
         backup_database,
         connect,
@@ -96,6 +97,13 @@ def upgrade_database(path: Path, initialize_base):
                     exc, sqlite3.DatabaseError
                 ) and _is_sqlite_corruption_error(exc):
                     raise
+                if isinstance(exc, sqlite3.Error):
+                    msg = str(exc).lower()
+                    if not (
+                        isinstance(exc, sqlite3.OperationalError)
+                        and ("no such table" in msg or "no such column" in msg)
+                    ):
+                        raise
                 inspected_unknown = existing
                 tables = {
                     row[0]
@@ -127,7 +135,11 @@ def upgrade_database(path: Path, initialize_base):
         except sqlite3.OperationalError as exc:
             if not _is_readonly_recovery_error(path, exc):
                 raise
-            rw_conn = sqlite3.connect(path, timeout=5)
+            with _recovery_lock(path):
+                if not path.is_file():
+                    raise FileNotFoundError(path) from exc
+                rw_uri = path.resolve().as_uri() + "?mode=rw"
+                rw_conn = sqlite3.connect(rw_uri, uri=True, timeout=5)
             try:
                 rw_conn.execute("PRAGMA busy_timeout=5000")
                 (

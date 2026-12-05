@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import sqlite3
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -74,16 +73,16 @@ def _write_codex_auth(directory: Path, account_id: str | None = None, *, extra_t
 def _make_junction(link: Path, target: Path) -> None:
     if os.name != "nt":
         pytest.skip("Windows junctions require os.name == 'nt'")
+    from tests_spend.conftest import make_junction
+
     target.mkdir(parents=True, exist_ok=True)
     link.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0 or not connection_paths.is_junction(link):
-        pytest.skip(f"Windows junction creation not supported here: {result.stderr or result.stdout}")
+    try:
+        make_junction(target, link)
+    except OSError as exc:
+        pytest.skip(f"Windows junction creation not supported here: {exc}")
+    if not connection_paths.is_junction(link):
+        pytest.skip("Windows junction creation not supported here")
 
 
 @pytest.fixture(autouse=True)

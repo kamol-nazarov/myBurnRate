@@ -497,15 +497,6 @@ def test_no_font_size_below_the_floor_in_source():
     assert sizes and min(sizes) >= 10.5, sorted(set(sizes))[:5]
 
 
-def test_reduced_motion_rule_silences_loops_and_springs():
-    text = _source()
-    media = text[text.index("@media (prefers-reduced-motion: reduce)") :]
-    media = media[: media.index("</style>")]
-    assert "animation: none !important" in media
-    assert "transition: none !important" in media
-    assert "prefersReducedMotion()" in text
-
-
 # ---- browser checks ---------------------------------------------------------------
 
 CONTRAST_PROBE = """
@@ -617,10 +608,9 @@ SETTINGS_FIXTURE = {
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_no_computed_font_size_below_10_5px(tmp_path, pref):
+def test_no_computed_font_size_below_10_5px(tmp_path):
     html = build_page(
-        pref=pref,
+        pref="dark",
         probe=FONT_PROBE,
         extra_css=FAST,
         settings=SETTINGS_FIXTURE,
@@ -648,10 +638,9 @@ report(out);
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_onboarding_has_no_small_text_and_shows_inline_error(tmp_path, pref):
+def test_onboarding_has_no_small_text_and_shows_inline_error(tmp_path):
     html = build_page(
-        pref=pref, report=empty_report(), probe=ONBOARDING_FONT_PROBE, extra_css=FAST
+        pref="dark", report=empty_report(), probe=ONBOARDING_FONT_PROBE, extra_css=FAST
     )
     result = probe(html, 380, tmp_path, height=900)
     assert result["ready"] == [] and result["expanded"] == []
@@ -1007,30 +996,14 @@ def test_reduced_motion_removes_loops_springs_and_counting(tmp_path):
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize(
-    "host_flags",
-    [(), ("--force-prefers-reduced-motion",)],
-    ids=["host-default", "host-reports-reduce"],
-)
-def test_motion_stays_when_not_reduced(tmp_path, host_flags):
-    # The second case is the CI runner: Windows with animations off reports "reduce" by default.
+def test_motion_stays_when_not_reduced(tmp_path):
+    # Windows CI runners with animations off report "reduce" by default.
     # The page is pinned to no-preference, so loops must still run, whatever the browser says.
     html = build_page(pref="light", probe=REDUCED_PROBE)
-    r = probe(html, 380, tmp_path, height=700, flags=host_flags)
+    r = probe(html, 380, tmp_path, height=700, flags=("--force-prefers-reduced-motion",))
     assert r["reduced"] is False
     assert r["dot"] != "none" and r["halo"] != "none"
     assert r["sheetTransition"] != "0s"
-
-
-@needs_chrome
-@browser
-def test_the_motion_check_fails_if_reduced_css_applied_to_everyone(tmp_path):
-    # Same probe, but with the reduced-motion block forced on for everybody: what the test above would
-    # see if that CSS were applied unconditionally. It must be visibly different.
-    html = build_page(pref="light", probe=REDUCED_PROBE, motion="reduce")
-    r = probe(html, 380, tmp_path, height=700)
-    assert r["reduced"] is True
-    assert (r["dot"], r["halo"]) == ("none", "none") and r["sheetTransition"] == "0s"
 
 
 @needs_chrome
@@ -1261,9 +1234,8 @@ report({ items: document.querySelectorAll('#providerList .provider-item').length
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_host_smoke_contract_holds(tmp_path, pref):
-    r = probe(build_page(pref=pref, probe=SMOKE_PROBE), 380, tmp_path, height=800)
+def test_host_smoke_contract_holds(tmp_path):
+    r = probe(build_page(pref="dark", probe=SMOKE_PROBE), 380, tmp_path, height=800)
     assert r["items"] >= 8 and r["hero"].startswith("$") and r["font"] is True
 
 

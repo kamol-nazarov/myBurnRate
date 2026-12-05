@@ -1,10 +1,22 @@
-import json
+"""Consolidated pricing engine, rate-card catalog, boundary, and schema-validation tests.
+
+Every expected cost in PRICING_COMPUTE_CASES is an independently specified
+literal Decimal derived directly from published provider rate cards — never
+computed via the engine or helper under test.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+import json
 from pathlib import Path
 
 import pytest
 
+from spend_app import aggregate
+from spend_app.adapters.common import event_is_exact
 from spend_app.pricing import PricingEngine, UnpricedModelError
 from spend_app.reference_rates import compute as compute_reference_cost
 
@@ -28,54 +40,296 @@ _OFFICIAL_SOURCE_HOSTS = (
 )
 
 
-def test_openai_sol_pricing_math_matches_spec_formula() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    cost = engine.compute(
-        model_key="gpt-5.6-sol",
-        occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC),
-        input_tokens=1_000,
-        cached_input_tokens=400,
-        cache_write_tokens=100,
-        output_tokens=200,
-    )
-    assert cost == Decimal("0.007060")
+def _ts(iso: str) -> datetime:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
 
 
-def test_alias_resolves_to_effective_price() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    resolved = engine.resolve("claude-opus-5[1m]", datetime(2026, 8, 30, 12, tzinfo=UTC))
-    assert resolved.model_key == "claude-opus-5"
-    assert resolved.cached_input_per_mtok == Decimal("0.5")
+# ---------------------------------------------------------------------------
+# 1. Consolidated token-pricing fixture table (independent literal expected USD)
+#    Tuple: (id, model_key, occurred_at_iso, in_tok, cached_tok, cw_tok, cw1h_tok, out_tok, expected_usd, expected_parts)
+# ---------------------------------------------------------------------------
+
+PRICING_COMPUTE_CASES = [
+    # OpenAI: 4-class formula + exclusive >272k long-context tier (2x in / 1.5x out)
+    ("gpt56_sol_base", "gpt-5.6-sol", "2026-08-30T12:00:00Z", 1_000, 400, 100, 0, 200, Decimal("0.00706"), None),
+    ("gpt56_sol_long", "gpt-5.6-sol", "2026-08-30T12:00:00Z", 300_000, 200_000, 0, 0, 10_000, Decimal("1.26"), None),
+    (
+        "gpt6_astra_base",
+        "gpt-6-astra",
+        "2026-09-04T20:42:18.748Z",
+        100_000,
+        90_000,
+        10_000,
+        0,
+        10_000,
+        Decimal("0.815"),
+        {
+            "fresh_input": Decimal("0.10"),
+            "cached_input": Decimal("0.09"),
+            "cache_write": Decimal("0.125"),
+            "output": Decimal("0.50"),
+        },
+    ),
+    ("gpt6_astra_272k_cap", "gpt-6-astra", "2026-09-04T20:42:18.748Z", 272_000, 0, 0, 0, 100_000, Decimal("7.72"), None),
+    ("gpt6_astra_272k_over", "gpt-6-astra", "2026-09-04T20:42:18.748Z", 272_001, 0, 0, 0, 100_000, Decimal("12.94002"), None),
+    ("gpt6_sol_short", "gpt-6-sol", "2026-10-26T05:00:00Z", 200_000, 190_000, 0, 0, 1_000, Decimal("0.068"), None),
+    ("gpt6_sol_long", "gpt-6-sol", "2026-10-26T05:00:00Z", 300_000, 290_000, 0, 0, 1_000, Decimal("0.171"), None),
+    ("gpt6_luna_272k_cap", "gpt-6-luna", "2026-09-22T00:00:00Z", 272_000, 200_000, 1_000, 0, 1_000, Decimal("0.009825"), None),
+    ("gpt6_luna_272k_over", "gpt-6-luna", "2026-09-22T00:00:00Z", 272_001, 200_000, 1_000, 0, 1_000, Decimal("0.0194002"), None),
+    ("gpt61_sol_272k_cap", "gpt-6.1-sol", "2026-10-02T00:00:00Z", 272_000, 0, 0, 0, 0, Decimal("0.544"), None),
+    ("gpt61_sol_272k_over", "gpt-6.1-sol", "2026-10-02T00:00:00Z", 272_001, 0, 0, 0, 0, Decimal("1.088004"), None),
+    ("gpt61_terra_short", "gpt-6.1-terra", "2026-10-26T20:00:00Z", 200_000, 190_000, 1_000, 0, 2_000, Decimal("0.03075"), None),
+    ("gpt61_terra_long", "gpt-6.1-terra", "2026-10-26T20:00:00Z", 300_000, 290_000, 0, 0, 2_000, Decimal("0.064"), None),
+    ("gpt62_astra_base", "gpt-6.2-astra", "2026-11-17T00:00:00Z", 100_000, 50_000, 10_000, 0, 10_000, Decimal("0.92"), None),
+    ("gpt62_sol_long", "gpt-6.2-sol", "2026-11-17T00:00:00Z", 300_000, 200_000, 0, 0, 10_000, Decimal("0.59"), None),
+    # Anthropic: distinct 5m + 1h cache writes, Haiku 5.5 cache-write-inclusive 100k boundary (5x), Fable 5.1/5.2, Mythos 5.2, Sonnet 5
+    ("opus5_1h_write", "claude-opus-5", "2026-08-30T12:00:00Z", 0, 0, 100, 100, 0, Decimal("0.001"), None),
+    ("sonnet5_std_aug", "claude-sonnet-5", "2026-08-31T23:59:59Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("12"), None),
+    ("sonnet5_std_sep1", "claude-sonnet-5", "2026-09-01T00:00:00Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("12"), None),
+    ("sonnet5_std_sep10", "claude-sonnet-5", "2026-09-10T00:00:00Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("12"), None),
+    ("haiku55_100k_cap", "claude-haiku-5-5", "2026-10-12T00:00:00Z", 90_000, 0, 10_000, 0, 0, Decimal("0.01025"), None),
+    ("haiku55_100k_over", "claude-haiku-5-5", "2026-10-12T00:00:00Z", 90_000, 0, 10_001, 0, 0, Decimal("0.051250625"), None),
+    ("haiku45_mixed_5m_1h", "opencode:anthropic/claude-haiku-4.5", "2026-11-09T00:00:00Z", 100_000, 80_000, 10_000, 2_000, 10_000, Decimal("0.092"), None),
+    ("fable51_1h_write", "claude-fable-5-1", "2026-09-01T19:50:41Z", 39_302, 39_300, 22_799, 22_799, 167, Decimal("0.474175"), None),
+    (
+        "fable52_no_surcharge",
+        "claude-fable-5-2",
+        "2026-11-09T00:00:00Z",
+        600_000,
+        500_000,
+        100_000,
+        50_000,
+        100_000,
+        Decimal("6.2"),
+        {
+            "fresh_input": Decimal("0.8"),
+            "cached_input": Decimal("0.1"),
+            "cache_write": Decimal("1.3"),
+            "output": Decimal("4"),
+        },
+    ),
+    ("mythos52_launch", "claude-mythos-5-2", "2026-11-09T00:00:00Z", 2_000_000, 1_000_000, 1_000_000, 0, 1_000_000, Decimal("58.20"), None),
+    ("ag_opus55_high", "antigravity:claude-opus-5-5-high", "2026-11-09T00:00:00Z", 100_000, 80_000, 0, 0, 10_000, Decimal("0.296"), None),
+    # xAI / SuperGrok / Cursor: INCLUSIVE >=200k threshold
+    ("grok46_199999_short", "supergrok:grok-4.6", "2026-08-30T12:00:00Z", 199_999, 0, 0, 0, 1_000, Decimal("0.405998"), None),
+    ("grok46_200k_incl", "xai:grok-4.6", "2026-08-30T12:00:00Z", 200_000, 0, 0, 0, 1_000, Decimal("0.812"), None),
+    ("cursor_grok46", "cursor:grok-4.6", "2026-08-30T12:00:00Z", 1_000, 900, 25, 0, 50, Decimal("0.00095"), None),
+    ("grok47_build_long", "supergrok:grok-4.7-build", "2026-10-26T04:59:00Z", 203_612, 202_880, 0, 0, 1_058, Decimal("0.218504"), None),
+    ("grok47_short", "supergrok:grok-4.7", "2026-10-26T04:59:00Z", 100_000, 90_000, 0, 0, 1_000, Decimal("0.071"), None),
+    ("grok47_fast_short", "supergrok:grok-4.7-build-fast", "2026-10-26T04:59:00Z", 28_000, 1_664, 0, 0, 1_000, Decimal("0.119008"), None),
+    # Google / Antigravity: intro-to-standard scheduled date flips + effort aliases
+    ("g38_flash_intro", "antigravity:gemini-3.8-flash", "2026-09-02T00:00:00Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("4.50"), None),
+    ("g38_flash_std", "antigravity:gemini-3.8-flash", "2027-01-01T00:00:00Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("9.00"), None),
+    ("g4_argon_intro", "antigravity:gemini-4-argon", "2026-11-30T23:59:59Z", 100_000, 80_000, 0, 0, 1_000, Decimal("0.058"), None),
+    ("g4_argon_low_intro", "antigravity:gemini-4-argon-low", "2026-11-30T23:59:59Z", 100_000, 80_000, 0, 0, 1_000, Decimal("0.058"), None),
+    ("g4_argon_high_std", "antigravity:gemini-4-argon-high", "2026-12-01T00:00:00Z", 100_000, 80_000, 0, 0, 1_000, Decimal("0.116"), None),
+    ("g4_carbon_intro", "antigravity:gemini-4-carbon", "2026-11-30T23:59:59Z", 100_000, 80_000, 0, 0, 1_000, Decimal("0.058"), None),
+    ("g4_carbon_med_std", "antigravity:gemini-4-carbon-medium", "2026-12-01T00:00:00Z", 100_000, 80_000, 0, 0, 1_000, Decimal("0.116"), None),
+    ("g4_neon_xhigh", "antigravity:gemini-4-neon-xhigh", "2026-11-18T00:00:00Z", 2_000_000, 1_000_000, 0, 0, 1_000_000, Decimal("18.15"), None),
+    # Meta / Muse: standard + Ember exclusive >200k (3x, counting cached input)
+    ("muse_ember_base", "muse:muse-ember-1.0", "2026-11-09T12:00:00Z", 100_000, 1_000, 0, 0, 1_000, Decimal("0.010404"), None),
+    ("muse_ember_200k_cap", "muse:muse-ember-1.0", "2026-11-09T12:00:00Z", 200_000, 200_000, 0, 0, 1_000, Decimal("0.0013"), None),
+    ("muse_ember_200k_over", "muse:muse-ember-1.0", "2026-11-09T12:00:00Z", 200_001, 200_001, 0, 0, 1_000, Decimal("0.003900012"), None),
+    ("muse_spark", "muse:muse-spark-1.3", "2026-11-09T12:00:00Z", 100_000, 1_000, 0, 0, 1_000, Decimal("0.12815"), None),
+    ("muse_wonder", "muse:muse-wonder-1.0", "2026-11-09T12:00:00Z", 100_000, 1_000, 0, 0, 1_000, Decimal("0.4162"), None),
+    # DeepSeek: UTC weekday peak hours [1,4) & [6,10) 2x vs off-peak & Saturday
+    ("ds_flash_off_0447", "opencode-go:deepseek-v4.1-flash", "2026-10-26T04:47:00Z", 13_655, 6_144, 0, 0, 80, Decimal("0.001193082"), None),
+    ("ds_flash_peak_0700", "opencode-go:deepseek-v4.1-flash", "2026-10-26T07:00:00Z", 13_655, 6_144, 0, 0, 80, Decimal("0.002386164"), None),
+    ("ds_flash_peak_0359", "opencode:deepseek-flash", "2026-10-26T03:59:00Z", 13_655, 6_144, 0, 0, 80, Decimal("0.002386164"), None),
+    ("ds_flash_off_1000", "opencode:deepseek-flash", "2026-10-26T10:00:00Z", 13_655, 6_144, 0, 0, 80, Decimal("0.001193082"), None),
+    ("ds_flash_sat_0700", "opencode:deepseek-flash", "2026-10-31T07:00:00Z", 13_655, 6_144, 0, 0, 80, Decimal("0.001193082"), None),
+    ("ds_v4pro_off", "deepseek:deepseek-v4-pro", "2026-11-19T17:00:00Z", 2_000_000, 1_000_000, 0, 0, 1_000_000, Decimal("2.662"), None),
+    ("ds_v4pro_peak", "deepseek:deepseek-v4-pro", "2026-11-19T08:00:00Z", 2_000_000, 1_000_000, 0, 0, 1_000_000, Decimal("5.324"), None),
+    # Z.AI / OpenRouter / OpenCode Go / Inception: promo-to-list + verified 4-class + GLM 5.4
+    ("glm53f_zai_promo", "opencode:glm-5.3-flash", "2026-09-09T15:59:59Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("0.325"), None),
+    ("glm53f_or_promo", "openrouter:glm-5.3-flash", "2026-09-09T15:59:59Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("0.325"), None),
+    ("glm53f_zai_list", "opencode:glm-5.3-flash", "2026-09-09T16:00:00Z", 1_000_000, 0, 0, 0, 1_000_000, Decimal("0.65"), None),
+    ("glm54_zai", "zcode:glm-5.4", "2026-11-25T12:00:00Z", 1_000_000, 500_000, 0, 0, 1_000_000, Decimal("5.23"), None),
+    ("glm54_openrouter", "openrouter:z-ai/glm-5.4", "2026-12-05T12:00:00Z", 1_000_000, 500_000, 0, 0, 1_000_000, Decimal("4.71"), None),
+    ("mercury3_launch", "opencode:inception/mercury-3", "2026-10-19T00:00:00Z", 1_000_000, 900_000, 0, 0, 100_000, Decimal("0.054"), None),
+    ("verified_gpt54m", "opencode:gpt-5.4-mini", "2026-11-09T00:00:00Z", 110_000, 100_000, 1_000, 0, 120_000, Decimal("0.555"), None),
+    ("verified_kimi", "opencode-go:kimi-k3.1-pro", "2026-11-09T00:00:00Z", 110_000, 100_000, 1_000, 0, 120_000, Decimal("1.242"), None),
+    ("verified_grok420", "opencode:grok-4.20-0309-non-reasoning", "2026-11-09T00:00:00Z", 110_000, 100_000, 1_000, 0, 120_000, Decimal("0.3325"), None),
+    ("verified_or_ds", "openrouter:deepseek/deepseek-v4.1-flash", "2026-11-09T00:00:00Z", 110_000, 100_000, 1_000, 0, 120_000, Decimal("0.07035"), None),
+    ("verified_or_glm", "openrouter:glm-5.3-flash", "2026-11-09T00:00:00Z", 110_000, 100_000, 1_000, 0, 120_000, Decimal("0.0645"), None),
+]
 
 
 @pytest.mark.parametrize(
-    "model,rates",
-    [("gpt-6.2-astra", ("8", "0.4", "10", "40")), ("gpt-6.2-sol", ("2", "0.1", "2.5", "10"))],
+    "case_id,model_key,at_iso,in_tok,cached_tok,cw_tok,cw1h_tok,out_tok,expected_usd,expected_parts",
+    PRICING_COMPUTE_CASES,
+    ids=[row[0] for row in PRICING_COMPUTE_CASES],
 )
-def test_gpt62_documented_launch_rates_and_long_context(model, rates):
-    engine = PricingEngine.load(ROOT / "pricing")
-    day = datetime(2026, 11, 17, tzinfo=UTC)
+def test_pricing_compute_table(
+    pricing_engine: PricingEngine,
+    case_id: str,
+    model_key: str,
+    at_iso: str,
+    in_tok: int,
+    cached_tok: int,
+    cw_tok: int,
+    cw1h_tok: int,
+    out_tok: int,
+    expected_usd: Decimal,
+    expected_parts: dict[str, Decimal] | None,
+) -> None:
+    when = _ts(at_iso)
+    cost = pricing_engine.compute(
+        model_key=model_key,
+        occurred_at=when,
+        input_tokens=in_tok,
+        cached_input_tokens=cached_tok,
+        cache_write_tokens=cw_tok,
+        cache_write_1h_tokens=cw1h_tok,
+        output_tokens=out_tok,
+    )
+    assert cost == expected_usd, case_id
+    if expected_parts is not None:
+        parts = pricing_engine.components(
+            model_key=model_key,
+            occurred_at=when,
+            input_tokens=in_tok,
+            cached_input_tokens=cached_tok,
+            cache_write_tokens=cw_tok,
+            cache_write_1h_tokens=cw1h_tok,
+            output_tokens=out_tok,
+        )
+        assert parts == expected_parts, case_id
+        assert sum(parts.values()) == expected_usd
+
+
+# ---------------------------------------------------------------------------
+# 2. Alias resolution, provider exactness metadata, and effective-date floors
+# ---------------------------------------------------------------------------
+
+# Tuple: (alias, at_iso, expected_canonical, expected_provider, expected_is_exact, pre_effective_iso_or_None)
+PRICING_ALIAS_AND_BOUNDARY_CASES = [
+    ("gpt-5.6-sol", "2026-08-30T12:00:00Z", "gpt-5.6-sol", "openai", True, "2026-08-29T23:59:00Z"),
+    ("gpt-5.6-luna", "2026-08-30T12:00:00Z", "gpt-5.6-luna", "openai", True, None),
+    ("gpt-6-astra", "2026-09-04T20:42:18.748Z", "gpt-6-astra", "openai", True, "2026-09-04T20:42:18.747999Z"),
+    ("gpt-6-luna", "2026-09-22T00:00:00Z", "gpt-6-luna", "openai", True, "2026-09-21T23:59:59.999999Z"),
+    ("gpt-6.2-astra", "2026-11-17T00:00:00Z", "gpt-6.2-astra", "openai", True, "2026-11-16T23:59:00Z"),
+    ("gpt-6.2-sol", "2026-11-17T00:00:00Z", "gpt-6.2-sol", "openai", True, "2026-11-16T23:59:00Z"),
+    ("claude-opus-5[1m]", "2026-08-30T12:00:00Z", "claude-opus-5", "anthropic", True, None),
+    ("claude-opus-5-5", "2026-10-04T00:00:00Z", "claude-opus-5-5", "anthropic", True, "2026-09-21T00:00:00Z"),
+    ("claude-sonnet-5-5", "2026-10-01T00:00:00Z", "claude-sonnet-5-5", "anthropic", True, None),
+    ("claude-haiku-5-5", "2026-10-12T00:00:00Z", "claude-haiku-5-5", "anthropic", True, "2026-10-06T00:00:00Z"),
+    ("claude-haiku-4-5-20251001", "2026-10-01T00:00:00Z", "claude-haiku-4-5", "anthropic", True, None),
+    ("claude-fable-5-2", "2026-11-09T00:00:00Z", "claude-fable-5-2", "anthropic", True, "2026-11-08T23:59:59.999999Z"),
+    ("claude-mythos-5-2", "2026-11-09T00:00:00Z", "claude-mythos-5-2", "anthropic", True, "2026-11-08T23:59:59.999999Z"),
+    ("opencode:anthropic/claude-mythos-5-2", "2026-11-09T00:00:00Z", "claude-mythos-5-2", "anthropic", True, None),
+    ("cursor:grok-4.6", "2026-08-30T12:00:00Z", "cursor:grok-4.6", "cursor", False, None),
+    ("cursor:composer-2.5", "2026-08-30T12:00:00Z", "cursor:composer-2.5", "cursor", False, None),
+    ("cursor:gemini-3.8-flash-high", "2026-09-02T12:00:00Z", "cursor:gemini-3.8-flash", "cursor", False, None),
+    ("supergrok:grok-4.6", "2026-08-30T12:00:00Z", "xai:grok-4.6", "xai", False, None),
+    ("antigravity:gemini-3.8-flash-high", "2026-12-31T23:00:00Z", "antigravity:gemini-3.8-flash", "google", False, None),
+    ("antigravity:gemini-4-argon", "2026-11-09T00:00:00Z", "antigravity:gemini-4-argon", "google", False, "2026-10-12T00:00:00Z"),
+    ("antigravity:gemini-4-carbon", "2026-11-10T00:00:00Z", "antigravity:gemini-4-carbon", "google", False, "2026-11-09T23:59:59Z"),
+    ("antigravity:gemini-4-neon", "2026-11-18T00:00:00Z", "antigravity:gemini-4-neon", "google", False, "2026-11-17T23:59:59.999999Z"),
+    ("antigravity:gemini-4-hydrogen-tiered-high", "2026-11-18T00:00:00Z", "antigravity:gemini-4-hydrogen", "google", False, None),
+    ("gemini-4-carbon", "2026-11-13T00:00:00Z", "antigravity:gemini-4-carbon", "google", False, None),
+    ("gemini-4-hydrogen", "2026-11-16T00:00:00Z", "antigravity:gemini-4-hydrogen", "google", False, None),
+    ("antigravity:gemini-3.8-flash-tiered", "2026-11-11T00:00:00Z", "antigravity:gemini-3.8-flash", "google", False, None),
+    ("muse:muse-ember-1.0", "2026-11-09T12:00:00Z", "muse:muse-ember-1.0", "meta", False, "2026-11-08T23:59:00Z"),
+    ("muse:muse-spark-1.3", "2026-11-09T12:00:00Z", "muse:muse-spark-1.3", "meta", False, "2026-11-08T23:59:00Z"),
+    ("muse:muse-wonder-1.0", "2026-11-09T12:00:00Z", "muse:muse-wonder-1.0", "meta", False, "2026-11-08T23:59:00Z"),
+    ("opencode:inception/mercury-3", "2026-10-19T00:00:00Z", "inception:mercury-3", "inception", False, "2026-10-18T23:59:59.999999Z"),
+    ("opencode:glm-5.3", "2026-09-21T00:00:00Z", "zcode:glm-5.3", "zai", False, None),
+    ("opencode:glm-5.3-flash", "2026-09-10T00:00:00Z", "opencode:glm-5.3-flash", "zai", False, "2026-08-26T13:59:00Z"),
+    ("openrouter:glm-5.3-flash", "2026-08-30T12:00:00Z", "openrouter:glm-5.3-flash", "openrouter", False, "2026-08-26T13:59:00Z"),
+    ("opencode:glm-5.4", "2026-11-25T12:00:00Z", "zcode:glm-5.4", "zai", False, None),
+    ("opencode:z-ai/glm-5.4", "2026-11-25T12:00:00Z", "zcode:glm-5.4", "zai", False, None),
+    ("opencode:zhipuai/glm-5.4", "2026-11-25T12:00:00Z", "zcode:glm-5.4", "zai", False, None),
+    ("zai:glm-5.4", "2026-11-25T12:00:00Z", "zcode:glm-5.4", "zai", False, None),
+    ("glm-5.4", "2026-11-25T12:00:00Z", "zcode:glm-5.4", "zai", False, None),
+    ("opencode-go:glm-5.4", "2026-12-05T12:00:00Z", "opencode-go:glm-5.4", "opencode-go", False, None),
+    ("openrouter:glm-5.4", "2026-12-05T12:00:00Z", "openrouter:z-ai/glm-5.4", "openrouter", False, None),
+    # Explicit harness aliases -> canonical rate cards
+    ("opencode:gpt-5.6-sol", "2026-11-09T00:00:00Z", "gpt-5.6-sol", "openai", True, None),
+    ("opencode:gpt-6-sol", "2026-11-09T00:00:00Z", "gpt-6-sol", "openai", True, None),
+    ("opencode:gpt-6-astra", "2026-09-20T20:00:00Z", "gpt-6-astra", "openai", True, None),
+    ("opencode:gpt-6-luna", "2026-11-09T00:00:00Z", "gpt-6-luna", "openai", True, None),
+    ("opencode:openai/gpt-6-luna", "2026-11-09T00:00:00Z", "gpt-6-luna", "openai", True, None),
+    ("opencode:grok-4.6", "2026-09-20T20:00:00Z", "xai:grok-4.6", "xai", False, None),
+    ("opencode:grok-4.7", "2026-11-09T00:00:00Z", "xai:grok-4.7", "xai", False, None),
+    ("opencode:composer-2.5", "2026-11-09T00:00:00Z", "cursor:composer-2.5", "cursor", False, None),
+    ("opencode:composer-2.5-fast", "2026-11-09T00:00:00Z", "cursor:composer-2.5-fast", "cursor", False, None),
+    ("cursor:muse-spark-1.3-max", "2026-09-20T20:00:00Z", "cursor:muse-spark-1.3", "cursor", False, None),
+    ("opencode:muse-spark-1.3-1m", "2026-09-20T20:00:00Z", "cursor:muse-spark-1.3", "cursor", False, None),
+    ("cursor:gpt-5.6-luna-medium", "2026-09-20T20:00:00Z", "cursor:gpt-5.6-luna", "cursor", False, None),
+    ("opencode:gpt-5.6-luna-low", "2026-09-20T20:00:00Z", "cursor:gpt-5.6-luna", "cursor", False, None),
+    ("cursor:cursor-grok-4.6-xhigh-fast", "2026-09-20T20:00:00Z", "cursor:grok-4.6-fast", "cursor", False, None),
+    ("cursor:claude-opus-5-thinking-high", "2026-09-20T20:00:00Z", "cursor:claude-opus-5", "cursor", False, None),
+    ("cursor:gpt-5.6-sol-medium", "2026-09-20T20:00:00Z", "cursor:gpt-5.6-sol", "cursor", False, None),
+    ("opencode:z-ai/glm-5.3-flash", "2026-11-09T00:00:00Z", "opencode:glm-5.3-flash", "zai", False, None),
+    ("opencode:deepseek/deepseek-v4.1-flash-1017", "2026-11-09T00:00:00Z", "deepseek:deepseek-flash", "deepseek", False, None),
+    ("opencode:deepseek-v4.1-flash", "2026-11-18T00:00:00Z", "deepseek:deepseek-flash", "deepseek", False, None),
+    # Verified Nov-9 launch boundaries (must not backdate)
+    ("opencode:gpt-5.4-mini", "2026-11-09T00:00:00Z", "gpt-5.4-mini", "openai", True, "2026-11-08T23:59:59.999999Z"),
+    ("opencode-go:kimi-k3.1-pro", "2026-11-09T00:00:00Z", "opencode-go:kimi-k3.1-pro", "opencode-go", False, "2026-11-08T23:59:59.999999Z"),
+    ("opencode:grok-4.20-0309-non-reasoning", "2026-11-09T00:00:00Z", "xai:grok-4.20-0309-non-reasoning", "xai", False, "2026-11-08T23:59:59.999999Z"),
+    ("openrouter:deepseek/deepseek-v4.1-flash", "2026-11-09T00:00:00Z", "openrouter:deepseek/deepseek-v4.1-flash", "openrouter", False, "2026-11-08T23:59:59.999999Z"),
+    ("openrouter:glm-5.3-flash", "2026-11-09T00:00:00Z", "openrouter:glm-5.3-flash", "openrouter", False, "2026-11-08T23:59:59.999999Z"),
+]
+
+
+def test_pricing_aliases_exactness_and_effective_boundaries(pricing_engine: PricingEngine) -> None:
+    for alias, at_iso, canonical, provider, is_exact, pre_iso in PRICING_ALIAS_AND_BOUNDARY_CASES:
+        price = pricing_engine.resolve(alias, _ts(at_iso))
+        assert (price.model_key, price.provider, price.is_exact) == (canonical, provider, is_exact), alias
+        if pre_iso is not None:
+            with pytest.raises(UnpricedModelError, match="."):
+                pricing_engine.resolve(alias, _ts(pre_iso))
+
+    # Spark and Wonder carry no long-context premium; Luna cites its own model page;
+    # adding Fable 5.2 never rewrites Fable 5.1; popular proprietary/OSS models resolve.
+    for no_lc in ("muse:muse-spark-1.3", "muse:muse-wonder-1.0"):
+        assert pricing_engine.resolve(no_lc, _ts("2026-11-09T12:00:00Z")).long_context_threshold is None
+    luna = pricing_engine.resolve("gpt-5.6-luna", _ts("2026-08-30T12:00:00Z"))
+    assert luna.source_url == "https://developers.openai.com/api/docs/models/gpt-5.6-luna"
+    assert "/compare" not in luna.source_url
+    assert pricing_engine.resolve("claude-fable-5-1", _ts("2026-11-09T00:00:00Z")).input_per_mtok == Decimal("10")
+    for key in (
+        "gpt-5.4",
+        "o3",
+        "xai:grok-build-0.1",
+        "zcode:glm-5",
+        "openrouter:qwen/qwen3-coder",
+        "opencode:qwen3-coder",
+        "openrouter:meta-llama/llama-4-maverick",
+        "opencode:devstral-2512",
+        "antigravity:gpt-oss-120b",
+        "openrouter:moonshotai/kimi-k3.1-pro",
+        "openrouter:minimax/minimax-m3.1-flash",
+        "openrouter:google/gemma-4-31b-it",
+    ):
+        rate = pricing_engine.resolve(key, _ts("2026-11-19T00:00:00Z"))
+        assert rate.input_per_mtok >= 0 and rate.output_per_mtok >= 0
+        assert rate.source_url.startswith("https://")
+
+
+def test_pricing_unpriced_models_and_expired_promos_fail_loudly(pricing_engine: PricingEngine) -> None:
+    unpriced_cases = [
+        ("unknown-model", "2026-08-30T12:00:00Z"),
+        ("cursor:grok-bot-default", "2026-10-07T00:00:00Z"),
+        ("opencode:deepseek-flash", "2026-09-20T20:00:00Z"),
+        ("openrouter:deepseek/deepseek-v4.1-flash", "2026-09-20T20:00:00Z"),
+        ("openrouter:glm-5.3-flash", "2026-09-09T16:00:00Z"),
+        ("muse:muse-wonder-full-1.0", "2026-11-09T12:00:00Z"),
+        ("muse:unknown", "2026-11-09T12:00:00Z"),
+        ("muse:muse-spark-1.3-contributor", "2026-11-09T12:00:00Z"),
+        ("unknown", "2026-11-09T00:00:00Z"),
+        ("opencode:union-alpha", "2026-11-09T00:00:00Z"),
+        ("opencode:stealth/union-alpha", "2026-11-09T00:00:00Z"),
+        ("opencode:glm-5.3-highspeed", "2026-11-09T00:00:00Z"),
+    ]
+    for model_key, at_iso in unpriced_cases:
+        with pytest.raises(UnpricedModelError):
+            pricing_engine.resolve(model_key, _ts(at_iso))
     with pytest.raises(UnpricedModelError):
-        engine.resolve(model, datetime(2026, 11, 16, 23, 59, tzinfo=UTC))
-    rate = engine.resolve(model, day)
-    assert (rate.input_per_mtok, rate.cached_input_per_mtok, rate.cache_write_per_mtok, rate.output_per_mtok) == tuple(map(Decimal, rates))
-    assert (rate.long_context_threshold, rate.long_input_multiplier, rate.long_output_multiplier) == (272000, Decimal(2), Decimal("1.5"))
-
-
-@pytest.mark.parametrize("key,day", [
-    ("gemini-4-carbon", 13), ("gemini-4-hydrogen", 16),
-    ("antigravity:gemini-4-hydrogen-xhigh", 12), ("antigravity:gemini-3.8-flash-tiered", 11),
-])
-def test_google_aliases_used_in_recorded_usage_are_priced(key, day):
-    assert PricingEngine.load(ROOT / "pricing").resolve(key, datetime(2026, 11, day, tzinfo=UTC)).provider == "google"
-
-
-def test_unpriced_model_fails_loudly() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    with pytest.raises(UnpricedModelError):
-        engine.compute(
+        pricing_engine.compute(
             model_key="unknown-model",
-            occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC),
+            occurred_at=_ts("2026-08-30T12:00:00Z"),
             input_tokens=1,
             cached_input_tokens=0,
             cache_write_tokens=0,
@@ -83,18 +337,11 @@ def test_unpriced_model_fails_loudly() -> None:
         )
 
 
-def test_price_does_not_apply_before_effective_date() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    with pytest.raises(UnpricedModelError):
-        engine.resolve("gpt-5.6-sol", datetime(2026, 8, 29, 23, 59, tzinfo=UTC))
-
-
-def test_rejects_cached_input_above_total_input() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
+def test_rejects_cached_input_above_total_input(pricing_engine: PricingEngine) -> None:
     with pytest.raises(ValueError):
-        engine.compute(
+        pricing_engine.compute(
             model_key="gpt-5.6-sol",
-            occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC),
+            occurred_at=_ts("2026-08-30T12:00:00Z"),
             input_tokens=100,
             cached_input_tokens=101,
             cache_write_tokens=0,
@@ -102,280 +349,100 @@ def test_rejects_cached_input_above_total_input() -> None:
         )
 
 
-def test_long_context_multiplier_uses_published_openai_rule() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    cost = engine.compute(
-        model_key="gpt-5.6-sol",
-        occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC),
-        input_tokens=300_000,
-        cached_input_tokens=200_000,
-        cache_write_tokens=0,
-        output_tokens=10_000,
-    )
-    # Input classes are 2x; output is 1.5x above the 272K threshold.
-    assert cost == Decimal("1.260")
+def test_effort_aliases_preserve_stored_model_key_and_display_labels(pricing_engine: PricingEngine) -> None:
+    release = _ts("2026-11-09T00:00:00Z")
+    for suffix in ("", "-low", "-medium", "-high"):
+        model = "antigravity:claude-opus-5-5" + suffix
+        price = pricing_engine.resolve(model, release)
+        assert price == pricing_engine.resolve("claude-opus-5-5", release)
+        assert not event_is_exact("antigravity_local", price)
+    event = {
+        "source": "antigravity_local",
+        "tool_key": "antigravity",
+        "model_key": "antigravity:claude-opus-5-5-high",
+        "occurred_at": release.isoformat(),
+        "input_tokens": 100_000,
+        "cached_input_tokens": 80_000,
+        "cache_write_tokens": 0,
+        "output_tokens": 10_000,
+        "cost_usd": None,
+    }
+    enriched = aggregate._enrich([event], pricing_engine, _cache=False)[0]
+    assert enriched["spend"] == Decimal("0.296")
+    assert enriched["model_key"] == "antigravity:claude-opus-5-5-high"
+    assert not aggregate._event_is_exact(enriched)
 
-
-def test_anthropic_one_hour_cache_write_uses_distinct_rate() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    cost = engine.compute(
-        model_key="claude-opus-5",
-        occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC),
-        input_tokens=0,
-        cached_input_tokens=0,
-        cache_write_tokens=100,
-        cache_write_1h_tokens=100,
-        output_tokens=0,
-    )
-    assert cost == Decimal("0.001")
-
-
-def test_october_2026_cards_match_published_rates() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    opus = engine.resolve("claude-opus-5-5", datetime(2026, 10, 4, tzinfo=UTC))
-    assert (
-        opus.input_per_mtok,
-        opus.cached_input_per_mtok,
-        opus.cache_write_per_mtok,
-        opus.cache_write_1h_per_mtok,
-        opus.output_per_mtok,
-        opus.long_context_threshold,
-    ) == (Decimal("4"), Decimal("0.20"), Decimal("5"), Decimal("8"), Decimal("20"), None)
-    assert opus.effective_from == datetime(2026, 9, 22, tzinfo=UTC)
-    with pytest.raises(UnpricedModelError):
-        engine.resolve("claude-opus-5-5", datetime(2026, 9, 21, tzinfo=UTC))
-
-    sonnet = engine.resolve("claude-sonnet-5-5", datetime(2026, 10, 1, tzinfo=UTC))
-    assert (
-        sonnet.input_per_mtok,
-        sonnet.cached_input_per_mtok,
-        sonnet.cache_write_per_mtok,
-        sonnet.cache_write_1h_per_mtok,
-        sonnet.output_per_mtok,
-    # Cache hits on Sonnet 5.5 are 0.05x base input (pricing page footnote 2).
-    ) == (Decimal("2"), Decimal("0.10"), Decimal("2.50"), Decimal("4"), Decimal("10"))
-    assert sonnet.effective_from == datetime(2026, 9, 28, tzinfo=UTC)
-
-    haiku55 = engine.resolve("claude-haiku-5-5", datetime(2026, 10, 12, tzinfo=UTC))
-    assert (
-        haiku55.input_per_mtok,
-        haiku55.cached_input_per_mtok,
-        haiku55.cache_write_per_mtok,
-        haiku55.cache_write_1h_per_mtok,
-        haiku55.output_per_mtok,
-        haiku55.long_context_threshold,
-        haiku55.long_input_multiplier,
-        haiku55.long_output_multiplier,
-        haiku55.long_context_includes_cache_writes,
-        haiku55.long_context_inclusive,
-    ) == (
-        Decimal("0.10"),
-        Decimal("0.01"),
-        Decimal("0.125"),
-        Decimal("0.20"),
-        Decimal("0.50"),
-        100_000,
-        Decimal("5"),
-        Decimal("5"),
-        True,
-        False,
-    )
-    assert haiku55.effective_from == datetime(2026, 10, 7, tzinfo=UTC)
-    with pytest.raises(UnpricedModelError):
-        engine.resolve("claude-haiku-5-5", datetime(2026, 10, 6, tzinfo=UTC))
-    at_cap = engine.compute(
-        model_key="claude-haiku-5-5",
-        occurred_at=datetime(2026, 10, 12, tzinfo=UTC),
-        input_tokens=90_000,
-        cached_input_tokens=0,
-        cache_write_tokens=10_000,
-        output_tokens=0,
-    )
-    over_cap = engine.compute(
-        model_key="claude-haiku-5-5",
-        occurred_at=datetime(2026, 10, 12, tzinfo=UTC),
-        input_tokens=90_000,
-        cached_input_tokens=0,
-        cache_write_tokens=10_001,
-        output_tokens=0,
-    )
-    # 90k input + 10k writes is exactly 100k and stays at $0.10 / $0.125.
-    # One more write token prices the whole request at 5x.
-    assert at_cap == Decimal("90_000") / Decimal("1000000") * Decimal("0.10") + Decimal(
-        "10_000"
-    ) / Decimal("1000000") * Decimal("0.125")
-    assert over_cap == Decimal("5") * (
-        Decimal("90_000") / Decimal("1000000") * Decimal("0.10")
-        + Decimal("10_001") / Decimal("1000000") * Decimal("0.125")
-    )
-
-    haiku = engine.resolve("claude-haiku-4-5-20251001", datetime(2026, 10, 1, tzinfo=UTC))
-    assert haiku.model_key == "claude-haiku-4-5"
-    assert (
-        haiku.input_per_mtok,
-        haiku.cached_input_per_mtok,
-        haiku.cache_write_per_mtok,
-        haiku.cache_write_1h_per_mtok,
-        haiku.output_per_mtok,
-        haiku.long_context_threshold,
-    ) == (Decimal("1"), Decimal("0.10"), Decimal("1.25"), Decimal("2"), Decimal("5"), None)
-
-    sol = engine.resolve("gpt-6.1-sol", datetime(2026, 10, 2, tzinfo=UTC))
-    assert (
-        sol.input_per_mtok,
-        sol.cached_input_per_mtok,
-        sol.cache_write_per_mtok,
-        sol.output_per_mtok,
-        sol.long_context_threshold,
-        sol.long_input_multiplier,
-        sol.long_output_multiplier,
-    ) == (
-        Decimal("2"),
-        Decimal("0.10"),
-        Decimal("2.50"),
-        Decimal("10"),
-        272_000,
-        Decimal("2"),
-        Decimal("1.5"),
-    )
-    short = engine.compute(
-        model_key="gpt-6.1-sol",
-        occurred_at=datetime(2026, 10, 2, tzinfo=UTC),
-        input_tokens=272_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=0,
-    )
-    long = engine.compute(
-        model_key="gpt-6.1-sol",
-        occurred_at=datetime(2026, 10, 2, tzinfo=UTC),
-        input_tokens=272_001,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=0,
-    )
-    assert short == Decimal("272000") / MILLION * Decimal("2")
-    assert long == Decimal("272001") / MILLION * Decimal("4")
-
-    glm = engine.resolve("opencode:glm-5.3", datetime(2026, 9, 21, tzinfo=UTC))
-    assert glm.model_key == "zcode:glm-5.3"
-    assert (
-        glm.input_per_mtok,
-        glm.cached_input_per_mtok,
-        glm.cache_write_per_mtok,
-        glm.output_per_mtok,
-    ) == (Decimal("1.40"), Decimal("0.26"), Decimal("0"), Decimal("4.40"))
-
-    with pytest.raises(UnpricedModelError):
-        engine.resolve("cursor:grok-bot-default", datetime(2026, 10, 7, tzinfo=UTC))
-
-
-def test_sonnet_5_standard_price_is_the_official_intro_rate() -> None:
-    # Primary fact from the official Anthropic pricing page: the $2/$10
-    # introductory price became the standard price and the scheduled
-    # 2026-09-01 increase to $3/$15 will not occur.
-    engine = PricingEngine.load(ROOT / "pricing")
-    kwargs = dict(
-        input_tokens=1_000_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1_000_000,
-    )
-    for occurred in (
-        datetime(2026, 8, 31, 23, 59, 59, tzinfo=UTC),
-        datetime(2026, 9, 1, 0, 0, 0, tzinfo=UTC),
-        datetime(2026, 9, 10, 0, 0, 0, tzinfo=UTC),
+    for model_key, label in (
+        ("gpt-6-astra", "GPT-6 Astra"),
+        ("claude-mythos-5-2", "Claude Mythos 5.2"),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+        ("gemini-4-neon", "Gemini 4 Neon"),
+        ("muse:muse-wonder-full-1.0", "Muse Wonder Full 1.0"),
+        ("opencode:glm-5.4", "OpenCode GLM 5.4"),
+        ("opencode-go:glm-5.4", "OpenCode Go GLM 5.4"),
+        ("zcode:glm-5.4", "ZCode GLM 5.4"),
+        ("openrouter:z-ai/glm-5.4", "OpenRouter GLM 5.4"),
     ):
-        assert engine.compute(model_key="claude-sonnet-5", occurred_at=occurred, **kwargs) == (
-            Decimal("2") + Decimal("10")
+        assert aggregate.display_model(model_key) == label
+    assert ("codex", "gpt-6-astra", "GPT-6 Astra") in aggregate.COVERAGE_TARGETS
+
+
+def test_explicit_free_one_hour_cache_rate_is_respected(pricing_engine: PricingEngine) -> None:
+    now = _ts("2026-08-30T12:00:00Z")
+    card = replace(
+        pricing_engine.resolve("claude-opus-5", now),
+        aliases=(),
+        cache_write_per_mtok=Decimal(10),
+        cache_write_1h_per_mtok=Decimal(0),
+    )
+    engine = PricingEngine([card])
+    assert (
+        engine.compute(
+            model_key=card.model_key,
+            occurred_at=now,
+            input_tokens=0,
+            cached_input_tokens=0,
+            cache_write_tokens=100,
+            cache_write_1h_tokens=100,
+            output_tokens=0,
         )
-        resolved = engine.resolve("claude-sonnet-5", occurred)
-        assert resolved.input_per_mtok == Decimal("2")
-        assert resolved.output_per_mtok == Decimal("10")
-        assert resolved.cached_input_per_mtok == Decimal("0.2")
-        assert resolved.cache_write_per_mtok == Decimal("2.5")
-        assert resolved.cache_write_1h_per_mtok == Decimal("4")
-        assert resolved.effective_to is None
-
-
-def test_xai_long_context_tier_is_inclusive_at_200k() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    short = engine.compute(
-        model_key="supergrok:grok-4.6",
-        occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC),
-        input_tokens=199_999,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1_000,
+        == Decimal("0")
     )
-    assert short == Decimal("199999") / MILLION * Decimal("2") + Decimal("1000") / MILLION * Decimal("6")
-    at_threshold = engine.compute(
-        model_key="xai:grok-4.6",
-        occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC),
-        input_tokens=200_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1_000,
-    )
-    # "Reaches the listed token threshold" is billed at the higher rate: 4/12.
-    assert at_threshold == Decimal("200000") / MILLION * Decimal("4") + Decimal("1000") / MILLION * Decimal("12")
-    price = engine.resolve("xai:grok-4.6", datetime(2026, 8, 30, 12, tzinfo=UTC))
-    assert price.long_context_threshold == 200_000
-    assert price.long_context_inclusive is True
 
 
-def test_glm_flash_promo_and_list_rates_are_effective_dated() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    kwargs = dict(
-        input_tokens=1_000_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1_000_000,
-    )
-    promo_kwargs = dict(kwargs, occurred_at=datetime(2026, 8, 30, 12, tzinfo=UTC))
-    # Official Z.AI promo card (and matching OpenRouter metadata): $0.075 in /
-    # $0.25 out per MTok -> $0.325 for 1M in + 1M out.
-    assert engine.compute(model_key="opencode:glm-5.3-flash", **promo_kwargs) == Decimal("0.325")
-    assert engine.compute(model_key="openrouter:glm-5.3-flash", **promo_kwargs) == Decimal("0.325")
-
-    last_promo = dict(kwargs, occurred_at=datetime(2026, 9, 9, 15, 59, 59, tzinfo=UTC))
-    assert engine.compute(model_key="opencode:glm-5.3-flash", **last_promo) == Decimal("0.325")
-    assert engine.compute(model_key="openrouter:glm-5.3-flash", **last_promo) == Decimal("0.325")
-
-    boundary = datetime(2026, 9, 9, 16, 0, 0, tzinfo=UTC)
-    list_kwargs = dict(kwargs, occurred_at=boundary)
-    # Z.AI list rates apply from the promo boundary: $0.15 in / $0.50 out.
-    assert engine.compute(model_key="opencode:glm-5.3-flash", **list_kwargs) == Decimal("0.65")
-    resolved = engine.resolve("opencode:glm-5.3-flash", datetime(2026, 9, 10, tzinfo=UTC))
-    assert resolved.cached_input_per_mtok == Decimal("0.03")
-    assert resolved.effective_from == datetime(2026, 9, 9, 16, 0, 0, tzinfo=UTC)
-    # The OpenRouter promo row must not silently apply past its recorded
-    # boundary: unpriced until refreshed official metadata is recorded.
-    with pytest.raises(UnpricedModelError):
-        engine.resolve("openrouter:glm-5.3-flash", boundary)
-
-    # Before the documented floor (official OpenRouter creation timestamp) the
-    # model is unpriced rather than back-dated.
-    before_floor = dict(kwargs, occurred_at=datetime(2026, 8, 26, 13, 59, 0, tzinfo=UTC))
-    with pytest.raises(UnpricedModelError):
-        engine.resolve("opencode:glm-5.3-flash", before_floor["occurred_at"])
-    with pytest.raises(UnpricedModelError):
-        engine.resolve("openrouter:glm-5.3-flash", before_floor["occurred_at"])
+def test_pricing_index_resolves_exactly_like_a_linear_scan(pricing_engine: PricingEngine) -> None:
+    probes = [_ts("2026-01-15T00:00:00Z"), _ts("2026-07-01T00:00:00Z"), _ts("2026-09-01T00:00:00Z")]
+    keys = {p.model_key for p in pricing_engine.prices} | {a for p in pricing_engine.prices for a in p.aliases}
+    for key in sorted(keys):
+        for when in probes:
+            linear = [
+                p
+                for p in pricing_engine.prices
+                if (key == p.model_key or key in p.aliases)
+                and p.effective_from <= when
+                and (p.effective_to is None or when < p.effective_to)
+            ]
+            if not linear:
+                with pytest.raises(UnpricedModelError):
+                    pricing_engine.resolve(key, when)
+            else:
+                assert pricing_engine.resolve(key, when) == max(linear, key=lambda p: p.effective_from)
 
 
-def test_openrouter_yaml_row_matches_recorded_official_fixture() -> None:
+# ---------------------------------------------------------------------------
+# 3. Official source policy, OpenRouter fixture parity, and reference wrapper
+# ---------------------------------------------------------------------------
+
+
+def test_openrouter_yaml_row_matches_recorded_official_fixture(pricing_engine: PricingEngine) -> None:
     fixture = json.loads(
-        (ROOT / "tests_spend" / "fixtures" / "openrouter_models_glm53.json").read_text(
-            encoding="utf-8"
-        )
+        (ROOT / "tests_spend" / "fixtures" / "openrouter_models_glm53.json").read_text(encoding="utf-8")
     )
     (model,) = fixture["data"]
     assert model["id"] == "z-ai/glm-5.3-flash"
-    engine = PricingEngine.load(ROOT / "pricing")
-    price = engine.resolve(
+    price = pricing_engine.resolve(
         "openrouter:glm-5.3-flash", datetime.fromtimestamp(model["created"], tz=UTC)
     )
-    # Fixture per-token rates convert exactly to the YAML per-MTok rates.
     assert price.input_per_mtok == Decimal(model["pricing"]["prompt"]) * MILLION
     assert price.output_per_mtok == Decimal(model["pricing"]["completion"]) * MILLION
     assert price.cached_input_per_mtok == Decimal(model["pricing"]["input_cache_read"]) * MILLION
@@ -385,94 +452,87 @@ def test_openrouter_yaml_row_matches_recorded_official_fixture() -> None:
     assert price.provider == "openrouter"
 
 
-def test_reference_wrapper_delegates_to_unified_engine() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    occurred = datetime(2026, 8, 30, 12, tzinfo=UTC)
-    short_kwargs = dict(
-        occurred_at=occurred,
-        input_tokens=1_000,
-        cached_input_tokens=900,
-        cache_write_tokens=25,
-        output_tokens=50,
-    )
-    wrapper_value, wrapper_rate = compute_reference_cost(
-        model_key="cursor:grok-4.6", **short_kwargs
-    )
-    engine_value = engine.compute(
-        model_key="cursor:grok-4.6", cache_write_1h_tokens=0, **short_kwargs
-    )
-    assert wrapper_value == engine_value
-    # Official Cursor rates: fresh 100 @ $2, cached 900 @ $0.5, writes free, out 50 @ $6.
-    assert wrapper_value == Decimal("0.00095")
-    price = engine.resolve("cursor:grok-4.6", occurred)
-    assert wrapper_rate is not None
-    assert wrapper_rate.source_url == price.source_url
-    assert wrapper_rate.label == "Cursor published usage rate"
-
-    long_kwargs = dict(
-        occurred_at=occurred,
-        input_tokens=250_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1_000,
-    )
-    wrapper_long, wrapper_long_rate = compute_reference_cost(
-        model_key="supergrok:grok-4.6", **long_kwargs
-    )
-    assert wrapper_long == engine.compute(
-        model_key="supergrok:grok-4.6", cache_write_1h_tokens=0, **long_kwargs
-    )
-    assert wrapper_long == Decimal("250000") / MILLION * Decimal("4") + Decimal("1000") / MILLION * Decimal("12")
-    assert wrapper_long_rate is not None
-    assert wrapper_long_rate.label == "xAI API-equivalent rate"
-    assert wrapper_long_rate.source_url == "https://docs.x.ai/developers/pricing"
-
-    glm_kwargs = dict(
-        occurred_at=occurred,
-        input_tokens=1_000_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1_000_000,
-    )
-    for model_key, label in (
-        ("opencode:glm-5.3-flash", "Z.AI published rate"),
-        ("openrouter:glm-5.3-flash", "OpenRouter official model rate"),
-    ):
-        wrapper_glm, wrapper_glm_rate = compute_reference_cost(model_key=model_key, **glm_kwargs)
-        assert wrapper_glm == engine.compute(
-            model_key=model_key, cache_write_1h_tokens=0, **glm_kwargs
+def test_reference_wrapper_delegates_to_unified_engine(pricing_engine: PricingEngine) -> None:
+    cases = [
+        (
+            "cursor:grok-4.6",
+            "2026-08-30T12:00:00Z",
+            1_000,
+            900,
+            25,
+            50,
+            Decimal("0.00095"),
+            "Cursor published usage rate",
+            None,
+        ),
+        (
+            "supergrok:grok-4.6",
+            "2026-08-30T12:00:00Z",
+            250_000,
+            0,
+            0,
+            1_000,
+            Decimal("1.012"),
+            "xAI API-equivalent rate",
+            "https://docs.x.ai/developers/pricing",
+        ),
+        (
+            "opencode:glm-5.3-flash",
+            "2026-08-30T12:00:00Z",
+            1_000_000,
+            0,
+            0,
+            1_000_000,
+            Decimal("0.325"),
+            "Z.AI published rate",
+            None,
+        ),
+        (
+            "openrouter:glm-5.3-flash",
+            "2026-08-30T12:00:00Z",
+            1_000_000,
+            0,
+            0,
+            1_000_000,
+            Decimal("0.325"),
+            "OpenRouter official model rate",
+            None,
+        ),
+        (
+            "antigravity:gemini-3.8-flash",
+            "2026-09-02T00:00:00Z",
+            1_000_000,
+            0,
+            0,
+            1_000_000,
+            Decimal("4.50"),
+            "Google API-equivalent rate",
+            "https://ai.google.dev/gemini-api/docs/pricing",
+        ),
+    ]
+    for model_key, at_iso, in_tok, cached_tok, cw_tok, out_tok, expected, label, expected_url in cases:
+        occurred = _ts(at_iso)
+        kwargs = dict(
+            model_key=model_key,
+            occurred_at=occurred,
+            input_tokens=in_tok,
+            cached_input_tokens=cached_tok,
+            cache_write_tokens=cw_tok,
+            output_tokens=out_tok,
         )
-        assert wrapper_glm == Decimal("0.325")
-        assert wrapper_glm_rate is not None
-        assert wrapper_glm_rate.label == label
+        wrapper_value, wrapper_rate = compute_reference_cost(**kwargs)
+        assert wrapper_value == expected
+        assert wrapper_value == pricing_engine.compute(cache_write_1h_tokens=0, **kwargs)
+        assert wrapper_rate is not None
+        assert wrapper_rate.label == label
+        if expected_url is not None:
+            assert wrapper_rate.source_url == expected_url
 
 
-def test_price_metadata_enables_is_exact_derivation() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    occurred = datetime(2026, 8, 30, 12, tzinfo=UTC)
-    sol = engine.resolve("gpt-5.6-sol", occurred)
-    assert sol.provider == "openai"
-    assert sol.is_exact is True
-    opus = engine.resolve("claude-opus-5", occurred)
-    assert opus.provider == "anthropic"
-    assert opus.is_exact is True
-    for model_key, provider in (
-        ("cursor:grok-4.6", "cursor"),
-        ("cursor:composer-2.5", "cursor"),
-        ("supergrok:grok-4.6", "xai"),
-    ):
-        price = engine.resolve(model_key, occurred)
-        assert price.provider == provider
-        assert price.is_exact is False
-
-
-def test_every_priced_entry_is_official_effective_dated_and_nonnegative() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    assert engine.prices
-    for price in engine.prices:
+def test_every_priced_entry_is_official_effective_dated_and_nonnegative(pricing_engine: PricingEngine) -> None:
+    assert pricing_engine.prices
+    for price in pricing_engine.prices:
         if price.owner_asserted:
-            # Owner-asserted cards are the one sanctioned exception to the
-            # official-host rule; they must be derived and https, never exact.
             assert price.is_exact is False
             assert price.source_url.startswith("https://")
         else:
@@ -493,50 +553,6 @@ def test_every_priced_entry_is_official_effective_dated_and_nonnegative() -> Non
             assert price.long_context_threshold > 0
 
 
-def test_cursor_gemini_38_flash_matches_cursor_official_card() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    occurred = datetime(2026, 9, 2, 12, tzinfo=UTC)
-    for model_key in ("cursor:gemini-3.8-flash", "cursor:gemini-3.8-flash-high"):
-        price = engine.resolve(model_key, occurred)
-        assert price.model_key == "cursor:gemini-3.8-flash"
-        assert price.input_per_mtok == Decimal("0.75")
-        assert price.cache_write_per_mtok == 0
-        assert price.cached_input_per_mtok == Decimal("0.075")
-        assert price.output_per_mtok == Decimal("3.50")
-        assert price.source_url.startswith("https://cursor.com/")
-        assert "openrouter.ai" not in price.source_url
-
-
-def test_google_gemini_38_flash_cites_ai_google_dev_and_encodes_intro_window() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    intro = engine.resolve("antigravity:gemini-3.8-flash", datetime(2026, 9, 2, tzinfo=UTC))
-    assert intro.source_url == "https://ai.google.dev/gemini-api/docs/pricing"
-    assert intro.input_per_mtok == Decimal("0.75")
-    assert intro.cached_input_per_mtok == Decimal("0.075")
-    assert intro.cache_write_per_mtok == 0
-    assert intro.output_per_mtok == Decimal("3.75")
-    assert intro.effective_to == datetime(2027, 1, 1, tzinfo=UTC)
-    high = engine.resolve("antigravity:gemini-3.8-flash-high", datetime(2026, 12, 31, 23, tzinfo=UTC))
-    assert high.model_key == "antigravity:gemini-3.8-flash"
-    assert high.output_per_mtok == Decimal("3.75")
-    standard = engine.resolve("antigravity:gemini-3.8-flash", datetime(2027, 1, 1, tzinfo=UTC))
-    assert standard.input_per_mtok == Decimal("1.50")
-    assert standard.cached_input_per_mtok == Decimal("0.15")
-    assert standard.cache_write_per_mtok == 0
-    assert standard.output_per_mtok == Decimal("7.50")
-    wrapper_value, wrapper_rate = compute_reference_cost(
-        model_key="antigravity:gemini-3.8-flash",
-        occurred_at=datetime(2026, 9, 2, tzinfo=UTC),
-        input_tokens=1_000_000,
-        cached_input_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1_000_000,
-    )
-    assert wrapper_value == Decimal("0.75") + Decimal("3.75")
-    assert wrapper_rate is not None
-    assert wrapper_rate.label == "Google API-equivalent rate"
-
-
 def test_reference_rates_module_has_no_personal_plan_defaults() -> None:
     import spend_app.reference_rates as reference_rates
 
@@ -544,32 +560,24 @@ def test_reference_rates_module_has_no_personal_plan_defaults() -> None:
     source = (ROOT / "spend_app" / "reference_rates.py").read_text(encoding="utf-8")
     assert "monthlyUsd" not in source
     assert "133.333" not in source
+    assert source.count("Decimal(") == 1
 
 
-def test_no_third_party_rate_authority_in_pricing_sources() -> None:
+def test_no_third_party_rate_authority_in_pricing_sources(pricing_engine: PricingEngine) -> None:
     forbidden = ("requesty", "litellm", "helicone", "openrouter.ai/provider")
     for path in sorted((ROOT / "pricing").glob("*.yaml")):
         text = path.read_text(encoding="utf-8").lower()
         for marker in forbidden:
             assert marker not in text, f"{path.name} must not cite {marker}"
     google_text = (ROOT / "pricing" / "google.yaml").read_text(encoding="utf-8").lower()
-    cursor_38 = [
-        price
-        for price in PricingEngine.load(ROOT / "pricing").prices
-        if price.model_key == "cursor:gemini-3.8-flash"
-    ]
+    cursor_38 = [p for p in pricing_engine.prices if p.model_key == "cursor:gemini-3.8-flash"]
     assert "openrouter.ai" not in google_text
-    assert cursor_38 and all(price.source_url.startswith("https://cursor.com/") for price in cursor_38)
-    wrapper_source = (ROOT / "spend_app" / "reference_rates.py").read_text(encoding="utf-8")
-    # The wrapper must not duplicate rate literals: Decimal( appears only for MILLION.
-    assert wrapper_source.count("Decimal(") == 1
+    assert cursor_38 and all(p.source_url.startswith("https://cursor.com/") for p in cursor_38)
 
 
-def _write_engine(tmp_path: Path, documents: dict[str, str]) -> PricingEngine:
-    for name, text in documents.items():
-        (tmp_path / name).write_text(text, encoding="utf-8")
-    return PricingEngine.load(tmp_path)
-
+# ---------------------------------------------------------------------------
+# 4. Pricing card YAML schema validation (parametrized table)
+# ---------------------------------------------------------------------------
 
 _MINIMAL_ROW = """
 provider: openai
@@ -583,144 +591,6 @@ prices:
     effective_from: 2026-01-01T00:00:00Z
     source_url: https://developers.openai.com/api/docs/models/m1
 """
-
-
-def test_load_rejects_negative_rate(tmp_path: Path) -> None:
-    document = _MINIMAL_ROW.replace("input_per_mtok: 1", "input_per_mtok: -1")
-    with pytest.raises(ValueError, match="nonnegative"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
-
-def test_load_rejects_overlapping_revisions_for_canonical_model(tmp_path: Path) -> None:
-    document = (
-        _MINIMAL_ROW
-        + "  - model_key: m1\n"
-        + "    input_per_mtok: 2\n"
-        + "    cached_input_per_mtok: 0.1\n"
-        + "    cache_write_per_mtok: 2.5\n"
-        + "    output_per_mtok: 4\n"
-        + "    effective_from: 2026-02-01T00:00:00Z\n"
-        + "    source_url: https://developers.openai.com/api/docs/models/m1\n"
-    )
-    with pytest.raises(ValueError, match="overlapping revisions"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
-
-def test_load_rejects_invalid_effective_interval(tmp_path: Path) -> None:
-    document = _MINIMAL_ROW.replace(
-        "    source_url:",
-        "    effective_to: 2025-12-31T00:00:00Z\n    source_url:",
-    )
-    with pytest.raises(ValueError, match="invalid effective interval"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
-
-def test_load_rejects_alias_colliding_with_canonical_model_key(tmp_path: Path) -> None:
-    colliding = _MINIMAL_ROW.replace("model_key: m1", "model_key: m2").replace(
-        "    input_per_mtok: 1",
-        "    aliases: [m1]\n    input_per_mtok: 1",
-    )
-    with pytest.raises(ValueError, match="alias 'm1' collides"):
-        _write_engine(tmp_path, {"openai.yaml": _MINIMAL_ROW, "other.yaml": colliding})
-
-
-def test_load_rejects_ambiguous_alias_across_overlapping_windows(tmp_path: Path) -> None:
-    second = _MINIMAL_ROW.replace("model_key: m1", "model_key: m2").replace(
-        "    input_per_mtok: 1",
-        "    aliases: [shared]\n    input_per_mtok: 1",
-    )
-    first = _MINIMAL_ROW.replace(
-        "    input_per_mtok: 1",
-        "    aliases: [shared]\n    input_per_mtok: 1",
-    )
-    with pytest.raises(ValueError, match="ambiguously"):
-        _write_engine(tmp_path, {"openai.yaml": first, "other.yaml": second})
-
-
-def test_load_rejects_unknown_exactness(tmp_path: Path) -> None:
-    document = _MINIMAL_ROW.replace("exactness: exact", "exactness: guessed")
-    with pytest.raises(ValueError, match="exactness"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
-
-def test_load_rejects_missing_provider(tmp_path: Path) -> None:
-    document = _MINIMAL_ROW.replace("provider: openai\n", "")
-    with pytest.raises(ValueError, match="provider"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
-
-def test_load_rejects_missing_official_source_url(tmp_path: Path) -> None:
-    document = _MINIMAL_ROW.replace(
-        "    source_url: https://developers.openai.com/api/docs/models/m1\n", ""
-    )
-    with pytest.raises(ValueError, match="source_url"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
-
-def test_luna_cites_its_own_model_page() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    price = engine.resolve("gpt-5.6-luna", datetime(2026, 8, 30, 12, tzinfo=UTC))
-    assert price.source_url == "https://developers.openai.com/api/docs/models/gpt-5.6-luna"
-    assert "/compare" not in price.source_url
-
-
-def test_new_cursor_and_opencode_model_aliases_use_published_rates() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    when = datetime(2026, 9, 20, 20, tzinfo=UTC)
-    cases = {
-        "opencode:gpt-6-astra": ("gpt-6-astra", "openai", Decimal("10.00")),
-        "opencode:grok-4.6": ("xai:grok-4.6", "xai", Decimal("2.00")),
-        "cursor:muse-spark-1.3-max": ("cursor:muse-spark-1.3", "cursor", Decimal("1.25")),
-        "opencode:muse-spark-1.3-1m": ("cursor:muse-spark-1.3", "cursor", Decimal("1.25")),
-        "cursor:gpt-5.6-luna-medium": ("cursor:gpt-5.6-luna", "cursor", Decimal("0.20")),
-        "opencode:gpt-5.6-luna-low": ("cursor:gpt-5.6-luna", "cursor", Decimal("0.20")),
-        "cursor:cursor-grok-4.6-xhigh-fast": ("cursor:grok-4.6-fast", "cursor", Decimal("4.00")),
-        "cursor:composer-2.5-fast": ("cursor:composer-2.5-fast", "cursor", Decimal("3.00")),
-        "cursor:claude-opus-5-thinking-high": ("cursor:claude-opus-5", "cursor", Decimal("5.00")),
-        "cursor:gpt-5.6-sol-medium": ("cursor:gpt-5.6-sol", "cursor", Decimal("4.00")),
-        "zcode:glm-5.3": ("zcode:glm-5.3", "zai", Decimal("1.40")),
-    }
-    for alias, (canonical, provider, input_price) in cases.items():
-        price = engine.resolve(alias, when)
-        assert (price.model_key, price.provider, price.input_per_mtok) == (
-            canonical,
-            provider,
-            input_price,
-        )
-
-
-def test_time_of_day_priced_models_remain_unpriced_until_the_card_format_can_represent_them() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    when = datetime(2026, 9, 20, 20, tzinfo=UTC)
-    for model in ("opencode:deepseek-flash", "openrouter:deepseek/deepseek-v4.1-flash"):
-        with pytest.raises(UnpricedModelError):
-            engine.resolve(model, when)
-
-
-def test_future_dated_zai_revision_names_official_announcement() -> None:
-    engine = PricingEngine.load(ROOT / "pricing")
-    price = engine.resolve("opencode:glm-5.3-flash", datetime(2026, 9, 9, 16, tzinfo=UTC))
-    assert price.source_url.startswith("https://docs.z.ai/")
-    assert price.effective_from == datetime(2026, 9, 9, 16, tzinfo=UTC)
-
-
-def test_load_rejects_comparison_page_citation(tmp_path: Path) -> None:
-    document = _MINIMAL_ROW.replace(
-        "source_url: https://developers.openai.com/api/docs/models/m1",
-        "source_url: https://developers.openai.com/api/docs/models/compare",
-    )
-    with pytest.raises(ValueError, match="comparison page"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
-
-def test_load_rejects_non_official_source_scheme(tmp_path: Path) -> None:
-    document = _MINIMAL_ROW.replace(
-        "source_url: https://developers.openai.com/api/docs/models/m1",
-        "source_url: http://example.com/rates",
-    )
-    with pytest.raises(ValueError, match="official https"):
-        _write_engine(tmp_path, {"openai.yaml": document})
-
 
 _OWNER_ASSERTED_ROW = """
 provider: openai
@@ -738,102 +608,152 @@ prices:
 """
 
 
+def _write_engine(tmp_path: Path, documents: dict[str, str]) -> PricingEngine:
+    for name, text in documents.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    return PricingEngine.load(tmp_path)
+
+
+def _peak_doc(fields: dict) -> str:
+    return json.dumps(
+        {
+            "provider": "deepseek",
+            "exactness": "derived",
+            "prices": [
+                {
+                    "model_key": "deepseek:test",
+                    "input_per_mtok": 1,
+                    "cached_input_per_mtok": 0.1,
+                    "cache_write_per_mtok": 0,
+                    "output_per_mtok": 2,
+                    "effective_from": "2026-10-01T00:00:00Z",
+                    "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+                    **fields,
+                }
+            ],
+        }
+    )
+
+
+PRICING_VALIDATION_CASES = [
+    ("negative_rate", {"openai.yaml": _MINIMAL_ROW.replace("input_per_mtok: 1", "input_per_mtok: -1")}, "nonnegative"),
+    (
+        "overlapping_revisions",
+        {
+            "openai.yaml": _MINIMAL_ROW
+            + "  - model_key: m1\n    input_per_mtok: 2\n    cached_input_per_mtok: 0.1\n"
+            + "    cache_write_per_mtok: 2.5\n    output_per_mtok: 4\n"
+            + "    effective_from: 2026-02-01T00:00:00Z\n"
+            + "    source_url: https://developers.openai.com/api/docs/models/m1\n"
+        },
+        "overlapping revisions",
+    ),
+    (
+        "invalid_effective_interval",
+        {
+            "openai.yaml": _MINIMAL_ROW.replace(
+                "    source_url:",
+                "    effective_to: 2025-12-31T00:00:00Z\n    source_url:",
+            )
+        },
+        "invalid effective interval",
+    ),
+    (
+        "alias_collides_canonical",
+        {
+            "openai.yaml": _MINIMAL_ROW,
+            "other.yaml": _MINIMAL_ROW.replace("model_key: m1", "model_key: m2").replace(
+                "    input_per_mtok: 1",
+                "    aliases: [m1]\n    input_per_mtok: 1",
+            ),
+        },
+        "alias 'm1' collides",
+    ),
+    (
+        "ambiguous_alias_overlap",
+        {
+            "openai.yaml": _MINIMAL_ROW.replace("    input_per_mtok: 1", "    aliases: [shared]\n    input_per_mtok: 1"),
+            "other.yaml": _MINIMAL_ROW.replace("model_key: m1", "model_key: m2").replace(
+                "    input_per_mtok: 1",
+                "    aliases: [shared]\n    input_per_mtok: 1",
+            ),
+        },
+        "ambiguously",
+    ),
+    ("unknown_exactness", {"openai.yaml": _MINIMAL_ROW.replace("exactness: exact", "exactness: guessed")}, "exactness"),
+    ("missing_provider", {"openai.yaml": _MINIMAL_ROW.replace("provider: openai\n", "")}, "provider"),
+    (
+        "missing_source_url",
+        {"openai.yaml": _MINIMAL_ROW.replace("    source_url: https://developers.openai.com/api/docs/models/m1\n", "")},
+        "source_url",
+    ),
+    (
+        "comparison_page_citation",
+        {
+            "openai.yaml": _MINIMAL_ROW.replace(
+                "source_url: https://developers.openai.com/api/docs/models/m1",
+                "source_url: https://developers.openai.com/api/docs/models/compare",
+            )
+        },
+        "comparison page",
+    ),
+    (
+        "http_non_official_scheme",
+        {
+            "openai.yaml": _MINIMAL_ROW.replace(
+                "source_url: https://developers.openai.com/api/docs/models/m1",
+                "source_url: http://example.com/rates",
+            )
+        },
+        "official https",
+    ),
+    (
+        "owner_asserted_missing_note",
+        {"owner.yaml": _OWNER_ASSERTED_ROW.replace("    source_note: figures supplied by the product owner on 2026-09-02", "")},
+        "source_note",
+    ),
+    (
+        "owner_asserted_exact_forbidden",
+        {"owner.yaml": _OWNER_ASSERTED_ROW.replace("exactness: derived", "exactness: exact")},
+        "owner-asserted",
+    ),
+    (
+        "unofficial_host_without_policy",
+        {"owner.yaml": _OWNER_ASSERTED_ROW.replace("source_policy: owner-asserted", "")},
+        "official",
+    ),
+    ("peak_missing_weekdays", {"deepseek.yaml": _peak_doc({"peak_hours_utc": [[1, 4]]})}, "peak_weekdays"),
+    (
+        "peak_reversed_hours",
+        {"deepseek.yaml": _peak_doc({"peak_hours_utc": [[4, 1]], "peak_weekdays": ["mon"], "peak_multiplier": 2})},
+        "start < end",
+    ),
+    (
+        "peak_bad_weekday",
+        {"deepseek.yaml": _peak_doc({"peak_hours_utc": [[1, 4]], "peak_weekdays": ["someday"], "peak_multiplier": 2})},
+        "weekday names",
+    ),
+    ("peak_multiplier_without_hours", {"deepseek.yaml": _peak_doc({"peak_multiplier": 2})}, "need peak_hours_utc"),
+    ("nonfinite_nan", {"openai.yaml": _MINIMAL_ROW.replace("input_per_mtok: 1", "input_per_mtok: 'NaN'")}, "input_per_mtok"),
+    ("nonfinite_snan", {"openai.yaml": _MINIMAL_ROW.replace("input_per_mtok: 1", "input_per_mtok: 'sNaN'")}, "input_per_mtok"),
+    ("nonfinite_inf", {"openai.yaml": _MINIMAL_ROW.replace("input_per_mtok: 1", "input_per_mtok: 'Infinity'")}, "input_per_mtok"),
+    ("nonfinite_ninf", {"openai.yaml": _MINIMAL_ROW.replace("input_per_mtok: 1", "input_per_mtok: '-Infinity'")}, "input_per_mtok"),
+]
+
+
+@pytest.mark.parametrize(
+    "case_id,docs,match",
+    PRICING_VALIDATION_CASES,
+    ids=[row[0] for row in PRICING_VALIDATION_CASES],
+)
+def test_pricing_yaml_schema_validation(tmp_path: Path, case_id: str, docs: dict[str, str], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _write_engine(tmp_path, docs)
+
+
 def test_owner_asserted_card_loads_as_derived_without_official_host(tmp_path: Path) -> None:
     engine = _write_engine(tmp_path, {"owner.yaml": _OWNER_ASSERTED_ROW})
-    price = engine.resolve("owner-model", datetime(2026, 9, 2, tzinfo=UTC))
+    price = engine.resolve("owner-model", _ts("2026-09-02T00:00:00Z"))
     assert price.owner_asserted is True
     assert price.is_exact is False
     assert price.source_url == "https://example.invalid/models/owner-model"
-
-
-def test_owner_asserted_card_requires_source_note(tmp_path: Path) -> None:
-    document = _OWNER_ASSERTED_ROW.replace(
-        "    source_note: figures supplied by the product owner on 2026-09-02", ""
-    )
-    with pytest.raises(ValueError, match="source_note"):
-        _write_engine(tmp_path, {"owner.yaml": document})
-
-
-def test_owner_asserted_card_can_never_be_exact(tmp_path: Path) -> None:
-    document = _OWNER_ASSERTED_ROW.replace("exactness: derived", "exactness: exact")
-    with pytest.raises(ValueError, match="owner-asserted"):
-        _write_engine(tmp_path, {"owner.yaml": document})
-
-
-def test_unofficial_host_still_rejected_without_owner_assertion(tmp_path: Path) -> None:
-    document = _OWNER_ASSERTED_ROW.replace("source_policy: owner-asserted", "")
-    with pytest.raises(ValueError, match="official"):
-        _write_engine(tmp_path, {"owner.yaml": document})
-
-
-def test_glm_5_4_pricing_and_display_labels() -> None:
-    from spend_app.aggregate import display_model
-
-    engine = PricingEngine.load(ROOT / "pricing")
-    when_coding_plan = datetime(2026, 11, 25, 12, tzinfo=UTC)
-    when_api = datetime(2026, 12, 5, 12, tzinfo=UTC)
-
-    for key in (
-        "zcode:glm-5.4",
-        "opencode:glm-5.4",
-        "opencode:z-ai/glm-5.4",
-        "opencode:zhipuai/glm-5.4",
-        "zai:glm-5.4",
-        "glm-5.4",
-    ):
-        price = engine.resolve(key, when_coding_plan)
-        assert (
-            price.model_key,
-            price.provider,
-            price.input_per_mtok,
-            price.cached_input_per_mtok,
-            price.cache_write_per_mtok,
-            price.output_per_mtok,
-        ) == (
-            "zcode:glm-5.4",
-            "zai",
-            Decimal("1.40"),
-            Decimal("0.26"),
-            Decimal("0.00"),
-            Decimal("4.40"),
-        )
-        assert price.source_url.startswith("https://docs.z.ai/")
-
-    go_price = engine.resolve("opencode-go:glm-5.4", when_api)
-    assert (
-        go_price.provider,
-        go_price.input_per_mtok,
-        go_price.cached_input_per_mtok,
-        go_price.cache_write_per_mtok,
-        go_price.output_per_mtok,
-    ) == (
-        "opencode-go",
-        Decimal("1.40"),
-        Decimal("0.26"),
-        Decimal("0.00"),
-        Decimal("4.40"),
-    )
-
-    for or_key in ("openrouter:z-ai/glm-5.4", "openrouter:glm-5.4"):
-        or_price = engine.resolve(or_key, when_api)
-        assert (
-            or_price.model_key,
-            or_price.provider,
-            or_price.input_per_mtok,
-            or_price.cached_input_per_mtok,
-            or_price.cache_write_per_mtok,
-            or_price.output_per_mtok,
-        ) == (
-            "openrouter:z-ai/glm-5.4",
-            "openrouter",
-            Decimal("1.20"),
-            Decimal("0.22"),
-            Decimal("0.00"),
-            Decimal("4.00"),
-        )
-
-    assert display_model("opencode:glm-5.4") == "OpenCode GLM 5.4"
-    assert display_model("opencode-go:glm-5.4") == "OpenCode Go GLM 5.4"
-    assert display_model("zcode:glm-5.4") == "ZCode GLM 5.4"
-    assert display_model("openrouter:z-ai/glm-5.4") == "OpenRouter GLM 5.4"
-

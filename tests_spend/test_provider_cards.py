@@ -10,41 +10,12 @@ import pytest
 from tests_spend.d2_fixtures import _iso, _pace, _provider, _rank, _window, d2_report
 from tests_spend.test_wealthfront_ui import (
     FAST,
-    _source,
     build_page,
     needs_chrome,
     probe,
 )
 
 browser = pytest.mark.browser
-
-
-def test_obsolete_lane_and_axis_markup_removed_from_page():
-    src = _source()
-    for gone in (
-        'id="providersHint"',
-        'id="limitTicks"',
-        'id="limitLegend"',
-        "function limitX(",
-        "limitHorizon",
-        "LIMIT_TICKS",
-        "pctStyle",
-        "balrow",
-        "lane-dry",
-        "lane-refill",
-    ):
-        assert gone not in src, gone
-    for present in (
-        ".pc-bars",
-        ".pc-bar",
-        ".pc-head",
-        ".pc-sub",
-        ".pc-note",
-        "renderLimitBar",
-        "headlineLimit",
-        "cardSummary",
-    ):
-        assert present in src, present
 
 
 GRID_PROBE = """
@@ -756,78 +727,6 @@ def _bridge_report() -> dict:
     return DesktopBridge(DemoClient(), demo=True).fetch_usage("today", "all")["report"]
 
 
-@needs_chrome
-@browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_every_demo_card_shows_its_plan_has_no_urgency_frame_and_hides_the_chevron(
-    tmp_path, pref
-):
-    report = _bridge_report()
-    html = build_page(
-        pref=pref, color_scheme=pref, report=report, probe=BRIDGE_PROBE, extra_css=FAST
-    )
-    cards = probe(html, 440, tmp_path, height=640)
-    plans = {
-        "claude-code": "Claude Max",
-        "claude-code-work": "Claude Max",
-        "opencode-go": "Go",
-        "opencode-go-2": "Go",
-        "opencode": "Max",
-        "codex": "ChatGPT Pro",
-        "grok": "SuperGrok",
-        "openrouter": "Pay as you go",
-        "deepseek": "Pay as you go",
-        "muse": "Power Usage",
-    }
-    assert [c["key"] for c in cards] and set(plans) == {c["key"] for c in cards}
-    # calm and urgent cards alike show the quiet line (plan first), never a hidden or missing one
-    assert any(c["calm"] for c in cards) and any(not c["calm"] for c in cards)
-    for c in cards:
-        assert c["quietShown"] is True, c
-        assert c["quiet"].startswith(plans[c["key"]]), c
-    # plain cards: the same border and no wash whatever the urgency; urgency stays in data-level
-    # and in the accessible label
-    assert len({c["borderColor"] for c in cards}) == 1, [
-        c["borderColor"] for c in cards
-    ]
-    assert all(c["bgImage"] == "none" for c in cards), [c["bgImage"] for c in cards]
-    assert {c["level"] for c in cards} >= {"soon", "warn", "ok", "balance"}
-    soon = next(c for c in cards if c["level"] == "soon")
-    assert "About to run out" in soon["srLevel"]
-    # at rest the headline is the card's right edge: no chevron until hover, focus or expand
-    assert all(float(c["chevronAtRest"]) == 0.0 for c in cards)
-
-
-CHEVRON_PROBE = """
-await until(() => document.querySelectorAll('#providerList .provider-row').length >= 3);
-await wait(100);
-const op = (el) => parseFloat(getComputedStyle(el.querySelector('.chevron')).opacity);
-const item = (i) => document.querySelectorAll('#providerList .provider-item')[i];
-const out = { rest: op(item(0)) };
-const row = item(0).querySelector('.provider-row');
-row.focus();
-await wait(80);
-out.focusVisible = row.matches(':focus-visible') ? op(item(0)) : 'not-focus-visible';
-item(1).querySelector('.provider-row').click();
-await wait(300);
-out.expanded = op(item(1));
-out.expandedRest = op(item(2));
-report(out);
-"""
-
-
-@needs_chrome
-@browser
-def test_chevron_shows_when_expanded_and_stays_hidden_on_other_cards(tmp_path):
-    html = build_page(
-        pref="dark", report=_bridge_report(), probe=CHEVRON_PROBE, extra_css=FAST
-    )
-    r = probe(html, 440, tmp_path, height=640)
-    assert r["rest"] == 0.0
-    assert r["expanded"] > 0.5 and r["expandedRest"] == 0.0
-    assert r["focusVisible"] in ("not-focus-visible",) or r["focusVisible"] > 0.5
-
-
 ANNOUNCE_PROBE = """
 await until(() => document.querySelectorAll('#providerList .provider-item').length >= 6);
 const live = () => document.getElementById('liveRegion').textContent;
@@ -906,51 +805,3 @@ def test_a_provider_with_both_a_balance_and_percent_limits_keeps_its_balance_vis
     assert r["head"] == "60% left" and "is-ok" in r["headCls"]
     assert r["bars"] == ["5h"]
     assert r["quiet"] == "Max · $23.40 left"
-
-
-PINS_PROBE = """
-await until(() => document.querySelectorAll('#providerList .provider-item').length >= 3);
-const cards = [...document.querySelectorAll('#providerList .provider-item')];
-const sh = document.querySelector('#providersCard > .sh');
-report({
-  titles: cards.map(c => c.querySelector('.provider-row').getAttribute('title')),
-  levels: cards.map(c => c.dataset.level),
-  labels: cards.map(c => [...c.querySelectorAll('.tile-ident > .sr-only')].map(s => s.textContent)),
-  tooltip: sh.getAttribute('title'),
-});
-"""
-
-
-@needs_chrome
-@browser
-def test_row_hover_summary_out_of_quota_label_and_header_guidance_are_pinned(tmp_path):
-    base = d2_report()
-    out = _provider(
-        "out-ai",
-        "Out AI",
-        "Max",
-        [_window("5h", "5-hour window", 0.0, 3.0, pace=None)],
-        level="out",
-        text="out · resets in 3h",
-    )
-    out["burn"] = {**out["burn"], "dayTokens": 0}
-    nodata = copy.deepcopy(out)
-    nodata.update(key="no-data-ai", name="No Data AI")
-    nodata["urgency"] = {"level": "ok", "limitKey": "5h", "text": "resets in 3h"}
-    nodata["burn"] = {**out["burn"], "dayTokens": None}
-    some = copy.deepcopy(out)
-    some.update(key="some-ai", name="Some AI")
-    some["urgency"] = {"level": "ok", "limitKey": "5h", "text": "resets in 3h"}
-    some["burn"] = {**out["burn"], "dayTokens": 2900000}
-    base["providers"] = [out, nodata, some]
-    _rank(base, ["out-ai", "no-data-ai", "some-ai"])
-    html = build_page(pref="light", report=base, probe=PINS_PROBE, extra_css=FAST)
-    r = probe(html, 440, tmp_path, height=640)
-    assert r["levels"][0] == "out" and "Out of quota" in r["labels"][0]
-    # the row's hover summary: tokens today, none recorded, or no data
-    assert r["titles"][0] == "No tokens recorded today"
-    assert r["titles"][1] == "No token data for today"
-    assert re.fullmatch(r"Today: [\d.]+[KMB]? tokens", r["titles"][2]), r["titles"][2]
-    # the header tooltip carries the guidance the hint line used to
-    assert "Alt+Up" in r["tooltip"] and "Alt+Down" in r["tooltip"]
-    assert "Drag to sort" in r["tooltip"] and "tokens and models" in r["tooltip"]

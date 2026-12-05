@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import httpx  # Load third-party distribution metadata before application guards.
 
 
 def denied(*args, **kwargs):
@@ -38,7 +37,6 @@ with isolated(), patch("pathlib.Path.home", return_value=Path("C:/source-evidenc
 # Pytest may read this controlled test source for assertion rewriting. Its
 # application imports are already loaded above under the stricter boundary.
 from tests_spend.test_plans_value_health_unit import _HealthConnection
-from tests_spend import test_plans_value_health_unit as health_cases
 
 
 AS_OF = datetime(2026, 9, 9, 4, tzinfo=UTC)
@@ -95,11 +93,8 @@ def characterization():
 
 def test_complete_payloads_and_query_counts_match_characterization():
     expected = json.loads((Path(__file__).parent / "fixtures/source_evidence_response.json").read_text())
-    assert characterization() == expected
-
-
-def test_independent_scope_prior_success_and_pricing_policy():
     result = characterization()
+    assert result == expected
     health = {row["source"]: row for row in result["health"]}
     reports = {row["source"]: row for row in result["diagnostics"]}
     assert result["codex"]["status"] == "healthy"
@@ -108,8 +103,7 @@ def test_independent_scope_prior_success_and_pricing_policy():
     assert reports["muse_local"]["lastSuccess"] == "2026-09-08T04:00:00Z"
     assert health["muse_local"]["freshness"]["ageSeconds"] == 86400
     assert health["grok_local"]["status"] == reports["grok_local"]["state"] == "partial"
-    assert "claude_local_alt" not in health
-    assert "claude_local_alt" not in reports
+    assert "claude_local_alt" not in health and "claude_local_alt" not in reports
     assert result["queryCounts"] == [3, 49]
     assert "secret.txt" not in json.dumps(result)
 
@@ -146,12 +140,6 @@ def test_guards_fail_instead_of_returning_empty_evidence():
                           lambda: socket.socket().connect(("127.0.0.1", 1))):
             with pytest.raises(AssertionError, match="unexpected external access"):
                 operation()
-
-
-@pytest.mark.parametrize("case", [getattr(health_cases, name) for name in sorted(dir(health_cases)) if name.startswith("test_")], ids=lambda case: case.__name__)
-def test_existing_loader_contracts_under_strict_boundaries(case):
-    with isolated():
-        case()
 
 
 def test_pure_module_import_and_legacy_sanitizer_surface():

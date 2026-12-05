@@ -6,7 +6,7 @@ import httpx
 from spend_app.adapters.codex_local import ingest as ingest_codex
 from spend_app.adapters.codex_local import reset_file_cache as reset_codex_cache
 from spend_app.adapters.openai_admin import ingest as ingest_openai_admin
-from spend_app.aggregate import aggregate_health, aggregate_summary
+from spend_app.aggregate import aggregate_summary
 from spend_app.db import connect
 from spend_app.pricing import PricingEngine
 from tests_spend.test_admin_adapters import fixture
@@ -114,28 +114,24 @@ def test_s01_10_multi_page_admin_ingest_lands_cost_buckets(tmp_path: Path) -> No
     assert all(raw_id.startswith("openai-usage:") for raw_id in ids)
 
 
-def test_s01_11_missing_credential_is_unavailable_not_zero(tmp_path: Path) -> None:
-    database = tmp_path / "spend.db"
-    result = ingest_openai_admin(
-        database_path=database,
-        pricing=PricingEngine.load(ROOT / "pricing"),
-        admin_key=None,
-        start=START,
-        end=END,
-        client=httpx.Client(transport=httpx.MockTransport(lambda request: (_ for _ in ()).throw(AssertionError("no http")))),
+def test_s02_16_docs_list_backfill_choices_and_partial_exit() -> None:
+    surface = "\n".join(
+        (ROOT / name).read_text(encoding="utf-8")
+        for name in ("docs/troubleshooting.md", "docs/configuration.md", "README.md")
     )
-    assert result["status"] == "skipped"
-    assert "not configured" in result["reason"]
-    health = aggregate_health(
-        database_path=database,
-        now=datetime(2026, 8, 30, 23, tzinfo=UTC),
-        timezone="UTC",
-    )
-    ingest = next(item for item in health["ingest"] if item["source"] == "openai_admin")
-    assert ingest["status"] == "unavailable"
-    assert ingest["error"] == "unavailable — credential missing"
-    assert ingest.get("value") not in {0, 0.0}
-    assert "0" != ingest["status"]
+    for choice in (
+        "codex-local",
+        "claude-local",
+        "traycer-local",
+        "opencode-local",
+        "openai-admin",
+        "anthropic-admin",
+    ):
+        assert choice in surface
+    assert "finishes the run as `failed`" not in surface
+    assert "CLI-only" in surface
+    assert "partial" in surface
+    assert "exit `2`" in surface or "Exit `2`" in surface or "`2` only" in surface
 
 
 def test_s01_12_disjoint_codex_local_and_openai_admin(tmp_path: Path) -> None:

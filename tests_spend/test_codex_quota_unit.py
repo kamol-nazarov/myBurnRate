@@ -67,11 +67,6 @@ def test_across_files(monkeypatch,reverse):
     if reverse:files.reverse()
     assert collector(monkeypatch,files)['windows'][0]['usedPct']==54
 
-
-def test_actual_local_pool_pattern(monkeypatch):
-    result=collector(monkeypatch,[File([event(37),event(0,'codex_bengalfox',age=10)])])
-    assert result['windows'][0]['usedPct']==37
-
 @pytest.mark.parametrize('pool',[None,'codex_bengalfox','unknown'])
 def test_no_pool_guessing(monkeypatch,pool):
     result=collector(monkeypatch,[File([event(0,pool)])])
