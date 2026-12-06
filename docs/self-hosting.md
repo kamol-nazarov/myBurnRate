@@ -1,24 +1,15 @@
 # Running your own hub
 
-A hub is the BURNRATE server your other computers sync to. You run it
-yourself; there is no BURNRATE cloud. Any always-on machine on your tailnet
-works: a home server, a desktop that stays on, or a VPS reachable over Tailscale.
+A hub is the myBurnRate server your other computers sync to. You can self-host a single-owner hub on any always-on machine on your tailnet (a home server, desktop, or private VPS) — or deploy multi-tenant Cloud mode via [cloud-deployment.md](cloud-deployment.md).
 
 ## Tailnet-only requirement
 
-**A BURNRATE hub must be tailnet-only (or private-network-only).** Never expose a
-hub to the public Internet:
+**A self-hosted hub must be tailnet-only (or private-network-only).** Never expose a hub to the public Internet:
 
-1. **First-account registration has no setup token.** Registration is open until
-   the first owner account is created, then closes permanently. Anyone who can
-   reach an uninitialized hub can claim that owner account.
-2. **Release builds embed the hub address.** Packaged desktop builds ship the
-   configured hub URL in `spend_app/_build_config.py`, so the hub's address
-   itself is not a secret.
+1. **Create the owner account immediately after deploy.** First-account registration is gated by `BURNRATE_SETUP_TOKEN`, the break-glass bearer, or local `burnrate hub create-owner`, and closes permanently once the first owner exists.
+2. **Private release builds can embed a hub address.** Packaged private builds ship the configured hub URL in `spend_app/_build_config.py`, so the hub's address itself is not a secret.
 
-**Create the owner account right after deploying** (open the desktop app and sign
-up, or post to `/api/account/register` over your tailnet). Do not leave a newly deployed hub
-running without an owner account.
+Do not leave a newly deployed hub running without an owner account.
 
 ## Startup bind guard and reverse proxy headers
 
@@ -32,7 +23,7 @@ running without an owner account.
 - **Keep the app on `127.0.0.1:17331` behind Caddy or Tailscale Serve:** Put
   HTTPS termination in front of `127.0.0.1:17331` on the tailnet (for example,
   Caddy listening on your tailnet IP / `:8449` or `:443`, or
-  [Tailscale Serve](tailscale.md)).
+  [Tailscale Serve](#with-tailscale-serve-instead-of-caddy)).
 - **Trusted proxy headers (`BURNRATE_TRUSTED_PROXIES`):** `X-Forwarded-For` and
   `X-Forwarded-Proto` are honored only from configured proxy addresses (default:
   `127.0.0.1,::1`). Login and registration throttling keys off the real client
@@ -97,7 +88,7 @@ HTTPS over your tailnet; do not put credentials in URLs or shell history.
 
 - **Update:** release metadata pins Caddy and the hub image by digest. Set
   `BURNRATE_HUB_IMAGE` to the new `tag@sha256:...` from the release
-  (`docker buildx imagetools inspect ghcr.io/kamol-nazarov/myburnrate-hub:0.5.9`
+  (`docker buildx imagetools inspect ghcr.io/kamol-nazarov/myburnrate-hub:0.6.18`
   prints it), then `docker compose pull && docker compose up -d`.
 - **Logs:** `docker compose logs -f hub`.
 
@@ -162,15 +153,15 @@ snapshot the entire data volume together with the hub configuration.
 
 ### With Tailscale Serve instead of Caddy
 
-Leave out the `caddy` service, publish nothing, and run a `tailscale/tailscale`
-container (or host `tailscale serve`) pointing at `127.0.0.1:17331`:
-`tailscale serve --bg --https=443 http://127.0.0.1:17331`. Other computers on
-your tailnet then use `https://<hub-machine>.<tailnet>.ts.net`.
+Tailscale is never installed, started, or configured by myBurnRate. Leave out the `caddy` service, publish nothing, and point **Tailscale Serve** at `127.0.0.1:17331`:
 
-Add the tailnet hostname to `BURNRATE_ALLOWED_HOSTS` and set
-`BURNRATE_ACCESS_TOKEN` as above. A tailnet is a network boundary, not an
-application authentication boundary: every device on it can still reach the hub
-API, so always create your owner account right after deploying.
+```sh
+tailscale serve --bg --https=443 http://127.0.0.1:17331
+```
+
+Other devices on your tailnet then reach the hub at `https://<hub-machine>.<tailnet>.ts.net` (stop Serve with `tailscale serve reset`). Add that hostname to `BURNRATE_ALLOWED_HOSTS` and set `BURNRATE_ACCESS_TOKEN` as above. A tailnet is a network boundary, not an application authentication boundary: always create your owner account right after deploying.
+
+**Tailscale Funnel is out of scope.** [Funnel](https://tailscale.com/kb/1223/funnel) publishes a local listener to the public Internet and exposes usage metadata, model names, and subscriptions. myBurnRate never binds `0.0.0.0`, prints tailnet URLs, or health-checks MagicDNS/Funnel; the only supported remote shape is Serve → `http://127.0.0.1:17331`.
 
 ## Without Docker (Caddy on the tailnet)
 

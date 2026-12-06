@@ -28,8 +28,10 @@ maintainer's computer, so every download traces back to a tagged commit.
    - `pyproject.toml` (PEP 440, for example `0.4.0b2`);
    - `spend_app/__init__.py`;
    - the current-release line and release-notes link in the README.
-3. Write `docs/releases/RELEASE-<version>.md` (it becomes the release notes)
-   and move the changelog's `[Unreleased]` entries under `## [<version>] - Unreleased`.
+3. Write `docs/releases/RELEASE-<version>.md` (it becomes the release notes),
+   remove superseded `docs/releases/RELEASE-*.md` files from prior releases
+   (full history lives in `CHANGELOG.md` and GitHub Releases), and move the
+   changelog's `[Unreleased]` entries under `## [<version>] - Unreleased`.
 4. Commit on `release/<version>`, push it, and wait for CI to pass. Keep
    `deploy/hub/compose.yaml` on its tag-only `:<version>` pin while
    `CHANGELOG.md` still says `- Unreleased`, then manually dispatch
@@ -108,13 +110,3 @@ Verify a download with:
 
 - `gh attestation verify <file> --repo kamol-nazarov/myBurnRate`; or
 - `sha256sum -c SHA256SUMS`.
-
-## Auth model migration gate
-
-Before releasing the auth-model change, run all synthetic auth/migration/spoke regressions and the
-existing hardening/launch tests on Windows, macOS and Linux. No runtime dependency was added.
-Communicate the fixed 90-day machine / 30-day owner lifetimes, one-time
-`created_at + 180 days` legacy grace, and the static bearer now being
-restricted by default (set `BURNRATE_ALLOW_ADMIN_BEARER=1` only for automation). Preserve a consistent pre-upgrade SQLite/config backup before
-any deployment. See [upgrade and rollback](self-hosting.md#auth-model-upgrade-and-rollback): an old
-binary does not enforce the new scope/expiry, and restoring a backup may revive old credentials.

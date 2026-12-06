@@ -107,7 +107,7 @@ The native Windows app can look for a newer version.
 - No third-party analytics, no Google Fonts CDN, no browser calls to provider APIs.
 - CSP (`default-src 'none'`) and the usual security headers are on; no HTML pages are served over HTTP. The desktop app reads `/api/spend/usage`, `/api/spend/summary`, `/api/spend/entity`, `/api/spend/hud`, `/api/spend/hud/usage`, `/api/spend/freshness`, and `/api/machines`. These read persisted SQLite (or, on a paired spoke, the hub's copy), not live provider probes; only explicit refresh actions ask the quota collectors to poll now. `/api/spend/nav` exists for compatibility.
 
-Optional Tailscale Serve is an operator choice and is never enabled by BURNRATE. Funnel is not a product feature. See [tailscale.md](tailscale.md).
+Optional Tailscale Serve is an operator choice and is never enabled by BURNRATE. Funnel is not a product feature. See [self-hosting.md](self-hosting.md#with-tailscale-serve-instead-of-caddy).
 
 ## Credentials
 

@@ -1,4 +1,0 @@
-# BURNRATE 0.6.14
-
-- **Provider cards on the Overview.** Each provider is now one card: logo, name, profile tag and plan on the left; on the right the most urgent limit's share left, and when it runs dry or resets; one bar per limit. Pay-as-you-go providers show their balance. The shared time axis and the forecast text under each bar are gone; each limit's forecast stays in the bar's hover text and accessible label. Click to expand, drag to sort and Alt+Up/Down work as before.
-- **Glass window (Settings → General, off by default).** Turns on real Windows Acrylic blur behind the main window, in dark and light themes, and keeps it when another window has the focus. While it is on, "Transparent when not hovered" is paused for the main window so the blur is not washed out; the edge tab is unchanged. It needs Windows 11 22H2 or later with transparency effects on. Anywhere else, and whenever the switch is off, the window keeps its solid look.
