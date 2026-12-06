@@ -201,6 +201,7 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         # How many fetch_usage calls are running; the tab waits on this rather
         # than starting a refresh of its own.
         self._refresh_state = threading.Lock()
+        self._bounded_read_lock = threading.Lock()
         self._refreshes_running = 0
         self._usage_request = 0
         self._refresh_idle = threading.Event()
@@ -961,28 +962,36 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
                     self._health_cache = None
                 self._safe_request("/api/spend/quotas/refresh", {})
             query = urlencode({"machine": use_machine})
-            if isinstance(self._client, NativeClient):
+            if isinstance(self._client, NativeClient) and not self._demo:
                 from concurrent.futures import ThreadPoolExecutor
 
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    fut_report = pool.submit(self._client.snapshot, use_period, use_machine)
-                    fut_today = None if use_period == "today" else pool.submit(self._safe_snapshot, "today", use_machine)
-                    fut_week = None if use_period == "week" else pool.submit(self._safe_snapshot, "week", use_machine)
-                    fut_hud = pool.submit(self._safe_request, "/api/spend/hud?" + query)
-                    fut_hud_usage = pool.submit(self._safe_request, "/api/spend/hud/usage?" + query)
-                    fut_conns = None if self._demo else pool.submit(self._safe_request, "/api/connections")
-                    report = fut_report.result()
-                    today_report = report if fut_today is None else fut_today.result()
-                    week_report = report if fut_week is None else fut_week.result()
-                    hud = fut_hud.result()
-                    hud_usage = fut_hud_usage.result()
-                    conns_res = None if fut_conns is None else fut_conns.result()
+                # Overlap /api/connections (unbounded) while strictly serializing
+                # bounded-read endpoints (/api/spend/usage, /hud, /hud/usage) so
+                # we never collide with BoundedReadExecutor(max_workers=1).
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut_conns = pool.submit(self._safe_request, "/api/connections")
+                    with self._bounded_read_lock:
+                        report = self._client.snapshot(use_period, use_machine)
+                        today_report = (
+                            report if use_period == "today" else self._safe_snapshot("today", use_machine)
+                        )
+                        week_report = (
+                            report if use_period == "week" else self._safe_snapshot("week", use_machine)
+                        )
+                        hud = self._safe_request("/api/spend/hud?" + query)
+                        hud_usage = self._safe_request("/api/spend/hud/usage?" + query)
+                    conns_res = fut_conns.result()
             else:
-                report = self._client.snapshot(use_period, use_machine)
-                today_report = report if use_period == "today" else self._safe_snapshot("today", use_machine)
-                week_report = report if use_period == "week" else self._safe_snapshot("week", use_machine)
-                hud = self._safe_request("/api/spend/hud?" + query)
-                hud_usage = self._safe_request("/api/spend/hud/usage?" + query)
+                with self._bounded_read_lock:
+                    report = self._client.snapshot(use_period, use_machine)
+                    today_report = (
+                        report if use_period == "today" else self._safe_snapshot("today", use_machine)
+                    )
+                    week_report = (
+                        report if use_period == "week" else self._safe_snapshot("week", use_machine)
+                    )
+                    hud = self._safe_request("/api/spend/hud?" + query)
+                    hud_usage = self._safe_request("/api/spend/hud/usage?" + query)
                 conns_res = self._safe_request("/api/connections") if not self._demo else None
             connections = (conns_res or {}).get("connections")
             if not isinstance(connections, list):
@@ -1137,21 +1146,24 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
                         cached_health = self._health_cache[1]
                         use_cached_health = True
                 if use_cached_health:
-                    summary = client.request("/api/spend/summary?" + query)
+                    with self._bounded_read_lock:
+                        summary = client.request("/api/spend/summary?" + query)
                     health = cached_health
                 else:
                     from concurrent.futures import ThreadPoolExecutor
 
-                    with ThreadPoolExecutor(max_workers=2) as pool:
-                        fut_summary = pool.submit(client.request, "/api/spend/summary?" + query)
+                    # /api/spend/health is unbounded; serialize only /api/spend/summary.
+                    with ThreadPoolExecutor(max_workers=1) as pool:
                         fut_health = pool.submit(self._safe_request, "/api/spend/health", client=client)
-                        summary = fut_summary.result()
+                        with self._bounded_read_lock:
+                            summary = client.request("/api/spend/summary?" + query)
                         health = fut_health.result()
                     if health is not None:
                         with self._lock:
                             self._health_cache = (time.monotonic(), health)
             else:
-                summary = client.request("/api/spend/summary?" + query)
+                with self._bounded_read_lock:
+                    summary = client.request("/api/spend/summary?" + query)
                 health = self._safe_request("/api/spend/health", client=client)
             return {"ok": True, "summary": summary, "health": health}
         except DesktopError as exc:

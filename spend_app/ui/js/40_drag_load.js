@@ -355,18 +355,8 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     }
   }
   usageInFlight++;
-  let analyticsPromise = null;
-  const runParallelAnalytics =
-    !!state.report &&
-    !restart &&
-    typeof loadH9Analytics === "function" &&
-    apiHas("fetch_analytics_summary") &&
-    !(state.h9View === "detail" && state.h9Entity);
   try {
     if (apiAvailable()) {
-      if (runParallelAnalytics) {
-        analyticsPromise = loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
-      }
       const res = await window.pywebview.api.fetch_usage(targetPeriod, targetMachine, restart);
       if (request !== usageRequest) return;
       if (res && res.ok) {
@@ -374,11 +364,11 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
         renderReport(res.report, !paintedFromCache && animateChart);
         if (typeof checkSuggestedPlan === "function") checkSuggestedPlan();
         if (state.diagnosticsOpen && typeof loadDiagnostics === "function") loadDiagnostics(true);
-        if (!runParallelAnalytics && typeof loadH9Analytics === "function") {
+        if (typeof loadH9Analytics === "function") {
           if (state.h9View === "detail" && state.h9Entity) {
             if (!state.diagnosticsOpen) loadH9Detail(restart);
           } else {
-            loadH9Analytics(false);
+            loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
           }
         }
       } else {
@@ -390,7 +380,6 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
         document.getElementById("liveText").textContent = "Unavailable";
         showFirstLoadFailure(errParts.code || "");
       }
-      if (analyticsPromise) await analyticsPromise;
     }
   } catch (err) {
     if (request !== usageRequest) return;

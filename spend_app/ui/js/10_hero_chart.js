@@ -412,6 +412,13 @@ function paintHeroText(data, animate = true) {
   if (animate) {
     animateHeroNumber(total.valueUsd, hasEvents, unavailable);
   } else {
+    cancelAnimationFrame(heroAnimId);
+    heroAnimId = 0;
+    if (!unavailable) {
+      state.displayedUsd = hasEvents && Number.isFinite(Number(total.valueUsd))
+        ? Math.max(0, Number(total.valueUsd))
+        : 0;
+    }
     document.getElementById("heroValue").textContent = unavailable
       ? "Unavailable"
       : hasEvents
