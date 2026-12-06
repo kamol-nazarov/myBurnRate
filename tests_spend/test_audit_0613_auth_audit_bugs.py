@@ -207,6 +207,8 @@ def test_d13_muse_race_guard_suppresses_disabled_muse_source(tmp_path):
             "toolKey": "muse",
         }
 
-    # Verify sources_by_provider map in quotas.poll_quotas includes muse -> muse_local
-    src = inspect.getsource(poll_quotas)
-    assert '"muse": "muse_local"' in src
+    # Verify _PROVIDER_TO_SOURCE used by quotas.poll_quotas maps muse -> muse_local
+    from spend_app import quotas
+
+    assert quotas._PROVIDER_TO_SOURCE.get("muse") == "muse_local"
+    assert "_PROVIDER_TO_SOURCE" in inspect.getsource(poll_quotas)
