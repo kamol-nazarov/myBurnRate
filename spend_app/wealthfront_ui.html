@@ -3367,6 +3367,27 @@ html.is-comfortable .quick-plan-banner { padding: 11px 12px; }
 .period-bar.is-more-active .period-indicator {
   opacity: 0;
 }
+.period-bar.is-more-active .period-pill {
+  color: var(--ink-secondary);
+  font-weight: 560;
+}
+.period-bar.is-more-active .period-pill:hover {
+  color: var(--ink);
+}
+.hero.is-switching .balance-value,
+.hero.is-switching .hero-stats,
+.hero.is-switching .hero-mini-chart,
+.hero.is-switching .hero-summary {
+  opacity: 0.58;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hero .balance-value,
+  .hero .hero-stats,
+  .hero .hero-mini-chart,
+  .hero .hero-summary {
+    transition: opacity 0.14s ease;
+  }
+}
 .h9-more-btn {
   appearance: none;
   flex-shrink: 0;
@@ -6803,12 +6824,37 @@ function getSeriesPoints(report) {
   return [];
 }
 
+const H9_WINDOW_TITLES = {
+  "15m": "Last 15 min",
+  "30m": "Last 30 min",
+  "1h": "Last hour",
+  "3h": "Last 3 hours",
+  "6h": "Last 6 hours",
+  "12h": "Last 12 hours",
+  "1d": "Today",
+  "1w": "Last 7 days",
+  "1mo": "Last 30 days",
+  "mtd": "This month",
+  "ytd": "Year to date",
+  "all": "All time"
+};
+
+function isMoreWindowActive() {
+  return !!(
+    typeof H9_MAIN_WINDOWS !== "undefined" &&
+    apiHas("fetch_analytics_summary") &&
+    state.analyticsWindow &&
+    !H9_MAIN_WINDOWS.has(state.analyticsWindow)
+  );
+}
+
 function h9ScopeKey(tool = state.tool) {
   return JSON.stringify([state.analyticsWindow, state.machine, tool || "all"]);
 }
 
 function filteredHeroSummary() {
-  return state.tool !== "all" && state.h9SummaryScope === h9ScopeKey()
+  const wantsSummary = state.tool !== "all" || isMoreWindowActive();
+  return wantsSummary && state.h9SummaryScope === h9ScopeKey()
     ? state.h9Summary
     : null;
 }
@@ -6859,13 +6905,17 @@ function renderChart(animate = false) {
     wrap._chartScope = scope;
     wrap._scrubIdx = null;
   }
-  const filtered = state.tool !== "all";
+  const filtered = state.tool !== "all" || isMoreWindowActive();
   const summary = filteredHeroSummary();
+  if (filtered && !summary && wrap._coords && wrap._coords.length) {
+    // Keep previous timeline softly dimmed while the new More/filtered summary loads.
+    return;
+  }
   const flat = filtered
     ? !!summary?.totals && Number(summary.totals.records || 0) === 0
     : reportIsEmpty(state.report);
   const measured = flat ? [] : filtered ? filteredHeroSeries(summary) : getSeriesPoints(state.report);
-  const noSeries = !flat && !!state.report && state.report.scope !== "unavailable" && measured.length < 2;
+  const noSeries = !flat && (!filtered || !!summary) && !!state.report && state.report.scope !== "unavailable" && measured.length < 2;
   wrap.classList.toggle("no-series", noSeries);
   const hasUsd = !filtered || flat || measured.some(point =>
     point.cumulativeUsd != null && (point.cumulativeTokens > 0 || point.cumulativeUsd !== 0)
@@ -7126,6 +7176,13 @@ function paintHeroText(data, animate = true) {
   if (animate) {
     animateHeroNumber(total.valueUsd, hasEvents, unavailable);
   } else {
+    cancelAnimationFrame(heroAnimId);
+    heroAnimId = 0;
+    if (!unavailable) {
+      state.displayedUsd = hasEvents && Number.isFinite(Number(total.valueUsd))
+        ? Math.max(0, Number(total.valueUsd))
+        : 0;
+    }
     document.getElementById("heroValue").textContent = unavailable
       ? "Unavailable"
       : hasEvents
@@ -7158,8 +7215,9 @@ function paintHeroText(data, animate = true) {
   document.getElementById("heroMeta").textContent = `${syncText} · ${freshness}`;
   document.getElementById("footerStatus").textContent =
     `Click a provider for its tokens and models${data.timezone ? " · " + data.timezone : ""}`;
-  document.getElementById("heroTitle").textContent =
-    ({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend";
+  document.getElementById("heroTitle").textContent = isMoreWindowActive()
+    ? (H9_WINDOW_TITLES[state.analyticsWindow] || "Spend")
+    : (({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend");
 
   const warn = data.scope === "unavailable" || data.scope === "local-fallback";
   const badge = document.getElementById("liveBadge");
@@ -7937,7 +7995,7 @@ function renderReport(data, animateChart = false) {
   setOnboardingChrome(!providers.length);
   renderPlans(data, ordinary);
   updateGlanceBar(data, providers);
-  if (typeof h9SyncHeroFromFilter === "function" && state.tool && state.tool !== "all") h9SyncHeroFromFilter();
+  if (typeof h9SyncHeroFromFilter === "function" && ((state.tool && state.tool !== "all") || (typeof isMoreWindowActive === "function" && isMoreWindowActive()))) h9SyncHeroFromFilter();
   if (!providers.length) {
     renderOnboarding();
     return;
@@ -9219,24 +9277,57 @@ function showFirstLoadFailure(code = "") {
 }
 
 let usageRequest = 0;
+let usageInFlight = 0;
+const USAGE_CACHE_TTL_MS = 20000;
+const usageReportCache = new Map();
 
-async function loadUsage(restart = false, animateChart = false) {
+function setHeroSwitching(active) {
+  const hero = document.getElementById("heroSection");
+  if (!hero) return;
+  hero.classList.toggle("is-switching", !!active);
+  if (active) hero.setAttribute("aria-busy", "true");
+  else if (!hero.classList.contains("is-loading")) hero.removeAttribute("aria-busy");
+}
+
+function clearClientViewCaches() {
+  usageReportCache.clear();
+  if (typeof h9SummaryCache !== "undefined") h9SummaryCache.clear();
+}
+
+async function loadUsage(restart = false, animateChart = false, opts = {}) {
+  if (opts.background && (usageInFlight > 0 || state.h9InFlight > 0)) return;
+  if (restart) clearClientViewCaches();
   const request = ++usageRequest;
+  const targetPeriod = state.period;
+  const targetMachine = state.machine || "all";
+  const cacheKey = JSON.stringify([targetPeriod, targetMachine]);
   const btn = document.getElementById("refreshBtn");
   btn.classList.add("spinning");
+  let paintedFromCache = false;
+  if (opts.fromSwitch && !restart) {
+    const cached = usageReportCache.get(cacheKey);
+    if (cached && (Date.now() - cached.at) < USAGE_CACHE_TTL_MS) {
+      paintedFromCache = true;
+      renderReport(cached.report, animateChart);
+    } else {
+      setHeroSwitching(true);
+    }
+  }
+  usageInFlight++;
   try {
     if (apiAvailable()) {
-      const res = await window.pywebview.api.fetch_usage(state.period, state.machine, restart);
+      const res = await window.pywebview.api.fetch_usage(targetPeriod, targetMachine, restart);
       if (request !== usageRequest) return;
       if (res && res.ok) {
-        renderReport(res.report, animateChart);
+        usageReportCache.set(cacheKey, { at: Date.now(), report: res.report });
+        renderReport(res.report, !paintedFromCache && animateChart);
         if (typeof checkSuggestedPlan === "function") checkSuggestedPlan();
         if (state.diagnosticsOpen && typeof loadDiagnostics === "function") loadDiagnostics(true);
         if (typeof loadH9Analytics === "function") {
           if (state.h9View === "detail" && state.h9Entity) {
             if (!state.diagnosticsOpen) loadH9Detail(restart);
           } else {
-            loadH9Analytics(false);
+            loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
           }
         }
       } else {
@@ -9255,7 +9346,11 @@ async function loadUsage(restart = false, animateChart = false) {
     showLoadError(null, "Could not refresh usage");
     showFirstLoadFailure("");
   } finally {
-    if (request === usageRequest) btn.classList.remove("spinning");
+    usageInFlight = Math.max(0, usageInFlight - 1);
+    if (request === usageRequest) {
+      btn.classList.remove("spinning");
+      if (!state.h9InFlight) setHeroSwitching(false);
+    }
   }
 }
 
@@ -13722,14 +13817,21 @@ document.addEventListener("keydown", (e) => {
 });
 document.querySelectorAll(".period-pill").forEach(btn => {
   btn.addEventListener("click", () => {
-    state.period = btn.dataset.period;
-    document.querySelectorAll(".period-pill").forEach(b => b.classList.toggle("active", b === btn));
+    const nextPeriod = btn.dataset.period;
+    const nextWindow = h9WindowForPeriod(nextPeriod);
+    if (nextPeriod === state.period && nextWindow === state.analyticsWindow && !isMoreWindowActive()) return;
+    state.period = nextPeriod;
+    state.analyticsWindow = nextWindow;
+    document.querySelectorAll(".period-pill").forEach(b => {
+      const on = b === btn;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
     updatePeriodIndicator();
     if (apiAvailable()) window.pywebview.api.save_period(state.period);
-    state.analyticsWindow = h9WindowForPeriod(state.period);
     if (apiHas("save_analytics_window")) window.pywebview.api.save_analytics_window(state.analyticsWindow);
     renderH9Ranges();
-    loadUsage(false, true);
+    loadUsage(false, true, { fromSwitch: true });
   });
 });
 document.getElementById("tabBtn").addEventListener("click", () => {
@@ -13887,32 +13989,102 @@ function h9MatchToolKey(providerKey, toolKey) {
   return pk.startsWith(tk + "-");
 }
 
+const H9_SUMMARY_CACHE_TTL_MS = 20000;
+const h9SummaryCache = new Map();
+
 function h9SyncHeroFromFilter(redrawChart = true) {
   const report = state.report;
   const list = document.getElementById("providerList");
   if (!report || !list) return;
   const activeTool = state.tool && state.tool !== "all" ? state.tool : null;
+  const moreActive = isMoreWindowActive();
   list.querySelectorAll(".provider-item").forEach(item => {
     item.hidden = !!(activeTool && !h9MatchToolKey(item.dataset.key, activeTool));
   });
-  if (!activeTool) {
+  if (!activeTool && !moreActive) {
     paintHeroText(report, false);
     paintSummary(report);
   } else {
     const summary = filteredHeroSummary();
+    document.getElementById("heroTitle").textContent = moreActive
+      ? (H9_WINDOW_TITLES[state.analyticsWindow] || "Spend")
+      : (({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend");
+    if (!summary && moreActive) {
+      if (redrawChart) renderChart(false);
+      return;
+    }
     const totals = summary?.totals;
     if (heroAnimId) { cancelAnimationFrame(heroAnimId); heroAnimId = 0; }
+    const records = Number(totals?.records || 0);
     const val = h9Finite(totals?.trackedValue) ?? h9Finite(totals?.knownValue);
     if (val != null) state.displayedUsd = val;
-    document.getElementById("heroValue").textContent = h9Usd(val);
+    document.getElementById("heroValue").textContent =
+      totals && records === 0 ? "$0.00" : h9Usd(val);
     document.getElementById("subtotalPill").style.display =
-      totals?.trackedValue == null && val != null ? "" : "none";
-    document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
-    const toolObj = state.h9KnownTools.find(t => t.key === activeTool);
-    document.getElementById("heroTokensContext").textContent = `filtered to ${toolObj?.name || activeTool}`;
+      records > 0 && totals?.trackedValue == null && val != null ? "" : "none";
+    if (activeTool) {
+      document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
+      const toolObj = state.h9KnownTools.find(t => t.key === activeTool);
+      document.getElementById("heroTokensContext").textContent = `filtered to ${toolObj?.name || activeTool}`;
+    } else if (totals && records === 0) {
+      document.getElementById("heroTokens").textContent = "No usage recorded this period";
+      document.getElementById("heroTokensContext").textContent = "";
+    } else {
+      const sumTools = (summary?.tools || []).filter(t => !t.organization);
+      const count = sumTools.length || getNormalizedProviders(report).filter(p => !p.organization).length;
+      document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
+      document.getElementById("heroTokensContext").textContent = count
+        ? `across ${count} ${count === 1 ? "provider" : "providers"}`
+        : "";
+    }
     document.getElementById("metricCache").textContent = totals?.cacheReusePct == null
       ? "—"
       : `${Math.round(Number(totals.cacheReusePct))}%`;
+    if (moreActive && summary) {
+      const win = summary.window || {};
+      const fromMs = Date.parse(win.from || "");
+      const toMs = Date.parse(win.to || "");
+      const spanHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
+        ? Math.max(1, (toMs - fromMs) / 3600000)
+        : null;
+      const hourly = H9_SHORT_WINDOWS.has(state.analyticsWindow);
+      const rateEl = document.getElementById("metricRate");
+      const rateNoteEl = document.getElementById("metricRateNote");
+      if (rateNoteEl) rateNoteEl.textContent = hourly ? "per hour" : "per day";
+      if (rateEl) {
+        if (records === 0 && totals?.trackedValue === 0) {
+          rateEl.textContent = "$0.00";
+        } else if (val != null && spanHours != null) {
+          const perVal = hourly ? (val / spanHours) : (val / spanHours) * 24;
+          rateEl.textContent = fmtMoney(perVal, true, true) + (totals?.trackedValue == null ? "+" : "");
+        } else {
+          rateEl.textContent = "—";
+        }
+      }
+      const plansEl = document.getElementById("metricPlans");
+      const plansNoteEl = document.getElementById("metricPlansNote");
+      if (plansEl && plansNoteEl) {
+        if (state.machine !== "all") {
+          plansEl.textContent = "—";
+          plansNoteEl.textContent = "all computers";
+        } else if (activeTool) {
+          plansEl.textContent = "—";
+          plansNoteEl.textContent = "all tools";
+        } else {
+          const subs = Array.isArray(summary.subscriptions) ? summary.subscriptions : [];
+          const monthlyTotal = subs.reduce((acc, s) => acc + (planMonthlyEquiv(s) || 0), 0);
+          const spanDays = spanHours != null ? (spanHours / 24) : null;
+          const accrued = monthlyTotal > 0 && spanDays != null ? monthlyTotal * (spanDays / 30) : 0;
+          if (accrued > 0 && val != null && records > 0) {
+            plansEl.textContent = fmtMultiple(val / accrued) + (totals?.trackedValue == null ? "+" : "");
+            plansNoteEl.textContent = "of plan cost";
+          } else {
+            plansEl.textContent = "—";
+            plansNoteEl.textContent = monthlyTotal === 0 ? "no plans set" : "no plan data";
+          }
+        }
+      }
+    }
   }
   if (redrawChart) renderChart(false);
 }
@@ -13945,7 +14117,9 @@ function renderH9Ranges() {
   if (periodBar) {
     periodBar.classList.toggle("is-more-active", hasAnalytics && !isMain);
     periodBar.querySelectorAll(".period-pill").forEach(b => {
-      b.classList.toggle("active", (!hasAnalytics || isMain) && b.dataset.period === state.period);
+      const on = (!hasAnalytics || isMain) && b.dataset.period === state.period;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
     });
   }
   if (moreBtn) {
@@ -14734,25 +14908,39 @@ function renderH9Summary(data) {
   h9SyncHeroFromFilter();
 }
 
-async function loadH9Analytics(showErrors = false) {
+async function loadH9Analytics(showErrors = false, opts = {}) {
   if (!apiHas("fetch_analytics_summary")) return;
   const ctrls = document.getElementById("h9Controls");
   if (ctrls) ctrls.hidden = false;
   renderH9Ranges();
   const requestScope = h9ScopeKey();
   const reqId = ++state.h9Request;
+  const cached = opts.fromSwitch ? h9SummaryCache.get(requestScope) : null;
+  if (cached && (Date.now() - cached.at) < H9_SUMMARY_CACHE_TTL_MS) {
+    state.h9SummaryScope = requestScope;
+    if (cached.health) state.h9Health = cached.health;
+    renderH9Summary(cached.summary);
+  } else if (opts.fromSwitch && isMoreWindowActive()) {
+    setHeroSwitching(true);
+    h9SyncHeroFromFilter(false);
+  }
+  state.h9InFlight = (state.h9InFlight || 0) + 1;
   try {
     const res = await window.pywebview.api.fetch_analytics_summary(state.analyticsWindow, state.tool || "all", state.machine || "all");
     if (reqId !== state.h9Request || requestScope !== h9ScopeKey()) return;
     if (res && res.ok && res.summary) {
       state.h9SummaryScope = requestScope;
       if (res.health) state.h9Health = res.health;
+      h9SummaryCache.set(requestScope, { at: Date.now(), summary: res.summary, health: res.health || null });
       renderH9Summary(res.summary);
     } else if (showErrors && res && res.error) {
       showToast(res.error);
     }
   } catch (err) {
     if (showErrors) showToast("Analytics could not be loaded");
+  } finally {
+    state.h9InFlight = Math.max(0, (state.h9InFlight || 1) - 1);
+    if (reqId === state.h9Request && !usageInFlight) setHeroSwitching(false);
   }
 }
 
@@ -14873,8 +15061,10 @@ function setH9Window(winKey) {
   if (state.h9View === "detail" && state.h9Entity) {
     const { kind, key, tool } = state.h9Entity;
     openH9Detail(kind, key, { preserveFocus: true, tool });
+  } else if (!H9_MAIN_WINDOWS.has(winKey) && state.report) {
+    loadH9Analytics(true, { fromSwitch: true });
   } else {
-    loadUsage(false, false);
+    loadUsage(false, true, { fromSwitch: true });
   }
 }
 
@@ -14890,8 +15080,23 @@ function setH9Tool(toolKey) {
 }
 
 function bindH9Events() {
-  document.getElementById("h9MoreRangeBtn")?.addEventListener("click", () => openH9RangePopover("h9MoreRangeBtn", false));
-  document.getElementById("h9DetailRangeBtn")?.addEventListener("click", () => openH9RangePopover("h9DetailRangeBtn", true));
+  const moreBtn = document.getElementById("h9MoreRangeBtn");
+  const detailRangeBtn = document.getElementById("h9DetailRangeBtn");
+  moreBtn?.addEventListener("click", () => openH9RangePopover("h9MoreRangeBtn", false));
+  detailRangeBtn?.addEventListener("click", () => openH9RangePopover("h9DetailRangeBtn", true));
+  [
+    [moreBtn, "h9MoreRangeBtn", false],
+    [detailRangeBtn, "h9DetailRangeBtn", true]
+  ].forEach(([el, id, includeMain]) => {
+    el?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const pop = document.getElementById("h9RangePopover");
+        if (!pop?.classList.contains("open")) openH9RangePopover(id, includeMain);
+        else (pop.querySelector(".scope-opt.selected") || pop.querySelector(".scope-opt"))?.focus();
+      }
+    });
+  });
   document.getElementById("h9RangeBackdrop")?.addEventListener("click", () => closeH9RangePopover(true));
   const rPop = document.getElementById("h9RangePopover");
   if (rPop) {
@@ -15127,17 +15332,22 @@ async function boot() {
     if (init.quickPeekHotkey && typeof init.quickPeekHotkey === "object" && typeof applyHotkeyState === "function") {
       applyHotkeyState(init.quickPeekHotkey);
     }
-    document.querySelectorAll(".period-pill").forEach(b => b.classList.toggle("active", b.dataset.period === state.period));
+    document.querySelectorAll(".period-pill").forEach(b => {
+      const on = b.dataset.period === state.period;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
     updatePeriodIndicator();
+    if (typeof renderH9Ranges === "function") renderH9Ranges();
     if (typeof applyHudDensity === "function") applyHudDensity(init.hudDensity || "compact", false);
   }
   reportEffectiveTheme();
   await loadUsage(false, true);
   setInterval(() => {
-    if (!document.hidden) loadUsage(false, false);
+    if (!document.hidden) loadUsage(false, false, { background: true });
   }, 15000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadUsage(false, false);
+    if (!document.hidden) loadUsage(false, false, { background: true });
   });
 }
 

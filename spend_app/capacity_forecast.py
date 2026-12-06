@@ -768,23 +768,21 @@ def _model_label(model_key: str) -> str:
     return display_model(model_key)
 
 
-def majority_model_names(connection, now: datetime) -> dict[str, str]:
-    """Most-used measured model per tool over the last 24 hours.
+def _compute_majority_model_names(connection, now: datetime) -> dict[str, str]:
+    from spend_app.timeutil import epoch_micros
 
-    A strict majority is not required. The model is named only when it was
-    in ``usage_events`` and it is the unique top count. A tie keeps the
-    subscription name rather than picking a model arbitrarily.
-    """
-    if not _table_exists(connection, "usage_events"):
-        return {}
+    cutoff_us = epoch_micros(now - DAY)
+    # Use occurred_epoch_us + unary +tool_key so SQLite walks idx_usage_events_epoch
+    # over the last 24h instead of scanning all history via idx_usage_events_tool_model.
     rows = connection.execute(
         """
         SELECT tool_key, model_key, COUNT(*) AS n
         FROM usage_events
-        WHERE occurred_at >= ? AND source NOT IN (?, ?)
-        GROUP BY tool_key, model_key
+        WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ?
+          AND source NOT IN (?, ?)
+        GROUP BY +tool_key, model_key
         """,
-        (_iso(now - DAY), *sorted(ORGANIZATION_SOURCES)),
+        (cutoff_us, *sorted(ORGANIZATION_SOURCES)),
     ).fetchall()
     grouped: dict[str, list[tuple[int, str]]] = {}
     for row in rows:
@@ -800,6 +798,35 @@ def majority_model_names(connection, now: datetime) -> dict[str, str]:
         if len(leaders) == 1:
             names[tool] = _model_label(leaders[0])
     return names
+
+
+def majority_model_names(connection, now: datetime) -> dict[str, str]:
+    """Most-used measured model per tool over the last 24 hours.
+
+    A strict majority is not required. The model is named only when it was
+    in ``usage_events`` and it is the unique top count. A tie keeps the
+    subscription name rather than picking a model arbitrarily.
+    """
+    if not _table_exists(connection, "usage_events"):
+        return {}
+    from spend_app import aggregate
+    from spend_app.db import has_usage_cache_revisions
+
+    if isinstance(connection, sqlite3.Connection) and has_usage_cache_revisions(connection):
+        rev_stamp = tuple(
+            connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM usage_cache_revisions"
+            ).fetchone()
+        )
+        now_minute = int(now.timestamp()) // 60
+        key = (aggregate._connection_identity(connection), rev_stamp, now_minute)
+        cached = aggregate._memo(
+            "majority_model_names",
+            key,
+            lambda: tuple(_compute_majority_model_names(connection, now).items()),
+        )
+        return dict(cached)
+    return _compute_majority_model_names(connection, now)
 
 
 def _destination_name(cards, provider_key: str, models: dict[str, str]) -> str | None:

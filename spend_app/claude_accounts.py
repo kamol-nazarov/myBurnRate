@@ -192,15 +192,17 @@ def _harness_children(root: Path) -> list[Path]:
         entries.sort(key=_mtime, reverse=True)
         entries = entries[:MAX_HARNESS_SCAN_ENTRIES]
     entries.sort(key=lambda entry: entry.name)
+    from spend_app.connection_paths import _entry_kind
+
     found: list[Path] = []
     for entry in entries:
         try:
-            if not entry.is_dir(follow_symlinks=False):
+            if _entry_kind(entry) != "dir":
                 continue
         except OSError:
             continue
         child = Path(entry.path)
-        if not _plain_dir(child) or not _plain_state_file(child / ".claude.json"):
+        if not _plain_state_file(child / ".claude.json"):
             continue
         found.append(child)
         if len(found) >= MAX_HARNESS_CHILDREN:

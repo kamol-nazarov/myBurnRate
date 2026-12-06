@@ -60,12 +60,37 @@ function getSeriesPoints(report) {
   return [];
 }
 
+const H9_WINDOW_TITLES = {
+  "15m": "Last 15 min",
+  "30m": "Last 30 min",
+  "1h": "Last hour",
+  "3h": "Last 3 hours",
+  "6h": "Last 6 hours",
+  "12h": "Last 12 hours",
+  "1d": "Today",
+  "1w": "Last 7 days",
+  "1mo": "Last 30 days",
+  "mtd": "This month",
+  "ytd": "Year to date",
+  "all": "All time"
+};
+
+function isMoreWindowActive() {
+  return !!(
+    typeof H9_MAIN_WINDOWS !== "undefined" &&
+    apiHas("fetch_analytics_summary") &&
+    state.analyticsWindow &&
+    !H9_MAIN_WINDOWS.has(state.analyticsWindow)
+  );
+}
+
 function h9ScopeKey(tool = state.tool) {
   return JSON.stringify([state.analyticsWindow, state.machine, tool || "all"]);
 }
 
 function filteredHeroSummary() {
-  return state.tool !== "all" && state.h9SummaryScope === h9ScopeKey()
+  const wantsSummary = state.tool !== "all" || isMoreWindowActive();
+  return wantsSummary && state.h9SummaryScope === h9ScopeKey()
     ? state.h9Summary
     : null;
 }
@@ -116,13 +141,17 @@ function renderChart(animate = false) {
     wrap._chartScope = scope;
     wrap._scrubIdx = null;
   }
-  const filtered = state.tool !== "all";
+  const filtered = state.tool !== "all" || isMoreWindowActive();
   const summary = filteredHeroSummary();
+  if (filtered && !summary && wrap._coords && wrap._coords.length) {
+    // Keep previous timeline softly dimmed while the new More/filtered summary loads.
+    return;
+  }
   const flat = filtered
     ? !!summary?.totals && Number(summary.totals.records || 0) === 0
     : reportIsEmpty(state.report);
   const measured = flat ? [] : filtered ? filteredHeroSeries(summary) : getSeriesPoints(state.report);
-  const noSeries = !flat && !!state.report && state.report.scope !== "unavailable" && measured.length < 2;
+  const noSeries = !flat && (!filtered || !!summary) && !!state.report && state.report.scope !== "unavailable" && measured.length < 2;
   wrap.classList.toggle("no-series", noSeries);
   const hasUsd = !filtered || flat || measured.some(point =>
     point.cumulativeUsd != null && (point.cumulativeTokens > 0 || point.cumulativeUsd !== 0)
@@ -383,6 +412,13 @@ function paintHeroText(data, animate = true) {
   if (animate) {
     animateHeroNumber(total.valueUsd, hasEvents, unavailable);
   } else {
+    cancelAnimationFrame(heroAnimId);
+    heroAnimId = 0;
+    if (!unavailable) {
+      state.displayedUsd = hasEvents && Number.isFinite(Number(total.valueUsd))
+        ? Math.max(0, Number(total.valueUsd))
+        : 0;
+    }
     document.getElementById("heroValue").textContent = unavailable
       ? "Unavailable"
       : hasEvents
@@ -415,8 +451,9 @@ function paintHeroText(data, animate = true) {
   document.getElementById("heroMeta").textContent = `${syncText} · ${freshness}`;
   document.getElementById("footerStatus").textContent =
     `Click a provider for its tokens and models${data.timezone ? " · " + data.timezone : ""}`;
-  document.getElementById("heroTitle").textContent =
-    ({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend";
+  document.getElementById("heroTitle").textContent = isMoreWindowActive()
+    ? (H9_WINDOW_TITLES[state.analyticsWindow] || "Spend")
+    : (({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend");
 
   const warn = data.scope === "unavailable" || data.scope === "local-fallback";
   const badge = document.getElementById("liveBadge");

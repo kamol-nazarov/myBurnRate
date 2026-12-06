@@ -56,8 +56,23 @@ _FILE_QUARANTINED: dict = {}
 # Lets a 15-second pass read and reconcile only newly appended turns instead of
 # re-parsing 100–300 MB files from byte 0.
 _TAIL_MIN_BYTES = 256 * 1024
-_TAIL_MAX_ENTRIES = 64
+_TAIL_MAX_ENTRIES = 12
+_TAIL_MAX_OBS_PER_FILE = 512
 _TAIL_STATE: OrderedDict[tuple, dict] = OrderedDict()
+_CLAUDE_SKIP_DIRS = frozenset(
+    {
+        "tool-results",
+        "memory",
+        "workflows",
+        "session-env",
+        "todos",
+        "file-history",
+        "debug",
+        "shell-snapshots",
+        "paste-cache",
+        "cache",
+    }
+)
 
 
 def clear_cache(db_path: Path | str | None = None) -> None:
@@ -109,7 +124,21 @@ def _build_tail_state(
     partial: bool,
     parsed_lines: int,
     latest_time: datetime | None,
+    retired_events: int = 0,
 ) -> dict:
+    # Bound retained observations/scope per active transcript so 500 MB sessions
+    # (20,000+ turns) don't pin ~80 MB in RAM. Any older turn that somehow sees
+    # a late revision still merges against its persisted usage_keys record.
+    if len(observations) > _TAIL_MAX_OBS_PER_FILE:
+        excess = len(observations) - _TAIL_MAX_OBS_PER_FILE
+        retired_events += excess
+        keys_to_drop = list(observations.keys())[:excess]
+        for k in keys_to_drop:
+            observations.pop(k, None)
+    if len(known_scope) > _TAIL_MAX_OBS_PER_FILE:
+        excess_scope = len(known_scope) - _TAIL_MAX_OBS_PER_FILE
+        for k in list(known_scope.keys())[:excess_scope]:
+            known_scope.pop(k, None)
     return {
         "ino": ino,
         "ctime_ns": ctime_ns,
@@ -123,6 +152,7 @@ def _build_tail_state(
         "partial": partial,
         "parsed_lines": parsed_lines,
         "latest_time": latest_time,
+        "retired_events": retired_events,
     }
 
 
@@ -158,11 +188,15 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                 if hashlib.blake2b(first, digest_size=16).hexdigest() == tail["prefix_hash"]:
                     raw_handle.seek(tail["offset"])
                     delta_health = SourceHealth()
-                    new_records = []
                     offset = tail["offset"]
                     line_num = tail["line_number"]
                     last_ended_nl = True
                     saw_bytes = False
+                    observations = dict(tail["observations"])
+                    known_scope = dict(tail["known_scope"])
+                    session = dict(tail["session"])
+                    touched: set[str] = set()
+                    delta_parsed_lines = 0
                     for raw_line in raw_handle:
                         saw_bytes = True
                         offset += len(raw_line)
@@ -175,20 +209,19 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                             health=delta_health,
                         )
                         if record is not None:
-                            new_records.append(record)
+                            delta_parsed_lines += 1
+                            touched.update(
+                                reduce_records_into(
+                                    (record,),
+                                    delta_health,
+                                    path.stem,
+                                    observations=observations,
+                                    known_scope=known_scope,
+                                    session=session,
+                                )
+                            )
                     if saw_bytes and last_ended_nl:
-                        delta_parsed_lines = delta_health.parsed
-                        observations = dict(tail["observations"])
-                        known_scope = dict(tail["known_scope"])
-                        session = dict(tail["session"])
-                        touched = reduce_records_into(
-                            new_records,
-                            delta_health,
-                            path.stem,
-                            observations=observations,
-                            known_scope=known_scope,
-                            session=session,
-                        )
+                        delta_health.parsed = delta_parsed_lines
                         changed_events = [observations[k] for k in touched]
                         latest_time = tail["latest_time"]
                         for ev in changed_events:
@@ -197,6 +230,8 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                         total_unusable = tail["unusable"] + delta_health.quarantined + delta_health.skipped
                         total_partial = tail["partial"] or delta_health.partial
                         total_parsed_lines = tail["parsed_lines"] + delta_parsed_lines
+                        retired_events = int(tail.get("retired_events", 0))
+                        total_events = retired_events + len(observations)
                         next_tail = _build_tail_state(
                             ino=ino,
                             ctime_ns=ctime_ns,
@@ -210,11 +245,12 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                             partial=total_partial,
                             parsed_lines=total_parsed_lines,
                             latest_time=latest_time,
+                            retired_events=retired_events,
                         )
                         return (
                             session,
                             changed_events,
-                            len(observations),
+                            total_events,
                             total_unusable,
                             total_partial,
                             delta_parsed_lines,
@@ -225,12 +261,16 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
         except Exception:
             pass
 
-    # Full parse path (also seeds tail state for large clean newline-terminated files).
+    # Full parse path: stream one JSONL record at a time into the reducer so
+    # 100–600 MB transcripts never accumulate full prompt/tool dicts in RAM.
     health = SourceHealth()
-    records = []
+    observations: dict = {}
+    known_scope: dict = {}
+    session: dict = {}
     prefix_buf = bytearray()
     offset = 0
     line_num = 0
+    parsed_lines = 0
     last_ended_nl = True
     with open_binary_read_only(path) as raw_handle:
         for raw_line in raw_handle:
@@ -246,19 +286,15 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                 health=health,
             )
             if record is not None:
-                records.append(record)
-    parsed_lines = health.parsed
-    observations: dict = {}
-    known_scope: dict = {}
-    session: dict = {}
-    reduce_records_into(
-        records,
-        health,
-        path.stem,
-        observations=observations,
-        known_scope=known_scope,
-        session=session,
-    )
+                parsed_lines += 1
+                reduce_records_into(
+                    (record,),
+                    health,
+                    path.stem,
+                    observations=observations,
+                    known_scope=known_scope,
+                    session=session,
+                )
     health.parsed = parsed_lines
     events = list(observations.values())
     unusable = health.quarantined + health.skipped
@@ -402,7 +438,10 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
                         _TAIL_STATE.popitem(last=False)
 
     paths_resolved = bool(APPROVED_ROOT.get())
-    for file_name in sorted(adapter_files(session_glob)):
+    resolved_parents: dict[Path, Path] = {}
+    from spend_app.connection_paths import _resolve
+
+    for file_name in sorted(adapter_files(session_glob, skip_dirs=_CLAUDE_SKIP_DIRS)):
         path = Path(file_name)
         try:
             stat = stat_path(path)
@@ -412,11 +451,22 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         tool_key = lanes.get(session_id, PRIMARY_KEY)
         # Only a non-default lane enters the cache identity: a file that moves lanes is
         # re-parsed once (its rows are updated in place), every other file keeps its cache.
+        if paths_resolved:
+            key_path = path
+            key_resolved = True
+        else:
+            parent = path.parent
+            resolved_parent = resolved_parents.get(parent)
+            if resolved_parent is None:
+                resolved_parent = _resolve(parent, strict=False)
+                resolved_parents[parent] = resolved_parent
+            key_path = resolved_parent / path.name
+            key_resolved = True
         cache_key = cache_identity(
             database_path,
-            path,
+            key_path,
             PARSER_VERSION if tool_key == PRIMARY_KEY else f"{PARSER_VERSION}+{tool_key}",
-            resolved=paths_resolved,
+            resolved=key_resolved,
         )
         with _CACHE_LOCK:
             cached = _FILE_SIGNATURES.get(cache_key)

@@ -1,5 +1,6 @@
 """HUD reads: live meters first, bounded recorded-usage statistics separately."""
 
+import bisect
 import calendar
 from collections import defaultdict
 from datetime import UTC, datetime, time, timedelta
@@ -13,7 +14,7 @@ from spend_app.capacity_forecast import (
     apply_forecasts,
     load_pace_samples,
 )
-from spend_app.db import connect_readonly, usage_cache_revision
+from spend_app.db import connect_readonly, has_usage_cache_revisions, usage_cache_revision
 from spend_app.native_usage import ORGANIZATION_SOURCES
 from spend_app.pricing import snapshot_pricing
 from spend_app.sync import list_machines
@@ -53,6 +54,39 @@ MODEL_WORDS = {"glm": "GLM", "gpt": "GPT", "oss": "OSS", "deepseek": "DeepSeek",
 WINDOW_LENGTHS = {"5h": timedelta(hours=5), "weekly": timedelta(days=7)}
 
 
+def _compact_burn_rows(rows_by_tool: dict[str, list[tuple]], cuts: tuple[int, ...]) -> dict[str, list[tuple]]:
+    """Fold settled per-event tuples into exact per-(cutpoint, model) sums.
+
+    Because every open quota window start (and today_start when present) is in
+    ``cuts``, summing within each cutpoint interval produces identical totals
+    to retaining every raw event while shrinking the memo entry from tens of
+    megabytes to a few kilobytes.
+    """
+    compacted: dict[str, list[tuple]] = {}
+    for tool, tool_rows in rows_by_tool.items():
+        if not tool_rows:
+            compacted[tool] = []
+            continue
+        totals: dict[tuple[int, str], list[int]] = {}
+        for when, model, cache_read, new_input, out in tool_rows:
+            idx = bisect.bisect_right(cuts, when) - 1
+            if idx < 0:
+                idx = 0
+            key = (cuts[idx], model)
+            acc = totals.get(key)
+            if acc is None:
+                totals[key] = [cache_read, new_input, out]
+            else:
+                acc[0] += cache_read
+                acc[1] += new_input
+                acc[2] += out
+        compacted[tool] = [
+            (bucket_us, model, acc[0], acc[1], acc[2])
+            for (bucket_us, model), acc in totals.items()
+        ]
+    return compacted
+
+
 def _fetch_open_lane_burn_rows(
     connection,
     capacity: list[dict],
@@ -83,6 +117,12 @@ def _fetch_open_lane_burn_rows(
         since = min(since, floor_since)
     tools = tuple(sorted({tool for provider_key, *_ in lanes for tool in _burn_tools(provider_key)}))
     cutoff = max(since, now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1))
+    since_us = epoch_micros(since)
+    cutoff_us = epoch_micros(cutoff)
+    raw_cuts = {epoch_micros(start) for *_, start in lanes}
+    if floor_since is not None:
+        raw_cuts.add(epoch_micros(floor_since))
+    cuts = tuple(sorted({c for c in raw_cuts if c < cutoff_us} | {since_us}))
     key = (
         aggregate._connection_identity(connection),
         *( (memo_tag,) if memo_tag else () ),
@@ -90,9 +130,14 @@ def _fetch_open_lane_burn_rows(
         tools,
         since,
         cutoff,
+        cuts,
         _usage_fingerprint(connection, since, cutoff),
     )
-    settled = aggregate._memo("hud_burn_rows", key, lambda: _burn_rows(connection, tools, since, cutoff, machine))
+    settled = aggregate._memo(
+        "hud_burn_rows",
+        key,
+        lambda: _compact_burn_rows(_burn_rows(connection, tools, since, cutoff, machine), cuts),
+    )
     recent = _burn_rows(connection, tools, cutoff, now, machine)
     return lanes, {tool: settled[tool] + recent[tool] for tool in tools}
 
@@ -395,11 +440,13 @@ def window_burn(connection, capacity: list[dict], *, now: datetime, today_start:
 def _usage_fingerprint(connection, start: datetime, end: datetime) -> tuple:
     """Identity of the rows in ``[start, end)``.
 
-    Token sums are part of the key. A revision of an existing row does not
-    move the count, the max id, or the ingest stamp, and the settled burn
-    would otherwise keep the old tokens. The usage revision also catches
-    model or machine corrections whose token totals did not change.
+    When ``usage_cache_revisions`` triggers are active (all current databases),
+    every insert, update, and delete on ``usage_events`` and
+    ``unpriced_usage_events`` increments the affected hour bucket(s), avoiding
+    a ~200 MB table-page scan on every cached HUD read.
     """
+    if has_usage_cache_revisions(connection):
+        return ("rev", usage_cache_revision(connection, start, end))
     bounds = (epoch_micros(start), epoch_micros(end))
     usage = connection.execute(
         "SELECT COUNT(*), MAX(id), MAX(ingested_at), SUM(input_tokens), "
@@ -421,17 +468,71 @@ def _usage_fingerprint(connection, start: datetime, end: datetime) -> tuple:
 def _burn_rows(connection, tools, start: datetime, end: datetime, machine: str) -> dict[str, list[tuple]]:
     """(epoch_us, model, cache reads, fresh input + cache writes, output) per tool."""
     rows: dict[str, list[tuple]] = {}
-    for tool in tools:
-        events = [*aggregate._load_events(connection, start, end, tool, machine),
-                  *aggregate._load_unpriced_events(connection, start, end, tool, machine)]
-        rows[tool] = [
-            (int(event["occurred_epoch_us"]), str(event.get("model_key") or "unknown"),
-             int(event.get("cached_input_tokens") or 0),
-             aggregate._fresh(event) + int(event.get("cache_write_tokens") or 0),
-             int(event.get("output_tokens") or 0))
-            for event in events
-            if event.get("source") not in ORGANIZATION_SOURCES
-        ]
+    start_us = epoch_micros(start)
+    end_us = epoch_micros(end)
+    if start_us >= end_us or not tools:
+        return {tool: [] for tool in tools}
+    cursor_sources = tuple(aggregate._CURSOR_EVENT_SOURCE_SET)
+    cursor_marks = ",".join("?" for _ in cursor_sources)
+    has_reconcilable = (
+        connection.execute(
+            "SELECT 1 FROM usage_events "
+            "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ? "
+            f"AND (organization_scope IS NOT NULL OR source IN ({cursor_marks})) LIMIT 1",
+            (start_us, end_us, *cursor_sources),
+        ).fetchone()
+        is not None
+    )
+    if has_reconcilable:
+        for tool in tools:
+            events = [*aggregate._load_events(connection, start, end, tool, machine),
+                      *aggregate._load_unpriced_events(connection, start, end, tool, machine)]
+            rows[tool] = [
+                (int(event["occurred_epoch_us"]), str(event.get("model_key") or "unknown"),
+                 int(event.get("cached_input_tokens") or 0),
+                 aggregate._fresh(event) + int(event.get("cache_write_tokens") or 0),
+                 int(event.get("output_tokens") or 0))
+                for event in events
+                if event.get("source") not in ORGANIZATION_SOURCES
+            ]
+        return rows
+    # Fast column-projected single-range path: one idx_usage_events_epoch scan
+    # partitioned by tool_key in Python instead of N per-tool queries that let
+    # SQLite choose idx_usage_events_tool_model and scan full tool history.
+    tool_set = set(tools)
+    rows = {tool: [] for tool in tools}
+    org_sources = ORGANIZATION_SOURCES
+    filter_machine = machine != "all"
+    row_machine = aggregate.row_machine_id
+    for sql in (
+        "SELECT tool_key, occurred_epoch_us, model_key, input_tokens, cached_input_tokens, "
+        "cache_write_tokens, output_tokens, raw_id, source FROM usage_events "
+        "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ?",
+        "SELECT tool_key, occurred_epoch_us, model_key, input_tokens, cached_input_tokens, "
+        "cache_write_tokens, output_tokens, raw_id, source FROM unpriced_usage_events AS staged "
+        "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ? "
+        "AND NOT EXISTS (SELECT 1 FROM usage_events AS priced WHERE priced.raw_id = staged.raw_id)",
+    ):
+        cur = connection.cursor()
+        cur.row_factory = None
+        cur.execute(sql, (start_us, end_us))
+        for tool_key, when_us, model_key, inp, cached, cache_write, out, raw_id, source in cur:
+            if tool_key not in tool_set or source in org_sources:
+                continue
+            if filter_machine and row_machine(raw_id) != machine:
+                continue
+            cached_int = int(cached or 0)
+            fresh = max(int(inp or 0) - cached_int, 0)
+            rows[tool_key].append(
+                (
+                    int(when_us),
+                    str(model_key or "unknown"),
+                    cached_int,
+                    fresh + int(cache_write or 0),
+                    int(out or 0),
+                )
+            )
+        cur.close()
     return rows
 
 

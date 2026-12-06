@@ -38,13 +38,20 @@ INGESTED_HARNESSES = {"grok", "openrouter"}
 # through_seq is stored before the JSON column, so listing it is a few
 # milliseconds; updated_at sits after the JSON and would walk every overflow
 # page (about 0.1 s per scan on a 1 GB store).
-MAX_PROJECTION_CACHE_ENTRIES = 512
+MAX_PROJECTION_CACHE_ENTRIES = 64
 _PROJECTION_CACHE: OrderedDict[tuple[object, str], tuple[object, tuple[UsageRow, ...]]] = OrderedDict()
+_OVERLAP_TOKEN_CACHE: OrderedDict[tuple[str, tuple], tuple] = OrderedDict()
+_MAX_OVERLAP_TOKEN_CACHE_ENTRIES = 16
+# (db_identity, resolved_traycer_db) -> (context_sig, {fact_id: raw_tuple}, committed_seen_count)
+_FACTS_COMMITTED: OrderedDict[tuple[str, str], tuple[tuple, dict[str, tuple], int]] = OrderedDict()
+_MAX_FACTS_COMMITTED_DBS = 8
 _VERSION_COLUMNS = ("through_seq", "updated_at")
 
 
 def reset_projection_cache() -> None:
     _PROJECTION_CACHE.clear()
+    _OVERLAP_TOKEN_CACHE.clear()
+    _FACTS_COMMITTED.clear()
 
 
 def projection_index(connection: sqlite3.Connection) -> list[tuple[str, object]] | None:
@@ -100,13 +107,60 @@ def _table_names(connection: sqlite3.Connection) -> set[str]:
     return {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
-def parse_facts(path: Path, *, observations: bool = False) -> list | None:
-    """Return parsed fact rows, or None when this database is not the facts ledger."""
+def _fact_tuple_to_observation(raw: tuple):
+    (
+        fact_id, occurred_ms, chat_id, harness, model, completeness,
+        uncached, cache_read, cache_create, output, reasoning, cost, provenance, tui_session,
+    ) = raw
+    harness = str(harness or "").strip().lower()
+    if not harness or str(completeness or "") == "absent":
+        return None
+    timestamp_ms = number(occurred_ms)
+    if timestamp_ms <= 0 or not fact_id:
+        return None
+    fresh = int(number(uncached))
+    cached = int(number(cache_read))
+    writes = int(number(cache_create))
+    produced = int(number(output))
+    if fresh == 0 and cached == 0 and writes == 0 and produced == 0:
+        return None
+    tool = HARNESS_TOOLS.get(harness, harness)
+    session = str(tui_session).strip() if tui_session else ""
+    if not session and chat_id:
+        session = f"traycer:{chat_id}"
+    reported = cost if str(provenance or "") == "providerReported" else 0
+    from spend_app.adapters.event_identity import Observation
+    from dataclasses import replace
+
+    row = UsageRow(
+        source=SOURCE,
+        tool_key=tool,
+        model_key=fact_model(harness, str(model or "unknown")),
+        occurred_at=datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC),
+        session_id=session or None,
+        project=str(chat_id) if chat_id else None,
+        input_tokens=fresh + cached,
+        cached_input_tokens=cached,
+        cache_write_tokens=writes,
+        cache_write_1h_tokens=0,
+        output_tokens=produced,
+        reasoning_tokens=int(number(reasoning)) or None,
+        cost_usd=positive_cost(reported),
+        raw_id=stable_id("traycer-fact", str(fact_id)),
+        unclassified_tokens=0,
+        telemetry_complete=str(completeness or "") == "measured",
+    )
+    logical = stable_id("traycer-fact", str(fact_id))
+    return Observation(replace(row, raw_id=logical), (row.raw_id,), timestamp_ms, "traycer-facts")
+
+
+def _fetch_raw_facts(path: Path) -> list[tuple] | None:
+    """Return raw fact tuples, or None when this database is not the facts ledger."""
     connection = sqlite_read_only(path)
     try:
         if "usage_analytics_facts" not in _table_names(connection):
             return None
-        fetched = connection.execute(
+        return connection.execute(
             """
             SELECT fact_id, occurred_at, chat_id, harness_id, model, usage_completeness,
                    uncached_input_tokens, cache_read_input_tokens, cache_creation_tokens,
@@ -116,51 +170,18 @@ def parse_facts(path: Path, *, observations: bool = False) -> list | None:
         ).fetchall()
     finally:
         connection.close()
+
+
+def parse_facts(path: Path, *, observations: bool = False) -> list | None:
+    """Return parsed fact rows, or None when this database is not the facts ledger."""
+    fetched = _fetch_raw_facts(path)
+    if fetched is None:
+        return None
     rows = []
-    for (
-        fact_id, occurred_ms, chat_id, harness, model, completeness,
-        uncached, cache_read, cache_create, output, reasoning, cost, provenance, tui_session,
-    ) in fetched:
-        harness = str(harness or "").strip().lower()
-        if not harness or str(completeness or "") == "absent":
-            continue
-        timestamp_ms = number(occurred_ms)
-        if timestamp_ms <= 0 or not fact_id:
-            continue
-        fresh = int(number(uncached))
-        cached = int(number(cache_read))
-        writes = int(number(cache_create))
-        produced = int(number(output))
-        if fresh == 0 and cached == 0 and writes == 0 and produced == 0:
-            continue
-        tool = HARNESS_TOOLS.get(harness, harness)
-        session = str(tui_session).strip() if tui_session else ""
-        if not session and chat_id:
-            session = f"traycer:{chat_id}"
-        reported = cost if str(provenance or "") == "providerReported" else 0
-        from spend_app.adapters.event_identity import Observation
-        from dataclasses import replace
-        row = UsageRow(
-            source=SOURCE,
-            tool_key=tool,
-            model_key=fact_model(harness, str(model or "unknown")),
-            occurred_at=datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC),
-            session_id=session or None,
-            project=str(chat_id) if chat_id else None,
-            input_tokens=fresh + cached,
-            cached_input_tokens=cached,
-            cache_write_tokens=writes,
-            cache_write_1h_tokens=0,
-            output_tokens=produced,
-            reasoning_tokens=int(number(reasoning)) or None,
-            cost_usd=positive_cost(reported),
-            raw_id=stable_id("traycer-fact", str(fact_id)),
-            unclassified_tokens=0,
-            telemetry_complete=str(completeness or "") == "measured",
-        )
-        logical = stable_id("traycer-fact", str(fact_id))
-        observation = Observation(replace(row, raw_id=logical), (row.raw_id,), timestamp_ms, "traycer-facts")
-        rows.append(observation if observations else observation.row)
+    for raw in fetched:
+        observation = _fact_tuple_to_observation(raw)
+        if observation is not None:
+            rows.append(observation if observations else observation.row)
     return rows
 
 
@@ -216,23 +237,43 @@ def covered_sessions(database_path: Path | None, session_ids: set[str] | None = 
 def drop_native_duplicates(connection: sqlite3.Connection) -> None:
     for table in ("usage_events", "unpriced_usage_events"):
         try:
+            # Literal 'traycer_local' enables SQLite's partial index idx_*_traycer_session.
             connection.execute(
                 f"""
                 DELETE FROM {table}
-                WHERE source=?
+                WHERE source = 'traycer_local'
                   AND session_id IS NOT NULL
                   AND tool_key != 'opencode'
                   AND EXISTS (
                       SELECT 1 FROM {table} native
                       WHERE native.session_id = {table}.session_id
                         AND (native.tool_key = {table}.tool_key OR native.tool_key LIKE {table}.tool_key || '-%')
-                        AND native.source != ?
+                        AND native.source != 'traycer_local'
                   )
-                """,
-                (SOURCE, SOURCE),
+                """
             )
         except sqlite3.OperationalError:
             continue
+
+
+def _usage_revision_fingerprint(connection: sqlite3.Connection, tables: set[str]) -> tuple | None:
+    """Cheap O(1) fingerprint of usage_events / unpriced_usage_events mutations."""
+    if "usage_cache_revisions" not in tables:
+        return None
+    rev_count, rev_sum = connection.execute(
+        "SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM usage_cache_revisions"
+    ).fetchone()
+    max_usage_id = (
+        connection.execute("SELECT COALESCE(MAX(id), 0) FROM usage_events").fetchone()[0]
+        if "usage_events" in tables
+        else 0
+    )
+    max_unpriced_id = (
+        connection.execute("SELECT COALESCE(MAX(id), 0) FROM unpriced_usage_events").fetchone()[0]
+        if "unpriced_usage_events" in tables
+        else 0
+    )
+    return (int(rev_count or 0), int(rev_sum or 0), int(max_usage_id or 0), int(max_unpriced_id or 0))
 
 
 def _traycer_native_overlap_token(database_path: Path | None) -> tuple | None:
@@ -246,27 +287,38 @@ def _traycer_native_overlap_token(database_path: Path | None) -> tuple | None:
         return None
     try:
         tables = _table_names(connection)
+        rev_fp = _usage_revision_fingerprint(connection, tables)
+        cache_id = (str(path.resolve()), rev_fp) if rev_fp is not None else None
+        if cache_id is not None:
+            cached = _OVERLAP_TOKEN_CACHE.get(cache_id)
+            if cached is not None:
+                _OVERLAP_TOKEN_CACHE.move_to_end(cache_id)
+                return cached
         has_native_dup = False
         opencode_markers = []
         for table in ("usage_events", "unpriced_usage_events"):
             if table not in tables:
                 continue
             if not has_native_dup:
+                # Literal 'traycer_local' + DISTINCT uses covering partial index idx_*_traycer_session
+                # and probes each distinct Traycer session once instead of every event row.
                 hit = connection.execute(
                     f"""
-                    SELECT 1 FROM {table} t
-                    WHERE t.source=?
-                      AND t.session_id IS NOT NULL
-                      AND t.tool_key != 'opencode'
-                      AND EXISTS (
-                          SELECT 1 FROM {table} n
-                          WHERE n.session_id = t.session_id
-                            AND (n.tool_key = t.tool_key OR n.tool_key LIKE t.tool_key || '-%')
-                            AND n.source != ?
-                      )
+                    SELECT 1 FROM (
+                        SELECT DISTINCT session_id, tool_key
+                        FROM {table}
+                        WHERE source = 'traycer_local'
+                          AND session_id IS NOT NULL
+                          AND tool_key != 'opencode'
+                    ) t
+                    WHERE EXISTS (
+                        SELECT 1 FROM {table} n
+                        WHERE n.session_id = t.session_id
+                          AND (n.tool_key = t.tool_key OR n.tool_key LIKE t.tool_key || '-%')
+                          AND n.source != 'traycer_local'
+                    )
                     LIMIT 1
-                    """,
-                    (SOURCE, SOURCE),
+                    """
                 ).fetchone()
                 if hit is not None:
                     has_native_dup = True
@@ -274,8 +326,7 @@ def _traycer_native_overlap_token(database_path: Path | None) -> tuple | None:
                 row[0]
                 for row in connection.execute(
                     f"SELECT DISTINCT session_id FROM {table} "
-                    "WHERE source=? AND tool_key='opencode' AND session_id IS NOT NULL",
-                    (SOURCE,),
+                    "WHERE source = 'traycer_local' AND tool_key = 'opencode' AND session_id IS NOT NULL"
                 )
             ]
             if oc_sessions:
@@ -292,7 +343,13 @@ def _traycer_native_overlap_token(database_path: Path | None) -> tuple | None:
                     count_sum += int(c or 0)
                     max_id = max(max_id, int(m or 0))
                 opencode_markers.append((table, count_sum, max_id))
-        return (has_native_dup, tuple(opencode_markers))
+        result = (has_native_dup, tuple(opencode_markers))
+        if cache_id is not None:
+            _OVERLAP_TOKEN_CACHE[cache_id] = result
+            _OVERLAP_TOKEN_CACHE.move_to_end(cache_id)
+            while len(_OVERLAP_TOKEN_CACHE) > _MAX_OVERLAP_TOKEN_CACHE_ENTRIES:
+                _OVERLAP_TOKEN_CACHE.popitem(last=False)
+        return result
     except sqlite3.Error:
         return None
     finally:
@@ -603,6 +660,9 @@ def parse_database(path: Path, *, database_path=None, observations=False, issues
     return rows if observations else [o.row for o in rows]
 
 
+_DEFAULT_PARSE_DATABASE = parse_database
+
+
 def ingest(
     *,
     database_path: Path,
@@ -615,6 +675,7 @@ def ingest(
     db_files = [path for path in iter_databases(database_glob) if path.is_file()]
     cache_key = None
     current = None
+    overlap_token = None
     if db_files:
         try:
             overlap_token = _traycer_native_overlap_token(database_path)
@@ -632,16 +693,63 @@ def ingest(
             cache_key = None
             current = None
 
+    # Incremental facts diff: when app-assets.db appends a few facts while Traycer
+    # is running, only reconcile & persist the newly added/modified facts instead
+    # of probing usage_keys for all 5,000+ historical facts on every 15-second pass.
+    db_path_obj = Path(database_path)
+    try:
+        db_st = db_path_obj.stat()
+        db_file_id = (str(db_path_obj.resolve()), db_st.st_dev, db_st.st_ino)
+    except OSError:
+        db_file_id = None
+    fact_context = (
+        db_file_id,
+        unchanged.signature([], pricing),
+        grok_covered_from.isoformat() if grok_covered_from is not None else None,
+        overlap_token[1] if overlap_token is not None else None,
+    )
+    can_diff_facts = (
+        db_file_id is not None
+        and overlap_token is not None
+        and not overlap_token[0]
+        and parse_database is _DEFAULT_PARSE_DATABASE
+    )
+
     usage_rows: list[UsageRow] = []
     files = 0
     mirrored = 0
+    skipped_committed = 0
     issues, observations = [], []
     parsed_all = []
     candidate_sessions: set[str] = set()
+    pending_facts_commit: list[tuple[tuple[str, str], dict[str, tuple], int]] = []
     for path in db_files:
         files += 1
         try:
-            parsed = parse_database(path, database_path=database_path, observations=True, issues=issues)
+            raw_facts = _fetch_raw_facts(path) if can_diff_facts else None
+            if raw_facts is not None:
+                facts_key = (str(db_path_obj.resolve()), str(path.resolve()))
+                cached_entry = _FACTS_COMMITTED.get(facts_key)
+                prev_map = (
+                    cached_entry[1]
+                    if cached_entry is not None and cached_entry[0] == fact_context
+                    else None
+                )
+                next_map: dict[str, tuple] = {}
+                parsed = []
+                for raw in raw_facts:
+                    fid = str(raw[0] or "")
+                    if fid:
+                        next_map[fid] = raw
+                    if prev_map is not None and fid and prev_map.get(fid) == raw:
+                        skipped_committed += 1
+                        continue
+                    obs = _fact_tuple_to_observation(raw)
+                    if obs is not None:
+                        parsed.append(obs)
+                pending_facts_commit.append((facts_key, next_map, len(next_map)))
+            else:
+                parsed = parse_database(path, database_path=database_path, observations=True, issues=issues)
         except (OSError, ValueError, sqlite3.DatabaseError):
             issues.append("traycer_source_unavailable_or_incompatible")
             continue
@@ -669,32 +777,54 @@ def ingest(
         observations.append(observation)
     from spend_app.adapters.event_identity import reconcile
 
+    need_drop_dups = overlap_token is None or bool(overlap_token[0])
+
     def prepare(connection, _rows):
         nonlocal mirrored
-        drop_native_duplicates(connection)
+        if need_drop_dups:
+            drop_native_duplicates(connection)
+        if not observations:
+            return []
         rows = reconcile(connection, observations, issues)
         opencode = [row for row in rows if row.tool_key == "opencode" and row.session_id]
-        duplicated = reconcile_opencode_mirrors(
-            connection, {row.session_id for row in opencode}, opencode
-        )
-        mirrored += sum(row.raw_id in duplicated for row in opencode)
-        return [row for row in rows if row.raw_id not in duplicated]
+        if opencode:
+            duplicated = reconcile_opencode_mirrors(
+                connection, {row.session_id for row in opencode}, opencode
+            )
+            mirrored += sum(row.raw_id in duplicated for row in opencode)
+            return [row for row in rows if row.raw_id not in duplicated]
+        return rows
 
     result = persist_rows(
         database_path=database_path,
         pricing=pricing,
         source=SOURCE,
         usage_rows=usage_rows, issues=issues,
-        prepare=prepare,
+        prepare=prepare if (need_drop_dups or observations) else None,
     )
     output = {
         **result,
         "files": files,
         "issues": sorted(set(issues)),
-        "eventsSeen": len(usage_rows),
+        "eventsSeen": len(usage_rows) + skipped_committed,
         "mirroredGrokEvents": mirrored,
         "unclassifiedEvents": sum(not row.telemetry_complete for row in usage_rows),
     }
+    if pending_facts_commit and not output["issues"]:
+        # Re-read overlap_after so next pass's context_sig matches current opencode markers.
+        overlap_after = _traycer_native_overlap_token(database_path)
+        if overlap_after is not None and not overlap_after[0]:
+            committed_ctx = (
+                db_file_id,
+                unchanged.signature([], pricing),
+                grok_covered_from.isoformat() if grok_covered_from is not None else None,
+                overlap_after[1],
+            )
+            for facts_key, next_map, count in pending_facts_commit:
+                _FACTS_COMMITTED[facts_key] = (committed_ctx, next_map, count)
+                _FACTS_COMMITTED.move_to_end(facts_key)
+                while len(_FACTS_COMMITTED) > _MAX_FACTS_COMMITTED_DBS:
+                    _FACTS_COMMITTED.popitem(last=False)
     if db_files and not output["issues"]:
         try:
             overlap_after = _traycer_native_overlap_token(database_path)

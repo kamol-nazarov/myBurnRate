@@ -377,6 +377,9 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     worker = collector.CollectorWorker(settings) if collector.enabled() else None
     scheduler = CollectionScheduler(worker=worker, database_path=settings.database_path)
     last_maintenance_mono = float("-inf")
+    last_prune_mono = float("-inf")
+    in_process_passes = 0
+    prune_interval_seconds = 300.0
 
     local_ingest_interval = {
         "seconds": settings.local_ingest_interval_seconds,
@@ -386,7 +389,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     }
 
     def local_ingest_jobs() -> None:
-        nonlocal last_maintenance_mono
+        nonlocal last_maintenance_mono, last_prune_mono, in_process_passes
         if scheduler.collection_stopping.is_set():
             return
         # Collection is not gated on viewers: an unwatched machine keeps its
@@ -442,23 +445,29 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         if scheduler.collection_stopping.is_set():
             return
         pass_finished(timings, _failed_sources(settings.database_path, timings), time.perf_counter() - began)
-        try:
-            from spend_app.db import (
-                prune_automatic_backups,
-                prune_quotas,
-                prune_retention_tables,
-                prune_usage_changes,
-            )
-
-            with connect(settings.database_path) as connection:
-                prune_ingest_runs(connection)
-                prune_quotas(connection)
-                prune_usage_changes(connection)
-                prune_retention_tables(connection)
-            prune_automatic_backups(settings.database_path.parent / "backups")
-        except Exception as exc:
-            errors.append(exc)
         now_mono = time.monotonic()
+        if now_mono - last_prune_mono >= prune_interval_seconds:
+            last_prune_mono = now_mono
+            try:
+                from spend_app.db import (
+                    prune_automatic_backups,
+                    prune_quotas,
+                    prune_retention_tables,
+                    prune_usage_changes,
+                )
+
+                with connect(settings.database_path) as connection:
+                    prune_ingest_runs(connection)
+                    prune_quotas(connection)
+                    prune_usage_changes(connection)
+                    prune_retention_tables(connection)
+                prune_automatic_backups(settings.database_path.parent / "backups")
+            except Exception as exc:
+                errors.append(exc)
+        if not is_central and worker is None:
+            in_process_passes += 1
+            if in_process_passes == 1 or in_process_passes % collector._WORKER_TRIM_PASS_INTERVAL == 0:
+                collector._trim_process_memory()
         if now_mono - last_maintenance_mono >= MAINTENANCE_INTERVAL_SECONDS:
             last_maintenance_mono = now_mono
             try:

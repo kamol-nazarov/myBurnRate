@@ -44,7 +44,7 @@ def session_id_for_path(path: Path) -> str:
     return path.stem.lower()
 
 
-from spend_app.connection_paths import is_plain_dir as _plain_dir
+from spend_app.connection_paths import _entry_kind, is_plain_dir as _plain_dir
 
 
 def _session_ids(config_dir: Path) -> set[str]:
@@ -59,7 +59,7 @@ def _session_ids(config_dir: Path) -> set[str]:
                 if index >= MAX_SESSION_ENV_ENTRIES:
                     break
                 name = entry.name.lower()
-                if _UUID.match(name) and _plain_dir(root / entry.name):
+                if _UUID.match(name) and _entry_kind(entry) == "dir":
                     found.add(name)
     except OSError:
         pass

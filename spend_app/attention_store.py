@@ -73,15 +73,46 @@ def quota_fact(row, provenance, now, *, eligible_scope=True):
     return item
 
 
+def _latest_quota_row(connection, provider: str, limit_key: str) -> dict | None:
+    """Return latest row for ``(provider, limit_key)`` preferring non-sync rows.
+
+    Uses ``idx_quotas_lane_polled(provider_key, limit_key, polled_at DESC, id DESC)``
+    to avoid scanning tens of thousands of historical quota rows every 30s while
+    keeping exact timestamp + id tie-breaking across mixed ISO offsets.
+    """
+    for clause in ("AND source NOT LIKE 'sync:%'", ""):
+        candidates = [
+            dict(r)
+            for r in connection.execute(
+                f"SELECT * FROM quotas WHERE provider_key=? AND limit_key=? {clause} "
+                "ORDER BY polled_at DESC, id DESC LIMIT 8",
+                (provider, limit_key),
+            )
+        ]
+        if candidates:
+            def _rank(row: dict) -> tuple[float, int]:
+                ts = stamp(row.get("polled_at"))
+                return (ts.timestamp() if ts is not None else float("-inf"), int(row.get("id") or 0))
+            return max(candidates, key=_rank)
+    return None
+
+
 def quota_facts(connection, config, now):
-    # Each subquery seeks a declared provider/window in the existing unique index.
+    # Each lookup seeks a declared provider/window in idx_quotas_lane_polled on real SQLite.
     pairs = [(provider, key) for provider, limits in REQUIRED_LIMITS.items() for key, _label in limits]
-    query = " UNION ALL ".join(
-        "SELECT * FROM (SELECT * FROM quotas WHERE provider_key=? AND limit_key=? "
-        "ORDER BY (source LIKE 'sync:%'), julianday(polled_at) DESC, id DESC LIMIT 1)"
-        for _ in pairs
-    )
-    rows = [dict(r) for r in connection.execute(query, tuple(x for pair in pairs for x in pair))]
+    if isinstance(connection, sqlite3.Connection):
+        rows = []
+        for provider, key in pairs:
+            found = _latest_quota_row(connection, provider, key)
+            if found is not None:
+                rows.append(found)
+    else:
+        query = " UNION ALL ".join(
+            "SELECT * FROM (SELECT * FROM quotas WHERE provider_key=? AND limit_key=? "
+            "ORDER BY (source LIKE 'sync:%'), julianday(polled_at) DESC, id DESC LIMIT 1)"
+            for _ in pairs
+        )
+        rows = [dict(r) for r in connection.execute(query, tuple(x for pair in pairs for x in pair))]
     provenance = meta(connection, codex_quota.KEY, {})
     # Reuse the released Codex scope/pool/freshness mask, restricted to these latest rows.
     # Its scope helper resolves configured path identity only; it does not discover/read telemetry.

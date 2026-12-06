@@ -30,7 +30,7 @@ from pathlib import Path
 from spend_app.adapters.common import failed_result, persist_rows, public_error
 from spend_app.adapters.event_identity import Observation
 from spend_app.adapters.local_common import read_jsonl_records
-from spend_app.connection_paths import adapter_files
+from spend_app.connection_paths import APPROVED_ROOT, _resolve, adapter_files
 from spend_app.db import initialize, upsert_session
 from spend_app.pricing import PricingEngine
 from spend_app.source_health import SourceHealth
@@ -137,13 +137,24 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
             _FILE_SIGNATURES[cache_key] = signature
             _FILE_COUNTS[cache_key] = count
 
+    paths_resolved = bool(APPROVED_ROOT.get())
+    resolved_parents: dict[Path, Path] = {}
     for file_name in sorted(adapter_files(session_glob)):
         path = Path(file_name)
         try:
             stat = stat_path(path)
         except OSError:
             continue
-        cache_key = cache_identity(database_path, path, PARSER_VERSION)
+        if paths_resolved:
+            key_path = path
+        else:
+            parent = path.parent
+            resolved_parent = resolved_parents.get(parent)
+            if resolved_parent is None:
+                resolved_parent = _resolve(parent, strict=False)
+                resolved_parents[parent] = resolved_parent
+            key_path = resolved_parent / path.name
+        cache_key = cache_identity(database_path, key_path, PARSER_VERSION, resolved=True)
         cached = _FILE_SIGNATURES.get(cache_key)
         try:
             signature = cached if file_cache.unchanged(cached, stat) else file_signature(path, stat)
