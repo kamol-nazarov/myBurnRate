@@ -23,14 +23,6 @@ ZERO = Decimal(0)
 MILLION = Decimal("1000000")
 
 
-@dataclass(frozen=True)
-class Component:
-    """One priced observation contribution."""
-
-    amount: Decimal
-    tokens: int = 0
-
-
 @dataclass
 class ValueSummary:
     """Accumulator for one window/scope of observations."""
@@ -92,10 +84,6 @@ class ValueSummary:
         return self.unpriced_events == 0 and self.incomplete_telemetry_events == 0
 
     @property
-    def any_amount_known(self) -> bool:
-        return self.usage_value is not None
-
-    @property
     def priced_subset_average_per_million(self) -> Decimal | None:
         """Mean reference $/Mtok over the priced subset only.
 
@@ -126,29 +114,6 @@ class ValueSummary:
             ),
             "measuredTokens": self.measured_tokens,
         }
-
-
-def ratio_lower_bound(numerator: Decimal, denominator: Decimal) -> dict:
-    """Reference-value / configured-cost with honest availability rules.
-
-    - positive numerator and positive complete denominator -> ``value`` with
-      basis ``ratio``;
-    - nonnegative numerator with a *complete* positive cost denominator and
-      partial reference coverage -> labeled ``lower_bound``;
-    - incomplete cost denominator or nonpositive/unknown parts -> the ratio is
-      ``unavailable`` rather than an automatic lower bound.
-
-    The denominator must be configured cost over the same interval as the
-    numerator; callers own that compatibility check.
-    """
-    if denominator <= 0:
-        return {"value": None, "basis": "unavailable", "reason": "no positive cost denominator"}
-    if numerator < 0:
-        return {"value": None, "basis": "unavailable", "reason": "unknown numerator"}
-    return {
-        "value": float(numerator / denominator),
-        "basis": "ratio",
-    }
 
 
 def ratio_with_coverage(summary: ValueSummary, denominator: Decimal, *, denominator_complete: bool = True) -> dict:

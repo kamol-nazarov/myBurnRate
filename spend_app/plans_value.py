@@ -20,13 +20,17 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 from itertools import chain
+import re
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from spend_app.pricing import PricingEngine, UnpricedModelError
+from spend_app.aggregate import _measured
 from spend_app.plans_value_groups import SUPPORTED_TOOLS, canonical_tool_key
+from spend_app.plans_value_periods import _inclusive_local_end
+from spend_app.pricing import PricingEngine, UnpricedModelError
 from spend_app.redact import redact
 from spend_app.source_evidence import source_reason_text
+from spend_app.timeutil import ensure_utc, iso_utc, parse_utc
 from spend_app.value_summary import ValueSummary, ratio_with_coverage
 
 UTC = timezone.utc
@@ -107,42 +111,22 @@ def _money_str(value: Decimal | None) -> str | None:
 
 
 def _iso(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return iso_utc(value) if value is not None else None
 
 
 def _parse_when(event: Mapping[str, Any]) -> datetime | None:
     when = event.get("when")
     if isinstance(when, datetime):
-        return when if when.tzinfo else when.replace(tzinfo=UTC)
+        return ensure_utc(when)
     raw = event.get("occurred_at")
-    if not raw:
-        return None
     if isinstance(raw, datetime):
-        return raw if raw.tzinfo else raw.replace(tzinfo=UTC)
-    text = str(raw).replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        return ensure_utc(raw)
+    return parse_utc(raw) if raw else None
 
 
 def measured_tokens(event: Mapping[str, Any]) -> int:
     """Token convention matching aggregate._measured (input includes cache reads)."""
-    input_tokens = int(event.get("input_tokens") or 0)
-    cached = int(event.get("cached_input_tokens") or 0)
-    fresh = max(input_tokens - cached, 0)
-    return (
-        cached
-        + fresh
-        + int(event.get("cache_write_tokens") or 0)
-        + int(event.get("output_tokens") or 0)
-        + int(event.get("unclassified_tokens") or 0)
-    )
+    return _measured(event)
 
 
 def is_api_only_source(source: str | None) -> bool:
@@ -294,8 +278,6 @@ def _collection_tool_keys(mapping: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def _collection_source_id(value: Any) -> str:
-    import re
-
     text = str(value or "").strip().lower()
     if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", text):
         return text
@@ -303,8 +285,6 @@ def _collection_source_id(value: Any) -> str:
 
 
 def _collection_source_label(value: Any, source: str) -> str:
-    import re
-
     text = str(value or "").strip()
     if not text or len(text) > 80 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()/+\-]{0,79}", text):
         return source.replace("_", " ").title()
@@ -335,7 +315,6 @@ def _collection_evidence(
     source_health: Any,
     *,
     tool_keys: tuple[str, ...] | list[str],
-    as_of: datetime | None = None,
 ) -> dict:
     """Project only relevant source lanes into one group's evidence.
 
@@ -345,7 +324,6 @@ def _collection_evidence(
     """
     wanted = {canonical_tool_key(str(key).strip().lower()) for key in tool_keys if key}
     sources: list[dict] = []
-    statuses: list[str] = []
     for row in source_health or ():
         mapping = row if isinstance(row, Mapping) else _as_mapping(row)
         if mapping.get("relevant") is False:
@@ -361,17 +339,12 @@ def _collection_evidence(
         status = str(mapping.get("status") or "unknown").lower()
         configured = str(mapping.get("configuredState") or "unknown").lower()
         freshness = _collection_freshness(mapping)
-        last_attempt = (
-            mapping.get("lastAttemptAt")
-        )
+        last_attempt = mapping.get("lastAttemptAt")
         last_success = mapping.get("lastSuccessAt")
         reason = _collection_safe_text(mapping.get("reason"))
         association = mapping.get("associationKey")
-        if association not in {canonical_tool_key(key) for key in row_tools}:
-            association = None
-        if association is None and row_tools:
-            canonical = {canonical_tool_key(key) for key in row_tools}
-            association = next(iter(canonical)) if len(canonical) == 1 else None
+        if association not in row_canonical:
+            association = next(iter(row_canonical)) if len(row_canonical) == 1 else None
         projected = {
             "source": source,
             "sourceLabel": _collection_source_label(mapping.get("sourceLabel"), source),
@@ -472,7 +445,6 @@ def _accumulate_events(
     exclusion_notes: list[dict] = []
     tool_tokens: dict[str, int] = {}
     unpriced_model_stats: dict[str, dict[str, int]] = {}
-    priced_model_refs: list[str] = []
 
     def note_exclusion(event: Mapping[str, Any], code: str, detail: str) -> None:
         exclusion_notes.append(
@@ -539,11 +511,6 @@ def _accumulate_events(
             continue
 
         summary.add_priced(amount, tokens, event=True)
-        if incomplete:
-            summary.incomplete_telemetry_events += 1
-        model = _model_key(event)
-        if model not in priced_model_refs:
-            priced_model_refs.append(model)
 
     return {
         "summary": summary,
@@ -553,7 +520,6 @@ def _accumulate_events(
         "exclusion_notes": exclusion_notes,
         "tool_tokens": tool_tokens,
         "unpriced_model_stats": unpriced_model_stats,
-        "priced_model_refs": priced_model_refs,
     }
 
 
@@ -773,7 +739,7 @@ def assemble_group_valuation(
         summary=summary,
         excluded_scope=accumulated["excluded_scope"],
     )
-    collection = _collection_evidence(source_health, tool_keys=tool_keys, as_of=as_of)
+    collection = _collection_evidence(source_health, tool_keys=tool_keys)
     coverage = _pricing_coverage_payload(
         summary=summary,
         usage_status=usage_status,
@@ -998,11 +964,9 @@ def assemble_plans_value_report(
     to_utc: datetime,
 ) -> dict:
     """Assemble the Plans & Value JSON response envelope."""
-    as_of = as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
-    from_utc = from_utc.replace(tzinfo=UTC) if from_utc.tzinfo is None else from_utc.astimezone(UTC)
-    to_utc = to_utc.replace(tzinfo=UTC) if to_utc.tzinfo is None else to_utc.astimezone(UTC)
-
-    from spend_app.plans_value_periods import _inclusive_local_end
+    as_of = ensure_utc(as_of)
+    from_utc = ensure_utc(from_utc)
+    to_utc = ensure_utc(to_utc)
 
     local_from = from_utc.astimezone(zone).date()
     local_end = _inclusive_local_end(from_utc, to_utc, zone)

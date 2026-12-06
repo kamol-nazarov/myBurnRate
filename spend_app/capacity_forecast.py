@@ -20,6 +20,7 @@ from spend_app.organization import ORGANIZATION_SOURCES
 from spend_app.timeutil import parse_utc
 
 KEY = "capacity_forecast.v1"
+BALANCE_PROVIDERS = ("openrouter", "deepseek")
 STALE_FLOOR_SECONDS = 300
 MAX_PROJECTION_HOURS = 3650 * 24
 TIGHT_HOURS = 12
@@ -234,7 +235,7 @@ def project_pace(
 
 
 def _sort_key(card: dict) -> tuple:
-    payg = 2 if card.get("providerKey") in ("openrouter", "deepseek") else 1 if card.get("isPayg") else 0
+    payg = 2 if card.get("providerKey") in BALANCE_PROVIDERS else 1 if card.get("isPayg") else 0
     forecast = card.get("forecast") or {}
     projected = forecast.get("projectedRunDry")
     if projected:

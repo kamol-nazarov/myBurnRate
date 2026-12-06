@@ -17,7 +17,6 @@ from spend_app.adapters.traycer_local import parse_database as parse_traycer
 from spend_app.aggregate import aggregate_entity, aggregate_summary
 from spend_app.db import connect
 from spend_app.pricing import PricingEngine, UnpricedModelError
-from spend_app.reference_rates import compute as compute_reference_cost
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,22 +271,23 @@ def test_unpriced_usage_is_idempotent_and_visible_without_fake_spend(tmp_path: P
     assert entity["tokens"] == 1_050
 
 
-def test_published_reference_rates_are_effective_dated() -> None:
-    cursor_value, cursor_rate = compute_reference_cost(
+def test_published_reference_rates_are_effective_dated(pricing_engine: PricingEngine) -> None:
+    cursor_at = datetime(2026, 8, 30, tzinfo=UTC)
+    cursor_rate = pricing_engine.resolve("cursor:grok-4.6", cursor_at)
+    cursor_value = pricing_engine.compute(
         model_key="cursor:grok-4.6",
-        occurred_at=datetime(2026, 8, 30, tzinfo=UTC),
+        occurred_at=cursor_at,
         input_tokens=1_000,
         cached_input_tokens=900,
         cache_write_tokens=0,
         output_tokens=100,
     )
-    assert cursor_rate is not None
     # Official Cursor rate: fresh 100 @ $2 + cached 900 @ $0.5 + out 100 @ $6 per MTok.
     assert float(cursor_value) == 0.00125
-    assert cursor_rate.label == "Cursor published usage rate"
+    assert cursor_rate.provider == "cursor"
     assert cursor_rate.source_url == "https://cursor.com/docs/models-and-pricing"
 
-    supergrok_value, supergrok_rate = compute_reference_cost(
+    supergrok_value = pricing_engine.compute(
         model_key="supergrok:grok-4.6",
         occurred_at=datetime(2026, 8, 12, tzinfo=UTC),
         input_tokens=200_000,
@@ -295,43 +295,34 @@ def test_published_reference_rates_are_effective_dated() -> None:
         cache_write_tokens=0,
         output_tokens=0,
     )
-    assert supergrok_rate is not None
     # xAI long-context tier applies at exactly 200k prompt tokens: $4/MTok.
     assert float(supergrok_value) == 0.8
 
     # GLM-5.3-Flash is priced from official listings only: Z.AI promo card and
     # the recorded official OpenRouter metadata, both through the promo
     # boundary 2026-09-09T16:00:00Z.
+    promo_at = datetime(2026, 8, 30, tzinfo=UTC)
     promo_kwargs = dict(
-        occurred_at=datetime(2026, 8, 30, tzinfo=UTC),
+        occurred_at=promo_at,
         input_tokens=1_000_000,
         cached_input_tokens=0,
         cache_write_tokens=0,
         output_tokens=1_000_000,
     )
-    zai_value, zai_rate = compute_reference_cost(model_key="opencode:glm-5.3-flash", **promo_kwargs)
-    assert zai_rate is not None
-    assert zai_rate.label == "Z.AI published rate"
+    zai_rate = pricing_engine.resolve("opencode:glm-5.3-flash", promo_at)
+    assert zai_rate.provider == "zai"
     assert zai_rate.source_url == "https://docs.z.ai/guides/overview/pricing.md"
-    assert float(zai_value) == 0.325
-    router_value, router_rate = compute_reference_cost(
-        model_key="openrouter:glm-5.3-flash", **promo_kwargs
-    )
-    assert router_rate is not None
+    assert float(pricing_engine.compute(model_key="opencode:glm-5.3-flash", **promo_kwargs)) == 0.325
+    router_rate = pricing_engine.resolve("openrouter:glm-5.3-flash", promo_at)
     assert router_rate.source_url == "https://openrouter.ai/api/v1/models?q=glm-5.3-flash"
-    assert float(router_value) == 0.325
+    assert float(pricing_engine.compute(model_key="openrouter:glm-5.3-flash", **promo_kwargs)) == 0.325
 
     # After the promo boundary: Z.AI strikes to list rates ($0.15 / $0.50),
     # while the OpenRouter promo row must not silently extend.
     after_kwargs = dict(promo_kwargs, occurred_at=datetime(2026, 9, 10, tzinfo=UTC))
-    list_value, list_rate = compute_reference_cost(
-        model_key="opencode:glm-5.3-flash", **after_kwargs
-    )
-    assert list_rate is not None
-    assert float(list_value) == 0.65
-    value, rate = compute_reference_cost(model_key="openrouter:glm-5.3-flash", **after_kwargs)
-    assert value is None
-    assert rate is None
+    assert float(pricing_engine.compute(model_key="opencode:glm-5.3-flash", **after_kwargs)) == 0.65
+    with pytest.raises(UnpricedModelError):
+        pricing_engine.compute(model_key="openrouter:glm-5.3-flash", **after_kwargs)
 
 
 def _opencode_sessions() -> list[dict]:

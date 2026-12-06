@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 
 from spend_app import __version__
 from spend_app.config import LOCAL_INGEST_INTERVAL_SECONDS
+from spend_app.timeutil import iso_utc as _iso, parse_utc as _parse
 
 LOG = logging.getLogger("burnrate.ingest")
 
@@ -78,20 +79,6 @@ def reset_state() -> None:
         _COLLECTION_RESUMED_MONO = None
         _HEARTBEAT.update(startedMono=None, finishedAt=None, seconds=None, slowest=[], failed=[], passes=0)
         _HUB_VERSION.update(checkedMono=None, version=None, build=None, refreshing=False)
-
-
-def _iso(moment: datetime) -> str:
-    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _parse(value) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def pass_started() -> None:

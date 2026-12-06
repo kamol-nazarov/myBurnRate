@@ -36,11 +36,8 @@ _COUNT_FIELDS = (
 
 
 def _epoch(value):
-    try:
-        when = parse_utc(value)
-        return epoch_micros(when) if when is not None else None
-    except (ValueError, OverflowError):
-        return None
+    when = parse_utc(value)
+    return epoch_micros(when) if when is not None else None
 
 
 def _reason(code, records):
@@ -203,7 +200,9 @@ def audit(database: Path, pricing: PricingEngine, *, now: datetime) -> dict:
                 row["model"],
                 {
                     "model": row["model"],
-                    **_current(row["model"], pricing, now),
+                    "currentRate": row["currentRate"],
+                    "canonicalModel": row["canonicalModel"],
+                    "sourceUrl": row["sourceUrl"],
                     **dict.fromkeys(_COUNT_FIELDS, 0),
                 },
             )

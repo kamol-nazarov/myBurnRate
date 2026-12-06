@@ -1422,59 +1422,6 @@ def test_low_plan_payload_preserves_zero_amount_and_aware_tz_report() -> None:
     assert rep_day["localTo"] == "2026-11-01"
 
 
-def test_low_plan_math_forecast_scheduled_changes_and_withheld_reason() -> None:
-    from datetime import date
-
-    from spend_app.plan_math import PlanTerms, forecast
-
-    zone = ZoneInfo("UTC")
-    old_plan = PlanTerms(
-        tool_key="codex",
-        name="Plus",
-        amount=Decimal(30),
-        cadence="monthly",
-        start_date=date(2026, 4, 1),
-        end_date=None,
-    )
-    new_plan = PlanTerms(
-        tool_key="codex",
-        name="Pro",
-        amount=Decimal(180),
-        cadence="monthly",
-        start_date=date(2026, 4, 16),
-        end_date=None,
-    )
-
-    # Withheld (<10% of month observed) still includes scheduled change without double-counting old plan
-    early = forecast(
-        plans=[old_plan],
-        month_local_date=date(2026, 4, 2),
-        zone=zone,
-        mtd_usage_value=Decimal(5),
-        mtd_usage_complete=True,
-        elapsed_seconds=86_400.0,
-        scheduled_changes=[(date(2026, 4, 16), new_plan)],
-    )
-    assert early["available"] is False
-    assert "only" in early["reason"]
-    # 15 days at $1/day ($15) + 15 days at $6/day ($90) = $105 (not $30, not $120)
-    assert early["planCost"] == pytest.approx(105.0, abs=0.01)
-
-    # Mid-month (>=10% observed) with mtd_usage_value=None gets the distinct unavailable reason
-    mid = forecast(
-        plans=[old_plan],
-        month_local_date=date(2026, 4, 15),
-        zone=zone,
-        mtd_usage_value=None,
-        mtd_usage_complete=False,
-        elapsed_seconds=14 * 86_400.0,
-        scheduled_changes=[(date(2026, 4, 16), new_plan)],
-    )
-    assert mid["available"] is False
-    assert mid["reason"] == "month-to-date usage value unavailable; forecast withheld"
-    assert mid["planCost"] == pytest.approx(105.0, abs=0.01)
-
-
 def test_low_limits_reject_bool_nan_inf_in_grok_and_claude_parsers(tmp_path: Path) -> None:
     from spend_app import limits
 

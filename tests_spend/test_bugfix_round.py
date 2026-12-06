@@ -311,7 +311,7 @@ def test_spoke_correction_preview_comes_from_hub(paired_clients):
 
 @pytest.mark.parametrize("first_month", [1, 4, 7, 10])
 def test_quarterly_plan_comparison_accrues_exact_calendar_quarter(first_month):
-    from spend_app.plan_math import PlanTerms, compare
+    from spend_app.plans_value_periods import accrue_term_cost
 
     start = datetime(2026, first_month, 1, tzinfo=UTC)
     end = (
@@ -319,16 +319,10 @@ def test_quarterly_plan_comparison_accrues_exact_calendar_quarter(first_month):
         if first_month < 10
         else datetime(2027, 1, 1, tzinfo=UTC)
     )
-    result = compare(
-        plans=[
-            PlanTerms("codex", "Quarterly", Decimal(300), "quarterly", start.date())
-        ],
-        window=(start, end),
-        zone=ZoneInfo("UTC"),
-        usage_value=Decimal(300),
-        usage_complete=True,
+    accrued = accrue_term_cost(
+        Decimal(300), "quarterly", start.date(), None, start, end, ZoneInfo("UTC")
     )
-    assert abs(result.accrued_cost - Decimal(300)) < Decimal("1e-23")
+    assert abs(accrued - Decimal(300)) < Decimal("1e-23")
 
 
 def test_ingest_retention_keeps_last_success_during_persistent_failure(tmp_path):

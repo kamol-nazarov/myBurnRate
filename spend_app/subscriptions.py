@@ -193,6 +193,7 @@ def materialize_subscription_days(connection, *, start: date, end: date) -> int:
             existed = connection.execute(
                 "SELECT 1 FROM subscription_daily_costs WHERE raw_id=?", (raw_id,)
             ).fetchone() is not None
+            amount = daily_cost(subscription["amount_usd"], subscription["cadence"], day)
             connection.execute(
                 """
                 INSERT INTO subscription_daily_costs(subscription_id,tool_key,date,cost_usd,raw_id,cost_decimal)
@@ -206,9 +207,9 @@ def materialize_subscription_days(connection, *, start: date, end: date) -> int:
                     subscription["id"],
                     subscription["tool_key"],
                     day.isoformat(),
-                    float(daily_cost(subscription["amount_usd"], subscription["cadence"], day)),
+                    float(amount),
                     raw_id,
-                    str(daily_cost(subscription["amount_usd"], subscription["cadence"], day)),
+                    str(amount),
                 ),
             )
             if not existed:

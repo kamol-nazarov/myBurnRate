@@ -15,6 +15,7 @@ from spend_app.capacity_forecast import (
 )
 from spend_app.db import connect_readonly, usage_cache_revision
 from spend_app.native_usage import ORGANIZATION_SOURCES
+from spend_app.pricing import snapshot_pricing
 from spend_app.sync import list_machines
 from spend_app.timeutil import epoch_micros
 
@@ -169,9 +170,7 @@ def local_usage_machine(settings, machine: str) -> str:
 
 
 def recorded_usage(settings, pricing, *, now: datetime, machine: str = "all") -> dict:
-    snapshot_fn = getattr(pricing, "snapshot_engine", None)
-    if callable(snapshot_fn):
-        pricing = snapshot_fn()
+    pricing = snapshot_pricing(pricing)
     zone = ZoneInfo(settings.timezone)
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
@@ -219,9 +218,7 @@ def week_card(settings, pricing, *, now: datetime, machine: str = "all") -> dict
 
     Totals and tool names only; repository names stay off a card meant for sharing.
     """
-    snapshot_fn = getattr(pricing, "snapshot_engine", None)
-    if callable(snapshot_fn):
-        pricing = snapshot_fn()
+    pricing = snapshot_pricing(pricing)
     start = now - timedelta(days=7)
     with connect_readonly(settings.database_path) as connection:
         parts = aggregate._tracked_value(connection, pricing, start, now, "all", settings.timezone, machine=machine)

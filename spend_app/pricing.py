@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+import hashlib
 from pathlib import Path
-from functools import lru_cache
 
 import yaml
 
@@ -505,6 +505,27 @@ class PricingEngine:
             request_count=request_count,
         )
         return comps
+
+
+def snapshot_pricing(pricing: PricingEngine | None):
+    snapshot_fn = getattr(pricing, "snapshot_engine", None)
+    if callable(snapshot_fn):
+        return snapshot_fn()
+    return pricing
+
+
+def pricing_digest(pricing) -> str:
+    prices = getattr(pricing, "prices", ())
+    cached = getattr(pricing, "_content_digest_cache", None)
+    if cached is not None and isinstance(prices, tuple) and cached[0] is prices:
+        return cached[1]
+    digest = hashlib.blake2b(repr(prices).encode("utf-8"), digest_size=8).hexdigest()
+    if isinstance(prices, tuple):
+        try:
+            setattr(pricing, "_content_digest_cache", (prices, digest))
+        except (AttributeError, TypeError):
+            pass
+    return digest
 
 
 def _require_source_url(

@@ -250,7 +250,7 @@ WATERMARK_MIN_ROWS = 2000
 
 
 def _pricing_digest(pricing) -> str:
-    from spend_app.adapters.unchanged import pricing_digest
+    from spend_app.pricing import pricing_digest
 
     return pricing_digest(pricing)
 

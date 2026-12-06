@@ -14,10 +14,10 @@ from zoneinfo import ZoneInfo
 from spend_app import aggregate
 from spend_app.db import connect_readonly
 from spend_app.organization import ORGANIZATION_SOURCES, admin_row_pricing_args, verified_bucket_id
-from spend_app.pricing import PricingEngine, UnpricedModelError
+from spend_app.pricing import PricingEngine, UnpricedModelError, pricing_digest, snapshot_pricing
 from spend_app.source_reconcile import reconcile_events
 from spend_app.sync import list_machines
-from spend_app.timeutil import EPOCH, iso_utc, parse_utc
+from spend_app.timeutil import EPOCH, iso_utc, month_start, parse_utc
 
 PERIODS = {
     "today": "Today",
@@ -33,9 +33,7 @@ def period_start(period: str, now: datetime, timezone: str) -> datetime:
     if period == "week":
         return now - timedelta(days=7)
     if period == "month":
-        return datetime.combine(local.date().replace(day=1), time.min, zone).astimezone(
-            UTC
-        )
+        return month_start(now, zone)
     if period == "all":
         return EPOCH
     raise ValueError("Choose today, week, month, or all")
@@ -164,16 +162,12 @@ def usage_report(
     period: str = "today",
     machine: str = "all",
 ) -> dict:
-    snapshot_fn = getattr(pricing, "snapshot_engine", None)
-    if callable(snapshot_fn):
-        pricing = snapshot_fn()
+    pricing = snapshot_pricing(pricing)
     now = now.astimezone(UTC)
     start = period_start(period, now, settings.timezone)
     with connect_readonly(settings.database_path) as connection:
         fingerprint = aggregate._range_fingerprint(connection, start, now, "all")
         machines = list_machines(connection, now=now)
-        from spend_app.adapters.unchanged import pricing_digest
-
         key = (
             str(settings.database_path.resolve()),
             pricing_digest(pricing),

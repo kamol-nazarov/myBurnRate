@@ -916,16 +916,12 @@ def create_app(
 
         from spend_app import aggregate as _agg
         from spend_app import pricing_audit
-        from spend_app import reference_rates as _ref_rates
         from spend_app.adapters.common import (
             promote_priced_unpriced_events,
             resolve_pricing_gaps,
         )
         from spend_app.db import sync_model_prices
-        from spend_app.plans_value_store import (
-            clear_plans_value_cache,
-            evict_plans_value_cache,
-        )
+        from spend_app.plans_value_store import clear_plans_value_cache
         from spend_app.pricing_refresh import expiring_cards
         from spend_app.setup_wizard import maybe_run_configured_spoke_sync
         from spend_app.sync import STREAM_BROKER, expire_hub_proxy_cache
@@ -950,10 +946,7 @@ def create_app(
         _agg.reset_memo()
         if hasattr(_agg, "_enrich_one") and hasattr(_agg._enrich_one, "cache_clear"):
             _agg._enrich_one.cache_clear()
-        evict_plans_value_cache(settings.database_path)
         clear_plans_value_cache()
-        if hasattr(_ref_rates, "_engine") and hasattr(_ref_rates._engine, "cache_clear"):
-            _ref_rates._engine.cache_clear()
         if repriced_count > 0:
             try:
                 maybe_run_configured_spoke_sync(settings, pricing)
