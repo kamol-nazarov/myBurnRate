@@ -15,7 +15,7 @@ services:
   # Refuse to publish ports on empty, wildcard (0.0.0.0 / ::), public, or
   # hostname targets unless BURNRATE_HUB_ALLOW_PUBLIC=1 is explicitly set.
   publish-check:
-    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.17-rc.47@sha256:76f0a5e5d3c715562f8cbfbab22c184e607fb4770350dcd015948cab2ca4bc3e}
+    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.18-rc.50@sha256:1925efdbea8481d31d43159291eaf7aea54cc279e45cec2226cdf99c1186d7c9}
     restart: "no"
     environment:
       BURNRATE_TAILNET_IP: ${BURNRATE_TAILNET_IP:?Set BURNRATE_TAILNET_IP to this machine's Tailscale IP (e.g. 100.x.y.z)}
@@ -23,8 +23,8 @@ services:
     command: ["sh", "-c", "exec python -m spend_app.exposure check-publish \"$BURNRATE_TAILNET_IP\""]
 
   hub:
-    # The v0.6.17 tag promotes this candidate digest to the 0.6.17 image.
-    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.17-rc.47@sha256:76f0a5e5d3c715562f8cbfbab22c184e607fb4770350dcd015948cab2ca4bc3e}
+    # The v0.6.18 tag promotes this candidate digest to the 0.6.18 image.
+    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.18-rc.50@sha256:1925efdbea8481d31d43159291eaf7aea54cc279e45cec2226cdf99c1186d7c9}
     restart: unless-stopped
     depends_on:
       publish-check:
@@ -42,6 +42,8 @@ services:
       # Trust X-Forwarded-For / X-Forwarded-Proto only from Caddy on loopback so
       # login and registration throttling uses the real client IP behind Caddy.
       BURNRATE_TRUSTED_PROXIES: ${BURNRATE_TRUSTED_PROXIES:-127.0.0.1,::1}
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      MALLOC_TRIM_THRESHOLD_: "${MALLOC_TRIM_THRESHOLD_:-65536}"
     volumes:
       - hub-data:/data
     # Caddy shares this container's network, so the hub stays bound to 127.0.0.1

@@ -807,9 +807,39 @@ def test_api_equivalent_fields_exclude_subscription_proration(tmp_path: Path) ->
     )
 
 
-def test_quarterly_subscription_uses_amount_over_three(tmp_path: Path) -> None:
+def test_event_cache_preserves_values_and_invalidates_edits(tmp_path: Path) -> None:
+    from spend_app import aggregate
+
     database, pricing = fixture_database(tmp_path)
-    result = summarize(database, pricing, "1d")
-    zai = next(row for row in result["subscriptions"] if row["cadence"] == "quarterly")
-    assert zai["amountUsd"] == 400
-    assert abs(zai["monthlyEquivalent"] - 400 / 3) < 1e-9
+    with connect(database) as connection:
+        events = [dict(row) for row in connection.execute("SELECT * FROM usage_events")]
+    expected = aggregate._enrich(events, pricing, {}, _cache=False)
+    assert aggregate._enrich(events, pricing, {}) == expected
+    changed = [dict(row) for row in events]
+    changed[0]["cost_usd"] = 123.0
+    assert aggregate._enrich(changed, pricing, {}) == aggregate._enrich(changed, pricing, {}, _cache=False)
+    assert aggregate._enrich(events, pricing, {}) == expected
+
+
+def test_heatmap_excludes_unknown_values_without_losing_known_spend(monkeypatch) -> None:
+    from zoneinfo import ZoneInfo
+    from spend_app import aggregate
+
+    when = datetime(2026, 9, 7, 12, tzinfo=UTC)
+    enriched = [
+        {"when": when, "spend": Decimal("2.50")},
+        {"when": when, "spend": None},
+        {"when": when.replace(hour=13), "spend": None},
+        {"when": when.replace(hour=14), "spend": Decimal("0")},
+    ]
+    monkeypatch.setattr(aggregate, "_load_usage_events", lambda *args: (enriched[:2], enriched[2:]))
+    monkeypatch.setattr(aggregate, "_cost_buckets", lambda *args: {})
+    monkeypatch.setattr(aggregate, "_enrich", lambda events, *_args: events)
+    monkeypatch.setattr(aggregate, "_connection_identity", lambda *args: "unit")
+    monkeypatch.setattr(aggregate, "_range_fingerprint", lambda *args: "unit")
+    monkeypatch.setattr(aggregate, "_memo", lambda name, key, compute: compute())
+
+    cells = aggregate._heatmap_cells(
+        object(), object(), when, when.replace(hour=15), "all", ZoneInfo("UTC")
+    )
+    assert cells == {(0, 12): Decimal("2.50"), (0, 14): Decimal("0")}

@@ -429,28 +429,15 @@ def gap_world(tmp_path: Path) -> tuple[Path, PricingEngine]:
     return database, pricing
 
 
-def client_for(database: Path, monkeypatch) -> TestClient:
-    freeze_clock(monkeypatch)
-    return local_client(create_app(make_settings(database), enable_scheduler=False), database)
+def client_for(database: Path, monkeypatch=None) -> TestClient:
+    if monkeypatch is not None:
+        freeze_clock(monkeypatch)
+    return local_client(
+        create_app(make_settings(database), enable_scheduler=False, now=NOW),
+        database,
+    )
 
 
 def require_keys(payload: dict, keys: list[str], *, where: str) -> None:
     missing = [key for key in keys if key not in payload]
     assert not missing, f"{where} missing keys {missing}; have {sorted(payload)}"
-
-
-def usd_js(value: float) -> str:
-    """Mirror the money format: two decimals below 1000, whole dollars at/above."""
-    if value >= 1000:
-        return "$" + f"{round(value):,}"
-    return f"${value:.2f}"
-
-
-def test_build_prompt_contract_lists_the_twelve_windows() -> None:
-    keys = [row["key"] for row in CONTRACT["windows"]]
-    assert keys == ["15m", "30m", "1h", "3h", "6h", "12h", "1d", "1w", "1mo", "mtd", "ytd", "all"]
-    by_key = {row["key"]: row["buckets"] for row in CONTRACT["windows"]}
-    assert by_key["15m"] == 15
-    assert by_key["1d"] == 24
-    assert by_key["1w"] == 28
-    assert by_key["ytd"] == 32

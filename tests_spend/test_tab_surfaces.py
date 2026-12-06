@@ -528,7 +528,13 @@ def test_a_tab_launch_recovers_when_the_native_tab_cannot_be_shown(monkeypatch, 
         for window in fake.windows:
             window.events.before_show.fire()
         main.events.shown.fire()
-        assert wait_for(lambda: json.loads(prefs.read_text(encoding="utf-8"))["surface"] == "full")
+        def _surface():
+            try:
+                return json.loads(prefs.read_text(encoding="utf-8")).get("surface")
+            except (OSError, ValueError):
+                return None
+
+        assert wait_for(lambda: _surface() == "full")
         assert "show" in main.calls
         main.destroy()
 

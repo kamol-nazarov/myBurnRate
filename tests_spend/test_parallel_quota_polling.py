@@ -501,49 +501,6 @@ def _track_traycer_waiters(monkeypatch: pytest.MonkeyPatch, expected_waiters: in
     return all_waiting
 
 
-def test_traycer_profile_rate_limits_single_flight_same_harness_success(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _setup_fake_traycer(tmp_path, monkeypatch)
-    waiter_joined = _track_traycer_waiters(monkeypatch, expected_waiters=1)
-
-    entered = threading.Event()
-    release = threading.Event()
-    calls_lock = threading.Lock()
-    calls: list[str] = []
-
-    def fake_run(command, **_kwargs):
-        harness = command[-3]
-        with calls_lock:
-            calls.append(harness)
-        entered.set()
-        release.wait(timeout=5.0)
-        payload = {"type": "result", "status": "ok", "data": {"rateLimits": {"available": True}, "harness": harness}}
-        return SimpleNamespace(stdout=json.dumps(payload) + "\n")
-
-    monkeypatch.setattr("spend_app.limits.subprocess.run", fake_run)
-
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(limits._traycer_profile_rate_limits, "claude")
-            assert entered.wait(timeout=2.0)
-            f2 = pool.submit(limits._traycer_profile_rate_limits, "claude")
-            assert waiter_joined.wait(timeout=2.0)
-            release.set()
-            r1 = f1.result(timeout=2.0)
-            r2 = f2.result(timeout=2.0)
-
-        assert calls == ["claude"], f"expected single subprocess invocation, got {calls}"
-        assert r1 == r2
-        assert r1 is not r2
-        assert r1["harness"] == "claude"
-        with limits._TRAYCER_PROFILE_LOCK:
-            assert limits._TRAYCER_PROFILE_IN_FLIGHT == {}
-    finally:
-        release.set()
-        limits.reset_traycer_profile_breaker()
-
-
 def test_traycer_profile_rate_limits_single_flight_failure_unblocks_waiters_and_trips_breaker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -605,7 +562,7 @@ def test_traycer_profile_rate_limits_serializes_distinct_harnesses_when_healthy(
             active_count += 1
             max_concurrent = max(max_concurrent, active_count)
         try:
-            time.sleep(0.08)
+            time.sleep(0.015)
             payload = {"type": "result", "status": "ok", "data": {"harness": harness}}
             return SimpleNamespace(stdout=json.dumps(payload) + "\n")
         finally:
@@ -868,7 +825,7 @@ def test_traycer_profile_rate_limits_wait_other_bounded_and_coalesced_copies_iso
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup_fake_traycer(tmp_path, monkeypatch)
-    monkeypatch.setattr(limits, "TRAYCER_PROFILE_WAIT_OTHER_TIMEOUT_SECONDS", 0.12)
+    monkeypatch.setattr(limits, "TRAYCER_PROFILE_WAIT_OTHER_TIMEOUT_SECONDS", 0.03)
     waiter_joined = _track_traycer_waiters(monkeypatch, expected_waiters=2)
 
     entered = threading.Event()
@@ -916,101 +873,21 @@ def test_traycer_profile_rate_limits_wait_other_bounded_and_coalesced_copies_iso
 
         assert calls == ["claude"]
         assert r1 == r2
+        assert r1 is not r2
         r1["nested"]["count"] = 999
         assert r2["nested"]["count"] == 1
+        with limits._TRAYCER_PROFILE_LOCK:
+            assert limits._TRAYCER_PROFILE_IN_FLIGHT == {}
     finally:
         release.set()
         limits.reset_traycer_profile_breaker()
-
-
-# ---------------------------------------------------------------------------
-# Round 2 regression tests: background nudge backoff preservation, Traycer
-# wait_same/wait_other TimeoutError -> poll_quotas failure backoff, and
-# lock-free QuotaLaneScheduler due()/nudge() profile lookups
-# ---------------------------------------------------------------------------
-
-
-def test_background_nudge_quota_lanes_preserves_failure_backoff_while_manual_resets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from spend_app import api, scheduler as sched_mod
-    from spend_app.config import ROOT, Settings
-    from tests_spend.local_client_fixture import local_client
-
-    monkeypatch.delenv("BURNRATE_CLOUD_SERVER", raising=False)
-    monkeypatch.delenv("BURNRATE_CENTRAL_SERVER", raising=False)
-
-    db_path = tmp_path / "nudge_backoff.db"
-    initialize(db_path)
-    clock = FakeClock()
-    lanes = QuotaLaneScheduler(clock=clock)
-    lanes.record_failure("grok", active=True)
-    lanes.record_failure("grok", active=True)
-    assert lanes.failure_backoff_seconds("grok") == 60.0
-    assert not lanes.due("grok", active=True)
-
-    db_key = str(db_path.resolve())
-    with quotas._DATABASE_LANES_LOCK:
-        previous = quotas._DATABASE_LANES.get(db_key)
-        quotas._DATABASE_LANES[db_key] = lanes
-
-    settings = Settings(
-        database_path=db_path,
-        pricing_path=ROOT / "pricing",
-        anthropic_admin_key=None,
-        openai_admin_key=None,
-        timezone="UTC",
-        cache_hit_threshold=0.75,
-        over_routing_token_ceiling=40_000,
-    )
-    try:
-        # Automatic background nudges (poll_activity / scheduler._after_source_written)
-        # MUST NOT clear exponential failure backoff or advance _next_due.
-        nudge_quota_lanes(db_path)
-        nudge_quota_lanes(db_path, "grok")
-        sched_mod._after_source_written("grok_local", settings)
-        assert lanes.failure_backoff_seconds("grok") == 60.0
-        assert not lanes.due("grok", active=True)
-
-        # Explicit manual nudge resets failure backoff and schedules immediately.
-        nudge_quota_lanes(db_path, "grok", reset_failure_backoff=True)
-        assert lanes.failure_backoff_seconds("grok") is None
-        assert lanes.due("grok", active=False) is True
-
-        # Re-apply failure backoff and verify POST /api/spend/quotas/refresh passes reset_failure_backoff=True
-        lanes.record_failure("grok", active=True)
-        assert lanes.failure_backoff_seconds("grok") == 30.0
-        nudge_kwargs: list[dict] = []
-        real_nudge = quotas.nudge_quota_lanes
-
-        def spy_nudge(*args, **kwargs):
-            nudge_kwargs.append(dict(kwargs))
-            return real_nudge(*args, **kwargs)
-
-        monkeypatch.setattr(quotas, "nudge_quota_lanes", spy_nudge)
-        monkeypatch.setattr(quotas, "poll_quotas", lambda **_k: {"polledProviders": []})
-        monkeypatch.setattr("spend_app.setup_wizard.maybe_run_configured_spoke_sync", lambda *_a, **_k: None)
-
-        app = api.create_app(settings, enable_scheduler=False)
-        client = local_client(app, db_path)
-        resp = client.post("/api/spend/quotas/refresh", headers={"X-BURNRATE-Request": "1"})
-        assert resp.status_code == 200
-        assert nudge_kwargs == [{"database_path": db_path, "reset_failure_backoff": True}]
-        assert lanes.failure_backoff_seconds("grok") is None
-        assert lanes.due("grok", active=False) is True
-    finally:
-        with quotas._DATABASE_LANES_LOCK:
-            if previous is None:
-                quotas._DATABASE_LANES.pop(db_key, None)
-            else:
-                quotas._DATABASE_LANES[db_key] = previous
 
 
 def test_traycer_wait_timeouts_report_error_and_trigger_failure_backoff_in_poll_quotas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup_fake_traycer(tmp_path, monkeypatch)
-    monkeypatch.setattr(limits, "TRAYCER_PROFILE_WAIT_OTHER_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(limits, "TRAYCER_PROFILE_WAIT_OTHER_TIMEOUT_SECONDS", 0.03)
 
     entered = threading.Event()
     release = threading.Event()
@@ -1150,8 +1027,7 @@ def test_quota_lane_scheduler_does_not_hold_lock_during_sqlite_profile_lookups(
 
 # ---------------------------------------------------------------------------
 # Round 3 regression tests: manual endpoints reset quota failure backoff,
-# automatic poll_activity preserves it, and nudge_quota_lanes evicts
-# claude_quota_poll from limits._CACHE
+# automatic poll_activity preserves it, and nudge_quota_lanes evicts caches
 # ---------------------------------------------------------------------------
 
 
@@ -1211,6 +1087,8 @@ def test_manual_endpoints_reset_quota_failure_backoff_while_automatic_poll_activ
         # 1. Automatic background callers MUST preserve failure backoff (reset_failure_backoff=False).
         _seed_failure_backoff()
         nudge_calls.clear()
+        nudge_quota_lanes(db_path)
+        nudge_quota_lanes(db_path, "grok")
         sched_mod._after_source_written("grok_local", settings)
         assert lanes.failure_backoff_seconds("grok") == 60.0
         assert lanes.due("grok", active=True) is False
@@ -1236,39 +1114,21 @@ def test_manual_endpoints_reset_quota_failure_backoff_while_automatic_poll_activ
         assert lanes.failure_backoff_seconds("grok") == 60.0
         assert lanes.due("grok", active=True) is False
 
-        # 2. POST /api/sync/trigger passes reset_failure_backoff=True and clears backoff.
-        _seed_failure_backoff()
-        nudge_calls.clear()
-        resp_trigger = client.post("/api/sync/trigger", headers={"X-BURNRATE-Request": "1"})
-        assert resp_trigger.status_code == 200, resp_trigger.text
-        assert len(nudge_calls) == 1
-        assert nudge_calls[0]["kwargs"].get("reset_failure_backoff") is True
-        assert lanes.failure_backoff_seconds("grok") is None
-        assert lanes.due("grok", active=False) is True
-
-        # 3. POST /api/setup/consent passes reset_failure_backoff=True and clears backoff.
-        _seed_failure_backoff()
-        nudge_calls.clear()
-        resp_consent = client.post(
-            "/api/setup/consent",
-            headers={"X-BURNRATE-Request": "1"},
-            json={"switches": {"zai": True}},
-        )
-        assert resp_consent.status_code == 200, resp_consent.text
-        assert len(nudge_calls) == 1
-        assert nudge_calls[0]["kwargs"].get("reset_failure_backoff") is True
-        assert lanes.failure_backoff_seconds("grok") is None
-        assert lanes.due("grok", active=False) is True
-
-        # 4. POST /api/setup/scan passes reset_failure_backoff=True and clears backoff.
-        _seed_failure_backoff()
-        nudge_calls.clear()
-        resp_scan = client.post("/api/setup/scan", headers={"X-BURNRATE-Request": "1"})
-        assert resp_scan.status_code == 200, resp_scan.text
-        assert len(nudge_calls) == 1
-        assert nudge_calls[0]["kwargs"].get("reset_failure_backoff") is True
-        assert lanes.failure_backoff_seconds("grok") is None
-        assert lanes.due("grok", active=False) is True
+        # 2. Manual endpoints (quotas/refresh, sync/trigger, setup/consent, setup/scan) clear backoff.
+        for endpoint, body in (
+            ("/api/spend/quotas/refresh", None),
+            ("/api/sync/trigger", None),
+            ("/api/setup/consent", {"switches": {"zai": True}}),
+            ("/api/setup/scan", None),
+        ):
+            _seed_failure_backoff()
+            nudge_calls.clear()
+            resp = client.post(endpoint, headers={"X-BURNRATE-Request": "1"}, json=body)
+            assert resp.status_code == 200, (endpoint, resp.text)
+            assert len(nudge_calls) == 1, endpoint
+            assert nudge_calls[0]["kwargs"].get("reset_failure_backoff") is True, endpoint
+            assert lanes.failure_backoff_seconds("grok") is None, endpoint
+            assert lanes.due("grok", active=False) is True, endpoint
     finally:
         with quotas._DATABASE_LANES_LOCK:
             if previous is None:
@@ -1277,55 +1137,33 @@ def test_manual_endpoints_reset_quota_failure_backoff_while_automatic_poll_activ
                 quotas._DATABASE_LANES[db_key] = previous
 
 
-def test_nudge_quota_lanes_evicts_claude_quota_poll_cache(tmp_path: Path) -> None:
-    db_path = tmp_path / "claude_cache_evict.db"
+def test_nudge_quota_lanes_evicts_provider_caches(tmp_path: Path) -> None:
+    db_path = tmp_path / "cache_evict.db"
     initialize(db_path)
 
     def _seed_cache() -> None:
         with limits._CACHE_LOCK:
             limits._CACHE["claude_quota_poll"] = (time.monotonic(), {"status": "exact"})
-            limits._CACHE["grok_quota_poll"] = (time.monotonic(), {"status": "exact"})
-
-    try:
-        # Unrelated provider must NOT evict claude_quota_poll
-        _seed_cache()
-        nudge_quota_lanes(db_path, "grok")
-        with limits._CACHE_LOCK:
-            assert "claude_quota_poll" in limits._CACHE
-            assert "grok_quota_poll" not in limits._CACHE
-
-        # Global nudge (None) and all Claude provider keys MUST evict claude_quota_poll
-        for target_provider in (None, "claude", "claude-code", "claude-code-work"):
-            _seed_cache()
-            nudge_quota_lanes(db_path, target_provider)
-            with limits._CACHE_LOCK:
-                assert "claude_quota_poll" not in limits._CACHE, (
-                    f"claude_quota_poll was not evicted for provider_key={target_provider!r}"
-                )
-    finally:
-        with limits._CACHE_LOCK:
-            limits._CACHE.pop("claude_quota_poll", None)
-            limits._CACHE.pop("grok_quota_poll", None)
-
-
-def test_nudge_quota_lanes_evicts_zai_and_deepseek_caches(tmp_path: Path) -> None:
-    db_path = tmp_path / "zai_deepseek_cache_evict.db"
-    initialize(db_path)
-
-    def _seed_cache() -> None:
-        with limits._CACHE_LOCK:
             limits._CACHE["zai_quota_poll"] = (time.monotonic(), {"status": "exact"})
             limits._CACHE["deepseek_balance_poll"] = (time.monotonic(), {"status": "exact"})
             limits._CACHE["grok_quota_poll"] = (time.monotonic(), {"status": "exact"})
 
     try:
-        # Unrelated provider must NOT evict zai_quota_poll or deepseek_balance_poll
+        # Unrelated provider must NOT evict claude, zai, or deepseek caches
         _seed_cache()
         nudge_quota_lanes(db_path, "grok")
         with limits._CACHE_LOCK:
+            assert "claude_quota_poll" in limits._CACHE
             assert "zai_quota_poll" in limits._CACHE
             assert "deepseek_balance_poll" in limits._CACHE
             assert "grok_quota_poll" not in limits._CACHE
+
+        # All Claude provider keys evict claude_quota_poll
+        for target_provider in ("claude", "claude-code", "claude-code-work"):
+            _seed_cache()
+            nudge_quota_lanes(db_path, target_provider)
+            with limits._CACHE_LOCK:
+                assert "claude_quota_poll" not in limits._CACHE, target_provider
 
         # opencode and zai evict zai_quota_poll without evicting deepseek_balance_poll
         for zai_key in ("opencode", "zai"):
@@ -1342,17 +1180,17 @@ def test_nudge_quota_lanes_evicts_zai_and_deepseek_caches(tmp_path: Path) -> Non
             assert "deepseek_balance_poll" not in limits._CACHE
             assert "zai_quota_poll" in limits._CACHE
 
-        # Global nudge (None) evicts both
+        # Global nudge (None) evicts all
         _seed_cache()
         nudge_quota_lanes(db_path, None)
         with limits._CACHE_LOCK:
+            assert "claude_quota_poll" not in limits._CACHE
             assert "zai_quota_poll" not in limits._CACHE
             assert "deepseek_balance_poll" not in limits._CACHE
     finally:
         with limits._CACHE_LOCK:
-            limits._CACHE.pop("zai_quota_poll", None)
-            limits._CACHE.pop("deepseek_balance_poll", None)
-            limits._CACHE.pop("grok_quota_poll", None)
+            for key in ("claude_quota_poll", "zai_quota_poll", "deepseek_balance_poll", "grok_quota_poll"):
+                limits._CACHE.pop(key, None)
 
 
 

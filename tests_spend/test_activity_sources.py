@@ -78,6 +78,7 @@ def test_zcode_activity_uses_running_turn_status(tmp_path) -> None:
     path = tmp_path / "zcode.sqlite"
     now = datetime(2026, 9, 4, 12, tzinfo=UTC)
     current_ms = int(now.timestamp() * 1000)
+    stale_ms = current_ms - 7 * 3600 * 1000
     with sqlite3.connect(path) as connection:
         connection.executescript(
             """
@@ -86,16 +87,29 @@ def test_zcode_activity_uses_running_turn_status(tmp_path) -> None:
             CREATE TABLE model_usage(session_id TEXT,turn_id TEXT,model_id TEXT,status TEXT,started_at INTEGER);
             """
         )
-        connection.execute(
-            "INSERT INTO session VALUES(?,?,?,NULL)", ("session-1", "Live ZCode task", current_ms - 1_000)
+        connection.executemany(
+            "INSERT INTO session VALUES(?,?,?,?)",
+            (
+                ("session-1", "Live ZCode task", current_ms - 1_000, None),
+                ("done", "Completed ZCode task", current_ms - 1_000, None),
+                ("stale", "Stale ZCode task", stale_ms, None),
+            ),
         )
-        connection.execute(
-            "INSERT INTO turn_usage VALUES(?,?,?,?,NULL)",
-            ("session-1", "turn-1", "running", current_ms - 60_000),
+        connection.executemany(
+            "INSERT INTO turn_usage VALUES(?,?,?,?,?)",
+            (
+                ("session-1", "turn-1", "running", current_ms - 60_000, None),
+                ("done", "turn-2", "completed", current_ms - 60_000, current_ms - 10_000),
+                ("stale", "turn-3", "running", stale_ms - 60_000, None),
+            ),
         )
-        connection.execute(
+        connection.executemany(
             "INSERT INTO model_usage VALUES(?,?,?,?,?)",
-            ("session-1", "turn-1", "glm-5.3-flash", "running", current_ms - 59_000),
+            (
+                ("session-1", "turn-1", "glm-5.3-flash", "running", current_ms - 59_000),
+                ("done", "turn-2", "glm-5.3-flash", "completed", current_ms - 59_000),
+                ("stale", "turn-3", "glm-5.3-flash", "running", stale_ms),
+            ),
         )
 
     assert _zcode_active_sessions(path, now=now) == [
@@ -209,6 +223,11 @@ def test_claude_activity_requires_an_unfinished_recent_turn(tmp_path) -> None:
                 "message": {"model": "claude-opus-5", "stop_reason": "end_turn"},
             },
         ],
+        now.timestamp(),
+    )
+    write_session(
+        "idle-editor",
+        [{"type": "custom-title", "customTitle": "Idle editor", "sessionId": "idle-editor"}],
         now.timestamp(),
     )
     write_session(

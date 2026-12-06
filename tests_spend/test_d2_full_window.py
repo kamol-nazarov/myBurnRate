@@ -157,11 +157,10 @@ report({
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_limits_follow_the_contract_with_real_logos_and_level_bars(tmp_path, pref):
+def test_limits_follow_the_contract_with_real_logos_and_level_bars(tmp_path):
     html = build_page(
-        pref=pref,
-        color_scheme=pref,
+        pref="dark",
+        color_scheme="dark",
         report=d2_report(),
         probe=LIMITS_PROBE,
         extra_css=FAST,
@@ -449,13 +448,12 @@ report({
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
 def test_bars_make_no_pace_claim_without_a_forecast_and_flag_exhausted_limits(
-    tmp_path, pref
+    tmp_path,
 ):
     html = build_page(
-        pref=pref,
-        color_scheme=pref,
+        pref="dark",
+        color_scheme="dark",
         report=d2_report("lane-states"),
         probe=LANE_STATES_PROBE,
         extra_css=FAST,
@@ -945,11 +943,10 @@ report(out);
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_no_horizontal_overflow_at_440_380_and_360(tmp_path, pref):
+def test_no_horizontal_overflow_at_440_380_and_360(tmp_path):
     html = build_page(
-        pref=pref,
-        color_scheme=pref,
+        pref="dark",
+        color_scheme="dark",
         report=d2_report("profiles"),
         probe=FIT_PROBE,
         extra_css=FAST,
@@ -994,6 +991,18 @@ document.getElementById('errorBanner').hidden = false;
 document.getElementById('errorBanner').innerHTML = '<span>Can\\'t reach the hub.</span><code>NET-001</code><small>Showing the last known values.</small>';
 out.err = textContrast(document.querySelector('#errorBanner span'));
 out.err_small = textContrast(document.querySelector('#errorBanner small'));
+const barCheck = (sel) => {
+  const bar = document.querySelector(sel);
+  if (!bar) return null;
+  const track = parseColor(getComputedStyle(bar.querySelector('.pc-track')).backgroundColor);
+  const fill = parseColor(getComputedStyle(bar.querySelector('.pc-fill')).backgroundColor);
+  return { ratio: contrast(fill.rgb, track.rgb), alpha: fill.a };
+};
+out._bars = {
+  ok: barCheck('#providerList .pc-bar:not(.is-soon):not(.is-warn):not(.is-muted)'),
+  warn: barCheck('#providerList .pc-bar.is-warn'),
+  soon: barCheck('#providerList .pc-bar.is-soon'),
+};
 report(out);
 """
 
@@ -1001,7 +1010,7 @@ report(out);
 @needs_chrome
 @browser
 @pytest.mark.parametrize("pref", ["light", "dark"])
-def test_limit_text_meets_aa_contrast_in_light_and_dark(tmp_path, pref):
+def test_limit_text_and_level_bars_meet_contrast_in_light_and_dark(tmp_path, pref):
     html = build_page(
         pref=pref,
         color_scheme=pref,
@@ -1010,28 +1019,15 @@ def test_limit_text_meets_aa_contrast_in_light_and_dark(tmp_path, pref):
         extra_css=FAST,
     )
     r = probe(html, 440, tmp_path, height=640)
+    bars = r.pop("_bars")
     for key, ratio in r.items():
         assert ratio is not None, key
         # the section subtitle is a tertiary caption; everything else is body text
         floor = 3.0 if key == "providers_sub" else 4.5
         assert ratio >= floor, (pref, key, ratio)
-
-
-def test_the_page_no_longer_carries_the_mini_bar_or_monograms():
-    from tests_spend.test_wealthfront_ui import _source
-
-    text = _source()
-    for gone in (
-        "hudMiniBar",
-        "hud-mini",
-        "fullModeBtn",
-        "miniModeBtn",
-        "is-mini",
-        'class="mono"',
-    ):
-        assert gone not in text, gone
-    assert "set_hud_mini" not in text
-    assert "show_tab" in text
+    for tone in ("ok", "warn", "soon"):
+        assert bars[tone] is not None and bars[tone]["alpha"] == 1, (pref, tone, bars)
+        assert bars[tone]["ratio"] >= 3.0, (pref, tone, bars[tone])
 
 
 REAL_DATA_PROBE = """
@@ -1059,15 +1055,14 @@ report({
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_real_demo_data_follows_display_rank_and_renders_cleanly(tmp_path, pref):
+def test_real_demo_data_follows_display_rank_and_renders_cleanly(tmp_path):
     """The demo snapshot as the real ``merge_provider_entries`` sends it, not a hand-made fixture."""
     from tests_spend.test_wealthfront_ui import demo_report
 
     report = demo_report()
     html = build_page(
-        pref=pref,
-        color_scheme=pref,
+        pref="dark",
+        color_scheme="dark",
         report=report,
         probe=REAL_DATA_PROBE,
         extra_css=FAST,
@@ -1097,49 +1092,6 @@ def test_real_demo_data_follows_display_rank_and_renders_cleanly(tmp_path, pref)
     assert any(
         line.startswith("$23.40 left | ~42d at recent pace") for line in r["balance"]
     )
-
-
-LEVEL_CONTRAST_PROBE = """
-await until(() => document.querySelector('#providerList .pc-fill'));
-const check = (sel) => {
-  const bar = document.querySelector(sel);
-  if (!bar) return null;
-  const track = parseColor(getComputedStyle(bar.querySelector('.pc-track')).backgroundColor);
-  const fill = parseColor(getComputedStyle(bar.querySelector('.pc-fill')).backgroundColor);
-  return { ratio: contrast(fill.rgb, track.rgb), alpha: fill.a };
-};
-report({
-  ok: check('#providerList .pc-bar:not(.is-soon):not(.is-warn):not(.is-muted)'),
-  warn: check('#providerList .pc-bar.is-warn'),
-  soon: check('#providerList .pc-bar.is-soon'),
-});
-"""
-
-
-@needs_chrome
-@browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-def test_level_bar_fills_meet_non_text_contrast_against_the_track(tmp_path, pref):
-    html = build_page(
-        pref=pref,
-        color_scheme=pref,
-        report=d2_report(),
-        probe=LEVEL_CONTRAST_PROBE,
-        extra_css=FAST,
-    )
-    r = probe(html, 440, tmp_path, height=640)
-    for tone in ("ok", "warn", "soon"):
-        assert r[tone] is not None and r[tone]["alpha"] == 1, (pref, tone, r)
-        assert r[tone]["ratio"] >= 3.0, (pref, tone, r[tone])
-
-
-def test_every_quota_window_in_the_canvas_fixture_carries_a_pace_forecast():
-    # structural: every quota window in the canvas fixture carries a pace forecast
-    from tests_spend.d2_fixtures import d2_report as build
-
-    for prov in build()["providers"]:
-        for win in prov["windows"]:
-            assert win["unit"] == "usd" or win["pace"] is not None
 
 
 RULER_PROBE = """

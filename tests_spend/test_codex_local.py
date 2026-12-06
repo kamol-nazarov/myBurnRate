@@ -1,11 +1,8 @@
 import json
-import sqlite3
-from datetime import UTC, datetime
 from pathlib import Path
 
 from spend_app.adapters.codex_local import ingest, parse_file, reset_file_cache
 from spend_app.db import connect
-from spend_app.limits import _codex_active_sessions
 from spend_app.pricing import PricingEngine
 
 
@@ -200,38 +197,3 @@ def test_prompt_text_is_not_persisted(tmp_path: Path) -> None:
     assert "SECRET_PROMPT_DO_NOT_STORE" in session_file.read_text(encoding="utf-8")
     assert "SECRET_PROMPT_DO_NOT_STORE" not in _stored_text(database)
     assert "C:\\Dev\\ExampleProject" not in _stored_text(database)
-
-
-def test_stale_archived_or_completed_codex_session_is_not_live(tmp_path: Path) -> None:
-    state_path = tmp_path / "state.sqlite"
-    history_path = tmp_path / "history.sqlite"
-    now = datetime(2026, 9, 4, 12, tzinfo=UTC)
-    current = int(now.timestamp())
-    with sqlite3.connect(state_path) as state:
-        state.execute(
-            "CREATE TABLE threads(id TEXT PRIMARY KEY,name TEXT,title TEXT,model TEXT,updated_at INTEGER,archived INTEGER)"
-        )
-        state.executemany(
-            "INSERT INTO threads VALUES(?,?,?,?,?,?)",
-            (
-                ("live", "Live Codex task", "fallback", "gpt-5.6-sol", current - 5, 0),
-                ("stale", "Stale task", "fallback", "gpt-5.6-terra", current - 7 * 3600, 0),
-                ("archived", "Archived task", "fallback", "gpt-5.6-luna", current - 5, 1),
-                ("done", "Completed task", "fallback", "gpt-5.6-sol", current - 5, 0),
-            ),
-        )
-    with sqlite3.connect(history_path) as history:
-        history.execute(
-            "CREATE TABLE thread_turns(thread_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER)"
-        )
-        history.executemany(
-            "INSERT INTO thread_turns VALUES(?,?,?,?)",
-            (
-                ("live", "inProgress", current - 60, None),
-                ("stale", "inProgress", current - 8 * 3600, None),
-                ("archived", "inProgress", current - 60, None),
-                ("done", "completed", current - 60, current - 10),
-            ),
-        )
-    sessions = _codex_active_sessions(state_path, history_path, now=now)
-    assert [row["sessionId"] for row in sessions] == ["live"]

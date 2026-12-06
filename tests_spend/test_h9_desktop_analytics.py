@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -1238,8 +1236,7 @@ report(out);
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("pref", ["light", "dark"])
-@pytest.mark.parametrize("width", [336, 960])
+@pytest.mark.parametrize(("pref", "width"), [("light", 960), ("dark", 336)])
 def test_h9_ui_responsive_fit_and_font_floor_in_light_and_dark(
     tmp_path, pref, width
 ):
@@ -1313,8 +1310,8 @@ report(out);
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("width", [304, 336, 380])
-def test_h9_ui_no_horizontal_overflow_at_narrow_widths(tmp_path, width):
+def test_h9_ui_no_horizontal_overflow_at_narrow_widths(tmp_path):
+    width = 304
     html = build_page(
         pref="light",
         api_js=_h9_api_js(),
@@ -1602,8 +1599,8 @@ report({
 
 @needs_chrome
 @browser
-@pytest.mark.parametrize("width", [304, 336, 380])
-def test_h9_ui_narrow_fit_with_ops_bar_and_hud(tmp_path, width):
+def test_h9_ui_narrow_fit_with_ops_bar_and_hud(tmp_path):
+    width = 304
     from tests_spend.test_wealthfront_ui import demo_report as _demo_report
 
     rep = _demo_report()

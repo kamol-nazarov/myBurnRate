@@ -88,6 +88,9 @@ def test_headlines_and_pill_never_overflow_at_any_width_even_with_huge_text(tmp_
                 if stress.get("spend"):
                     stress["spend"]["compact"] = "$999,999.99+"
                 cases.append({"name": name + " stress", "budget": budget, "payload": stress})
+    two_healthy = TabModel()
+    two_healthy.publish_report({"providers": providers(balance_card("openrouter", 2000.0), balance_card("deepseek", 3000.0))})
+    healthy_240 = two_healthy.payload(dark=True, now=NOW, budget=240)
     out = run_page(tmp_path, f"""
       var cases = {json.dumps(cases)};
       report.rows = [];
@@ -105,6 +108,14 @@ def test_headlines_and_pill_never_overflow_at_any_width_even_with_huge_text(tmp_
             pastTxt: h.right - t.right, pastSlot: h.right - s.right }});
         }}
       }}
+      document.body.style.width = {healthy_240["layout"]["width"]} + 'px';
+      window.burnrateTab.update({json.dumps(healthy_240)});
+      var primary2 = document.getElementById('primary'), more2 = document.getElementById('more');
+      report.healthy240 = {{
+        gapToMore: more2.getBoundingClientRect().left - primary2.querySelector('.pbig').getBoundingClientRect().right,
+        text: primary2.querySelector('.pbig').textContent,
+        aria: document.getElementById('pillMain').getAttribute('aria-label'),
+      }};
       """)
     assert "error" not in out, out.get("error")
     rows = out["rows"]
@@ -112,25 +123,6 @@ def test_headlines_and_pill_never_overflow_at_any_width_even_with_huge_text(tmp_
     bad = [r for r in rows if r["slotOver"] > 0 or r["headOver"] > 0 or r["pastTxt"] > 0.5 or r["pastSlot"] > 0.5]
     assert not bad, bad[:6]
     assert any(r["text"].endswith("…") for r in rows if "stress" in r["name"])
-
-
-@pytest.mark.browser
-def test_two_healthy_balances_fit_cleanly_at_240(tmp_path):
-    if not CHROME.exists():
-        pytest.skip("Google Chrome is needed for the tab page checks")
-    model = TabModel()
-    model.publish_report({"providers": providers(balance_card("openrouter", 2000.0), balance_card("deepseek", 3000.0))})
-    payload = model.payload(dark=True, now=NOW, budget=240)
-    out = run_page(tmp_path, f"""
-      document.body.style.width = {payload["layout"]["width"]} + 'px';
-      window.burnrateTab.update({json.dumps(payload)});
-      var primary = document.getElementById('primary'), more = document.getElementById('more');
-      var m = more.getBoundingClientRect(), b = primary.querySelector('.pbig').getBoundingClientRect();
-      report.gapToMore = m.left - b.right;
-      report.text = primary.querySelector('.pbig').textContent;
-      report.aria = document.getElementById('pillMain').getAttribute('aria-label');
-      """, theme="dark")
-    assert "error" not in out, out.get("error")
-    assert out["gapToMore"] >= 0
-    assert out["text"] in ("$2.0K", "$3.0K")
-    assert "$2,000.00" in out["aria"] or "$3,000.00" in out["aria"]
+    assert out["healthy240"]["gapToMore"] >= 0
+    assert out["healthy240"]["text"] in ("$2.0K", "$3.0K")
+    assert "$2,000.00" in out["healthy240"]["aria"] or "$3,000.00" in out["healthy240"]["aria"]

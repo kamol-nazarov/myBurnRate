@@ -42,12 +42,21 @@ def datasets():
     }
 
 
-def test_the_rendered_pill_never_overflows_its_window_at_any_budget(tmp_path):
+def test_the_rendered_pill_chip_card_and_more_pill_fit_every_budget(tmp_path):
     cases = []
     for name, model in datasets().items():
         for budget in BUDGETS:
             cases.append({"name": name, "budget": budget,
                           "payload": model.payload(dark=False, now=NOW, budget=budget)})
+    report, items = demo_report_and_providers()
+    chip_payload = error_model(items, spend_report=report).payload(dark=False, now=NOW, budget=260)
+    assert chip_payload["layout"]["mode"]["chip"] in ("code", "icon")
+    card_payload = _healthy(items, spend_report=report).payload(dark=False, now=NOW, budget=260)
+    calm_more = _healthy(items, spend_report=report).payload(dark=False, now=NOW)
+    red_model = TabModel()
+    red_model.publish_report({"providers": providers(*out_cards(5))})
+    red_more = red_model.payload(dark=False, now=NOW)
+
     out = run_page(tmp_path, f"""
       var cases = {json.dumps(cases)};
       report.rows = [];
@@ -66,6 +75,30 @@ def test_the_rendered_pill_never_overflows_its_window_at_any_budget(tmp_path):
                            overflow: tab.scrollWidth - tab.clientWidth, outside: over.slice(0, 4),
                            mode: c.payload.layout.mode }});
       }}
+
+      // Short chip keeps full text in tooltip and aria-label
+      window.burnrateTab.update({json.dumps(chip_payload)});
+      var chip = document.getElementById('chip');
+      report.chip = {{ text: chip.textContent.trim(), title: chip.title, aria: chip.getAttribute('aria-label') }};
+
+      // +more pill turns urgent only when another out/soon provider is hidden
+      function readMore() {{
+        var el = document.getElementById('more');
+        var mc = el.querySelector('.more-chip');
+        return {{ text: mc.textContent, urgent: el.classList.contains('urgent'), bg: getComputedStyle(mc).backgroundColor }};
+      }}
+      window.burnrateTab.update({json.dumps(calm_more)});
+      report.calmMore = readMore();
+      window.burnrateTab.update({json.dumps(red_more)});
+      report.redMore = readMore();
+
+      // Hover card fits a narrow budget
+      document.body.style.width = Math.max({card_payload["layout"]["width"]}, {card_payload["layout"]["cardWidth"]}) + 'px';
+      window.burnrateTab.update({json.dumps(card_payload)});
+      window.burnrateTab.show();
+      await tick();
+      var card = document.getElementById('card').getBoundingClientRect();
+      report.card = {{ left: card.left, right: card.right }};
       """)
     assert "error" not in out, out.get("error")
     rows = out["rows"]
@@ -73,64 +106,13 @@ def test_the_rendered_pill_never_overflows_its_window_at_any_budget(tmp_path):
     bad = [r for r in rows if r["overflow"] > 0 or r["outside"]]
     assert not bad, bad[:6]
     assert all(r["width"] <= r["budget"] for r in rows)
-    # Compact fallback rungs were really exercised
     assert any(r["mode"]["chip"] == "code" for r in rows)
     assert any(r["mode"]["chip"] == "icon" for r in rows)
     assert any(r["mode"]["showSpend"] is False and r["name"] == "demo+error" for r in rows)
-
-
-def test_the_short_chip_keeps_its_full_text_in_the_tooltip_and_aria_label(tmp_path):
-    report, items = demo_report_and_providers()
-    payload = error_model(items, spend_report=report).payload(dark=False, now=NOW, budget=260)
-    assert payload["layout"]["mode"]["chip"] in ("code", "icon")
-    out = run_page(tmp_path, f"""
-      window.burnrateTab.update({json.dumps(payload)});
-      var chip = document.getElementById('chip');
-      report.text = chip.textContent.trim();
-      report.title = chip.title;
-      report.aria = chip.getAttribute('aria-label');
-      report.mode = document.getElementById('tab').dataset.chip;
-      """)
-    assert "error" not in out, out.get("error")
-    assert out["text"] in ("", "NET-001")
-    assert "NET-001" in out["aria"] and "Can't reach your hub" in out["title"]
-
-
-def test_the_hover_card_fits_a_narrow_budget(tmp_path):
-    report, items = demo_report_and_providers()
-    payload = _healthy(items, spend_report=report).payload(dark=False, now=NOW, budget=260)
-    out = run_page(tmp_path, f"""
-      document.body.style.width = Math.max({payload["layout"]["width"]}, {payload["layout"]["cardWidth"]}) + 'px';
-      window.burnrateTab.update({json.dumps(payload)});
-      window.burnrateTab.show();
-      await tick();
-      var card = document.getElementById('card').getBoundingClientRect();
-      report.cardRight = card.right; report.cardLeft = card.left;
-      """)
-    assert "error" not in out, out.get("error")
-    assert out["cardLeft"] >= 0 and out["cardRight"] <= max(payload["layout"]["width"], payload["layout"]["cardWidth"]) + 0.5
-    assert payload["layout"]["cardWidth"] <= 260
-
-
-def test_the_more_pill_turns_red_only_when_another_out_or_soon_provider_is_hidden(tmp_path):
-    report, items = demo_report_and_providers()
-    calm_more = _healthy(items, spend_report=report).payload(dark=False, now=NOW)
-    red_model = TabModel()
-    red_model.publish_report({"providers": providers(*out_cards(5))})
-    red_more = red_model.payload(dark=False, now=NOW)
-    out = run_page(tmp_path, f"""
-      function readMore() {{
-        var el = document.getElementById('more');
-        var chip = el.querySelector('.more-chip');
-        return {{ text: chip.textContent, urgent: el.classList.contains('urgent'),
-                  bg: getComputedStyle(chip).backgroundColor }};
-      }}
-      window.burnrateTab.update({json.dumps(calm_more)});
-      report.calm = readMore();
-      window.burnrateTab.update({json.dumps(red_more)});
-      report.red = readMore();
-      """)
-    assert "error" not in out, out.get("error")
-    assert out["calm"]["urgent"] is False and out["calm"]["text"] == "+9"
-    assert out["red"]["urgent"] is True and out["red"]["text"] == "+4"
-    assert out["calm"]["bg"] != out["red"]["bg"]
+    assert out["chip"]["text"] in ("", "NET-001")
+    assert "NET-001" in out["chip"]["aria"] and "Can't reach your hub" in out["chip"]["title"]
+    assert out["card"]["left"] >= 0 and out["card"]["right"] <= max(card_payload["layout"]["width"], card_payload["layout"]["cardWidth"]) + 0.5
+    assert card_payload["layout"]["cardWidth"] <= 260
+    assert out["calmMore"]["urgent"] is False and out["calmMore"]["text"] == "+9"
+    assert out["redMore"]["urgent"] is True and out["redMore"]["text"] == "+4"
+    assert out["calmMore"]["bg"] != out["redMore"]["bg"]

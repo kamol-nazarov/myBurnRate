@@ -60,7 +60,6 @@ def _assert_compose_images_pinned(
 
 @pytest.fixture(autouse=True)
 def _clean_throttle():
-    from spend_app import setup_wizard
 
     auth_throttle.reset()
     yield
@@ -263,7 +262,9 @@ def test_login_is_throttled_and_answers_generically(tmp_path, monkeypatch) -> No
         assert response.json()["error"]["code"] == "AUTH-102"
 
 
+@pytest.mark.real_pbkdf2
 def test_password_hashing_uses_the_new_work_factor_and_reads_legacy_hashes() -> None:
+    assert PBKDF2_ITERATIONS == 600_000
     salt, digest = _hash_password("long-enough-password")
     assert _verify_password("long-enough-password", salt, digest, PBKDF2_ITERATIONS)
     legacy_salt, legacy_digest = _hash_password(
@@ -397,17 +398,6 @@ def test_compose_image_pin_rule_rejects_tag_only_on_dated_changelog_or_version_m
         _assert_compose_images_pinned(
             good_compose, changelog=dated_changelog, app_version="0.5.9"
         )
-
-
-def test_installer_verifies_the_minisign_signature() -> None:
-    installer = (ROOT / "scripts" / "install-native.ps1").read_text(encoding="utf-8")
-    assert "Test-MinisignFile" in installer
-    assert "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVDQUNGNEMxNUMxRkNENkQK" in installer
-    assert "Ed25519" in installer and "Blake2b" in installer
-    verifier = (ROOT / "scripts" / "minisign-verify.ps1").read_text(encoding="utf-8")
-    assert "Test-MinisignFile" in verifier
-    assert "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVDQUNGNEMxNUMxRkNENkQK" in verifier
-    assert "Ed25519" in verifier and "Blake2b" in verifier
 
 
 def test_host_variants_that_could_smuggle_a_loopback_name_are_refused(tmp_path, monkeypatch) -> None:

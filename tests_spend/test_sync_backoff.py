@@ -397,14 +397,14 @@ def test_backoff_and_circuit_reset_on_token_change_hub_change_and_manual_reset(
 
     # Manual /api/sync/trigger must reset backoff/circuit and probe immediately
     local_key = ensure_local_key(settings.database_path)
-    client = TestClient(create_app(settings, enable_scheduler=False))
-    resp = client.post(
-        "/api/sync/trigger",
-        headers={
-            "Authorization": f"Bearer {local_key}",
-            "X-BURNRATE-Request": "1",
-        },
-    )
+    with TestClient(create_app(settings, enable_scheduler=False)) as client:
+        resp = client.post(
+            "/api/sync/trigger",
+            headers={
+                "Authorization": f"Bearer {local_key}",
+                "X-BURNRATE-Request": "1",
+            },
+        )
     assert resp.status_code == 200, resp.text
     payload = resp.json()
     assert payload["ok"] is True
@@ -717,38 +717,38 @@ def test_plain_runtime_error_401_403_opens_circuit_and_setup_endpoints_expose_an
     assert res == {"ok": False, "error": "hub_rejected"}
 
     local_key = ensure_local_key(settings.database_path)
-    client = TestClient(create_app(settings, enable_scheduler=False))
-    state_resp = client.get(
-        "/api/setup/state",
-        headers={"Authorization": f"Bearer {local_key}"},
-    )
-    assert state_resp.status_code == 200, state_resp.text
-    spoke_cfg = state_resp.json()["setup"]["spokeConfig"]
-    assert spoke_cfg["lastSyncError"] == "hub_rejected"
-    assert spoke_cfg["pendingEvents"] == 1
-    assert spoke_cfg["circuitOpen"] is True
-    assert spoke_cfg["consecutiveFailures"] == 1
-    assert spoke_cfg["nextRetryAt"] is None
-    assert spoke_cfg["nextRetrySeconds"] is None
-    assert HUB_URL not in state_resp.text
-    assert TOKEN_A not in state_resp.text
+    with TestClient(create_app(settings, enable_scheduler=False)) as client:
+        state_resp = client.get(
+            "/api/setup/state",
+            headers={"Authorization": f"Bearer {local_key}"},
+        )
+        assert state_resp.status_code == 200, state_resp.text
+        spoke_cfg = state_resp.json()["setup"]["spokeConfig"]
+        assert spoke_cfg["lastSyncError"] == "hub_rejected"
+        assert spoke_cfg["pendingEvents"] == 1
+        assert spoke_cfg["circuitOpen"] is True
+        assert spoke_cfg["consecutiveFailures"] == 1
+        assert spoke_cfg["nextRetryAt"] is None
+        assert spoke_cfg["nextRetrySeconds"] is None
+        assert HUB_URL not in state_resp.text
+        assert TOKEN_A not in state_resp.text
 
-    # POST /api/setup/complete resets the open circuit so the follow-up sync runs immediately
-    synced = []
+        # POST /api/setup/complete resets the open circuit so the follow-up sync runs immediately
+        synced = []
 
-    def _succeed(*args, **kwargs):
-        synced.append(1)
-        return {"ok": True, "eventsWritten": 1}
+        def _succeed(*args, **kwargs):
+            synced.append(1)
+            return {"ok": True, "eventsWritten": 1}
 
-    monkeypatch.setattr(setup_wizard, "sync_once", _succeed)
-    complete_resp = client.post(
-        "/api/setup/complete",
-        headers={
-            "Authorization": f"Bearer {local_key}",
-            "X-BURNRATE-Request": "1",
-        },
-        json={"computerName": "TestSpoke", "role": "spoke"},
-    )
+        monkeypatch.setattr(setup_wizard, "sync_once", _succeed)
+        complete_resp = client.post(
+            "/api/setup/complete",
+            headers={
+                "Authorization": f"Bearer {local_key}",
+                "X-BURNRATE-Request": "1",
+            },
+            json={"computerName": "TestSpoke", "role": "spoke"},
+        )
     assert complete_resp.status_code == 200, complete_resp.text
     assert len(synced) == 1
     after_spoke = complete_resp.json()["setup"]["spokeConfig"]
@@ -1052,29 +1052,28 @@ def test_post_sync_backoff_reset_endpoint_auth_and_reset(
     assert sync_backoff.spoke_sync_backoff_status(settings.database_path, HUB_URL, fp)["circuitOpen"] is True
 
     local_key = ensure_local_key(settings.database_path)
-    client = TestClient(create_app(settings, enable_scheduler=False))
+    with TestClient(create_app(settings, enable_scheduler=False)) as client:
+        # 1. Unauthenticated request is denied
+        unauth = client.post("/api/sync/backoff/reset", headers={"X-BURNRATE-Request": "1"})
+        assert unauth.status_code == 401
+        assert sync_backoff.spoke_sync_backoff_status(settings.database_path, HUB_URL, fp)["circuitOpen"] is True
 
-    # 1. Unauthenticated request is denied
-    unauth = client.post("/api/sync/backoff/reset", headers={"X-BURNRATE-Request": "1"})
-    assert unauth.status_code == 401
-    assert sync_backoff.spoke_sync_backoff_status(settings.database_path, HUB_URL, fp)["circuitOpen"] is True
+        # 2. Authenticated request missing X-BURNRATE-Request: 1 is denied
+        no_hdr = client.post(
+            "/api/sync/backoff/reset",
+            headers={"Authorization": f"Bearer {local_key}"},
+        )
+        assert no_hdr.status_code == 403
+        assert sync_backoff.spoke_sync_backoff_status(settings.database_path, HUB_URL, fp)["circuitOpen"] is True
 
-    # 2. Authenticated request missing X-BURNRATE-Request: 1 is denied
-    no_hdr = client.post(
-        "/api/sync/backoff/reset",
-        headers={"Authorization": f"Bearer {local_key}"},
-    )
-    assert no_hdr.status_code == 403
-    assert sync_backoff.spoke_sync_backoff_status(settings.database_path, HUB_URL, fp)["circuitOpen"] is True
-
-    # 3. Authenticated request with X-BURNRATE-Request: 1 resets backoff cleanly
-    ok_resp = client.post(
-        "/api/sync/backoff/reset",
-        headers={
-            "Authorization": f"Bearer {local_key}",
-            "X-BURNRATE-Request": "1",
-        },
-    )
+        # 3. Authenticated request with X-BURNRATE-Request: 1 resets backoff cleanly
+        ok_resp = client.post(
+            "/api/sync/backoff/reset",
+            headers={
+                "Authorization": f"Bearer {local_key}",
+                "X-BURNRATE-Request": "1",
+            },
+        )
     assert ok_resp.status_code == 200, ok_resp.text
     assert ok_resp.json() == {"ok": True}
     after = sync_backoff.spoke_sync_backoff_status(settings.database_path, HUB_URL, fp)

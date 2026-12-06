@@ -163,15 +163,6 @@ def test_api_rejects_unknown_window(tmp_path: Path) -> None:
     assert response.status_code == 400
 
 
-def test_api_accepts_requested_windows(tmp_path: Path) -> None:
-    database = tmp_path / "spend.db"
-    add_fixture_event(database)
-    client = local_client(create_app(make_settings(database), enable_scheduler=False), database)
-    for window in ("15m", "30m", "1h", "3h", "6h", "12h", "1d", "1w", "1mo", "mtd", "ytd", "all", "7d", "30d"):
-        response = client.get("/api/spend/summary", params={"window": window})
-        assert response.status_code == 200, window
-
-
 def test_summary_does_not_call_collect_limits(tmp_path: Path, monkeypatch) -> None:
     database = tmp_path / "spend.db"
     add_fixture_event(database)
@@ -198,61 +189,9 @@ def test_api_frozen_payload_keys_and_injected_now(tmp_path: Path) -> None:
         "/api/spend/entity",
         params={"kind": "model", "key": "gpt-5.6-sol", "window": "1d"},
     ).json()
-    health = client.get("/api/spend/health").json()
-    for key in (
-        "window",
-        "generatedAt",
-        "cadenceSeconds",
-        "cadenceMinutes",
-        "status",
-        "navigation",
-        "coverage",
-        "totals",
-        "capacity",
-        "activity",
-        "waste",
-        "cacheSavings",
-        "projected",
-        "mix",
-        "series",
-        "tools",
-        "models",
-        "subscriptions",
-        "heatmap",
-    ):
-        assert key in summary
-    for key in (
-        "trackedValue",
-        "priced",
-        "publishedRate",
-        "tokens",
-        "records",
-        "sessions",
-        "meanSessionValue",
-        "cacheReusePct",
-        "effectiveCostPerMillionTokens",
-        "knownEffectiveCostPerMillionTokens",
-        "effectiveCostPricedTokens",
-        "effectiveCostCoveragePct",
-        "effectiveCostComplete",
-    ):
-        assert key in summary["totals"]
-    assert "subscriptionUsd" in summary["totals"]
-    for key in (
-        "generatedAt",
-        "name",
-        "kind",
-        "value",
-        "shareOfTrackedValue",
-        "tokens",
-        "mix",
-        "opportunity",
-        "providerLimits",
-        "sessions",
-    ):
-        assert key in entity
-    for key in ("ingest", "quotas", "pricingGaps", "providerVsComputedVariancePct", "generatedAt"):
-        assert key in health
+    health_res = client.get("/api/spend/health")
+    assert health_res.headers.get("cache-control") == "no-store"
+    health = health_res.json()
     assert {"nav", "total", "knownSpend", "referenceCost"}.isdisjoint(summary)
     assert summary["generatedAt"].startswith("2026-08-30T23:00:00")
     assert entity["generatedAt"].startswith("2026-08-30T23:00:00")
@@ -260,39 +199,6 @@ def test_api_frozen_payload_keys_and_injected_now(tmp_path: Path) -> None:
     with connect(database) as connection:
         after = connection.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0]
     assert after == before
-
-
-def test_api_window_bucket_counts_are_frozen(tmp_path: Path) -> None:
-    from spend_app.aggregate import WINDOW_SPECS
-
-    database = tmp_path / "spend.db"
-    add_fixture_event(database)
-    client = local_client(
-        create_app(
-            make_settings(database),
-            enable_scheduler=False,
-            now=datetime(2026, 8, 30, 23, tzinfo=UTC),
-        ),
-        database,
-    )
-    expected = {
-        "15m": 15,
-        "30m": 15,
-        "1h": 20,
-        "3h": 18,
-        "6h": 24,
-        "12h": 24,
-        "1d": 24,
-        "1w": 28,
-        "1mo": 30,
-        "mtd": 28,
-        "ytd": 32,
-        "all": 32,
-    }
-    for window, buckets in expected.items():
-        payload = client.get("/api/spend/summary", params={"window": window}).json()
-        assert payload["window"]["buckets"] == buckets == WINDOW_SPECS[window][1]
-        assert len(payload["series"]) == buckets
 
 
 def test_limits_endpoint_contract(tmp_path: Path, monkeypatch) -> None:

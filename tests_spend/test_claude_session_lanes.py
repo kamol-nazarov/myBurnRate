@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -144,7 +143,9 @@ def _link(link: Path, target: Path) -> None:
     except OSError:
         if os.name != "nt":
             raise
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+        from tests_spend.conftest import make_junction
+
+        make_junction(target, link)
 
 
 def test_session_id_comes_from_the_transcript_path() -> None:
@@ -349,3 +350,62 @@ def test_profile_runs_keep_their_override_and_skip_attribution(world: World, mon
     assert summary["status"] == "success"
     assert world.by_session() == {SID_TOP: LANE}
     assert world.sessions() == {SID_TOP: LANE}
+
+
+def test_claude_work_profile_marks_receiving_usage_when_sessions_split_by_lane(tmp_path: Path) -> None:
+    from spend_app.adapters import profiles_local
+    from spend_app.connections import Store
+    from spend_app.db import UsageEvent, upsert_usage_event
+    from spend_app.profile_store import load as load_profiles
+
+    db = tmp_path / "spend.db"
+    work_dir = tmp_path / ".claude-work"
+    work_dir.mkdir()
+    (work_dir / ".claude.json").write_text(
+        json.dumps({"oauthAccount": {"accountUuid": "work-uuid-1"}}),
+        encoding="utf-8",
+    )
+    initialize(db)
+    with connect(db) as conn:
+        upsert_usage_event(
+            conn,
+            UsageEvent(
+                raw_id="cw-1",
+                source="claude_local",
+                tool_key="claude-code-work",
+                model_key="claude-opus-5-5",
+                occurred_at="2026-11-27T12:00:00Z",
+                ingested_at="2026-11-27T12:00:01Z",
+                session_id="15b5b0bc-ffe7-4b1d-8bf1-2d177cab2120",
+                project="VehicleDesk",
+                input_tokens=100,
+                cached_input_tokens=50,
+                cache_write_tokens=0,
+                cache_write_1h_tokens=0,
+                output_tokens=20,
+                reasoning_tokens=None,
+                cost_usd=None,
+                computed_cost_usd=0.05,
+            ),
+        )
+    store = Store(db)
+    with store.transaction() as state:
+        state["profiles"].setdefault("claude_local", {})["claude-code-work"] = {
+            "source": "claude_local",
+            "bindingId": "claude_local:claude-code-work",
+            "name": "Work",
+            "location": str(work_dir),
+            "origin": "detected",
+            "mode": "detected",
+            "enabled": True,
+            "revision": 1,
+            "state": "waiting_activity",
+            "detail": "Readable; waiting for usage.",
+            "capabilities": ["usage"],
+            "toolKey": "claude-code-work",
+        }
+    result = profiles_local.ingest(database_path=db, pricing=PricingEngine([]))
+    assert result["status"] in {"success", "partial"}
+    with connect(db) as conn:
+        loaded = load_profiles(conn)
+    assert loaded["profiles"]["claude_local"]["claude-code-work"]["state"] == "receiving_usage"

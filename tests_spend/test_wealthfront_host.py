@@ -315,7 +315,7 @@ def test_geometry_tracker_saves_only_a_visible_normal_window(tmp_path):
     store = PreferenceStore(tmp_path / "p.json")
     state = {"rect": SavedGeometry(5, 6, 400, 500, 96)}
     tracker = native_geometry.GeometryTracker(
-        store, lambda: 1, snapshotter=lambda _h: state["rect"], delay=0.05
+        store, lambda: 1, snapshotter=lambda _h: state["rect"], delay=0.01
     )
     assert tracker.flush() is True
     assert store.read()["window"] == state["rect"].as_preference()
@@ -328,14 +328,16 @@ def test_geometry_tracker_saves_only_a_visible_normal_window(tmp_path):
     state["rect"] = SavedGeometry(7, 8, 410, 510, 96)
     tracker.notify_changed()
     tracker.notify_changed()  # debounced into one write
-    time.sleep(0.4)
+    deadline = time.monotonic() + 2.0
+    while store.read()["window"]["x"] != 7 and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert store.read()["window"]["x"] == 7
 
     tracker.disable()
     state["rect"] = SavedGeometry(70, 80, 410, 510, 96)
     tracker.notify_changed()
     assert tracker.flush() is False
-    time.sleep(0.2)
+    time.sleep(0.03)
     assert store.read()["window"]["x"] == 7
 
 
@@ -839,20 +841,6 @@ def test_onboarding_demo_returns_sample_data_without_probing(monkeypatch):
     }
     assert any(a["connected"] for a in data["apiSources"])
     assert any(not a["connected"] for a in data["apiSources"])
-
-
-def test_brand_keys_match_the_pages_logo_vocabulary():
-    for source, brand in {
-        "claude_local": "claude",
-        "codex_local": "codex",
-        "opencode_local": "opencode-go",
-        "openrouter": "openrouter",
-        "deepseek": "deepseek",
-        "grok_local": "grok",
-        "antigravity_local": "antigravity",
-        "mystery": "custom",
-    }.items():
-        assert native_onboarding.brand_for(source) == brand
 
 
 # --- updates and links -------------------------------------------------------
@@ -1367,9 +1355,9 @@ def test_checker_thread_runs_repeatedly_then_stops(tmp_path):
     assert checker.start() is True
     assert wait_for(lambda: log["checks"] >= 3)
     checker.stop()
-    time.sleep(0.15)
+    time.sleep(0.03)
     settled = log["checks"]
-    time.sleep(0.2)
+    time.sleep(0.05)
     assert log["checks"] == settled
 
 

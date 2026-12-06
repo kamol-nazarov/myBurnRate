@@ -102,6 +102,13 @@ def _after_source_written(source: str, settings) -> None:
     STREAM_BROKER.publish({"type": "ingest", "source": source})
 
 
+def _on_source_written(source: str, settings, pricing) -> None:
+    from spend_app.setup_wizard import maybe_run_configured_spoke_sync
+
+    _after_source_written(source, settings)
+    maybe_run_configured_spoke_sync(settings, pricing)
+
+
 def _run_ingest_specs(jobs: list[tuple[ProviderSpec, dict]], settings=None, pricing=None, window=None, timings=None,
                       results: dict | None = None, side_effects: bool = True) -> None:
     """Run collectors in order. ``results`` receives each source's written counts.
@@ -109,41 +116,19 @@ def _run_ingest_specs(jobs: list[tuple[ProviderSpec, dict]], settings=None, pric
     ``side_effects=False`` (the collector worker) leaves the follow-ups that
     touch web-process memory to the caller, which applies them from ``results``.
     """
-    errors: list[BaseException] = []
-    for spec, kwargs in jobs:
-        ingest = _ingest_callable(spec)
-        if ingest is None:
-            continue
-        began = time.perf_counter()
-        try:
-            if settings is None:
-                result = ingest(**kwargs)
-            else:
-                from spend_app.connections import execute
-                result = execute(settings, pricing, spec, ingest, window)
-                written = ((result.get("eventsWritten") or 0) + (result.get("unpricedEventsWritten") or 0)) if isinstance(result, dict) else 0
-                if results is not None and isinstance(result, dict):
-                    results[spec.key] = {"written": written, "status": result.get("status")}
-                if side_effects and written > 0:
-                    try:
-                        from spend_app.setup_wizard import maybe_run_configured_spoke_sync
-                        _after_source_written(spec.key, settings)
-                        maybe_run_configured_spoke_sync(settings, pricing)
-                    except Exception:
-                        pass
-            if isinstance(result, dict) and result.get("status") == "failed" and spec.stability != "experimental":
-                errors.append(RuntimeError(f"{spec.key} reported failed collection"))
-        except Exception as exc:
-            from spend_app.adapters.common import failed_result, public_error
-            failed_result(database_path=settings.database_path if settings else kwargs["database_path"], source=spec.key, reason=public_error(exc))
-            if spec.stability == "experimental":
-                continue
-            errors.append(exc)
-        finally:
-            if timings is not None:
-                timings[spec.key] = time.perf_counter() - began
-    if errors:
-        raise RuntimeError(f"{len(errors)} ingest job(s) failed") from errors[0]
+    from spend_app.ingest_runner import run_ingest_specs
+
+    run_ingest_specs(
+        jobs,
+        settings=settings,
+        pricing=pricing,
+        window=window,
+        timings=timings,
+        results=results,
+        side_effects=side_effects,
+        resolve_ingest=_ingest_callable,
+        on_source_written=_on_source_written,
+    )
 
 
 class HistoryDemand:

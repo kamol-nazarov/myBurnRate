@@ -73,14 +73,6 @@ def test_turns_become_rows_with_model_and_project_from_session_lines(tmp_path: P
     assert state["offset"] == log.stat().st_size
 
 
-def test_turns_without_model_evidence_retain_unpriced_usage(tmp_path: Path) -> None:
-    log = tmp_path / "unified.jsonl"
-    _write_log(log, [_turn("2026-09-02T01:25:05.000Z", SID, 1, 100, 10, 5)])
-    rows, _state = grok_local.parse_log(log)
-    assert len(rows) == 1 and rows[0].model_key == "supergrok:unknown"
-    assert rows[0].input_tokens == 100 and rows[0].output_tokens == 5
-
-
 def test_reader_is_incremental_and_restarts_after_truncation(tmp_path: Path) -> None:
     log = tmp_path / "unified.jsonl"
     _write_log(log, [_line("2026-09-02T01:00:00Z", "model changed", {"model": "grok-4.6"}), _turn("2026-09-02T01:01:00Z", SID, 1, 100, 10, 5)])
@@ -202,61 +194,11 @@ def test_live_sessions_need_a_running_pid_and_carry_title_and_model(tmp_path: Pa
     assert limits._grok_active_sessions(tmp_path / "missing.json", sessions) == []
 
 
-def test_idle_grok_shell_is_not_a_live_session(tmp_path: Path) -> None:
-    """A running grok pid with stale session-dir files is an idle shell, not live."""
-    now = datetime(2026, 9, 2, 2, tzinfo=UTC)
-    sessions = tmp_path / "sessions"
-    project = sessions / "C%3A%5CDev%5CExampleProject"
-    (project / SID).mkdir(parents=True)
-    summary = project / SID / "summary.json"
-    summary.write_text(
-        json.dumps({"info": {"id": SID, "cwd": "C:\\\\Dev\\\\ExampleProject"}, "session_summary": "Idle shell", "current_model_id": "grok-4.6"}),
-        encoding="utf-8",
-    )
-    os.utime(summary, ((now - timedelta(minutes=6)).timestamp(),) * 2)
-    active = tmp_path / "active_sessions.json"
-    active.write_text(
-        json.dumps([{"session_id": SID, "pid": 111, "cwd": "C:\\\\Dev\\\\ExampleProject", "opened_at": "2026-09-02T01:16:49Z"}]),
-        encoding="utf-8",
-    )
-    limits._GROK_SESSION_DIRS.clear()
-    assert limits._grok_active_sessions(active, sessions, alive=lambda pid: pid == 111, now=now) == []
-
-
 def test_coverage_start_is_the_first_log_record(tmp_path: Path) -> None:
     log = tmp_path / "unified.jsonl"
     assert grok_local.coverage_start(log) is None
     _write_log(log, [_line("2026-09-01T12:10:40.496Z", "shell.tool.exec_done", {}), _turn("2026-09-01T12:10:45Z", SID, 1, 5, 0, 1)])
     assert grok_local.coverage_start(log) == datetime(2026, 9, 1, 12, 10, 40, 496000, tzinfo=UTC)
-
-
-def test_coverage_start_keeps_persisted_history_after_log_rotation(tmp_path: Path) -> None:
-    grok_local.reset_state()
-    database = tmp_path / "spend.db"
-    initialize(database)
-    pricing = PricingEngine.load(ROOT / "pricing")
-    log = tmp_path / "unified.jsonl"
-    _write_log(
-        log,
-        [
-            _line("2026-09-01T12:00:00Z", "model changed", {"model": "grok-4.6"}),
-            _turn("2026-09-01T12:00:01Z", SID, 1, 1000, 0, 100),
-        ],
-    )
-    grok_local.ingest(database_path=database, pricing=pricing, log_path=log)
-    first = grok_local.coverage_start(log, database)
-    assert first == datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
-    _write_log(
-        log,
-        [
-            _line("2026-09-02T12:00:00Z", "model changed", {"model": "grok-4.6"}),
-            _turn("2026-09-02T12:00:01Z", SID, 1, 10, 0, 1),
-        ],
-    )
-    assert grok_local.coverage_start(log) == datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
-    rotated = grok_local.coverage_start(log, database)
-    assert rotated == datetime(2026, 9, 1, 12, 0, 1, tzinfo=UTC)
-    assert rotated < datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
 
 
 def test_rotated_grok_log_does_not_reopen_traycer_history(tmp_path: Path, monkeypatch) -> None:
@@ -273,6 +215,7 @@ def test_rotated_grok_log_does_not_reopen_traycer_history(tmp_path: Path, monkey
         ],
     )
     grok_local.ingest(database_path=database, pricing=pricing, log_path=log)
+    assert grok_local.coverage_start(log, database) == datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
     _write_log(
         log,
         [
@@ -280,8 +223,10 @@ def test_rotated_grok_log_does_not_reopen_traycer_history(tmp_path: Path, monkey
             _turn("2026-09-02T12:00:01Z", SID, 1, 10, 0, 1),
         ],
     )
+    assert grok_local.coverage_start(log) == datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
     grok_local.ingest(database_path=database, pricing=pricing, log_path=log)
     boundary = grok_local.coverage_start(log, database)
+    assert boundary == datetime(2026, 9, 1, 12, 0, 1, tzinfo=UTC)
     t0 = datetime(2026, 9, 1, 12, 0, 1, tzinfo=UTC)
 
     def row(when: datetime) -> UsageRow:

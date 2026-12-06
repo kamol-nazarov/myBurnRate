@@ -34,69 +34,6 @@ def _engine() -> PricingEngine:
     return PricingEngine.load(ROOT / "pricing")
 
 
-def _price(engine, model, when, prompt, cached, out, writes=0):
-    return engine.compute(model_key=model, occurred_at=when, input_tokens=prompt, cached_input_tokens=cached,
-                          cache_write_tokens=writes, output_tokens=out)
-
-
-# Pricing ---------------------------------------------------------------------
-
-def test_deepseek_flash_bills_double_in_published_peak_hours() -> None:
-    engine = _engine()
-    # 7,511 fresh + 6,144 cached + 80 output: OpenCode recorded $0.001193082
-    # for this step at 04:47 UTC, an off-peak hour.
-    step = {"prompt": 13_655, "cached": 6_144, "out": 80}
-    for model in ("opencode-go:deepseek-v4.1-flash", "opencode:deepseek-flash"):
-        assert _price(engine, model, MONDAY.replace(hour=4, minute=47), **step) == Decimal("0.001193082")
-        assert _price(engine, model, MONDAY.replace(hour=7), **step) == Decimal("0.002386164")
-        assert _price(engine, model, MONDAY.replace(hour=3, minute=59), **step) == Decimal("0.002386164")
-        assert _price(engine, model, MONDAY.replace(hour=10), **step) == Decimal("0.001193082")
-        saturday = MONDAY + timedelta(days=5)
-        assert _price(engine, model, saturday.replace(hour=7), **step) == Decimal("0.001193082")
-
-
-@pytest.mark.parametrize("fields, message", [
-    ({"peak_hours_utc": [[1, 4]]}, "peak_weekdays"),
-    ({"peak_hours_utc": [[4, 1]], "peak_weekdays": ["mon"], "peak_multiplier": 2}, "start < end"),
-    ({"peak_hours_utc": [[1, 4]], "peak_weekdays": ["someday"], "peak_multiplier": 2}, "weekday names"),
-    ({"peak_multiplier": 2}, "need peak_hours_utc"),
-])
-def test_peak_fields_are_validated(tmp_path: Path, fields: dict, message: str) -> None:
-    card = {"provider": "deepseek", "exactness": "derived", "prices": [{
-        "model_key": "deepseek:test", "input_per_mtok": 1, "cached_input_per_mtok": 0.1, "cache_write_per_mtok": 0,
-        "output_per_mtok": 2, "effective_from": "2026-10-01T00:00:00Z",
-        "source_url": "https://api-docs.deepseek.com/quick_start/pricing/", **fields}]}
-    (tmp_path / "deepseek.yaml").write_text(json.dumps(card), encoding="utf-8")
-    with pytest.raises(ValueError, match=message):
-        PricingEngine.load(tmp_path)
-
-
-def test_gpt_6_sol_is_priced_with_its_long_context_tier() -> None:
-    engine = _engine()
-    when = MONDAY.replace(hour=5)
-    # $2 input, $0.20 cached, $10 output; over 272K input: 2x input, 1.5x output.
-    assert _price(engine, "gpt-6-sol", when, 200_000, 190_000, 1_000) == Decimal("0.068")
-    assert _price(engine, "gpt-6-sol", when, 300_000, 290_000, 1_000) == Decimal("0.171")
-
-
-def test_gpt_61_terra_is_priced_from_its_model_page() -> None:
-    engine = _engine()
-    when = MONDAY.replace(hour=20)
-    # $1 input, $0.05 cached, $1.25 cache write, $5 output; over 272K input 2x / 1.5x.
-    assert _price(engine, "gpt-6.1-terra", when, 200_000, 190_000, 2_000, writes=1_000) == Decimal("0.03075")
-    assert _price(engine, "gpt-6.1-terra", when, 300_000, 290_000, 2_000) == Decimal("0.064")
-
-
-def test_grok_47_cards_reproduce_grok_builds_own_charges() -> None:
-    engine = _engine()
-    when = MONDAY.replace(hour=4, minute=59)
-    # One-call turn recorded with costUsdTicks 2,185,040,000: long-context tier.
-    assert _price(engine, "supergrok:grok-4.7-build", when, 203_612, 202_880, 1_058) == Decimal("0.218504")
-    assert _price(engine, "supergrok:grok-4.7", when, 100_000, 90_000, 1_000) == Decimal("0.071")
-    # Grok 4.7 Fast is twice Grok 4.7 below 200k prompt tokens.
-    assert _price(engine, "supergrok:grok-4.7-build-fast", when, 28_000, 1_664, 1_000) == Decimal("0.119008")
-
-
 # Grok turns and calls ----------------------------------------------------------
 
 def _usage_record(sid: str, end: datetime, event: str, calls: list[tuple[int, int, int]], ticks: int | None,

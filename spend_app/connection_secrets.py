@@ -8,14 +8,21 @@ import uuid
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
-import httpx
-
 from spend_app.connection_paths import LocationError
 from spend_app.integration_policy import assert_allowed_host, identity_headers
 
 # Balance sources are checked against their own policy lane.
 POLICY_LANES = {"openrouter": "openrouter_credits", "deepseek": "deepseek_balance"}
 LOGGER = logging.getLogger(__name__)
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        import httpx as _httpx
+
+        globals()["httpx"] = _httpx
+        return _httpx
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def store_name() -> str:
@@ -1848,8 +1855,9 @@ def test_provider(source, key):
     from urllib.parse import urlsplit
     lane = POLICY_LANES.get(source, source)
     assert_allowed_host(lane, urlsplit(url).hostname)
+    httpx_mod = globals().get("httpx") or __getattr__("httpx")
     try:
-        with httpx.Client(timeout=10, trust_env=False, follow_redirects=False) as client:
+        with httpx_mod.Client(timeout=10, trust_env=False, follow_redirects=False) as client:
             # At most two fixed read endpoints (usage and cost), no pagination,
             # inference, redirects or retries. Stop at the first failure.
             urls = [url]
@@ -1868,5 +1876,5 @@ def test_provider(source, key):
                     if status != 200:
                         raise LocationError("Provider test unavailable. Try again later; the previous connection is unchanged.")
                     # Never consume or expose a potentially large response body.
-    except httpx.HTTPError:
+    except httpx_mod.HTTPError:
         raise LocationError("Provider could not be reached. Check connectivity and retry later.") from None

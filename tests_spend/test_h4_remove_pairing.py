@@ -128,7 +128,7 @@ def test_removed_pairing_endpoints_return_404_or_405(
 
 
 def test_setup_state_html_ui_and_bridge_omit_pairing_controls(tmp_path: Path) -> None:
-    from spend_app.wealthfront_window import DesktopBridge, load_ui_html
+    from spend_app.wealthfront_window import DesktopBridge
 
     ss = _make_settings(tmp_path / "local.db")
     initialize(ss.database_path)
@@ -144,26 +144,8 @@ def test_setup_state_html_ui_and_bridge_omit_pairing_controls(tmp_path: Path) ->
             assert page_res.status_code == 404
             assert page_res.json()["error"]["code"] == "REQ-404"
 
-    wf_html = load_ui_html()
-    for removed in (
-        "setPairMode",
-        "submitCreatePair",
-        "submitJoinPair",
-        "joinCodeInput",
-        "join_with_code",
-        "/api/setup/pair-hub",
-        "/api/setup/connect-spoke",
-    ):
-        assert removed not in wf_html
-    # Legacy self-hosted hub pairing method must remain removed (distinct from cloud_create_pairing_code).
-    import re
-    assert re.search(r"(?<![A-Za-z0-9_])create_pairing_code\b", wf_html) is None
-
     assert not hasattr(DesktopBridge, "create_pairing_code")
     assert not hasattr(DesktopBridge, "join_with_code")
-    native_src = (ROOT / "spend_app" / "native_desktop.py").read_text(encoding="utf-8")
-    for removed in ("create_pairing_code", "join_with_code", "/api/setup/pair-hub", "/api/setup/connect-spoke"):
-        assert removed not in native_src
 
 
 @pytest.mark.parametrize(

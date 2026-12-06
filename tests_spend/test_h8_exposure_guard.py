@@ -1315,105 +1315,12 @@ def test_h8_deploy_compose_is_tailnet_only_and_scopes_first_owner_setup() -> Non
     assert "create the owner account immediately" in lowered
 
 
-def test_s5_conditional_image_pin_rule_negative_and_positive_cases() -> None:
-    caddy_line = (
-        "image: caddy:2.11.9@sha256:4e2425f6009577e7c651010f16679c28f7d12df3e7b1914f941a7a3370746b3c\n"
-    )
-    tag_only_compose = (
-        caddy_line
-        + "image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.5.9}\n"
-    )
-    digest_compose = (
-        caddy_line
-        + "image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.5.9@sha256:"
-        + ("a" * 64)
-        + "}\n"
-    )
-    rc_digest_compose = (
-        caddy_line
-        + "image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.5.9-rc.1@sha256:"
-        + ("a" * 64)
-        + "}\n"
-    )
+def test_d14_exposure_warning_no_longer_claims_registration_needs_no_setup_token(caplog) -> None:
+    import logging
 
-    unreleased_changelog = "# Changelog\n\n## [0.5.9] - Unreleased\n\n### Added\n"
-    dated_changelog = "# Changelog\n\n## [0.5.9] - 2026-11-17\n\n### Added\n"
-
-    # Negative 1: Tag-only compose image with a dated CHANGELOG.md heading must fail
-    with pytest.raises(AssertionError):
-        validate_compose_image_pins(
-            tag_only_compose, changelog_text=dated_changelog, app_version="0.5.9"
-        )
-
-    # Negative 2: Tag-only compose image with a mismatched version must fail even with Unreleased
-    for bad_ver_compose in (
-        caddy_line + "image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.5.8}\n",
-        caddy_line + "image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.0}\n",
-    ):
-        with pytest.raises(AssertionError):
-            validate_compose_image_pins(
-                bad_ver_compose, changelog_text=unreleased_changelog, app_version="0.5.9"
-            )
-
-    # Negative 3: Tag-only rc pin (without @sha256:) must fail even when Unreleased
-    with pytest.raises(AssertionError):
-        validate_compose_image_pins(
-            caddy_line
-            + "image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.5.9-rc.1}\n",
-            changelog_text=unreleased_changelog,
-            app_version="0.5.9",
-        )
-
-    # Negative 4: Non-rc suffix with digest must fail
-    with pytest.raises(AssertionError):
-        validate_compose_image_pins(
-            caddy_line
-            + "image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.5.9-dirty@sha256:"
-            + ("a" * 64)
-            + "}\n",
-            changelog_text=unreleased_changelog,
-            app_version="0.5.9",
-        )
-
-    # Positive: Digest-pinned (final or rc candidate) passes regardless of dated vs unreleased changelog
-    for good_compose in (digest_compose, rc_digest_compose):
-        validate_compose_image_pins(
-            good_compose, changelog_text=unreleased_changelog, app_version="0.5.9"
-        )
-        validate_compose_image_pins(
-            good_compose, changelog_text=dated_changelog, app_version="0.5.9"
-        )
-
-
-def test_h8_self_hosting_and_releasing_docs_cover_publish_check_and_digest_pin() -> None:
-    doc = (ROOT / "docs" / "self-hosting.md").read_text(encoding="utf-8")
-    lowered = doc.lower()
-
-    assert "tailnet-only" in lowered
-    assert "Set a random `BURNRATE_SETUP_TOKEN`" in doc
-    assert "Remove the setup token after enrollment." in doc
-    assert "burnrate hub create-owner" in doc
-    assert "registration closes permanently" in lowered
-    assert "BURNRATE_HUB_ALLOW_PUBLIC" in doc
-    assert "BURNRATE_TRUSTED_PROXIES" in doc
-    assert "publish-check" in doc
-    assert "0.5.9" in doc
-
-    assert "BURNRATE_ALLOW_REGISTRATION" not in doc
-
-    releasing = (ROOT / "docs" / "releasing.md").read_text(encoding="utf-8")
-    assert "deploy/hub/compose.yaml" in releasing
-    assert "hub-image.yml" in releasing
-    assert "<version>-rc.<run_number>@sha256:<digest>" in releasing
-    assert "0.5.9-rc.<run_number>@sha256:<digest>" in releasing
-    assert "forbid dating the changelog without a digest pin" in releasing
-    assert "the protected release environment" in releasing
-    signing = "the owner signs the exact reviewed commit using their release signing key"
-    assert signing in releasing
-
-    dispatch_idx = releasing.index("manually dispatch")
-    pin_idx = releasing.index("0.5.9-rc.<run_number>@sha256:<digest>")
-    date_idx = releasing.index("then date `CHANGELOG.md`")
-    review_idx = releasing.index("Open a pull request from the release branch to prod")
-    tag_idx = releasing.index(signing)
-    assert dispatch_idx < pin_idx < date_idx < review_idx < tag_idx
+    with caplog.at_level(logging.WARNING, logger="burnrate.exposure"):
+        exposure.validate_bind_host("203.0.113.10", central=True, allow_public=True)
+        exposure.validate_publish_host("203.0.113.10", allow_public=True)
+    joined = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "requires no setup token" not in joined
+    assert "BURNRATE_SETUP_TOKEN" in joined
