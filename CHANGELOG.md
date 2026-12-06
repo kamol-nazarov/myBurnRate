@@ -9,6 +9,21 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.20] - Unreleased
+
+### Changed
+
+- **>90% reduction in collector file I/O, Windows kernel-pool pressure, and background RAM.**
+  - **SQLite indexes & trigger-backed invalidation:** Added five covering indexes (`idx_usage_events_traycer_session`, `idx_unpriced_usage_traycer_session`, `idx_quotas_polled_at`, `idx_quotas_lane_polled`, `idx_ingest_runs_source_status_finished`), selective schema checks (`schema_is_current`, `has_usage_cache_revisions`), and trigger-backed cache fingerprints across `traycer_local.py`, `hud_data.py`, `aggregate.py`, `plans_value_store.py`, and `attention_store.py` so background passes no longer full-scan hundreds of megabytes of SQLite tables.
+  - **Eliminated repeated filesystem & ACL churn:** Replaced recursive `protect_data_tree()` calls in `spend_app/profile_detect.py` (`_opencode_hmac_key`) with read-only key reads, avoided redundant Windows `WIN32_FIND_DATA` / symlink `stat()` calls in `connection_paths.py`, `claude_session_lanes.py`, and `claude_accounts.py`, skipped irrelevant subdirectories in `claude_local.py`, cached parent directory resolution and file-signature state in `claude_local.py`, `codex_local.py`, and `limits.py`, and consolidated quota activity checks in `quotas.py`.
+  - **Streaming JSONL, bounded caches & working-set trims:** Streamed Claude JSONL transcripts line-by-line with bounded tail state, bounded enrichment/memo/lifecycle caches in `aggregate.py`, `capacity_forecast.py`, and `limits.py`, throttled retention pruning, and trimmed Windows working set periodically in `collector.py` and `scheduler.py`.
+- **18–84× faster period and analytics switching (local and Hub).**
+  - Added settled-hour caching to `spend_app/native_usage.py` (`usage_report`) and `spend_app/aggregate.py` (`_month_usage`, `_heatmap_cells`), parallelized desktop bridge fan-out with a 30s `/api/spend/health` cache in `spend_app/wealthfront_window.py`, and added short 10s Hub proxy caching for `/api/spend/summary` and `/api/spend/usage` in `spend_app/api.py`.
+
+### Fixed
+
+- **Broken `More` time-range selectors and slow period switching (`7 days`, `Month`, `All`, `12h`–`15m`, `1mo`, `YTD`).** Wired `More` window selections in the desktop UI (`spend_app/ui/js/10_hero_chart.js`, `20_limits_cards.js`, `40_drag_load.js`, `85_controls_wiring.js`, `90_h9_analytics.js`, `95_h10_ops_boot.js`, `60_h9_analytics.css`, rebuilt `spend_app/wealthfront_ui.html`) so choosing any `More` range updates the Hero card title, spend, tokens, chart, and metrics, mutes the primary period pills (`Today` no longer stays highlighted), skips redundant `fetch_usage` round-trips, prevents the 15s background poller from stomping in-flight range switches, and caches recent period/summary responses client-side. Added regression coverage in `tests_spend/test_io_ram_efficiency.py` and `tests_spend/test_h9_desktop_analytics.py`.
+
 ## [0.6.19] - 2026-12-06
 
 ### Fixed
