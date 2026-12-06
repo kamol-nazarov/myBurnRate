@@ -24,6 +24,27 @@
 .period-bar.is-more-active .period-indicator {
   opacity: 0;
 }
+.period-bar.is-more-active .period-pill {
+  color: var(--ink-secondary);
+  font-weight: 560;
+}
+.period-bar.is-more-active .period-pill:hover {
+  color: var(--ink);
+}
+.hero.is-switching .balance-value,
+.hero.is-switching .hero-stats,
+.hero.is-switching .hero-mini-chart,
+.hero.is-switching .hero-summary {
+  opacity: 0.58;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hero .balance-value,
+  .hero .hero-stats,
+  .hero .hero-mini-chart,
+  .hero .hero-summary {
+    transition: opacity 0.14s ease;
+  }
+}
 .h9-more-btn {
   appearance: none;
   flex-shrink: 0;

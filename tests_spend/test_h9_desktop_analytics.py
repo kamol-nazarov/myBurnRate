@@ -706,6 +706,68 @@ def test_h9_ui_range_and_tool_filter(tmp_path):
     assert r["restored"]["heroCtxRestored"] is True
 
 
+@needs_chrome
+@browser
+def test_h9_more_window_updates_hero_card_without_redundant_usage_fetch(tmp_path):
+    fixtures = _build_h9_fixtures()
+    # Give 6h a distinct dollar value and token count from Today's report ($127.34)
+    fixtures["summariesAll"]["6h"]["totals"]["trackedValue"] = 19.42
+    fixtures["summariesAll"]["6h"]["totals"]["knownValue"] = 19.42
+    fixtures["summariesAll"]["6h"]["totals"]["tokens"] = 4_200_000
+    fixtures["summariesAll"]["6h"]["totals"]["records"] = 12
+    html = build_page(
+        pref="light",
+        init={"analyticsWindow": "1d"},
+        api_js=_h9_api_js(fixtures)
+        + """
+        var __origFetchUsage = api.fetch_usage;
+        window.__fetchUsageCount = 0;
+        api.fetch_usage = async function () {
+          window.__fetchUsageCount++;
+          return __origFetchUsage.apply(null, arguments);
+        };
+        """,
+        probe="""
+await until(() => !document.getElementById('h9MoreRangeBtn').hidden && document.getElementById('heroValue').textContent === '$127.34');
+const usageCountBefore = window.__fetchUsageCount;
+document.getElementById('h9MoreRangeBtn').click();
+const pop = document.getElementById('h9RangePopover');
+await until(() => pop.classList.contains('open'));
+pop.querySelector('[data-h9-window="6h"]').click();
+await until(() => state.h9Summary?.window?.key === '6h' && document.getElementById('heroTitle').textContent === 'Last 6 hours');
+const after6h = {
+  title: document.getElementById('heroTitle').textContent,
+  value: document.getElementById('heroValue').textContent,
+  tokens: document.getElementById('heroTokens').textContent,
+  rateNote: document.getElementById('metricRateNote').textContent,
+  extraUsageCalls: window.__fetchUsageCount - usageCountBefore,
+};
+document.querySelector('.period-pill[data-period="today"]').click();
+await until(() => document.getElementById('heroTitle').textContent === 'Today' && state.h9Summary?.window?.key === '1d');
+const afterToday = {
+  title: document.getElementById('heroTitle').textContent,
+  value: document.getElementById('heroValue').textContent,
+  moreLabel: document.getElementById('h9MoreRangeLabel').textContent,
+};
+report({ after6h, afterToday });
+""",
+        extra_css=FAST,
+    )
+    r = probe(html, 960, tmp_path, height=900)
+    assert r["after6h"] == {
+        "title": "Last 6 hours",
+        "value": "$19.42",
+        "tokens": "4.2M tokens",
+        "rateNote": "per hour",
+        "extraUsageCalls": 0,
+    }
+    assert r["afterToday"] == {
+        "title": "Today",
+        "value": "$127.34",
+        "moreLabel": "More",
+    }
+
+
 COVERAGE_AND_KPI_PROBE = """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && document.getElementById('h9KpiTrackedVal').textContent !== '—');
 report({

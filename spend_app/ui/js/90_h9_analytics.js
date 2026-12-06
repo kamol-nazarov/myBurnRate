@@ -117,32 +117,102 @@ function h9MatchToolKey(providerKey, toolKey) {
   return pk.startsWith(tk + "-");
 }
 
+const H9_SUMMARY_CACHE_TTL_MS = 20000;
+const h9SummaryCache = new Map();
+
 function h9SyncHeroFromFilter(redrawChart = true) {
   const report = state.report;
   const list = document.getElementById("providerList");
   if (!report || !list) return;
   const activeTool = state.tool && state.tool !== "all" ? state.tool : null;
+  const moreActive = isMoreWindowActive();
   list.querySelectorAll(".provider-item").forEach(item => {
     item.hidden = !!(activeTool && !h9MatchToolKey(item.dataset.key, activeTool));
   });
-  if (!activeTool) {
+  if (!activeTool && !moreActive) {
     paintHeroText(report, false);
     paintSummary(report);
   } else {
     const summary = filteredHeroSummary();
+    document.getElementById("heroTitle").textContent = moreActive
+      ? (H9_WINDOW_TITLES[state.analyticsWindow] || "Spend")
+      : (({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend");
+    if (!summary && moreActive) {
+      if (redrawChart) renderChart(false);
+      return;
+    }
     const totals = summary?.totals;
     if (heroAnimId) { cancelAnimationFrame(heroAnimId); heroAnimId = 0; }
+    const records = Number(totals?.records || 0);
     const val = h9Finite(totals?.trackedValue) ?? h9Finite(totals?.knownValue);
     if (val != null) state.displayedUsd = val;
-    document.getElementById("heroValue").textContent = h9Usd(val);
+    document.getElementById("heroValue").textContent =
+      totals && records === 0 ? "$0.00" : h9Usd(val);
     document.getElementById("subtotalPill").style.display =
-      totals?.trackedValue == null && val != null ? "" : "none";
-    document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
-    const toolObj = state.h9KnownTools.find(t => t.key === activeTool);
-    document.getElementById("heroTokensContext").textContent = `filtered to ${toolObj?.name || activeTool}`;
+      records > 0 && totals?.trackedValue == null && val != null ? "" : "none";
+    if (activeTool) {
+      document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
+      const toolObj = state.h9KnownTools.find(t => t.key === activeTool);
+      document.getElementById("heroTokensContext").textContent = `filtered to ${toolObj?.name || activeTool}`;
+    } else if (totals && records === 0) {
+      document.getElementById("heroTokens").textContent = "No usage recorded this period";
+      document.getElementById("heroTokensContext").textContent = "";
+    } else {
+      const sumTools = (summary?.tools || []).filter(t => !t.organization);
+      const count = sumTools.length || getNormalizedProviders(report).filter(p => !p.organization).length;
+      document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
+      document.getElementById("heroTokensContext").textContent = count
+        ? `across ${count} ${count === 1 ? "provider" : "providers"}`
+        : "";
+    }
     document.getElementById("metricCache").textContent = totals?.cacheReusePct == null
       ? "—"
       : `${Math.round(Number(totals.cacheReusePct))}%`;
+    if (moreActive && summary) {
+      const win = summary.window || {};
+      const fromMs = Date.parse(win.from || "");
+      const toMs = Date.parse(win.to || "");
+      const spanHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
+        ? Math.max(1, (toMs - fromMs) / 3600000)
+        : null;
+      const hourly = H9_SHORT_WINDOWS.has(state.analyticsWindow);
+      const rateEl = document.getElementById("metricRate");
+      const rateNoteEl = document.getElementById("metricRateNote");
+      if (rateNoteEl) rateNoteEl.textContent = hourly ? "per hour" : "per day";
+      if (rateEl) {
+        if (records === 0 && totals?.trackedValue === 0) {
+          rateEl.textContent = "$0.00";
+        } else if (val != null && spanHours != null) {
+          const perVal = hourly ? (val / spanHours) : (val / spanHours) * 24;
+          rateEl.textContent = fmtMoney(perVal, true, true) + (totals?.trackedValue == null ? "+" : "");
+        } else {
+          rateEl.textContent = "—";
+        }
+      }
+      const plansEl = document.getElementById("metricPlans");
+      const plansNoteEl = document.getElementById("metricPlansNote");
+      if (plansEl && plansNoteEl) {
+        if (state.machine !== "all") {
+          plansEl.textContent = "—";
+          plansNoteEl.textContent = "all computers";
+        } else if (activeTool) {
+          plansEl.textContent = "—";
+          plansNoteEl.textContent = "all tools";
+        } else {
+          const subs = Array.isArray(summary.subscriptions) ? summary.subscriptions : [];
+          const monthlyTotal = subs.reduce((acc, s) => acc + (planMonthlyEquiv(s) || 0), 0);
+          const spanDays = spanHours != null ? (spanHours / 24) : null;
+          const accrued = monthlyTotal > 0 && spanDays != null ? monthlyTotal * (spanDays / 30) : 0;
+          if (accrued > 0 && val != null && records > 0) {
+            plansEl.textContent = fmtMultiple(val / accrued) + (totals?.trackedValue == null ? "+" : "");
+            plansNoteEl.textContent = "of plan cost";
+          } else {
+            plansEl.textContent = "—";
+            plansNoteEl.textContent = monthlyTotal === 0 ? "no plans set" : "no plan data";
+          }
+        }
+      }
+    }
   }
   if (redrawChart) renderChart(false);
 }
@@ -175,7 +245,9 @@ function renderH9Ranges() {
   if (periodBar) {
     periodBar.classList.toggle("is-more-active", hasAnalytics && !isMain);
     periodBar.querySelectorAll(".period-pill").forEach(b => {
-      b.classList.toggle("active", (!hasAnalytics || isMain) && b.dataset.period === state.period);
+      const on = (!hasAnalytics || isMain) && b.dataset.period === state.period;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
     });
   }
   if (moreBtn) {
@@ -964,25 +1036,39 @@ function renderH9Summary(data) {
   h9SyncHeroFromFilter();
 }
 
-async function loadH9Analytics(showErrors = false) {
+async function loadH9Analytics(showErrors = false, opts = {}) {
   if (!apiHas("fetch_analytics_summary")) return;
   const ctrls = document.getElementById("h9Controls");
   if (ctrls) ctrls.hidden = false;
   renderH9Ranges();
   const requestScope = h9ScopeKey();
   const reqId = ++state.h9Request;
+  const cached = opts.fromSwitch ? h9SummaryCache.get(requestScope) : null;
+  if (cached && (Date.now() - cached.at) < H9_SUMMARY_CACHE_TTL_MS) {
+    state.h9SummaryScope = requestScope;
+    if (cached.health) state.h9Health = cached.health;
+    renderH9Summary(cached.summary);
+  } else if (opts.fromSwitch && isMoreWindowActive()) {
+    setHeroSwitching(true);
+    h9SyncHeroFromFilter(false);
+  }
+  state.h9InFlight = (state.h9InFlight || 0) + 1;
   try {
     const res = await window.pywebview.api.fetch_analytics_summary(state.analyticsWindow, state.tool || "all", state.machine || "all");
     if (reqId !== state.h9Request || requestScope !== h9ScopeKey()) return;
     if (res && res.ok && res.summary) {
       state.h9SummaryScope = requestScope;
       if (res.health) state.h9Health = res.health;
+      h9SummaryCache.set(requestScope, { at: Date.now(), summary: res.summary, health: res.health || null });
       renderH9Summary(res.summary);
     } else if (showErrors && res && res.error) {
       showToast(res.error);
     }
   } catch (err) {
     if (showErrors) showToast("Analytics could not be loaded");
+  } finally {
+    state.h9InFlight = Math.max(0, (state.h9InFlight || 1) - 1);
+    if (reqId === state.h9Request && !usageInFlight) setHeroSwitching(false);
   }
 }
 
@@ -1103,8 +1189,10 @@ function setH9Window(winKey) {
   if (state.h9View === "detail" && state.h9Entity) {
     const { kind, key, tool } = state.h9Entity;
     openH9Detail(kind, key, { preserveFocus: true, tool });
+  } else if (!H9_MAIN_WINDOWS.has(winKey) && state.report) {
+    loadH9Analytics(true, { fromSwitch: true });
   } else {
-    loadUsage(false, false);
+    loadUsage(false, true, { fromSwitch: true });
   }
 }
 
@@ -1120,8 +1208,23 @@ function setH9Tool(toolKey) {
 }
 
 function bindH9Events() {
-  document.getElementById("h9MoreRangeBtn")?.addEventListener("click", () => openH9RangePopover("h9MoreRangeBtn", false));
-  document.getElementById("h9DetailRangeBtn")?.addEventListener("click", () => openH9RangePopover("h9DetailRangeBtn", true));
+  const moreBtn = document.getElementById("h9MoreRangeBtn");
+  const detailRangeBtn = document.getElementById("h9DetailRangeBtn");
+  moreBtn?.addEventListener("click", () => openH9RangePopover("h9MoreRangeBtn", false));
+  detailRangeBtn?.addEventListener("click", () => openH9RangePopover("h9DetailRangeBtn", true));
+  [
+    [moreBtn, "h9MoreRangeBtn", false],
+    [detailRangeBtn, "h9DetailRangeBtn", true]
+  ].forEach(([el, id, includeMain]) => {
+    el?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const pop = document.getElementById("h9RangePopover");
+        if (!pop?.classList.contains("open")) openH9RangePopover(id, includeMain);
+        else (pop.querySelector(".scope-opt.selected") || pop.querySelector(".scope-opt"))?.focus();
+      }
+    });
+  });
   document.getElementById("h9RangeBackdrop")?.addEventListener("click", () => closeH9RangePopover(true));
   const rPop = document.getElementById("h9RangePopover");
   if (rPop) {

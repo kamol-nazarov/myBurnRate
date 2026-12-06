@@ -54,17 +54,22 @@ async function boot() {
     if (init.quickPeekHotkey && typeof init.quickPeekHotkey === "object" && typeof applyHotkeyState === "function") {
       applyHotkeyState(init.quickPeekHotkey);
     }
-    document.querySelectorAll(".period-pill").forEach(b => b.classList.toggle("active", b.dataset.period === state.period));
+    document.querySelectorAll(".period-pill").forEach(b => {
+      const on = b.dataset.period === state.period;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
     updatePeriodIndicator();
+    if (typeof renderH9Ranges === "function") renderH9Ranges();
     if (typeof applyHudDensity === "function") applyHudDensity(init.hudDensity || "compact", false);
   }
   reportEffectiveTheme();
   await loadUsage(false, true);
   setInterval(() => {
-    if (!document.hidden) loadUsage(false, false);
+    if (!document.hidden) loadUsage(false, false, { background: true });
   }, 15000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadUsage(false, false);
+    if (!document.hidden) loadUsage(false, false, { background: true });
   });
 }
 

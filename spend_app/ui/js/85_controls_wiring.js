@@ -125,14 +125,21 @@ document.addEventListener("keydown", (e) => {
 });
 document.querySelectorAll(".period-pill").forEach(btn => {
   btn.addEventListener("click", () => {
-    state.period = btn.dataset.period;
-    document.querySelectorAll(".period-pill").forEach(b => b.classList.toggle("active", b === btn));
+    const nextPeriod = btn.dataset.period;
+    const nextWindow = h9WindowForPeriod(nextPeriod);
+    if (nextPeriod === state.period && nextWindow === state.analyticsWindow && !isMoreWindowActive()) return;
+    state.period = nextPeriod;
+    state.analyticsWindow = nextWindow;
+    document.querySelectorAll(".period-pill").forEach(b => {
+      const on = b === btn;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
     updatePeriodIndicator();
     if (apiAvailable()) window.pywebview.api.save_period(state.period);
-    state.analyticsWindow = h9WindowForPeriod(state.period);
     if (apiHas("save_analytics_window")) window.pywebview.api.save_analytics_window(state.analyticsWindow);
     renderH9Ranges();
-    loadUsage(false, true);
+    loadUsage(false, true, { fromSwitch: true });
   });
 });
 document.getElementById("tabBtn").addEventListener("click", () => {

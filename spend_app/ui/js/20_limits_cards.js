@@ -764,7 +764,7 @@ function renderReport(data, animateChart = false) {
   setOnboardingChrome(!providers.length);
   renderPlans(data, ordinary);
   updateGlanceBar(data, providers);
-  if (typeof h9SyncHeroFromFilter === "function" && state.tool && state.tool !== "all") h9SyncHeroFromFilter();
+  if (typeof h9SyncHeroFromFilter === "function" && ((state.tool && state.tool !== "all") || (typeof isMoreWindowActive === "function" && isMoreWindowActive()))) h9SyncHeroFromFilter();
   if (!providers.length) {
     renderOnboarding();
     return;

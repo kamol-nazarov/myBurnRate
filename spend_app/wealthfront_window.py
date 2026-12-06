@@ -136,6 +136,7 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         # read as fresh on a machine that booted within the recheck window.
         self._service_alerts: tuple[float, bool] | None = None
         self._last_update_info: dict | None = None
+        self._health_cache: tuple[float, dict | None] | None = None
         self._prefs: PreferenceStore = store_for(preferences)
         self._demo = demo
         self._window = None
@@ -956,14 +957,33 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
                         auth_scope = refreshed_scope
                         self._quota_auth_scope = auth_scope
             if restart and not self._demo:
+                with self._lock:
+                    self._health_cache = None
                 self._safe_request("/api/spend/quotas/refresh", {})
-            report = self._client.snapshot(use_period, use_machine)
-            today_report = report if use_period == "today" else self._safe_snapshot("today", use_machine)
-            week_report = report if use_period == "week" else self._safe_snapshot("week", use_machine)
             query = urlencode({"machine": use_machine})
-            hud = self._safe_request("/api/spend/hud?" + query)
-            hud_usage = self._safe_request("/api/spend/hud/usage?" + query)
-            conns_res = self._safe_request("/api/connections") if not self._demo else None
+            if isinstance(self._client, NativeClient):
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    fut_report = pool.submit(self._client.snapshot, use_period, use_machine)
+                    fut_today = None if use_period == "today" else pool.submit(self._safe_snapshot, "today", use_machine)
+                    fut_week = None if use_period == "week" else pool.submit(self._safe_snapshot, "week", use_machine)
+                    fut_hud = pool.submit(self._safe_request, "/api/spend/hud?" + query)
+                    fut_hud_usage = pool.submit(self._safe_request, "/api/spend/hud/usage?" + query)
+                    fut_conns = None if self._demo else pool.submit(self._safe_request, "/api/connections")
+                    report = fut_report.result()
+                    today_report = report if fut_today is None else fut_today.result()
+                    week_report = report if fut_week is None else fut_week.result()
+                    hud = fut_hud.result()
+                    hud_usage = fut_hud_usage.result()
+                    conns_res = None if fut_conns is None else fut_conns.result()
+            else:
+                report = self._client.snapshot(use_period, use_machine)
+                today_report = report if use_period == "today" else self._safe_snapshot("today", use_machine)
+                week_report = report if use_period == "week" else self._safe_snapshot("week", use_machine)
+                hud = self._safe_request("/api/spend/hud?" + query)
+                hud_usage = self._safe_request("/api/spend/hud/usage?" + query)
+                conns_res = self._safe_request("/api/connections") if not self._demo else None
             connections = (conns_res or {}).get("connections")
             if not isinstance(connections, list):
                 connections = None
@@ -1108,8 +1128,31 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
             query = urlencode(
                 {"window": use_window, "tool": use_tool, "machine": use_machine}
             )
-            summary = client.request("/api/spend/summary?" + query)
-            health = self._safe_request("/api/spend/health", client=client)
+            if isinstance(client, NativeClient):
+                cached_health: dict | None = None
+                use_cached_health = False
+                now_mono = time.monotonic()
+                with self._lock:
+                    if self._health_cache is not None and (now_mono - self._health_cache[0]) < 30.0:
+                        cached_health = self._health_cache[1]
+                        use_cached_health = True
+                if use_cached_health:
+                    summary = client.request("/api/spend/summary?" + query)
+                    health = cached_health
+                else:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fut_summary = pool.submit(client.request, "/api/spend/summary?" + query)
+                        fut_health = pool.submit(self._safe_request, "/api/spend/health", client=client)
+                        summary = fut_summary.result()
+                        health = fut_health.result()
+                    if health is not None:
+                        with self._lock:
+                            self._health_cache = (time.monotonic(), health)
+            else:
+                summary = client.request("/api/spend/summary?" + query)
+                health = self._safe_request("/api/spend/health", client=client)
             return {"ok": True, "summary": summary, "health": health}
         except DesktopError as exc:
             return {"ok": False, "error": str(exc)}

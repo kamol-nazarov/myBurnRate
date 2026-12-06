@@ -318,20 +318,63 @@ function showFirstLoadFailure(code = "") {
 }
 
 let usageRequest = 0;
+let usageInFlight = 0;
+const USAGE_CACHE_TTL_MS = 20000;
+const usageReportCache = new Map();
 
-async function loadUsage(restart = false, animateChart = false) {
+function setHeroSwitching(active) {
+  const hero = document.getElementById("heroSection");
+  if (!hero) return;
+  hero.classList.toggle("is-switching", !!active);
+  if (active) hero.setAttribute("aria-busy", "true");
+  else if (!hero.classList.contains("is-loading")) hero.removeAttribute("aria-busy");
+}
+
+function clearClientViewCaches() {
+  usageReportCache.clear();
+  if (typeof h9SummaryCache !== "undefined") h9SummaryCache.clear();
+}
+
+async function loadUsage(restart = false, animateChart = false, opts = {}) {
+  if (opts.background && (usageInFlight > 0 || state.h9InFlight > 0)) return;
+  if (restart) clearClientViewCaches();
   const request = ++usageRequest;
+  const targetPeriod = state.period;
+  const targetMachine = state.machine || "all";
+  const cacheKey = JSON.stringify([targetPeriod, targetMachine]);
   const btn = document.getElementById("refreshBtn");
   btn.classList.add("spinning");
+  let paintedFromCache = false;
+  if (opts.fromSwitch && !restart) {
+    const cached = usageReportCache.get(cacheKey);
+    if (cached && (Date.now() - cached.at) < USAGE_CACHE_TTL_MS) {
+      paintedFromCache = true;
+      renderReport(cached.report, animateChart);
+    } else {
+      setHeroSwitching(true);
+    }
+  }
+  usageInFlight++;
+  let analyticsPromise = null;
+  const runParallelAnalytics =
+    !!state.report &&
+    !restart &&
+    typeof loadH9Analytics === "function" &&
+    apiHas("fetch_analytics_summary") &&
+    !(state.h9View === "detail" && state.h9Entity);
   try {
     if (apiAvailable()) {
-      const res = await window.pywebview.api.fetch_usage(state.period, state.machine, restart);
+      if (runParallelAnalytics) {
+        analyticsPromise = loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
+      }
+      const res = await window.pywebview.api.fetch_usage(targetPeriod, targetMachine, restart);
       if (request !== usageRequest) return;
       if (res && res.ok) {
-        renderReport(res.report, animateChart);
+        usageReportCache.set(cacheKey, { at: Date.now(), report: res.report });
+        renderReport(res.report, !paintedFromCache && animateChart);
         if (typeof checkSuggestedPlan === "function") checkSuggestedPlan();
         if (state.diagnosticsOpen && typeof loadDiagnostics === "function") loadDiagnostics(true);
-        if (typeof loadH9Analytics === "function") {
+        if (!runParallelAnalytics && typeof loadH9Analytics === "function") {
           if (state.h9View === "detail" && state.h9Entity) {
             if (!state.diagnosticsOpen) loadH9Detail(restart);
           } else {
@@ -347,6 +390,7 @@ async function loadUsage(restart = false, animateChart = false) {
         document.getElementById("liveText").textContent = "Unavailable";
         showFirstLoadFailure(errParts.code || "");
       }
+      if (analyticsPromise) await analyticsPromise;
     }
   } catch (err) {
     if (request !== usageRequest) return;
@@ -354,6 +398,10 @@ async function loadUsage(restart = false, animateChart = false) {
     showLoadError(null, "Could not refresh usage");
     showFirstLoadFailure("");
   } finally {
-    if (request === usageRequest) btn.classList.remove("spinning");
+    usageInFlight = Math.max(0, usageInFlight - 1);
+    if (request === usageRequest) {
+      btn.classList.remove("spinning");
+      if (!state.h9InFlight) setHeroSwitching(false);
+    }
   }
 }
