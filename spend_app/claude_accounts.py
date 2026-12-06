@@ -37,6 +37,7 @@ EXTRA_DIRS_ENV = "BURNRATE_CLAUDE_ACCOUNT_DIRS"
 HARNESS_DIRS_ENV = "BURNRATE_CLAUDE_HARNESS_DIRS"  # extra harness roots, os.pathsep-separated
 DISCOVERY_TTL_SECONDS = 60
 MAX_HARNESS_CHILDREN = 128
+MAX_HARNESS_SCAN_ENTRIES = 8192
 
 _LOCK = threading.Lock()
 _DISCOVERED: dict = {"at": None, "key": None, "accounts": ()}
@@ -202,11 +203,39 @@ def harness_roots(home: Path, environ) -> list[Path]:
 
 
 def _harness_children(root: Path) -> list[Path]:
+    """Return up to MAX_HARNESS_CHILDREN plain subdirs under ``root`` that contain a plain ``.claude.json``.
+
+    Tools like Traycer accumulate hundreds of empty per-task UUID directories alongside
+    the active account folders. Skip directories without a ``.claude.json`` before
+    applying ``MAX_HARNESS_CHILDREN`` so empty siblings never crowd out live profiles.
+    """
     try:
-        names = sorted(os.listdir(root))
+        entries = list(os.scandir(root))
     except OSError:
         return []
-    return [root / name for name in names[:MAX_HARNESS_CHILDREN] if _plain_dir(root / name)]
+    if len(entries) > MAX_HARNESS_SCAN_ENTRIES:
+        def _mtime(entry: os.DirEntry[str]) -> float:
+            try:
+                return entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                return 0.0
+        entries.sort(key=_mtime, reverse=True)
+        entries = entries[:MAX_HARNESS_SCAN_ENTRIES]
+    entries.sort(key=lambda entry: entry.name)
+    found: list[Path] = []
+    for entry in entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        child = Path(entry.path)
+        if not _plain_dir(child) or not _plain_state_file(child / ".claude.json"):
+            continue
+        found.append(child)
+        if len(found) >= MAX_HARNESS_CHILDREN:
+            break
+    return found
 
 
 def _scan_folders(home: Path, environ) -> tuple[tuple[AccountFolder, str], ...]:

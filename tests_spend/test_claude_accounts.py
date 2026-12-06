@@ -322,6 +322,17 @@ def test_harness_children_are_bounded(tmp_path: Path, monkeypatch) -> None:
     assert _folders("work-uuid", tmp_path) == [_harness(tmp_path) / name for name in ("a", "b", "c")]
 
 
+def test_empty_harness_folders_do_not_crowd_out_live_profiles(tmp_path: Path, monkeypatch) -> None:
+    """Hundreds of empty Traycer UUID dirs ahead alphabetically must not hide a live .claude.json folder."""
+    monkeypatch.setattr(claude_accounts, "MAX_HARNESS_CHILDREN", 2)
+    root = _harness(tmp_path)
+    root.mkdir(parents=True)
+    for idx in range(25):
+        (root / f"000-empty-{idx:03d}").mkdir()
+    _state(root / "zzz-active-work", "work-uuid", usage=USAGE, fetched=NOW)
+    assert _folders("work-uuid", tmp_path) == [root / "zzz-active-work"]
+
+
 def test_harness_folders_never_become_lanes(tmp_path: Path) -> None:
     _state(tmp_path, "personal-uuid")
     _state(tmp_path / ".claude-work", "work-uuid")
