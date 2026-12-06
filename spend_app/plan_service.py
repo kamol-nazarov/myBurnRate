@@ -23,7 +23,11 @@ TOOLS = (
 CADENCES = ("monthly", "quarterly", "annual")
 TERM_FIELDS = ("name", "tool_key", "amount_usd", "cadence", "start_date", "end_date")
 FIELDS = set(TERM_FIELDS)
-_MONTHLY_DIVISORS = {"monthly": Decimal(1), "quarterly": Decimal(3), "annual": Decimal(12)}
+_MONTHLY_DIVISORS = {
+    "monthly": Decimal(1),
+    "quarterly": Decimal(3),
+    "annual": Decimal(12),
+}
 
 
 def monthly_equivalent(amount: Decimal, cadence: str) -> Decimal:
