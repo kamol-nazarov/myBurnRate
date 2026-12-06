@@ -1,148 +1,103 @@
-# Troubleshooting
+# Troubleshooting & Diagnostics
 
-## Connect a harness
+Start with **Diagnostics → Freshness** in the desktop app (or `burnrate doctor` in a terminal) whenever a card looks stale, dimmed, or empty.
 
-In the desktop app, **Settings → Sources** and the first-run scan show every tool's state and
-fix, and let you connect provider API keys (OpenRouter, DeepSeek) and consent switches.
+## Diagnosing stale or missing data
 
-Open the harness count in the navbar, **Connect harness** in Capacity, or the
-same button in Setup help. The dialog shows source states, home-relative known
-location hints, last-success freshness and experimental labels. These hints do
-not disclose the server user's absolute home; custom bindings remain available
-under **Manage saved connections** in the existing connection wizard.
+### 1. Check the status pill & Diagnostics → Freshness
 
-**View usage** opens the corresponding tool detail. **Recheck** and **Rescan**
-refresh `/api/onboarding`; they do not import history or contact providers.
-Missing or failed sources link to provider documentation. A detected source
-without history also gets an amber notice and **Connect →** in Capacity.
+- **Amber status pill** (for example `MUSE WEEKLY HELD`, `TRAYCER FAILED`, or `Local copy`): a source, quota meter, or hub sync on *this* computer needs attention. Click the pill or open **Diagnostics** in the docked utility bar.
+- **Diagnostics → Freshness** shows every local collector, quota lane, and hub sync target with its last-success timestamp, age, redacted error reason, and one-click recovery actions (**Retry now**, **Open Sources**, or **Restart service**).
+- **Inspect over HTTP:** `GET http://127.0.0.1:17331/api/spend/freshness` returns the same per-source freshness report for *this* computer and is never proxied to a hub.
+- **Export diagnostics safely:** Click **Copy diagnostics** (or export a redacted `.zip` support bundle in Diagnostics). Keys, emails, hub URLs, and home paths are stripped before copying; nothing is sent anywhere.
+- **Service logs:** `%LOCALAPPDATA%\BURNRATE\logs\dashboard.log` (API/scheduler, rotates at 5 MB × 3 backups), `collector.log` (collection worker), and `watchdog.log`.
 
-Optional integrations show configuration presence, never credential values.
-Their switches are read-only indicators: clicking one reveals the setting name
-and `.env`/restart instructions, with a copy button for the setting name. The
-server does not write `.env`. Existing Windows Credential Manager connections
-are also identified as configured, with a note directing you to Manage saved
-connections for their lifecycle. No keys or vault references are returned.
-
-If setup metadata cannot load, the dialog replaces its rows with the setup
-unavailable message. Retry with Rescan. Closing and reopening reloads metadata,
-and late responses from a closed dialog cannot replace the current view.
-The dashboard remains usable while this optional dialog is unavailable.
-
-## `burnrate doctor`
+### 2. Run `burnrate doctor`
 
 ```powershell
 burnrate doctor
 ```
 
-Doctor is read-only. It does not ingest, does not migrate, does not create `spend.db`, does not call provider admin APIs, and does not print secrets. Run `burnrate init` first.
-
-Typical checks:
+`burnrate doctor` is read-only: it never creates or migrates `spend.db`, never ingests, never contacts provider APIs, and never prints secrets. Run `burnrate init` first on a brand-new install.
 
 | Check | Pass means |
 | --- | --- |
 | Python | Interpreter is CPython 3.12 |
-| Imports | Runtime packages (`fastapi`, `uvicorn`, `yaml`, …) import |
+| Imports | Required runtime packages (`fastapi`, `uvicorn`, `yaml`, …) import |
 | tzdata | IANA timezone data loads for `SPEND_TIMEZONE` |
-| Database | `spend.db` already exists and `PRAGMA integrity_check` is `ok` (opened read-only) |
-| Pricing | Packaged `pricing/*.yaml` cards load |
-| Desktop assets | Packaged desktop UI (`wealthfront_ui.html` and bundled fonts) is present |
-| Bind | Default listener is `127.0.0.1:17331` (not a public interface). Doctor does not probe whether the port is free |
+| Database | `spend.db` exists and read-only `PRAGMA integrity_check` returns `ok` |
+| Pricing | Packaged `pricing/*.yaml` cards load and pass validation |
+| Desktop assets | Packaged `wealthfront_ui.html` and bundled fonts exist |
+| Bind | Default listener is `127.0.0.1:17331` (loopback only) |
 
-Treat doctor output as support data. Redact any remaining absolute paths before pasting it into a public issue.
+Redact any remaining local paths before pasting doctor output into an issue.
 
-## Empty HUD after install
-
-Expected. Local ingest needs harness history (Codex sessions, Claude transcripts, and so on). Until those files exist, KPIs stay `—` and activity is idle. That is not a failed install.
-
-Generate some completed-turn usage in a supported harness, wait about 15 seconds, and refresh. Opening an editor without a turn does not create events.
-
-## `skipped` vs `failed` vs `unavailable` vs `partial`
+## Status legend
 
 | Status | Meaning | What to do |
 | --- | --- | --- |
-| `skipped` | Job did not run; named reason (usually an empty admin key) | Optional: set the key, or ignore |
-| `failed` | Job ran and errored; message is redacted | Check that the host is reachable and the key is the *management* key, not an inference key |
-| `unavailable` | No trustworthy sample | Missing file, idle quota, or experimental interface down. UI shows `—`, never `$0` |
-| `partial` | Some events priced, some not | Look at unpriced models; add a dated price card or wait for telemetry |
+| `skipped` | Source did not run for a named reason (usually not installed or empty optional API key) | Optional: connect it in **Settings → Sources**, or ignore |
+| `failed` | Source ran and hit an error (message redacted) | Check path/permissions, network reachability, or key type (OpenRouter requires a *management* key) |
+| `unavailable` | No trustworthy reading (missing file, expired/idle quota, or experimental interface down) | Wait for next completed turn or check the tool; UI renders `—`, never `$0` |
+| `partial` | Some events priced, others unpriced or telemetry-incomplete | Expand the card or run `python -m spend_app.pricing_audit` to see named unpriced models |
 | `success` | Events written or quota stored | — |
 
-Admin keys are optional. An empty `OPENAI_ADMIN_KEY` / `ANTHROPIC_ADMIN_KEY` / `OPENROUTER_MANAGEMENT_KEY` is a skip, not a misconfiguration.
+## Common situations
 
-## Advanced backfill
+### Empty HUD right after install
 
-`burnrate backfill <source>` is an advanced CLI. It is not required for the five-minute install. Sources:
+Expected until at least one supported tool records a completed turn. Opening an editor without finishing a turn does not create events. Finish a turn, wait ~15 seconds (or click refresh), and check **Settings → Sources** to confirm your tools were detected.
 
-`codex-local`, `claude-local`, `traycer-local`, `opencode-local`, `openai-admin`, `anthropic-admin`.
+### A meter is dimmed, held, or shows `—`
 
-A source that errors writes a redacted reason and uses exit `2` on `failed`. `partial` writes a reason and exits `0`. Empty keys `skip` and exit `0`. Missing keys are skips, not failures.
+- **Dimmed meter:** The newest poll returned no value (provider hiccup or lane between samples). The card holds its last valid reading (hover for timestamp) until a fresh sample arrives, and flips to `—` once the window's reset time passes.
+- **Claude Code reading missing:** Claude meters read cached local plan usage (or Claude Desktop history / Traycer) without ever touching Claude's sign-in. Use Claude Code once so it refreshes its cache; if you run a second profile (e.g. `~/.claude-work`), ensure it is signed in and listed under **Settings → Sources**.
+- **Experimental lane down:** Antigravity localhost RPC, Traycer CLI, Grok Build log parsing, Muse Code, and OpenCode Go isolate their own failures so the rest of myBurnRate keeps running.
+- **Paired spoke showing `Local copy`:** When a hub is slow or unreachable, the spoke displays its cached hub snapshot (up to 5 minutes) while renewing in the background, then falls back cleanly to local data instead of showing another computer as `$0`.
 
-## Port 17331 already in use
+### Missing OpenRouter / OpenAI / Anthropic / DeepSeek data
 
-Another BURNRATE process owns `127.0.0.1:17331`.
+- **OpenRouter:** Local usage comes from Traycer `chat.db` without a key; the prepaid balance card requires a dedicated `OPENROUTER_MANAGEMENT_KEY` (not an inference key) connected in **Settings → Sources**.
+- **DeepSeek:** Requires an API key connected in **Settings → Sources** (balance only, USD; CNY-only balances show as unavailable).
+- **OpenAI / Anthropic Admin:** Optional org API keys; empty keys record `skipped` (not an error).
+- **Cursor / Direct xAI / Requesty:** Cursor is retired (duplicates SuperGrok; old rows were backed up to `backups/pre-cursor-removal-*.db` and removed). Direct xAI and Requesty are not connected.
 
-```powershell
-# if the Windows helpers are installed
-.\scripts\status-burnrate.ps1
-.\scripts\stop-burnrate.ps1
-```
+### `/api/spend/limits` vs. live polling
 
-Or stop the `BURNRATE Dashboard` scheduled task / the `burnrate serve` process, then start again. Do not pick a random port: the public default is `17331` so it does not collide with other local stacks.
+The desktop app reads persisted SQLite data from `/api/spend/usage`, `/api/spend/summary`, `/api/spend/entity`, `/api/spend/hud`, `/api/spend/hud/usage`, `/api/spend/freshness`, and `/api/spend/health`. `GET /api/spend/limits` likewise serves **persisted SQLite quota snapshots only**; live quota polling runs in the background scheduler or on explicit `POST /api/spend/quotas/refresh`.
 
-Confirm liveness with:
+### Port `17331` already in use
+
+Another myBurnRate process already owns `127.0.0.1:17331`. Check liveness with:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:17331/healthz
 ```
 
-You should see `status: ok` (all non-API paths return `404` JSON with `REQ-404`; use the desktop app for the UI).
+You should see `status: ok` (non-API paths return `404` JSON `REQ-404`). If Windows service scripts are installed, use `.\scripts\status-burnrate.ps1` and `.\scripts\stop-burnrate.ps1`, or stop the `BURNRATE Dashboard` scheduled task before restarting.
 
-## A HUD meter is dimmed, or the HUD seems slow
+### Python version or pricing YAML load failure
 
-A dimmed meter is holding its last reading: the newest poll for that window returned no value (a slow provider, a hub hiccup, or a lane between samples). Its tooltip says when that reading was taken. It updates at the next real reading and shows `—` once the window resets. A plan missing from one response stays on screen for up to 15 minutes, and today's spend figures hold until the date changes.
+- **Python:** myBurnRate requires **CPython 3.12**. Recreate the venv with `py -3.12 -m venv .venv` and reinstall.
+- **Pricing YAML:** Missing cards, non-HTTPS `source_url`, or invalid `exactness` fail closed so spend is never invented. Reinstall the package or verify `SPEND_PRICING_PATH`.
 
-On a paired spoke the HUD shows the last hub copy at once (up to five minutes old) and renews it in the background, so a slow or unreachable hub does not stall a refresh. The status pill reports hub sync problems.
+## Advanced backfill (CLI-only)
 
-## Python is not 3.12
+`burnrate backfill <source>` is a CLI-only historical import tool (not needed for normal setup). Supported sources:
 
-BURNRATE requires CPython 3.12. Recreate the venv with `py -3.12 -m venv .venv` and reinstall. 3.11 and 3.13 are not the supported runtime.
+`codex-local`, `claude-local`, `traycer-local`, `opencode-local`, `openai-admin`, `anthropic-admin`.
 
-## Pricing YAML failed to load
-
-Doctor and `serve` both load `pricing/*.yaml`. A missing file, a non-HTTPS `source_url`, or an invalid `exactness` fails closed: spend is not invented. Reinstall the package so packaged cards are present, or point `SPEND_PRICING_PATH` at a complete cards directory.
-
-Unpriced models stay in diagnostics. They do not become `$0`.
-
-## Experimental provider missing files
-
-Antigravity localhost RPC, Traycer CLI, Grok Build log scrape, and Claude Code's cached plan usage are **experimental**. If the editor is not installed, the log is absent, or `traycer.exe` is missing, that lane reports unavailable and the rest of BURNRATE keeps running.
-
-A Claude card with no reading fills in after Claude Code (or Claude Desktop) fetches plan usage, which happens while you use it. BURNRATE never uses Claude's sign-in to ask for it.
-
-## Nothing from OpenRouter / OpenAI / Anthropic
-
-Those paths need keys. Local Traycer OpenRouter usage still ingests from `chat.db` without `OPENROUTER_MANAGEMENT_KEY`; the key is only the credits balance.
-
-Cursor is no longer collected or counted (usage, quota or live sessions): it duplicates SuperGrok usage. Recorded Cursor usage is removed once, after a backup in `backups/pre-cursor-removal-*.db`.
-
-Direct xAI and Requesty are not connected. There is nothing to repair there.
-
-## `/api/spend/limits` looks different from the HUD
-
-The desktop app reads SQLite via `/api/spend/usage`, `/api/spend/summary`, `/api/spend/entity`, `/api/spend/hud`, `/api/spend/hud/usage`, and `/api/spend/health`. `/api/spend/limits` is a live probe of quota collectors. Do not call it casually; it can hit experimental endpoints.
+A source that errors writes a redacted reason and uses exit `2` on `failed`. `partial` writes a reason and exits `0`. Empty keys `skip` and exit `0`. Missing keys are skips, not failures.
 
 ## Backup and restore
 
-The supported live path is SQLite’s online backup (`sqlite3.Connection.backup()`), which copies a consistent snapshot without stopping the WAL writer.
-
-If you copy files by hand, stop BURNRATE first and copy `*.db` together with any `*.db-wal` / `*.db-shm` in the same directory (`%LOCALAPPDATA%\BURNRATE` for installed runs).
-
-Restore by replacing those files while BURNRATE is stopped, then `burnrate doctor`.
-
-Uninstall without `-PurgeData` leaves the database in place.
+- **Live online backup (recommended):** Use SQLite's online backup API (`sqlite3.Connection.backup()` via `spend_app.db.backup_database`), which captures committed WAL writes without stopping the service. For a Docker hub, see [self-hosting.md](self-hosting.md#back-up-the-running-hub).
+- **Manual file copy:** Stop myBurnRate completely first, then copy `spend.db` together with any `spend.db-wal` and `spend.db-shm` files from `%LOCALAPPDATA%\BURNRATE`.
+- **Restore:** Stop myBurnRate, replace those files, run `burnrate doctor`, and restart.
 
 ## What not to do
 
-- Do not curl Grafana, Prometheus, an OpenTelemetry Collector, or a tailnet hostname as a BURNRATE health check.
-- Do not paste `.env`, provider JSON, or prompt text into issues.
-- Do not set Funnel on BURNRATE (see [tailscale.md](tailscale.md)).
-- Do not treat `≈` published-rate value as an invoice, or `—` as zero.
+- Do not curl Grafana, Prometheus, or a tailnet hostname as a local health check.
+- Do not paste `.env`, API keys, raw provider JSON, or prompts into public issues.
+- Do not enable Tailscale Funnel on myBurnRate (see [self-hosting.md](self-hosting.md#with-tailscale-serve-instead-of-caddy)).
+- Do not treat `≈` published-rate value as a provider invoice, or `—` as `$0`.

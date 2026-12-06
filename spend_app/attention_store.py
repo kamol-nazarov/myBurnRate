@@ -138,7 +138,17 @@ def source_facts(connection, config, now, health=None):
 
 
 def pricing_revision(pricing):
-    return hashlib.sha256(repr(pricing.prices).encode()).hexdigest()
+    prices = getattr(pricing, "prices", ())
+    cached = getattr(pricing, "_revision_sha256_cache", None)
+    if cached is not None and isinstance(prices, tuple) and cached[0] is prices:
+        return cached[1]
+    digest = hashlib.sha256(repr(prices).encode()).hexdigest()
+    if isinstance(prices, tuple):
+        try:
+            setattr(pricing, "_revision_sha256_cache", (prices, digest))
+        except (AttributeError, TypeError):
+            pass
+    return digest
 
 
 def pricing_facts(connection, pricing, state, now, health=None):

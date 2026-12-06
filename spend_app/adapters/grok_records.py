@@ -2,7 +2,7 @@
 
 from spend_app.adapters.common import UsageRow, stable_id
 from spend_app.adapters.local_common import parse_iso_time, project_name
-from spend_app.adapters.opencode_schema import count
+from spend_app.adapters.local_common import count
 
 
 def reduce_records(records, state=None):

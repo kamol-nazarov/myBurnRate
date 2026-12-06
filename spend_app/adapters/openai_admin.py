@@ -1,21 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 
-from spend_app.adapters.common import (
-    CostRow,
-    UsageRow,
-    failed_result,
-    persist_rows,
-    public_error,
-    skipped_result,
-    stable_id,
+from spend_app.adapters.common import CostRow, UsageRow, skipped_result, stable_id
+from spend_app.adapters.report_pages import (
+    bucket_results as _bucket_results,
+    collect_and_persist_admin,
+    nonneg_int as _nonneg_int,
 )
-from spend_app.organization import clean_request_count, organization_scope, scoped_raw_id
+from spend_app.organization import clean_request_count, organization_scope
 from spend_app.pricing import PricingEngine
 
 
@@ -25,26 +21,6 @@ BASE_URL = "https://api.openai.com/v1"
 
 def _time(epoch: int | float) -> datetime:
     return datetime.fromtimestamp(float(epoch), UTC)
-
-
-def _nonneg_int(value: object) -> int:
-    if isinstance(value, bool) or value is None:
-        return 0
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _bucket_results(bucket: dict) -> list[dict]:
-    raw = bucket.get("results")
-    if raw is None:
-        raw = bucket.get("result")
-    if isinstance(raw, dict):
-        return [raw]
-    if isinstance(raw, list):
-        return [item for item in raw if isinstance(item, dict)]
-    return []
 
 
 def parse_usage(payload: dict) -> list[UsageRow]:
@@ -208,32 +184,16 @@ def ingest(
         ):
             cost_rows.extend(parse_costs(payload))
 
-    try:
-        if client is not None:
-            collect(client)
-        else:
-            with make_client(admin_key) as owned:
-                collect(owned)
-    except Exception as exc:
-        return failed_result(
-            database_path=database_path,
-            source=SOURCE,
-            reason=public_error(exc),
-        )
-    scope = next(iter(observed_scopes), None)
-    if scope:
-        usage_rows = [
-            replace(row, raw_id=scoped_raw_id(row.raw_id, scope), organization_scope=scope)
-            for row in usage_rows
-        ]
-        cost_rows = [
-            replace(row, raw_id=scoped_raw_id(row.raw_id, scope), organization_scope=scope)
-            for row in cost_rows
-        ]
-    return persist_rows(
+    def run_collect(active: httpx.Client):
+        collect(active)
+        return usage_rows, cost_rows, next(iter(observed_scopes), None)
+
+    return collect_and_persist_admin(
         database_path=database_path,
         pricing=pricing,
         source=SOURCE,
-        usage_rows=usage_rows,
-        cost_rows=cost_rows,
+        client=client,
+        make_client=make_client,
+        admin_key=admin_key,
+        run_collect=run_collect,
     )

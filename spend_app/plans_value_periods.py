@@ -13,7 +13,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from spend_app.subscriptions import daily_cost
-from spend_app.timeutil import local_day, month_start, overlap_seconds, parse_utc, previous_calendar_period
+from spend_app.timeutil import ensure_utc, local_day, month_start, overlap_seconds, parse_utc, previous_calendar_period
 
 UTC = timezone.utc
 ZERO = Decimal(0)
@@ -24,10 +24,11 @@ SUPPORTED_PERIODS = (*CALENDAR_PERIODS, "this_cycle")
 # A 5-hour bar is a session limit. When a tool also has a weekly reset, the
 # cycle comparison uses the weekly window: the fee is weekly or monthly.
 _WEEKLY_LIMITS = frozenset({"weekly", "seven_day", "gemini-weekly", "3p-weekly"})
-_SESSION_LIMITS = frozenset({"5h", "five_hour", "gemini-5h", "3p-5h"})
+SESSION_LIMITS = frozenset({"5h", "five_hour", "gemini-5h", "3p-5h"})
+_SESSION_LIMITS = SESSION_LIMITS
 _CYCLE_DURATIONS = {
     **{key: timedelta(days=7) for key in _WEEKLY_LIMITS},
-    **{key: timedelta(hours=5) for key in _SESSION_LIMITS},
+    **{key: timedelta(hours=5) for key in SESSION_LIMITS},
 }
 
 
@@ -42,12 +43,6 @@ class PeriodBounds:
 
     def as_tuple(self) -> tuple[datetime, datetime, date, date]:
         return self.start_utc, self.end_utc, self.local_start_date, self.local_end_date
-
-
-def _ensure_utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=UTC)
-    return moment.astimezone(UTC)
 
 
 def _inclusive_local_end(start_utc: datetime, end_utc: datetime, zone: ZoneInfo) -> date:
@@ -80,7 +75,7 @@ def cycle_window_for_limits(
     both a weekly window and a 5-hour window have a future reset, the weekly
     window wins.
     """
-    moment = _ensure_utc(as_of)
+    moment = ensure_utc(as_of)
     weekly: list[CycleWindow] = []
     session: list[CycleWindow] = []
     for limit_key, raw in limits:
@@ -91,7 +86,7 @@ def cycle_window_for_limits(
         reset = raw if isinstance(raw, datetime) else parse_utc(raw)
         if reset is None:
             continue
-        reset = _ensure_utc(reset)
+        reset = ensure_utc(reset)
         if reset <= moment:
             continue
         start = reset - duration
@@ -124,7 +119,7 @@ def resolve_period_bounds(
     if period_key not in CALENDAR_PERIODS:
         raise ValueError(f"unsupported period key: {period_key}")
 
-    as_of_utc = _ensure_utc(as_of)
+    as_of_utc = ensure_utc(as_of)
     if period_key == "this_month":
         start_utc = month_start(as_of_utc, zone)
         end_utc = as_of_utc
@@ -164,10 +159,10 @@ def _intersect(
     term_start: datetime,
     term_end: datetime | None,
 ) -> tuple[datetime, datetime] | None:
-    start = max(_ensure_utc(window_start), _ensure_utc(term_start))
-    end = _ensure_utc(window_end)
+    start = max(ensure_utc(window_start), ensure_utc(term_start))
+    end = ensure_utc(window_end)
     if term_end is not None:
-        end = min(end, _ensure_utc(term_end))
+        end = min(end, ensure_utc(term_end))
     if end <= start:
         return None
     return start, end
@@ -201,7 +196,7 @@ def accrue_term_cost(
         day = local_day(cursor, zone)
         overlap, day_seconds = overlap_seconds(start, end, day)
         if overlap > 0 and day_seconds > 0:
-            fraction = Decimal(str(overlap / day_seconds))
+            fraction = Decimal(str(overlap)) / Decimal(str(day_seconds))
             total += daily_cost(amount_usd, cadence, cursor) * fraction
         cursor += timedelta(days=1)
     return total

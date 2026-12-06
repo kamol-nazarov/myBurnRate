@@ -87,9 +87,6 @@ document.addEventListener("keydown", (e) => {
       state.changePwError = null;
       renderSettingsBody();
       document.getElementById("h5ChangePwToggleBtn")?.focus();
-    } else if (state.settingsTab === "computers" && state.accountFormOpen) {
-      state.accountFormOpen = false;
-      renderSettingsBody();
     } else {
       closeSettings(true);
     }

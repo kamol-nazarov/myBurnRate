@@ -1,7 +1,6 @@
 """Metadata-only ZCode database selection and exact token normalization."""
 from spend_app.adapters.common import UsageRow, stable_id
-from spend_app.adapters.local_common import parse_millis, parse_iso_time
-from spend_app.adapters.opencode_schema import count
+from spend_app.adapters.local_common import count, parse_millis
 
 REQUIRED = {"id", "session_id", "model_id", "input_tokens", "output_tokens"}
 OPTIONAL = ("provider_id", "completed_at", "started_at", "reasoning_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "computed_total_tokens", "raw_usage_json", "status", "turn_id")

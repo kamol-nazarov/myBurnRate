@@ -7,17 +7,23 @@ No migrations, writes, schedulers, or secret reads.
 
 from __future__ import annotations
 
-import json
-import threading
 from collections import OrderedDict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+import re
+import threading
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from spend_app.aggregate import _connection_identity
 from spend_app.db import connect_readonly, usage_cache_revision
 from spend_app.diagnostics import collection_stale_after, safe_reason
 from spend_app.plan_service import list_plans
+from spend_app.plans_value import (
+    assemble_group_valuation,
+    assemble_plans_value_report,
+    assemble_unassigned_summary,
+)
 from spend_app.plans_value_groups import (
     SUPPORTED_TOOLS,
     assign_events_to_groups,
@@ -27,14 +33,16 @@ from spend_app.plans_value_groups import (
     profile_family_tool_key,
 )
 from spend_app.plans_value_periods import (
+    SESSION_LIMITS,
     SUPPORTED_PERIODS,
     cycle_window_for_limits,
     resolve_period_bounds,
 )
+from spend_app.pricing import pricing_digest, snapshot_pricing
 from spend_app.providers import REGISTRY
 from spend_app.redact import redact
 from spend_app.source_evidence import sanitize_reason, source_reason_text
-from spend_app.timeutil import epoch_micros, from_epoch_micros, iso_utc, parse_utc
+from spend_app.timeutil import ensure_utc, epoch_micros, from_epoch_micros, iso_utc, parse_utc
 
 # API-only admin lanes are org-scoped charges/usage — never subscription value.
 ADMIN_USAGE_SOURCES = frozenset({"openai_admin", "anthropic_admin"})
@@ -78,15 +86,9 @@ def _memo(key: tuple, compute) -> dict:
     return value
 
 
-def _connection_identity(connection) -> str:
-    row = connection.execute("PRAGMA database_list").fetchone()
-    return str(row[2] if row is not None else "")
-
-
 def _as_of_slot(as_of: datetime) -> str:
     """Cache slot for the captured as-of instant (second precision UTC)."""
-    moment = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
-    return iso_utc(moment.replace(microsecond=0))
+    return iso_utc(ensure_utc(as_of).replace(microsecond=0))
 
 
 def _plan_revision(connection) -> tuple:
@@ -215,7 +217,7 @@ def _rows(result) -> list[Any]:
 
 def _health_time(value: Any) -> datetime | None:
     if isinstance(value, datetime):
-        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+        return ensure_utc(value)
     return parse_utc(value)
 
 
@@ -225,9 +227,7 @@ def _health_iso(value: Any) -> str | None:
 
 
 def _captured_as_of(as_of: datetime | None) -> datetime:
-    if as_of is None:
-        return datetime.now(UTC)
-    return as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
+    return datetime.now(UTC) if as_of is None else ensure_utc(as_of)
 
 
 def _safe_health_reason(raw: Any, source: str) -> str | None:
@@ -248,8 +248,6 @@ def _safe_health_reason(raw: Any, source: str) -> str | None:
 
     # The persisted ingest reason is already redacted at write time, but a
     # report must defend against older rows and synthetic fixtures too.
-    import re
-
     text = source_reason_text(redact(normalized, 240))
     if re.fullmatch(r"redacted (?:provider|cursor|codex|source) failure", text.lower()):
         return text
@@ -436,19 +434,15 @@ def load_source_health(connection, as_of: datetime | None = None) -> list[dict]:
     latest_by_source: dict[str, dict] = {}
     for row in latest_rows:
         item = dict(row)
-        source = _safe_source_key(item.get("source"))
-        if source:
-            latest_by_source[source] = item
+        latest_by_source[_safe_source_key(item.get("source"))] = item
     success_by_source: dict[str, Any] = {}
     for row in success_rows:
         item = dict(row)
-        source = _safe_source_key(item.get("source"))
-        if source:
-            success_by_source[source] = (
-                item.get("last_success_at")
-                or item.get("lastSuccessAt")
-                or item.get("lastSuccess")
-            )
+        success_by_source[_safe_source_key(item.get("source"))] = (
+            item.get("last_success_at")
+            or item.get("lastSuccessAt")
+            or item.get("lastSuccess")
+        )
 
     source_names = _registered_sources() | set(latest_by_source) | set(success_by_source) | set(bindings)
     health: list[dict] = []
@@ -628,9 +622,7 @@ def _unavailable_cycle_row(group) -> dict:
 
 
 def _cycle_label(limit_key: str) -> str:
-    if limit_key in {"5h", "five_hour", "gemini-5h", "3p-5h"}:
-        return "5-hour session window"
-    return "Weekly quota window"
+    return "5-hour session window" if limit_key in SESSION_LIMITS else "Weekly quota window"
 
 
 def _annotate_cycle(row: dict, cycle) -> dict:
@@ -657,9 +649,6 @@ def _assemble_cycle_report(
     zone: ZoneInfo,
     plans: list[dict],
     sources_data: list[dict],
-    assemble_group_valuation,
-    assemble_plans_value_report,
-    assemble_unassigned_summary,
 ) -> dict:
     # Identity of current plans, not their calendar-month cost. Groups with
     # no future reset stay in the report and say the cycle is unavailable.
@@ -710,16 +699,16 @@ def _assemble_cycle_report(
     for row in groups_data:
         if isinstance(row, dict) and row.get("cycleAvailable") is False:
             covered.update(row.get("toolKeys") or [])
-    unassigned_priced = [
-        event for event in unassigned_priced
-        if str(event.get("tool_key") or "").strip().lower() not in covered
-        and profile_family_tool_key(str(event.get("tool_key") or "")) not in covered
-    ]
-    unassigned_unpriced = [
-        event for event in unassigned_unpriced
-        if str(event.get("tool_key") or "").strip().lower() not in covered
-        and profile_family_tool_key(str(event.get("tool_key") or "")) not in covered
-    ]
+    def _drop_covered(events: list[dict]) -> list[dict]:
+        return [
+            event
+            for event in events
+            if (tool := str(event.get("tool_key") or "").strip().lower()) not in covered
+            and profile_family_tool_key(tool) not in covered
+        ]
+
+    unassigned_priced = _drop_covered(unassigned_priced)
+    unassigned_unpriced = _drop_covered(unassigned_unpriced)
     valued = []
     for row in groups_data:
         if not isinstance(row, dict):
@@ -760,14 +749,8 @@ def _assemble_report(
     period: str,
     as_of: datetime,
 ) -> dict:
-    from spend_app.plans_value import (
-        assemble_group_valuation,
-        assemble_plans_value_report,
-        assemble_unassigned_summary,
-    )
-
     zone = ZoneInfo(settings.timezone)
-    as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
+    as_of_utc = ensure_utc(as_of)
     today = as_of_utc.astimezone(zone).date()
     plans = _flatten_plans_for_groups(connection, today)
     sources_data = load_source_health(connection, as_of=as_of_utc)
@@ -779,9 +762,6 @@ def _assemble_report(
             zone=zone,
             plans=plans,
             sources_data=sources_data,
-            assemble_group_valuation=assemble_group_valuation,
-            assemble_plans_value_report=assemble_plans_value_report,
-            assemble_unassigned_summary=assemble_unassigned_summary,
         )
 
     start_utc, end_utc, _local_start, _local_end = resolve_period_bounds(
@@ -837,9 +817,7 @@ def fetch_plans_value_report(
     """
     if period not in SUPPORTED_PERIODS:
         raise ValueError(f"unsupported period: {period}")
-    snapshot_fn = getattr(pricing, "snapshot_engine", None)
-    if callable(snapshot_fn):
-        pricing = snapshot_fn()
+    pricing = snapshot_pricing(pricing)
     as_of_utc = (as_of or datetime.now(UTC)).astimezone(UTC)
     zone = ZoneInfo(settings.timezone)
     if period == "this_cycle":
@@ -851,7 +829,6 @@ def fetch_plans_value_report(
     else:
         start_utc, end_utc, _, _ = resolve_period_bounds(period, as_of_utc, zone)
         fingerprint = _usage_fingerprint(connection, start_utc, end_utc)
-    from spend_app.adapters.unchanged import pricing_digest
 
     key = (
         _connection_identity(connection),

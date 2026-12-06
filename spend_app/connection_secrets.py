@@ -5,11 +5,13 @@ import os
 import sys
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
 from spend_app.connection_paths import LocationError
 from spend_app.integration_policy import assert_allowed_host, identity_headers
+from spend_app.timeutil import parse_utc as _parse_pending_iso
 
 # Balance sources are checked against their own policy lane.
 POLICY_LANES = {"openrouter": "openrouter_credits", "deepseek": "deepseek_balance"}
@@ -437,23 +439,10 @@ MAX_PENDING_REVOKES = 64
 MAX_FLUSH_BATCH = 8
 PENDING_REVOKE_CALL_TIMEOUT = 3.0
 PENDING_REVOKE_BASE_BACKOFF_SECONDS = 5
-_PENDING_REVOKE_KINDS = frozenset({"owner_logout", "machine_revoke_owner", "machine_self_revoke", "owner"})
 
 
 def _token_sha256(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def _parse_pending_iso(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def _format_pending_iso(moment: datetime) -> str:
@@ -741,6 +730,23 @@ def _resolve_vault_for_pending(db_file: Path | None, vault):
         return None
 
 
+@contextmanager
+def _pending_revoke_tx(db_file: Path | None, *, init: bool = True):
+    """Run a vault pending-revoke read-modify-write inside BEGIN IMMEDIATE when DB-backed."""
+    if db_file is None:
+        yield None
+        return
+    from spend_app.db import connect, initialize
+
+    if init:
+        initialize(db_file)
+    with connect(db_file) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        if conn.in_transaction:
+            conn.commit()
+
+
 def enqueue_pending_revokes(
     database_path: Path | str | None,
     entries: list[dict],
@@ -772,30 +778,17 @@ def enqueue_pending_revokes(
             use_vault = _resolve_vault_for_pending(db_file, vault)
             if use_vault is None:
                 raise CodedError("APP-903", status_code=503)
-            if db_file is not None:
-                from spend_app.db import connect, initialize
-
-                initialize(db_file)
-                with connect(db_file) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    existing = _parse_pending_revokes(
-                        read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                    )
-                    merged = _merge_pending_revokes(existing, clean_entries)
-                    if len(merged) > MAX_PENDING_REVOKES:
+            with _pending_revoke_tx(db_file, init=True) as conn:
+                existing = _parse_pending_revokes(
+                    read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+                )
+                merged = _merge_pending_revokes(existing, clean_entries)
+                if len(merged) > MAX_PENDING_REVOKES:
+                    if conn is not None:
                         conn.rollback()
-                        return False, use_vault
-                    _write_pending_revokes(use_vault, merged, database_path=db_file)
-                    conn.commit()
-                    return True, use_vault
-            existing = _parse_pending_revokes(
-                read_vault_secret(None, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-            )
-            merged = _merge_pending_revokes(existing, clean_entries)
-            if len(merged) > MAX_PENDING_REVOKES:
-                return False, use_vault
-            _write_pending_revokes(use_vault, merged, database_path=None)
-            return True, use_vault
+                    return False, use_vault
+                _write_pending_revokes(use_vault, merged, database_path=db_file)
+                return True, use_vault
         finally:
             if lock_cm is not None:
                 lock_cm.release()
@@ -840,26 +833,13 @@ def ack_pending_revokes(
         use_vault = _resolve_vault_for_pending(db_file, vault)
         if use_vault is None:
             raise CodedError("APP-903", status_code=503)
-        if db_file is not None:
-            from spend_app.db import connect, initialize
-
-            initialize(db_file)
-            with connect(db_file) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                latest = _parse_pending_revokes(
-                    read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                )
-                remaining = [item for item in latest if str(item.get("id") or "") not in clean_ids]
-                if len(remaining) != len(latest):
-                    _write_pending_revokes(use_vault, remaining, database_path=db_file)
-                conn.commit()
-        else:
+        with _pending_revoke_tx(db_file, init=True):
             latest = _parse_pending_revokes(
-                read_vault_secret(None, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+                read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
             )
             remaining = [item for item in latest if str(item.get("id") or "") not in clean_ids]
             if len(remaining) != len(latest):
-                _write_pending_revokes(use_vault, remaining, database_path=None)
+                _write_pending_revokes(use_vault, remaining, database_path=db_file)
     finally:
         if lock_cm is not None:
             lock_cm.release()
@@ -1027,19 +1007,9 @@ def flush_pending_revokes(
             return True
         if use_vault is not None:
             try:
-                if db_file is not None:
-                    from spend_app.db import connect, initialize
-
-                    initialize(db_file)
-                    with connect(db_file) as conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        vault_pending = _parse_pending_revokes(
-                            read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                        )
-                        conn.commit()
-                else:
+                with _pending_revoke_tx(db_file, init=True):
                     vault_pending = _parse_pending_revokes(
-                        read_vault_secret(None, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+                        read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
                     )
             except Exception:
                 vault_pending = []
@@ -1138,78 +1108,44 @@ def flush_pending_revokes(
         }
         mid = str(item.get("machineId") or "").strip()
 
+        def _record_outcome(ok: bool, err_c: str | None, retry_after: int | None, *, convert_owner: bool = False) -> None:
+            nonlocal any_failed
+            if ok:
+                done_ids.add(item_id)
+            else:
+                if convert_owner:
+                    converted_to_owner_logout.add(item_id)
+                retry_updates[item_id] = (err_c or "HUB-501", retry_after, _now_utc())
+                any_failed = True
+
         if kind == "machine_revoke_owner":
             if not mid:
                 done_ids.add(item_id)
                 continue
-            ok_rev, err_c, retry_after = _call_revoke(
-                target_origin,
-                "/api/machines",
-                headers,
-                {"action": "revoke", "id": mid},
-                "machine_revoke_owner",
-                use_client,
-            )
-            if ok_rev:
-                done_ids.add(item_id)
-            else:
-                retry_updates[item_id] = (err_c or "HUB-501", retry_after, _now_utc())
-                any_failed = True
+            _record_outcome(*_call_revoke(
+                target_origin, "/api/machines", headers, {"action": "revoke", "id": mid},
+                "machine_revoke_owner", use_client,
+            ))
         elif kind == "machine_self_revoke":
-            ok_rev, err_c, retry_after = _call_revoke(
-                target_origin,
-                "/api/machines/self/revoke",
-                headers,
-                {},
-                "machine_self_revoke",
-                use_client,
-            )
-            if ok_rev:
-                done_ids.add(item_id)
-            else:
-                retry_updates[item_id] = (err_c or "HUB-501", retry_after, _now_utc())
-                any_failed = True
+            _record_outcome(*_call_revoke(
+                target_origin, "/api/machines/self/revoke", headers, {},
+                "machine_self_revoke", use_client,
+            ))
         elif kind == "owner" and mid:
             ok_m, err_m, ra_m = _call_revoke(
-                target_origin,
-                "/api/machines",
-                headers,
-                {"action": "revoke", "id": mid},
-                "machine_revoke_owner",
-                use_client,
+                target_origin, "/api/machines", headers, {"action": "revoke", "id": mid},
+                "machine_revoke_owner", use_client,
             )
             if not ok_m:
-                retry_updates[item_id] = (err_m or "HUB-501", ra_m, _now_utc())
-                any_failed = True
+                _record_outcome(False, err_m, ra_m)
                 continue
-            ok_o, err_o, ra_o = _call_revoke(
-                target_origin,
-                "/api/auth/logout",
-                headers,
-                {},
-                "owner_logout",
-                use_client,
-            )
-            if ok_o:
-                done_ids.add(item_id)
-            else:
-                converted_to_owner_logout.add(item_id)
-                retry_updates[item_id] = (err_o or "HUB-501", ra_o, _now_utc())
-                any_failed = True
+            _record_outcome(*_call_revoke(
+                target_origin, "/api/auth/logout", headers, {}, "owner_logout", use_client,
+            ), convert_owner=True)
         else:
-            ok_o, err_o, ra_o = _call_revoke(
-                target_origin,
-                "/api/auth/logout",
-                headers,
-                {},
-                "owner_logout",
-                use_client,
-            )
-            if ok_o:
-                done_ids.add(item_id)
-            else:
-                retry_updates[item_id] = (err_o or "HUB-501", ra_o, _now_utc())
-                any_failed = True
+            _record_outcome(*_call_revoke(
+                target_origin, "/api/auth/logout", headers, {}, "owner_logout", use_client,
+            ))
 
     def _reconcile(latest: list[dict], reconcile_at: datetime) -> list[dict]:
         updated: list[dict] = []
@@ -1279,21 +1215,11 @@ def flush_pending_revokes(
                     _write_pending_revokes(use_vault, rec, database_path=db_arg)
                 return rec
 
-            if db_file is not None:
-                from spend_app.db import connect
-
-                with connect(db_file) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    latest = _parse_pending_revokes(
-                        read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                    )
-                    updated_vault = _reconcile_vault(latest, db_file)
-                    conn.commit()
-            else:
+            with _pending_revoke_tx(db_file, init=False):
                 latest = _parse_pending_revokes(
-                    read_vault_secret(None, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+                    read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
                 )
-                updated_vault = _reconcile_vault(latest, None)
+                updated_vault = _reconcile_vault(latest, db_file)
         finally:
             if lock_cm is not None:
                 lock_cm.release()
@@ -1654,6 +1580,63 @@ def clear_spoke_credentials(
                 except Exception:
                     use_vault = None
 
+            def _clear_vault_and_queue(
+                db_arg: Path | None,
+                state_owner: str | None,
+                state_machine: str | None,
+                eff_machine_id: str | None,
+                eff_hub: str | None,
+                conn=None,
+            ) -> bool:
+                nonlocal removed_owner, removed_machine, queued_tasks
+                if clear_owner_session:
+                    v_owner = (
+                        read_vault_secret(db_arg, OWNER_SESSION_VAULT_REF, vault=use_vault)
+                        if (db_arg is not None or use_vault is not None)
+                        else None
+                    )
+                    removed_owner = list(
+                        dict.fromkeys(t for t in (v_owner, state_owner, *clean_extra_owner) if t)
+                    )
+                if clear_machine_token:
+                    v_machine = (
+                        read_vault_secret(db_arg, MACHINE_TOKEN_VAULT_REF, vault=use_vault)
+                        if (db_arg is not None or use_vault is not None)
+                        else None
+                    )
+                    removed_machine = list(
+                        dict.fromkeys(t for t in (v_machine, state_machine, *clean_extra_machine) if t)
+                    )
+                tasks_to_queue = _build_clear_revoke_tasks(
+                    queue_revokes_mode, removed_owner, removed_machine, eff_machine_id, eff_hub
+                )
+                if tasks_to_queue:
+                    if use_vault is None:
+                        if conn is not None:
+                            conn.rollback()
+                        raise CodedError("APP-903", status_code=503)
+                    existing = _parse_pending_revokes(
+                        read_vault_secret(db_arg, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+                    )
+                    merged, queued_tasks = _merge_pending_revokes_with_ids(existing, tasks_to_queue)
+                    if len(merged) > MAX_PENDING_REVOKES:
+                        if conn is not None:
+                            conn.rollback()
+                        return False
+                    _write_pending_revokes(use_vault, merged, database_path=db_arg)
+                if use_vault is not None:
+                    for do_clear, ref, tokens in (
+                        (clear_owner_session, OWNER_SESSION_VAULT_REF, removed_owner),
+                        (clear_machine_token, MACHINE_TOKEN_VAULT_REF, removed_machine),
+                    ):
+                        if do_clear:
+                            try:
+                                use_vault.delete(ref)
+                            except Exception:
+                                pass
+                            _delete_origin_refs(use_vault, tokens)
+                return True
+
             if db_file is not None and db_file.is_file():
                 from spend_app.db import connect
                 from spend_app.setup_wizard import read_setup_state, write_setup_state
@@ -1671,52 +1654,15 @@ def clear_spoke_credentials(
                     stored_hub_url = str(orig_spoke.get("hubUrl") or "").strip() or None
                     effective_hub = str(hub_url or stored_hub_url or "").strip() or None
 
-                    if clear_owner_session:
-                        v_owner = read_vault_secret(db_file, OWNER_SESSION_VAULT_REF, vault=use_vault)
-                        s_owner = str(orig_spoke.get("ownerSession") or "").strip() or None
-                        removed_owner = list(
-                            dict.fromkeys(t for t in (v_owner, s_owner, *clean_extra_owner) if t)
-                        )
-                    if clear_machine_token:
-                        v_machine = read_vault_secret(db_file, MACHINE_TOKEN_VAULT_REF, vault=use_vault)
-                        s_machine = str(orig_spoke.get("token") or "").strip() or None
-                        removed_machine = list(
-                            dict.fromkeys(t for t in (v_machine, s_machine, *clean_extra_machine) if t)
-                        )
-
-                    tasks_to_queue = _build_clear_revoke_tasks(
-                        queue_revokes_mode,
-                        removed_owner,
-                        removed_machine,
+                    if not _clear_vault_and_queue(
+                        db_file,
+                        str(orig_spoke.get("ownerSession") or "").strip() or None,
+                        str(orig_spoke.get("token") or "").strip() or None,
                         machine_id,
                         effective_hub,
-                    )
-                    if tasks_to_queue:
-                        if use_vault is None:
-                            connection.rollback()
-                            raise CodedError("APP-903", status_code=503)
-                        existing = _parse_pending_revokes(
-                            read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                        )
-                        merged, queued_tasks = _merge_pending_revokes_with_ids(existing, tasks_to_queue)
-                        if len(merged) > MAX_PENDING_REVOKES:
-                            connection.rollback()
-                            return False, None, effective_hub, use_vault
-                        _write_pending_revokes(use_vault, merged, database_path=db_file)
-
-                    if use_vault is not None:
-                        if clear_owner_session:
-                            try:
-                                use_vault.delete(OWNER_SESSION_VAULT_REF)
-                            except Exception:
-                                pass
-                            _delete_origin_refs(use_vault, removed_owner)
-                        if clear_machine_token:
-                            try:
-                                use_vault.delete(MACHINE_TOKEN_VAULT_REF)
-                            except Exception:
-                                pass
-                            _delete_origin_refs(use_vault, removed_machine)
+                        conn=connection,
+                    ):
+                        return False, None, effective_hub, use_vault
 
                     spoke = dict(state.get("spokeConfig") or {})
                     prev_gen = int(spoke.get("credentialGeneration") or 0)
@@ -1743,55 +1689,8 @@ def clear_spoke_credentials(
                     connection.commit()
             else:
                 effective_hub = str(hub_url or "").strip() or None
-                if clear_owner_session:
-                    v_owner = (
-                        read_vault_secret(None, OWNER_SESSION_VAULT_REF, vault=use_vault)
-                        if use_vault is not None
-                        else None
-                    )
-                    removed_owner = list(
-                        dict.fromkeys(t for t in (v_owner, *clean_extra_owner) if t)
-                    )
-                if clear_machine_token:
-                    v_machine = (
-                        read_vault_secret(None, MACHINE_TOKEN_VAULT_REF, vault=use_vault)
-                        if use_vault is not None
-                        else None
-                    )
-                    removed_machine = list(
-                        dict.fromkeys(t for t in (v_machine, *clean_extra_machine) if t)
-                    )
-                tasks_to_queue = _build_clear_revoke_tasks(
-                    queue_revokes_mode,
-                    removed_owner,
-                    removed_machine,
-                    None,
-                    effective_hub,
-                )
-                if tasks_to_queue:
-                    if use_vault is None:
-                        raise CodedError("APP-903", status_code=503)
-                    existing = _parse_pending_revokes(
-                        read_vault_secret(None, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                    )
-                    merged, queued_tasks = _merge_pending_revokes_with_ids(existing, tasks_to_queue)
-                    if len(merged) > MAX_PENDING_REVOKES:
-                        return False, None, effective_hub, use_vault
-                    _write_pending_revokes(use_vault, merged, database_path=None)
-
-                if use_vault is not None:
-                    if clear_owner_session:
-                        try:
-                            use_vault.delete(OWNER_SESSION_VAULT_REF)
-                        except Exception:
-                            pass
-                        _delete_origin_refs(use_vault, removed_owner)
-                    if clear_machine_token:
-                        try:
-                            use_vault.delete(MACHINE_TOKEN_VAULT_REF)
-                        except Exception:
-                            pass
-                        _delete_origin_refs(use_vault, removed_machine)
+                if not _clear_vault_and_queue(None, None, None, None, effective_hub):
+                    return False, None, effective_hub, use_vault
 
             if db_file is not None:
                 from spend_app.sync_backoff import reset_spoke_sync_backoff

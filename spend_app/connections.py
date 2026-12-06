@@ -25,6 +25,8 @@ from spend_app.connection_paths import (
     _resolve,
     approved,
     identity,
+    label_from_slug,
+    slug_from_name,
 )
 from spend_app.db import connect
 from spend_app.providers import (
@@ -300,40 +302,32 @@ def _default_folder_info(spec, settings) -> tuple[bool, Path, str]:
 
 
 def _profile_folder_for(provider: str, location: str | Path) -> Path:
-    path = Path(location).expanduser()
-    name = path.name.lower()
-    if provider == "claude_local" and name in {"projects", "transcripts"} and path.parent != path:
-        return path.parent
-    if provider == "codex_local" and name in {"sessions", "archived_sessions"} and path.parent != path:
-        return path.parent
-    if provider == "opencode_local" and name.endswith((".db", ".sqlite", ".json")) and path.parent != path:
-        if path.parent.name.lower() == "opencode" and path.parent.parent != path.parent and path.parent.parent.name.lower().startswith(".opencode-"):
-            return path.parent.parent
-        return path.parent
-    if provider == "zcode_local" and len(path.parts) >= 3:
-        if tuple(part.lower() for part in path.parts[-3:]) == ("cli", "db", "db.sqlite"):
-            return path.parents[2]
-    return path
+    return profile_store.profile_folder_for(provider, location)
 
 
 def _folder_label(provider: str, folder: Path) -> str:
     if provider == "claude_local":
         slug = claude_accounts.slug_for(folder)
-        return f"Profile {slug}" if slug.isdigit() else claude_accounts.label_for(slug)
+        return label_from_slug(slug, fallback="Account", numeric_prefix=True)
     if provider == "opencode_local":
         return opencode_profiles.label_for(opencode_profiles.slug_for(folder))
     tool_prefix = profile_store.DEFAULT_TOOL_KEYS.get(provider, "")
-    name = folder.name.lower().lstrip(".")
-    if tool_prefix:
-        for sep in ("-", "_"):
-            prefix = tool_prefix + sep
-            if name.startswith(prefix):
-                name = name[len(prefix):]
-                break
-    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:24].strip("-") or "profile"
-    if slug.isdigit():
-        return f"Profile {slug}"
-    return " ".join(part.capitalize() for part in slug.split("-") if part) or "Profile"
+    prefixes = (f"{tool_prefix}-", f"{tool_prefix}_") if tool_prefix else ()
+    slug = slug_from_name(folder.name.lstrip("."), prefixes=prefixes, fallback="profile")
+    return label_from_slug(slug, fallback="Profile", numeric_prefix=True)
+
+
+def _request_fingerprint(public_body: dict) -> str:
+    return hashlib.sha256(json.dumps(public_body, sort_keys=True).encode()).hexdigest()
+
+
+def _replay_receipt(state: dict, request_id: str, fingerprint: str) -> dict | None:
+    receipt = state["requests"].get(request_id)
+    if not receipt:
+        return None
+    if receipt["fingerprint"] != fingerprint:
+        raise Conflict("Request identifier already used. Reload connections.")
+    return receipt["result"]
 
 
 def _validate_profile_name(raw, *, required: bool, fallback: str | None = None) -> str:
@@ -934,15 +928,12 @@ class Service:
             public_body["profile"] = target_profile
         if body.get("name") is not None:
             public_body["name"] = body.get("name")
-        fingerprint = hashlib.sha256(json.dumps(public_body, sort_keys=True).encode()).hexdigest()
+        fingerprint = _request_fingerprint(public_body)
         new_ref = None
         with source_lock_for(self.settings.database_path, spec.key, target_profile), self.lock:
             state = self.store.read()
-            receipt = state["requests"].get(request_id)
-            if receipt:
-                if receipt["fingerprint"] != fingerprint:
-                    raise Conflict("Request identifier already used. Reload connections.")
-                return receipt["result"]
+            if (replayed := _replay_receipt(state, request_id, fingerprint)) is not None:
+                return replayed
             previous = _profile_record(state, spec.key, target_profile)
             if target_profile != "default" and previous is None:
                 raise LocationError("Profile was not found.")
@@ -1140,15 +1131,12 @@ class Service:
             "location": raw_location,
             "name": body.get("name"),
         }
-        fingerprint = hashlib.sha256(json.dumps(public_body, sort_keys=True).encode()).hexdigest()
+        fingerprint = _request_fingerprint(public_body)
 
         with source_lock_for(self.settings.database_path, spec.key, "add"), self.lock:
             state = self.store.read()
-            receipt = state["requests"].get(request_id)
-            if receipt:
-                if receipt["fingerprint"] != fingerprint:
-                    raise Conflict("Request identifier already used. Reload connections.")
-                return receipt["result"]
+            if (replayed := _replay_receipt(state, request_id, fingerprint)) is not None:
+                return replayed
 
             candidate = None
             digest = None
@@ -1204,11 +1192,8 @@ class Service:
             source_identity = profile_store.source_identity(Path(checked["location"]))
             historical_keys: set[str] = set()
             with self.store.transaction(historical_tool_keys=historical_keys) as current:
-                receipt = current["requests"].get(request_id)
-                if receipt:
-                    if receipt["fingerprint"] != fingerprint:
-                        raise Conflict("Request identifier already used. Reload connections.")
-                    return receipt["result"]
+                if (replayed := _replay_receipt(current, request_id, fingerprint)) is not None:
+                    return replayed
                 current_effective = _with_virtual_defaults(current, self.settings, cands_by_prov)
                 profile_store.assert_folder_free(current_effective, spec.key, folder_path)
                 if identity(folder_path) != identity(checked["location"]):
@@ -1306,15 +1291,12 @@ class Service:
             "revision": revision,
             "name": name,
         }
-        fingerprint = hashlib.sha256(json.dumps(public_body, sort_keys=True).encode()).hexdigest()
+        fingerprint = _request_fingerprint(public_body)
 
         with source_lock_for(self.settings.database_path, spec.key, target_profile), self.lock:
             state = self.store.read()
-            receipt = state["requests"].get(request_id)
-            if receipt:
-                if receipt["fingerprint"] != fingerprint:
-                    raise Conflict("Request identifier already used. Reload connections.")
-                return receipt["result"]
+            if (replayed := _replay_receipt(state, request_id, fingerprint)) is not None:
+                return replayed
 
             previous = _profile_record(state, spec.key, target_profile)
             if previous is None:
@@ -1373,15 +1355,12 @@ class Service:
             "profile": target_profile,
             "revision": revision,
         }
-        fingerprint = hashlib.sha256(json.dumps(public_body, sort_keys=True).encode()).hexdigest()
+        fingerprint = _request_fingerprint(public_body)
 
         with source_lock_for(self.settings.database_path, spec.key, target_profile), self.lock:
             state = self.store.read()
-            receipt = state["requests"].get(request_id)
-            if receipt:
-                if receipt["fingerprint"] != fingerprint:
-                    raise Conflict("Request identifier already used. Reload connections.")
-                return receipt["result"]
+            if (replayed := _replay_receipt(state, request_id, fingerprint)) is not None:
+                return replayed
 
             previous = _profile_record(state, spec.key, target_profile)
             if previous is None:
@@ -1478,15 +1457,12 @@ class Service:
             "operation": "dismiss_candidate",
             "candidateId": candidate_id,
         }
-        fingerprint = hashlib.sha256(json.dumps(public_body, sort_keys=True).encode()).hexdigest()
+        fingerprint = _request_fingerprint(public_body)
 
         with source_lock_for(self.settings.database_path, spec.key, "dismiss"), self.lock:
             state = self.store.read()
-            receipt = state["requests"].get(request_id)
-            if receipt:
-                if receipt["fingerprint"] != fingerprint:
-                    raise Conflict("Request identifier already used. Reload connections.")
-                return receipt["result"]
+            if (replayed := _replay_receipt(state, request_id, fingerprint)) is not None:
+                return replayed
             with self.store.transaction() as current:
                 current.setdefault("dismissed", {}).setdefault(spec.key, {})[candidate_id] = now()
                 result = {
@@ -1505,17 +1481,6 @@ class Service:
             with self.store.transaction() as state:
                 if ref not in state["cleanup"]:
                     state["cleanup"].append(ref)
-
-    def _protected_v1_refs(self):
-        path = getattr(self.store, "path", None)
-        if not path:
-            return set()
-        try:
-            Path(path).stat()
-        except OSError:
-            return set()
-        with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)) as db:
-            return profile_store.v1_credential_refs(db)
 
     def cleanup(self):
         # Delete every Vault ref queued by an explicit disconnect or key rotation.

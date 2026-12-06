@@ -27,14 +27,14 @@ class Win32Fade:
         import ctypes
         from ctypes import wintypes
 
+        from spend_app.wealthfront import _win32_dll
+
         self._ctypes = ctypes
         self._wintypes = wintypes
-        windll = getattr(ctypes, "windll", None)
-        loader = getattr(ctypes, "LibraryLoader", None)
-        if windll is not None and (loader is None or not isinstance(windll, loader)):
-            self._u = windll.user32
+        u, is_private = _win32_dll("user32")
+        if not is_private:
+            self._u = u
             return
-        u = ctypes.WinDLL("user32", use_last_error=True)
         u.IsWindow.argtypes = [wintypes.HWND]
         u.IsWindow.restype = wintypes.BOOL
         u.IsIconic.argtypes = [wintypes.HWND]

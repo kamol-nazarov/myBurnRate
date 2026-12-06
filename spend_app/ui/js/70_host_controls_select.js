@@ -206,40 +206,6 @@ window.selectIdleOpacity = async function(val) {
   }
 };
 
-function pillLimitOptionsHtml() {
-  const current = state.pillLimit || "";
-  const providers = Array.isArray(state.report?.providers) ? state.report.providers : [];
-  const opts = [["", "Auto (most urgent)"]];
-  const seen = new Set([""]);
-  for (const p of providers) {
-    if (!p || (p.remaining && p.remaining.kind === "usage_only")) continue;
-    const key = String(p.key || "").trim();
-    if (!key) continue;
-    const title = p.profile ? `${p.name || key} · ${p.profile}` : String(p.name || key);
-    const windows = (p.windows || []).filter(w => w && w.unit !== "usd" && String(w.limitKey || "").trim());
-    for (const w of windows) {
-      const id = `${key}::${String(w.limitKey).trim()}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      opts.push([id, `${title} · ${limitName(w)}`]);
-    }
-    const isBal = (p.remaining && p.remaining.kind === "balance") || (p.fundsRemainingUsd != null && !windows.length);
-    if (isBal) {
-      const id = `${key}::balance`;
-      if (!seen.has(id)) {
-        seen.add(id);
-        opts.push([id, `${title} · Balance`]);
-      }
-    }
-  }
-  if (current && !seen.has(current)) {
-    opts.push([current, current.replace("::", " · ")]);
-  }
-  return opts.map(([val, lbl]) =>
-    `<option value="${esc(val)}"${val === current ? " selected" : ""}>${esc(lbl)}</option>`
-  ).join("");
-}
-
 const CP_CHEVRON_SVG = '<svg class="cp-select-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 const CP_CHECK_SVG = '<svg class="cp-select-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>';
 const CP_AUTO_SVG = '<span class="cp-select-ico is-auto" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></span>';

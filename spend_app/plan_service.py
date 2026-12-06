@@ -21,7 +21,17 @@ TOOLS = (
     "custom",
 )
 CADENCES = ("monthly", "quarterly", "annual")
-FIELDS = {"name", "tool_key", "amount_usd", "cadence", "start_date", "end_date"}
+TERM_FIELDS = ("name", "tool_key", "amount_usd", "cadence", "start_date", "end_date")
+FIELDS = set(TERM_FIELDS)
+_MONTHLY_DIVISORS = {
+    "monthly": Decimal(1),
+    "quarterly": Decimal(3),
+    "annual": Decimal(12),
+}
+
+
+def monthly_equivalent(amount: Decimal, cadence: str) -> Decimal:
+    return amount / _MONTHLY_DIVISORS.get(cadence, Decimal(1))
 
 
 class PlanError(ValueError):
@@ -112,20 +122,7 @@ def create_plan(connection, values):
     ).lastrowid
     connection.execute(
         "INSERT INTO subscriptions(plan_id,name,tool_key,amount_usd,cadence,start_date,end_date) VALUES(?,?,?,?,?,?,?)",
-        (
-            plan_id,
-            *(
-                term[key]
-                for key in (
-                    "name",
-                    "tool_key",
-                    "amount_usd",
-                    "cadence",
-                    "start_date",
-                    "end_date",
-                )
-            ),
-        ),
+        (plan_id, *(term[key] for key in TERM_FIELDS)),
     )
     return plan_id
 
@@ -171,8 +168,7 @@ def list_plans(connection, today):
                 else "active"
             )
             term["monthly_equivalent"] = str(
-                Decimal(term["amount_usd"])
-                / {"monthly": 1, "quarterly": 3, "annual": 12}[term["cadence"]]
+                monthly_equivalent(Decimal(term["amount_usd"]), term["cadence"])
             )
         plans.append(
             {
@@ -401,38 +397,12 @@ def apply_mutation(connection, body, today):
             if term["id"] is None:
                 connection.execute(
                     "INSERT INTO subscriptions(plan_id,name,tool_key,amount_usd,cadence,start_date,end_date) VALUES(?,?,?,?,?,?,?)",
-                    (
-                        plan_id,
-                        *(
-                            term[k]
-                            for k in (
-                                "name",
-                                "tool_key",
-                                "amount_usd",
-                                "cadence",
-                                "start_date",
-                                "end_date",
-                            )
-                        ),
-                    ),
+                    (plan_id, *(term[k] for k in TERM_FIELDS)),
                 )
             else:
                 connection.execute(
                     "UPDATE subscriptions SET name=?,tool_key=?,amount_usd=?,cadence=?,start_date=?,end_date=? WHERE id=?",
-                    (
-                        *(
-                            term[k]
-                            for k in (
-                                "name",
-                                "tool_key",
-                                "amount_usd",
-                                "cadence",
-                                "start_date",
-                                "end_date",
-                            )
-                        ),
-                        term["id"],
-                    ),
+                    (*(term[k] for k in TERM_FIELDS), term["id"]),
                 )
         if op == "correct" and terms[-1].get("id") == body.get("term_id"):
             # The subscription end lives on the plan. The last term's optional

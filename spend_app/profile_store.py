@@ -37,6 +37,7 @@ from spend_app.connection_paths import (
     identity,
     is_name_surrogate,
     normalize,
+    slug_from_name,
     stat_path,
 )
 
@@ -97,13 +98,11 @@ def profile_key_for_folder(
         tool_prefix = DEFAULT_TOOL_KEYS.get(provider)
         if not tool_prefix:
             raise ValueError(f"Provider {provider!r} does not support multiple profiles")
-        name = path.name.lower().lstrip(".")
-        for sep in ("-", "_"):
-            prefix = tool_prefix + sep
-            if name.startswith(prefix):
-                name = name[len(prefix) :]
-                break
-        slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:24].strip("-") or "profile"
+        slug = slug_from_name(
+            path.name.lstrip("."),
+            prefixes=(f"{tool_prefix}-", f"{tool_prefix}_"),
+            fallback="profile",
+        )
         base = f"{tool_prefix}-{slug}"
 
     used = set(existing) | {"default", *DEFAULT_TOOL_KEYS.values()}
@@ -145,6 +144,27 @@ def _resolve_soft(raw: str | Path) -> Path:
         return _resolve(path, strict=False)
     except (OSError, ValueError):
         return path
+
+
+def profile_folder_for(provider: str, location: str | Path) -> Path:
+    path = Path(location).expanduser()
+    name = path.name.lower()
+    if provider == "claude_local" and name in {"projects", "transcripts"} and path.parent != path:
+        return path.parent
+    if provider == "codex_local" and name in {"sessions", "archived_sessions"} and path.parent != path:
+        return path.parent
+    if provider == "opencode_local" and name.endswith((".db", ".sqlite", ".json")) and path.parent != path:
+        if (
+            path.parent.name.lower() == "opencode"
+            and path.parent.parent != path.parent
+            and path.parent.parent.name.lower().startswith(".opencode-")
+        ):
+            return path.parent.parent
+        return path.parent
+    if provider == "zcode_local" and len(path.parts) >= 3:
+        if tuple(part.lower() for part in path.parts[-3:]) == ("cli", "db", "db.sqlite"):
+            return path.parents[2]
+    return path
 
 
 def _folder_identities(raw: str | Path | None, provider: str | None = None) -> set[str]:
@@ -610,35 +630,6 @@ def _read_existing_tool_keys(connection: sqlite3.Connection) -> set[str]:
     return keys
 
 
-def v1_credential_refs(connection: sqlite3.Connection) -> set[str]:
-    """Return Vault credential references still named in frozen ``connections.v1``.
-
-    v2 preserves ``connections.v1`` so an older binary can roll back cleanly;
-    these references remain in the Vault until ``connections.v1`` is retired.
-    """
-    if not _table_exists(connection, "app_meta"):
-        return set()
-    row = connection.execute(
-        "SELECT value FROM app_meta WHERE key=?", (V1_KEY,)
-    ).fetchone()
-    if row is None or not row[0]:
-        return set()
-    try:
-        v1 = json.loads(row[0])
-    except ValueError:
-        return set()
-    bindings = v1.get("bindings") if isinstance(v1, dict) else None
-    if not isinstance(bindings, dict):
-        return set()
-    refs: set[str] = set()
-    for binding in bindings.values():
-        if isinstance(binding, dict):
-            ref = binding.get("credentialRef")
-            if isinstance(ref, str) and ref:
-                refs.add(ref)
-    return refs
-
-
 def retire_v1_credential_refs(connection: sqlite3.Connection, refs: set[str] | list[str]) -> int:
     """Clear explicitly revoked/replaced Vault refs from frozen ``connections.v1``.
 
@@ -932,6 +923,62 @@ def location_unchanged(profile: Profile | object, connection_spec) -> bool:
     return True
 
 
+def store_profiles(
+    provider: str,
+    database_path: Path | str | None = None,
+    *,
+    include_default: bool = False,
+) -> list[Profile]:
+    """Read-only lookup of persisted ``Profile`` entries for ``provider``."""
+    raw = database_path if database_path is not None else os.environ.get("SPEND_DATABASE_PATH")
+    if not raw:
+        return []
+    db_path = Path(raw)
+    try:
+        db_path.stat()
+    except OSError:
+        return []
+    try:
+        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only=ON")
+            state = load_config_if_present(db)
+    except Exception:
+        return []
+    if not state:
+        return []
+    found = profiles(state, provider=provider)
+    return found if include_default else [profile for profile in found if profile.key != "default"]
+
+
+def store_sharing_info(
+    provider: str,
+    primary_key: str,
+    key: str,
+    database_path: Path | str | None = None,
+) -> dict | None:
+    """Return quota-sharing metadata when ``key`` shares an account digest with an earlier profile."""
+    all_profiles = [p for p in store_profiles(provider, database_path, include_default=True) if p.enabled]
+    if not all_profiles:
+        return None
+    ordered = sorted(all_profiles, key=lambda p: 0 if p.key == "default" else 1)
+    seen: dict[str, tuple[str, str]] = {}
+    for profile in ordered:
+        tkey = profile.tool_key or (primary_key if profile.key == "default" else profile.key)
+        digest = profile.account_digest
+        if not digest:
+            continue
+        if digest in seen:
+            if tkey == key:
+                owner_key, owner_name = seen[digest]
+                return {
+                    "sharesLimitsWith": owner_key,
+                    "sharesLimitsLabel": f"Shares limits with {owner_name}",
+                }
+        else:
+            seen[digest] = (tkey, profile.name or ("Default" if profile.key == "default" else tkey))
+    return None
+
+
 def enabled_profiles(database_path: str | Path) -> list[Profile]:
     """Open a read-only connection and return all enabled ``Profile`` entries."""
     path = Path(database_path)
@@ -964,11 +1011,13 @@ __all__ = (
     "load_config_if_present",
     "location_unchanged",
     "migrate_v1_to_v2",
+    "profile_folder_for",
     "profile_key_for_folder",
     "profile_tool_key",
     "profiles",
+    "store_profiles",
+    "store_sharing_info",
     "supports_profiles",
     "sync_bindings_view",
-    "v1_credential_refs",
     "with_bindings_view",
 )

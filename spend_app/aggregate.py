@@ -21,21 +21,38 @@ from spend_app.organization import (
 )
 from spend_app.source_reconcile import _CURSOR_EVENT_SOURCE_SET, reconcile_events
 from spend_app.sync import list_machines, machines_fingerprint, row_machine_id
-from spend_app.timeutil import epoch_micros, from_epoch_micros, next_month_start as _next_month_start_utc, parse_utc, previous_calendar_period
-from spend_app.pricing import MILLION, PricingEngine, UnpricedModelError
-from spend_app.capacity_forecast import alert_fingerprint, apply_balance_runway, apply_forecasts, load_pace_samples, pace_fingerprint, read_forecast_view, active_provider_keys
+from spend_app.timeutil import (
+    epoch_micros,
+    from_epoch_micros,
+    iso_utc as _iso,
+    local_day,
+    month_start as _month_start_utc,
+    next_month_start as _next_month_start_utc,
+    parse_utc,
+    previous_calendar_period,
+)
+from spend_app.pricing import (
+    MILLION,
+    PricingEngine,
+    UnpricedModelError,
+    pricing_digest,
+    snapshot_pricing as _snapshot_pricing,
+)
+from spend_app.capacity_forecast import (
+    BALANCE_PROVIDERS,
+    active_provider_keys,
+    alert_fingerprint,
+    apply_balance_runway,
+    apply_forecasts,
+    load_pace_samples,
+    pace_fingerprint,
+    read_forecast_view,
+)
 from spend_app.quotas import REQUIRED_LIMITS, split_quota_label
-from spend_app.subscriptions import daily_cost
-from spend_app.plan_service import effective_terms, plan_has_ended
+from spend_app.plan_service import effective_terms, monthly_equivalent as _monthly_equivalent, plan_has_ended
+from spend_app.plans_value_groups import canonical_tool_key as _subscription_tool_key
+from spend_app.plans_value_periods import accrue_term_cost
 from spend_app.opencode_providers import provider_tool_color, provider_tool_name
-from spend_app.adapters.unchanged import pricing_digest
-
-
-def _snapshot_pricing(pricing: PricingEngine | None):
-    snapshot_fn = getattr(pricing, "snapshot_engine", None)
-    if callable(snapshot_fn):
-        return snapshot_fn()
-    return pricing
 
 
 CENTS = Decimal("0.01")
@@ -287,7 +304,6 @@ def _range_fingerprint(connection, start: datetime, end: datetime, tool: str) ->
     )
     plans = tuple(tuple(row) for row in connection.execute("SELECT * FROM subscription_plans ORDER BY id"))
     return usage, unpriced, buckets, subscriptions, plans, usage_cache_revision(connection, start, end)
-EXACT_TOOLS = {"codex", "claude-code"}
 WINDOW_ALIASES = {
     "7d": "1w",
     "30d": "1mo",
@@ -408,8 +424,7 @@ SUMMARY_CAPACITY_PROVIDERS = (
     "muse",
     "openrouter",
 )
-# Account-balance lanes: one "balance" row, no window and no percentage.
-BALANCE_PROVIDERS = ("openrouter", "deepseek")
+# Account-balance lanes (BALANCE_PROVIDERS imported from capacity_forecast).
 UNAVAILABLE_QUOTA_REASON = "no persisted quota snapshot"
 MODEL_NAMES = {
     "gpt-6.2-astra": "GPT-6.2 Astra",
@@ -613,7 +628,6 @@ class TrackedParts:
     # of hiding the known total.
     unpriced_models: dict[str, int] = field(default_factory=dict)
     unpriced_tokens: int = 0
-    reported_charges: Decimal = Decimal(0)
 
     @property
     def known(self) -> Decimal | None:
@@ -648,7 +662,7 @@ def resolve_window(key: str, *, now: datetime, timezone: str) -> ResolvedWindow:
         start_local = (now.astimezone(UTC) - duration).astimezone(zone)
         previous_label = f"vs prior {label}"
     elif canonical == "mtd":
-        start_local = datetime.combine(local_now.date().replace(day=1), time.min, zone)
+        start_local = _month_start_utc(now, zone)
         previous_label = "vs last month"
     elif canonical == "ytd":
         start_local = datetime(local_now.year, 1, 1, tzinfo=zone)
@@ -680,10 +694,6 @@ def resolve_window(key: str, *, now: datetime, timezone: str) -> ResolvedWindow:
     )
 
 
-def _iso(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
 def _parse(value: str) -> datetime:
     parsed = parse_utc(value)
     if parsed is None:
@@ -713,10 +723,6 @@ def _measured(event: dict) -> int:
         + int(event.get("output_tokens") or 0)
         + int(event.get("unclassified_tokens") or 0)
     )
-
-
-def _is_exact_tool(tool_key: str) -> bool:
-    return tool_key in EXACT_TOOLS
 
 
 def _event_is_exact(event: dict) -> bool:
@@ -789,67 +795,25 @@ def _subscription_cost(
     cap_date: date | None = None,
 ) -> tuple[Decimal, dict[str, Decimal]]:
     zone = ZoneInfo(timezone)
-    start_date = start.astimezone(zone).date()
-    end_date = end.astimezone(zone).date()
-    if cap_date is not None:
-        end_date = min(end_date, cap_date)
-    if end_date < start_date:
+    effective_end = min(end, local_day(cap_date, zone).end) if cap_date is not None else end
+    if effective_end <= start:
         return Decimal(0), {}
-    rows = effective_terms(connection)
     by_tool: dict[str, Decimal] = defaultdict(Decimal)
-    current = start_date
-    while current <= end_date:
-        day_start = datetime.combine(current, time.min, zone).astimezone(UTC)
-        day_end = (datetime.combine(current, time.min, zone) + timedelta(days=1)).astimezone(UTC)
-        overlap = max(0.0, (min(end, day_end) - max(start, day_start)).total_seconds())
-        fraction_of_day = Decimal(str(overlap)) / Decimal(str((day_end - day_start).total_seconds())) if overlap else Decimal(0)
-        if fraction_of_day:
-            for row in rows:
-                if Decimal(str(row["amount_usd"])) <= 0:
-                    continue
-                active_start = date.fromisoformat(row["start_date"])
-                active_end = date.fromisoformat(row["end_date"]) if row["end_date"] else None
-                if current < active_start or (active_end and current > active_end):
-                    continue
-                by_tool[_subscription_tool_key(row["tool_key"])] += daily_cost(row["amount_usd"], row["cadence"], current) * fraction_of_day
-        current += timedelta(days=1)
-    return sum(by_tool.values(), Decimal(0)), dict(by_tool)
-
-
-def _subscription_tool_key(tool: str) -> str:
-    if tool == "zcode":
-        return "opencode"
-    # A plan saved for Cursor, which shares SuperGrok's pool, is SuperGrok's.
-    if tool == "cursor":
-        return "grok"
-    return tool
-
-
-def _monthly_equivalent(amount: Decimal, cadence: str) -> Decimal:
-    if cadence == "monthly":
-        return amount
-    if cadence == "quarterly":
-        return amount / Decimal(3)
-    if cadence == "annual":
-        return amount / Decimal(12)
-    return amount
-
-
-def _monthly_subscription_cost(connection, tool: str, on_date: date) -> Decimal:
-    total = Decimal(0)
     for row in effective_terms(connection):
-        subscription_tool = _subscription_tool_key(tool)
-        if tool != "all" and _subscription_tool_key(row["tool_key"]) != subscription_tool:
+        if Decimal(str(row["amount_usd"])) <= 0:
             continue
-        active_start = date.fromisoformat(row["start_date"])
-        active_end = date.fromisoformat(row["end_date"]) if row["end_date"] else None
-        if on_date < active_start or (active_end and on_date > active_end):
-            continue
-        amount = Decimal(str(row["amount_usd"]))
-        if amount <= 0:
-            continue
-        total += _monthly_equivalent(amount, row["cadence"])
-    return total
+        accrued = accrue_term_cost(
+            row["amount_usd"],
+            row["cadence"],
+            date.fromisoformat(row["start_date"]),
+            date.fromisoformat(row["end_date"]) if row["end_date"] else None,
+            start,
+            effective_end,
+            zone,
+        )
+        if accrued:
+            by_tool[_subscription_tool_key(row["tool_key"])] += accrued
+    return sum(by_tool.values(), Decimal(0)), dict(by_tool)
 
 
 def _load_cost_buckets(connection, start: datetime, end: datetime, machine: str = "all") -> list[dict]:
@@ -1259,9 +1223,6 @@ def _bucket_plan(window: ResolvedWindow, zone: ZoneInfo) -> list[BucketSpec]:
 
 def _bucket_index(
     when: datetime,
-    window: ResolvedWindow,
-    *,
-    zone: ZoneInfo,
     buckets: list[BucketSpec],
     bucket_starts: list[datetime] | None = None,
 ) -> int:
@@ -1316,15 +1277,15 @@ def _reported_value(event: dict, computed: Decimal | None) -> Decimal | None:
     return _stored_cost(event["cost_usd"]) if _uses_reported(event, computed) else computed
 
 
-def _try_price_event(pricing: PricingEngine, event: dict) -> tuple[Decimal | None, dict[str, Decimal] | None]:
+def _try_price_event(pricing: PricingEngine, event: dict) -> Decimal | None:
     # Older incomplete rows store unavailable components as zero. Their
     # availability cannot be reconstructed, so pricing the other fields can
     # charge unknown cached input as fresh input and invent a lower bound.
     if not event.get("telemetry_complete", True) or event.get("unclassified_tokens"):
-        return None, None
+        return None
     try:
         when = event["when"] if isinstance(event.get("when"), datetime) else _parse(event["occurred_at"])
-        components = pricing.components(
+        amount = pricing.compute(
             model_key=event["model_key"],
             occurred_at=when,
             input_tokens=event["input_tokens"],
@@ -1334,10 +1295,9 @@ def _try_price_event(pricing: PricingEngine, event: dict) -> tuple[Decimal | Non
             output_tokens=event["output_tokens"],
             **admin_row_pricing_args(event),
         )
-        amount = sum(components.values(), Decimal(0))
-        return (amount, components) if amount.is_finite() else (None, None)
+        return amount if amount.is_finite() else None
     except (UnpricedModelError, ValueError, ArithmeticError):
-        return None, None
+        return None
 
 
 _ENRICH_CACHE: OrderedDict[tuple[tuple, str], dict] = OrderedDict()
@@ -1477,15 +1437,13 @@ def _add_value(parts: TrackedParts, event: dict, amount: Decimal) -> None:
 
 def _tracked_from_loaded(
     *,
-    events: list[dict],
-    unpriced: list[dict],
+    unpriced: list[dict] = (),
     enriched: list[dict],
     subscriptions: Decimal,
     pricing: PricingEngine,
-    reported_charges: Decimal = Decimal(0),
     enriched_unpriced: list[dict] | None = None,
 ) -> TrackedParts:
-    parts = TrackedParts(subscriptions=subscriptions, reported_charges=reported_charges)
+    parts = TrackedParts(subscriptions=subscriptions)
     # Storage placement is historical: a once-unpriced row may now have a
     # rate, or still lack complete token metadata. Both use one valuation.
     unpriced_list = enriched_unpriced if enriched_unpriced is not None else _enrich(unpriced, pricing)
@@ -1521,8 +1479,7 @@ def _tracked_value(
     machine: str = "all",
 ) -> TrackedParts:
     events, unpriced = _load_usage_events(connection, start, end, tool, machine)
-    authority = _cost_buckets(connection, start, end, machine)
-    enriched = _enrich(events, pricing, authority)
+    enriched = _enrich(events, pricing)
     subscriptions, by_tool = _subscription_cost(
         connection, start, end, timezone, cap_date=cap_date
     )
@@ -1530,7 +1487,6 @@ def _tracked_value(
         subscription_tool = _subscription_tool_key(tool)
         subscriptions = by_tool.get(subscription_tool, Decimal(0))
     return _tracked_from_loaded(
-        events=events,
         unpriced=unpriced,
         enriched=enriched,
         subscriptions=subscriptions,
@@ -1581,12 +1537,6 @@ def _mix_payload(mix: TokenMix) -> list[dict]:
             }
         )
     return output
-
-
-def _cached_to_fresh_ratio(price) -> Decimal | None:
-    if price is None or price.input_per_mtok <= 0:
-        return None
-    return price.cached_input_per_mtok / price.input_per_mtok
 
 
 def _cache_savings(*, events: list[dict], pricing: PricingEngine) -> float | None:
@@ -1683,13 +1633,13 @@ def _cache_target_savings(
         delta = next_allocated - allocated
         allocated = next_allocated
         actual = (
-            row["computed_total"] if "computed_total" in row else _try_price_event(pricing, row)[0]
+            row["computed_total"] if "computed_total" in row else _try_price_event(pricing, row)
         )
         if actual is None:
             return None
         if not delta:
             continue
-        hypothetical, _ = _try_price_event(
+        hypothetical = _try_price_event(
             pricing, {**row, "cached_input_tokens": int(row.get("cached_input_tokens") or 0) + delta}
         )
         if hypothetical is None:
@@ -1917,13 +1867,11 @@ def providers_in_use(connection, now: datetime) -> set[str]:
         row[0] for row in connection.execute("SELECT provider_key FROM quotas GROUP BY provider_key")}
     plans = set()
     today = now.date().isoformat()
-    from spend_app.plan_service import effective_terms
-
     for term in effective_terms(connection):
         end = term.get("plan_end") or term.get("end_date")
         if not end or str(end) >= today:
             plans.add(_subscription_tool_key(str(term["tool_key"])))
-    since = int((now - timedelta(days=IN_USE_DAYS)).timestamp() * 1_000_000)
+    since = epoch_micros(now - timedelta(days=IN_USE_DAYS))
     for provider in sorted(candidates - keys):
         if provider in plans:
             keys.add(provider)
@@ -2180,7 +2128,7 @@ def _seven_day_pace(
     return _memo(
         "seven_day_pace",
         key,
-        lambda: _seven_day_pace_uncached(connection, pricing, local_now, today_start, timezone, machine),
+        lambda: _seven_day_pace_uncached(connection, pricing, today_start, timezone, machine),
     )
 
 
@@ -2190,7 +2138,7 @@ def _connection_identity(connection) -> str:
 
 
 def _seven_day_pace_uncached(
-    connection, pricing: PricingEngine, local_now: datetime, today_start: datetime, timezone: str, machine: str = "all"
+    connection, pricing: PricingEngine, today_start: datetime, timezone: str, machine: str = "all"
 ) -> tuple[Decimal | None, float | None]:
     zone = ZoneInfo(timezone)
     range_start = (today_start - timedelta(days=7)).astimezone(UTC)
@@ -2311,51 +2259,33 @@ def _session_subset(session_rows: list[dict], entity_value: Decimal | None, runs
     if not chosen:
         return {"shownShare": None, "shownTotal": 0.0, "rows": []}
     display: list[Decimal | None] = [row["value"] if row["complete"] else None for row in chosen]
-    priced = [value for value in display if value is not None]
-    if not priced:
-        rows = []
-        for row in chosen:
-            duration = max(0, round((row["endedAt"] - row["startedAt"]).total_seconds() / 60))
-            rows.append(
-                {
-                    "id": row["id"],
-                    "project": row["project"],
-                    "startedAt": _iso(row["startedAt"]),
-                    "durationMin": duration,
-                    "tokens": row["tokens"],
-                    "cachePct": row["cachePct"],
-                    "value": None,
-                }
-            )
-        return {"shownShare": None, "shownTotal": None, "rows": rows}
     # Real session values only: presentation never rescales money (contract
     # 4.1/N02). When the shown sessions cover the whole entity KPI the footer
     # legitimately reads $X of $X — 100% coverage is a valid state.
     money = [None if value is None else float(value) for value in display]
+    rows = [
+        {
+            "id": row["id"],
+            "project": row["project"],
+            "startedAt": _iso(row["startedAt"]),
+            "durationMin": max(0, round((row["endedAt"] - row["startedAt"]).total_seconds() / 60)),
+            "tokens": row["tokens"],
+            "cachePct": row["cachePct"],
+            "value": value,
+        }
+        for row, value in zip(chosen, money)
+    ]
+    if not any(value is not None for value in display):
+        return {"shownShare": None, "shownTotal": None, "rows": rows}
     shown_money = sum((Decimal(str(value)) for value in money if value is not None), Decimal(0))
-    shown_float = float(shown_money)
     shown_share = (
         float(shown_money / entity_value * 100)
         if entity_value and entity_value > 0
         else None
     )
-    rows = []
-    for row, value in zip(chosen, money):
-        duration = max(0, round((row["endedAt"] - row["startedAt"]).total_seconds() / 60))
-        rows.append(
-            {
-                "id": row["id"],
-                "project": row["project"],
-                "startedAt": _iso(row["startedAt"]),
-                "durationMin": duration,
-                "tokens": row["tokens"],
-                "cachePct": row["cachePct"],
-                "value": value,
-            }
-        )
     return {
         "shownShare": shown_share,
-        "shownTotal": shown_float,
+        "shownTotal": float(shown_money),
         "rows": rows,
     }
 
@@ -2463,8 +2393,6 @@ def _month_usage(
         enriched = _enrich(events, pricing)
         enriched_unpriced = _enrich(unpriced, pricing)
         parts = _tracked_from_loaded(
-            events=events,
-            unpriced=unpriced,
             enriched=enriched,
             subscriptions=Decimal(0),
             pricing=pricing,
@@ -2499,6 +2427,17 @@ def _month_usage(
     return parts, dict(usage), dict(complete)
 
 
+def _accumulate_heatmap(events, zone: ZoneInfo) -> dict[tuple[int, int], Decimal]:
+    heat: dict[tuple[int, int], Decimal] = defaultdict(Decimal)
+    for event in events:
+        spend = event["spend"]
+        if spend is None:
+            continue
+        local = event["when"].astimezone(zone)
+        heat[(local.weekday(), local.hour)] += spend
+    return dict(heat)
+
+
 def _heatmap_cells(
     connection,
     pricing: PricingEngine,
@@ -2512,15 +2451,7 @@ def _heatmap_cells(
 
     def compute() -> dict[tuple[int, int], Decimal]:
         events, unpriced = _load_usage_events(connection, start, end, tool, machine)
-        enriched = _enrich(events, pricing, _cost_buckets(connection, start, end, machine))
-        enriched_unpriced = _enrich(unpriced, pricing)
-        heat: dict[tuple[int, int], Decimal] = defaultdict(Decimal)
-        for event in (*enriched, *enriched_unpriced):
-            if event["spend"] is None:
-                continue
-            local = event["when"].astimezone(zone)
-            heat[(local.weekday(), local.hour)] += event["spend"]
-        return dict(heat)
+        return _accumulate_heatmap((*_enrich(events, pricing), *_enrich(unpriced, pricing)), zone)
 
     key = (
         _connection_identity(connection),
@@ -2672,8 +2603,6 @@ def aggregate_summary(
             subscription_total = subscription_by_tool.get(subscription_tool, Decimal(0))
             subscription_by_tool = {tool: subscription_total} if subscription_total else {}
         parts = _tracked_from_loaded(
-            events=events,
-            unpriced=unpriced_events,
             enriched=enriched,
             subscriptions=subscription_total,
             pricing=pricing,
@@ -2687,8 +2616,6 @@ def aggregate_summary(
         model_stats: dict[tuple[str, str], dict] = {}
         tool_stats: dict[str, dict] = {}
         mix = TokenMix()
-        ratio_weight = Decimal(0)
-        ratio_acc = Decimal(0)
         api_equivalent_value = Decimal(0)
         api_equivalent_tokens = 0
         api_equivalent_complete = True
@@ -2744,7 +2671,7 @@ def aggregate_summary(
                 tool_stats[tool_key] = stat
             return stat
 
-        for event in enriched:
+        for event in (*enriched, *enriched_unpriced):
             model = ensure_model(event["model_key"], event["tool_key"])
             model["events"].append(event)
             tool_stat = ensure_tool(event["tool_key"])
@@ -2756,80 +2683,36 @@ def aggregate_summary(
             else:
                 api_equivalent_value += computed
                 api_equivalent_tokens += measured
-            spend = event["spend"] if event["spend"] is not None else Decimal(0)
-            if event["spend"] is None:
-                model["complete"] = False
-                tool_stat["complete"] = False
-            model["value"] += spend
-            model["tokens"] += measured
-            model["cached"] += event["cached_input_tokens"]
-            model["fresh"] += _fresh(event)
-            model["writes"] += int(event.get("cache_write_tokens") or 0)
-            if event.get("session_id"):
-                model["runs"].add(event["session_id"])
-            tool_stat["value"] += spend
-            tool_stat["tokens"] += measured
-            tool_stat["cached"] += event["cached_input_tokens"]
-            tool_stat["fresh"] += _fresh(event)
-            tool_stat["writes"] += int(event.get("cache_write_tokens") or 0)
-            index = _bucket_index(event["when"], window, zone=zone, buckets=buckets, bucket_starts=bucket_starts)
-            tool_stat["series"][index] += measured
-            if tool != "all":
-                add_bucket_value(index, event["spend"])
-            mix.add_event(event)
-            if event["spend"] is not None and _event_is_exact(event):
-                model["exactEvents"] += 1
-                tool_stat["exactEvents"] += 1
-            else:
-                model["derivedEvents"] += 1
-                tool_stat["derivedEvents"] += 1
-            ratio = _cached_to_fresh_ratio(event["price"])
-            weight = Decimal(event["cached_input_tokens"] + _fresh(event))
-            if ratio is not None and weight > 0:
-                ratio_acc += ratio * weight
-                ratio_weight += weight
-
-        for event in enriched_unpriced:
-            model = ensure_model(event["model_key"], event["tool_key"])
-            model["events"].append(event)
-            tool_stat = ensure_tool(event["tool_key"])
-            measured = _measured(event)
-            published_price = event["computed_total"]
-            if published_price is None:
-                api_equivalent_complete = False
-            else:
-                api_equivalent_value += published_price
-                api_equivalent_tokens += measured
             if not event["telemetry_complete"]:
                 api_equivalent_complete = False
+            spend = event["spend"]
+            if spend is None:
+                model["complete"] = False
+                tool_stat["complete"] = False
+            else:
+                model["value"] += spend
+                tool_stat["value"] += spend
+            cached = event["cached_input_tokens"]
+            fresh = _fresh(event)
+            writes = int(event.get("cache_write_tokens") or 0)
             model["tokens"] += measured
-            model["cached"] += event["cached_input_tokens"]
-            model["fresh"] += _fresh(event)
-            model["writes"] += int(event.get("cache_write_tokens") or 0)
+            model["cached"] += cached
+            model["fresh"] += fresh
+            model["writes"] += writes
             model["telemetry"] = model["telemetry"] and event["telemetry_complete"]
-            tool_stat["tokens"] += measured
-            tool_stat["cached"] += event["cached_input_tokens"]
-            tool_stat["fresh"] += _fresh(event)
-            tool_stat["writes"] += int(event.get("cache_write_tokens") or 0)
-            tool_stat["telemetry"] = tool_stat["telemetry"] and event["telemetry_complete"]
             if event.get("session_id"):
                 model["runs"].add(event["session_id"])
-            if _uses_reported(event, published_price):
-                model["value"] += event["cost_usd"]
-                tool_stat["value"] += event["cost_usd"]
-            else:
-                if published_price is None:
-                    model["complete"] = False
-                    tool_stat["complete"] = False
-                else:
-                    model["value"] += published_price
-                    tool_stat["value"] += published_price
-            index = _bucket_index(event["when"], window, zone=zone, buckets=buckets, bucket_starts=bucket_starts)
+            tool_stat["tokens"] += measured
+            tool_stat["cached"] += cached
+            tool_stat["fresh"] += fresh
+            tool_stat["writes"] += writes
+            tool_stat["telemetry"] = tool_stat["telemetry"] and event["telemetry_complete"]
+            index = _bucket_index(event["when"], buckets, bucket_starts=bucket_starts)
             tool_stat["series"][index] += measured
             if tool != "all":
-                add_bucket_value(index, event["spend"])
+                add_bucket_value(index, spend)
             mix.add_event(event)
-            if event["spend"] is not None and _event_is_exact(event):
+            if spend is not None and _event_is_exact(event):
                 model["exactEvents"] += 1
                 tool_stat["exactEvents"] += 1
             else:
@@ -2839,8 +2722,7 @@ def aggregate_summary(
         for tool_key, amount in subscription_by_tool.items():
             ensure_tool(tool_key)
 
-        local_now = now.astimezone(zone)
-        month_start = datetime(local_now.year, local_now.month, 1, tzinfo=zone).astimezone(UTC)
+        month_start = _month_start_utc(now, zone)
         month_parts, month_usage, month_usage_complete = _month_usage(
             connection, pricing, month_start, now, tool, machine
         )
@@ -2883,10 +2765,6 @@ def aggregate_summary(
                 )
             if zero:
                 continue
-            active_start = date.fromisoformat(row["start_date"])
-            active_end = date.fromisoformat(row["end_date"]) if row["end_date"] else None
-            if local_now.date() < active_start or (active_end and local_now.date() > active_end):
-                continue
             sub_tool = _subscription_tool_key(row["tool_key"])
             old_name, old_monthly = monthly_plans.get(sub_tool, (row["name"], Decimal(0)))
             plan_name = TOOL_NAMES.get(sub_tool, sub_tool) + " configured plans" if old_monthly else old_name
@@ -2916,8 +2794,6 @@ def aggregate_summary(
             today_enriched = [e for e in enriched if today_start <= e["when"] < now]
             today_unpriced = [e for e in enriched_unpriced if today_start <= e["when"] < now]
             today = _tracked_from_loaded(
-                events=[],
-                unpriced=[],
                 enriched=today_enriched,
                 subscriptions=Decimal(0),
                 pricing=pricing,
@@ -2938,14 +2814,7 @@ def aggregate_summary(
         day_coverage = _day_coverage(connection, timezone, now)
         heat_start, heat_end, heat_fallback = _heatmap_window(window, now, timezone)
         if heat_start == window.start and heat_end == window.end:
-            heat_acc: dict[tuple[int, int], Decimal] = defaultdict(Decimal)
-            for event in (*enriched, *enriched_unpriced):
-                spend = event["spend"]
-                if spend is None:
-                    continue
-                local = event["when"].astimezone(zone)
-                heat_acc[(local.weekday(), local.hour)] += spend
-            heat = dict(heat_acc)
+            heat = _accumulate_heatmap((*enriched, *enriched_unpriced), zone)
         else:
             heat = _heatmap_cells(connection, pricing, heat_start, heat_end, tool, zone, machine)
         heatmap = [
@@ -2978,7 +2847,6 @@ def aggregate_summary(
             if parts.tokens
             else None
         )
-        ratio = (ratio_acc / ratio_weight) if ratio_weight > 0 else None
         models = []
         cache_opportunities = []
         for stat in model_stats.values():
@@ -3203,8 +3071,7 @@ def aggregate_entity(
             model_keys = reporting_model_keys(key)
             events = [event for event in events if event["model_key"] in model_keys]
             unpriced_events = [event for event in unpriced_events if event["model_key"] in model_keys]
-        authority = _cost_buckets(connection, window.start, window.end, machine)
-        enriched = _enrich(events, pricing, authority)
+        enriched = _enrich(events, pricing)
         enriched_unpriced = _enrich(unpriced_events, pricing)
         cap_date = now.astimezone(zone).date()
         subscriptions = Decimal(0)
@@ -3215,8 +3082,6 @@ def aggregate_entity(
             subscription_tool = _subscription_tool_key(key)
             subscriptions = by_tool.get(subscription_tool, Decimal(0))
         parts = _tracked_from_loaded(
-            events=events,
-            unpriced=unpriced_events,
             enriched=enriched,
             subscriptions=subscriptions,
             pricing=pricing,
@@ -3233,47 +3098,27 @@ def aggregate_entity(
             machine=machine,
         )
         mix = TokenMix()
-        ratio_weight = Decimal(0)
-        ratio_acc = Decimal(0)
         buckets = _bucket_plan(window, zone)
+        bucket_starts = [b[0] for b in buckets]
         token_series = [0] * len(buckets)
         session_store: dict[str, dict] = {}
         entity_tool = key if kind == "tool" else selected_tool
-        for event in enriched:
+        all_enriched = [*enriched, *enriched_unpriced]
+        for event in all_enriched:
             mix.add_event(event)
-            token_series[_bucket_index(event["when"], window, zone=zone, buckets=buckets)] += _measured(event)
-            ratio = _cached_to_fresh_ratio(event["price"])
-            weight = Decimal(event["cached_input_tokens"] + _fresh(event))
-            if ratio is not None and weight > 0:
-                ratio_acc += ratio * weight
-                ratio_weight += weight
+            token_series[_bucket_index(event["when"], buckets, bucket_starts=bucket_starts)] += _measured(event)
             entity_tool = entity_tool or event["tool_key"]
-            _accumulate_session(session_store, event, value=event["spend"], complete=True)
-        for event in unpriced_events:
-            mix.add_event(event)
-            token_series[_bucket_index(event["when"], window, zone=zone, buckets=buckets)] += _measured(event)
-            entity_tool = entity_tool or event["tool_key"]
-            priced, _ = _try_price_event(pricing, event)
-            if _uses_reported(event, priced):
-                _accumulate_session(session_store, event, value=event["cost_usd"], complete=True)
-            else:
-                if priced is None:
-                    _accumulate_session(session_store, event, value=None, complete=False)
-                else:
-                    _accumulate_session(session_store, event, value=priced, complete=True)
+            spend = event["spend"]
+            _accumulate_session(session_store, event, value=spend, complete=spend is not None)
         entity_value = parts.usage_value if parts.complete else None
         scope_value = scope_parts.usage_value if scope_parts.complete else None
-        ratio = (ratio_acc / ratio_weight) if ratio_weight > 0 else None
-        already_saved = _cache_savings(
-            events=[*events, *unpriced_events],
-            pricing=pricing,
-        )
+        already_saved = _cache_savings(events=all_enriched, pricing=pricing)
         cache_pct = _cache_reuse(mix)
         opportunity_amount = None
         opportunity_kind = None
         opportunity_detail = "Cost optimization is unavailable until this usage has complete priced token components."
         opportunity_fix = "Wait for priced telemetry before acting on cache opportunity."
-        target_savings = _cache_target_savings([*enriched, *unpriced_events], pricing, cache_threshold)
+        target_savings = _cache_target_savings(all_enriched, pricing, cache_threshold)
         if entity_value is not None and cache_pct is not None and target_savings is not None:
             actual = Decimal(str(cache_pct)) / Decimal(100)
             target = Decimal(str(cache_threshold))
@@ -3300,8 +3145,7 @@ def aggregate_entity(
             for index, (_start, _end, start_iso, label, key) in enumerate(buckets)
         ]
         quota_rows = quotas if quotas is not None else _load_quota_rows(connection, now=now)
-        local_now = now.astimezone(zone)
-        month_start = datetime(local_now.year, local_now.month, 1, tzinfo=zone).astimezone(UTC)
+        month_start = _month_start_utc(now, zone)
         _month_parts, entity_month_usage, _entity_month_complete = _month_usage(
             connection, pricing, month_start, now, entity_tool or "all", machine
         )
@@ -3468,7 +3312,7 @@ def _provider_charge_variance(connection, pricing: PricingEngine | None) -> floa
         covered = {(lo, hi) for lo, hi in billed_ranges.get(key, ()) if lo <= epoch < hi}
         if not covered:
             continue
-        value, _ = _try_price_event(pricing, row)
+        value = _try_price_event(pricing, row)
         if value is None:
             return None
         matched.update((key, window) for window in covered)

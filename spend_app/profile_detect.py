@@ -18,7 +18,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from spend_app import claude_accounts, opencode_profiles
-from spend_app.connection_paths import _resolve, identity, is_junction
+from spend_app.connection_paths import (
+    _resolve,
+    identity,
+    is_junction,
+    is_plain_dir,
+    is_plain_file,
+    slug_from_name,
+)
 
 PROVIDERS: tuple[str, ...] = ("claude_local", "opencode_local", "codex_local")
 CODEX_PREFIX = "codex-"
@@ -79,17 +86,11 @@ def _resolve_folder(path: Path) -> Path | None:
 
 
 def _is_safe_dir(path: Path) -> bool:
-    try:
-        return not path.is_symlink() and not is_junction(path) and path.is_dir()
-    except OSError:
-        return False
+    return not is_junction(path) and is_plain_dir(path)
 
 
 def _is_safe_file(path: Path) -> bool:
-    try:
-        return not path.is_symlink() and not is_junction(path) and path.is_file()
-    except OSError:
-        return False
+    return not is_junction(path) and is_plain_file(path)
 
 
 def _has_jsonl_sample(root: Path, *, max_entries: int = _MAX_SAMPLE_ENTRIES) -> bool:
@@ -178,10 +179,7 @@ def _provider_dirs(
 
 
 def _codex_slug(directory: Path) -> str:
-    name = directory.name.lower()
-    name = name[len(".codex-"):] if name.startswith(".codex-") else name.lstrip(".")
-    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:24].strip("-")
-    return slug or "profile"
+    return slug_from_name(directory.name, prefixes=(".codex-",), fallback="profile")
 
 
 def _codex_account_digest(auth_path: Path) -> str | None:

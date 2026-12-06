@@ -1582,8 +1582,13 @@ def test_native_client_lifecycle_lock_serializes_ensure_and_restart(
     assert events.index("ensure_exit") < events.index("restart_done")
 
 
-def test_watchdog_probe_rejects_404_and_foreign_healthz_before_sending_token() -> None:
+def test_watchdog_probe_rejects_404_and_foreign_healthz_before_sending_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     import urllib.error
+
+    monkeypatch.setenv("BURNRATE_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
     # 1) Foreign /healthz payload (status != ok) must return False WITHOUT calling /api/spend/freshness with token.
     seen_calls: list[tuple[str, str | None]] = []

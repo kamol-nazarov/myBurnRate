@@ -57,8 +57,14 @@ def from_epoch_micros(value: int) -> datetime:
     return EPOCH + timedelta(microseconds=int(value))
 
 
+def ensure_utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
 def iso_utc(moment: datetime) -> str:
-    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return ensure_utc(moment).isoformat().replace("+00:00", "Z")
 
 
 @dataclass(frozen=True)

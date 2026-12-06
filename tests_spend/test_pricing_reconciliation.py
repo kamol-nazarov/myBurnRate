@@ -1,6 +1,6 @@
 """The 2026-10-26 reconciliation: one value rule, every request priced once.
 
-See docs/burnrate-pricing-reconciliation-oct26.md for the day these encode.
+See docs/pricing.md#methodology for the rules these encode.
 """
 
 from __future__ import annotations

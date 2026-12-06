@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from spend_app.adapters.common import UsageRow, stable_id
 from spend_app.adapters.local_common import parse_millis
-from spend_app.adapters.opencode_schema import count
+from spend_app.adapters.local_common import count
 from spend_app.adapters.usage_repair import read_meta, write_meta, delete_event
 from spend_app.connection_paths import source_files, confined
 

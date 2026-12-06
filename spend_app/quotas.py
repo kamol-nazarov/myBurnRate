@@ -187,7 +187,6 @@ THROTTLED_STATUS = 429
 FAILURE_BACKOFF_MIN_SECONDS = 30.0
 FAILURE_BACKOFF_MAX_SECONDS = 600.0
 QUOTA_LANE_TIMEOUT_SECONDS = 20.0
-QUOTA_POLL_MAX_WORKERS = 6
 QUOTA_LANE_TIMEOUT_REASON = "Quota poll timed out for this lane; it will retry after backoff."
 QUOTA_COLLECTION_FAILED_REASON = "Quota collection failed for this lane; it will retry on the next tick."
 # A poll whose readings could not be saved (database locked) is retried this
@@ -354,7 +353,6 @@ class QuotaLaneScheduler:
                     )
 
 
-_DEFAULT_LANES = QuotaLaneScheduler()
 _DATABASE_LANES: dict[str, QuotaLaneScheduler] = {}
 _DATABASE_LANES_LOCK = threading.Lock()
 
@@ -736,56 +734,36 @@ def claude_quota_samples(
     return samples
 
 
-def grok_quota_samples(payload: dict, *, source: str) -> list[QuotaSample]:
+def _pct_window_samples(
+    provider_key: str,
+    payload: dict,
+    windows_spec: Sequence[tuple[str, str]],
+    *,
+    source: str,
+    unavailable_detail: str,
+    missing_template: str,
+) -> list[QuotaSample]:
     exact = payload.get("status") == "exact"
-    detail = str(payload.get("detail") or "Grok Build provider quota is unavailable.")
-    window = _windows_by_key(payload).get("weekly") if exact else None
-    used_pct = _number(window.get("usedPct")) if isinstance(window, dict) else None
-    if used_pct is None:
-        return [
-            _unavailable(
-                "grok",
-                "weekly",
-                "Grok Build weekly",
-                source,
-                detail if not exact else "Grok Build quota omitted the weekly percentage.",
-            )
-        ]
-    return [
-        QuotaSample(
-            provider_key="grok",
-            limit_key="weekly",
-            label="Grok Build weekly",
-            unit="pct",
-            source=source,
-            pct=max(0.0, used_pct),
-            resets_at=_window_reset(window),
-        )
-    ]
-
-
-def antigravity_quota_samples(payload: dict, *, source: str) -> list[QuotaSample]:
-    exact = payload.get("status") == "exact"
-    detail = str(payload.get("detail") or "Antigravity local model quota is unavailable.")
+    detail = str(payload.get("detail") or unavailable_detail)
     windows = _windows_by_key(payload)
     samples: list[QuotaSample] = []
-    for limit_key, label in REQUIRED_LIMITS["antigravity"]:
+    for limit_key, label in windows_spec:
         window = windows.get(limit_key) if exact else None
         used_pct = _number(window.get("usedPct")) if isinstance(window, dict) else None
         if used_pct is None:
             samples.append(
                 _unavailable(
-                    "antigravity",
+                    provider_key,
                     limit_key,
                     label,
                     source,
-                    detail if not exact else f"Antigravity RPC omitted the {label} pool.",
+                    detail if not exact else missing_template.format(label=label),
                 )
             )
             continue
         samples.append(
             QuotaSample(
-                provider_key="antigravity",
+                provider_key=provider_key,
                 limit_key=limit_key,
                 label=label,
                 unit="pct",
@@ -795,6 +773,28 @@ def antigravity_quota_samples(payload: dict, *, source: str) -> list[QuotaSample
             )
         )
     return samples
+
+
+def grok_quota_samples(payload: dict, *, source: str) -> list[QuotaSample]:
+    return _pct_window_samples(
+        "grok",
+        payload,
+        (("weekly", "Grok Build weekly"),),
+        source=source,
+        unavailable_detail="Grok Build provider quota is unavailable.",
+        missing_template="Grok Build quota omitted the weekly percentage.",
+    )
+
+
+def antigravity_quota_samples(payload: dict, *, source: str) -> list[QuotaSample]:
+    return _pct_window_samples(
+        "antigravity",
+        payload,
+        REQUIRED_LIMITS["antigravity"],
+        source=source,
+        unavailable_detail="Antigravity local model quota is unavailable.",
+        missing_template="Antigravity RPC omitted the {label} pool.",
+    )
 
 
 def codex_quota_samples(
@@ -855,36 +855,14 @@ def codex_quota_samples(
 
 
 def muse_quota_samples(payload: dict, *, source: str) -> list[QuotaSample]:
-    exact = payload.get("status") == "exact"
-    detail = str(payload.get("detail") or "Muse Code quota is unavailable.")
-    windows = _windows_by_key(payload)
-    samples: list[QuotaSample] = []
-    for limit_key, label in REQUIRED_LIMITS["muse"]:
-        window = windows.get(limit_key) if exact else None
-        used_pct = _number(window.get("usedPct")) if isinstance(window, dict) else None
-        if used_pct is None:
-            samples.append(
-                _unavailable(
-                    "muse",
-                    limit_key,
-                    label,
-                    source,
-                    detail if not exact else f"Muse Code quota endpoint omitted the {label} window.",
-                )
-            )
-            continue
-        samples.append(
-            QuotaSample(
-                provider_key="muse",
-                limit_key=limit_key,
-                label=label,
-                unit="pct",
-                source=source,
-                pct=max(0.0, used_pct),
-                resets_at=_window_reset(window),
-            )
-        )
-    return samples
+    return _pct_window_samples(
+        "muse",
+        payload,
+        REQUIRED_LIMITS["muse"],
+        source=source,
+        unavailable_detail="Muse Code quota is unavailable.",
+        missing_template="Muse Code quota endpoint omitted the {label} window.",
+    )
 
 
 # Not a required lane: a computer without a Go subscription shows no Go card.
@@ -896,33 +874,17 @@ OPENCODE_GO_WINDOWS = (
 
 
 def opencode_go_quota_samples(payload: dict, *, source: str, provider_key: str = "opencode-go") -> list[QuotaSample]:
-    status = payload.get("status")
     # No consent, no Go subscription, or nothing reported: no card at all.
-    if status in {"absent", "unavailable"}:
+    if payload.get("status") in {"absent", "unavailable"}:
         return []
-    exact = status == "exact"
-    detail = str(payload.get("detail") or "OpenCode Go usage is unavailable.")
-    windows = _windows_by_key(payload)
-    samples: list[QuotaSample] = []
-    for limit_key, label in OPENCODE_GO_WINDOWS:
-        window = windows.get(limit_key) if exact else None
-        used_pct = _number(window.get("usedPct")) if isinstance(window, dict) else None
-        if used_pct is None:
-            samples.append(_unavailable(provider_key, limit_key, label, source,
-                                        detail if not exact else f"OpenCode Go omitted the {label}."))
-            continue
-        samples.append(
-            QuotaSample(
-                provider_key=provider_key,
-                limit_key=limit_key,
-                label=label,
-                unit="pct",
-                source=source,
-                pct=max(0.0, used_pct),
-                resets_at=_window_reset(window),
-            )
-        )
-    return samples
+    return _pct_window_samples(
+        provider_key,
+        payload,
+        OPENCODE_GO_WINDOWS,
+        source=source,
+        unavailable_detail="OpenCode Go usage is unavailable.",
+        missing_template="OpenCode Go omitted the {label}.",
+    )
 
 
 def zai_quota_samples(payload: dict, *, source: str) -> list[QuotaSample]:
@@ -1411,16 +1373,8 @@ def _resolve_profile_lanes(
                 else:
                     continue
 
-                if digest:
-                    if digest in seen_digests:
-                        owner_key, owner_name = seen_digests[digest]
-                        shared[tool_key] = {
-                            "ownerKey": owner_key,
-                            "ownerName": owner_name,
-                            "label": f"Shares limits with {owner_name}",
-                        }
-                        continue
-                    seen_digests[digest] = (tool_key, profile.name or account.label or tool_key)
+                if _record_shared_digest(seen_digests, shared, digest, tool_key, profile.name or account.label or tool_key):
+                    continue
                 collectors[tool_key] = _claude_account_collector(account, store_profile=profile)
 
             elif provider == "opencode_local":
@@ -1431,16 +1385,8 @@ def _resolve_profile_lanes(
                     continue
                 if db_path.is_file() and not digest and not _opencode_go_keys(db_path):
                     continue
-                if digest:
-                    if digest in seen_digests:
-                        owner_key, owner_name = seen_digests[digest]
-                        shared[tool_key] = {
-                            "ownerKey": owner_key,
-                            "ownerName": owner_name,
-                            "label": f"Shares limits with {owner_name}",
-                        }
-                        continue
-                    seen_digests[digest] = (tool_key, profile.name or tool_key)
+                if _record_shared_digest(seen_digests, shared, digest, tool_key, profile.name or tool_key):
+                    continue
                 data_dir = db_path.parent.parent if db_path.parent.name == "opencode" else db_path.parent
                 oc_profile = opencode_profiles.OpenCodeProfile(
                     key=tool_key,
@@ -1453,16 +1399,8 @@ def _resolve_profile_lanes(
             elif provider == "codex_local":
                 if not profile.location:
                     continue
-                if digest:
-                    if digest in seen_digests:
-                        owner_key, owner_name = seen_digests[digest]
-                        shared[tool_key] = {
-                            "ownerKey": owner_key,
-                            "ownerName": owner_name,
-                            "label": f"Shares limits with {owner_name}",
-                        }
-                        continue
-                    seen_digests[digest] = (tool_key, profile.name or tool_key)
+                if _record_shared_digest(seen_digests, shared, digest, tool_key, profile.name or tool_key):
+                    continue
                 root = Path(str(profile.location).replace("\\", "/").removesuffix("/**/*.jsonl")).expanduser()
                 collectors[tool_key] = (
                     lambda r=root, k=tool_key, p=profile: _codex_quota_collector(
@@ -1471,6 +1409,40 @@ def _resolve_profile_lanes(
                 )
 
     return collectors, shared
+
+
+def _record_shared_digest(
+    seen_digests: dict[str, tuple[str, str]],
+    shared: dict[str, dict[str, str]],
+    digest: str,
+    tool_key: str,
+    owner_label: str,
+) -> bool:
+    if not digest:
+        return False
+    if digest in seen_digests:
+        owner_key, owner_name = seen_digests[digest]
+        shared[tool_key] = {
+            "ownerKey": owner_key,
+            "ownerName": owner_name,
+            "label": f"Shares limits with {owner_name}",
+        }
+        return True
+    seen_digests[digest] = (tool_key, owner_label)
+    return False
+
+
+_PROVIDER_TO_SOURCE: dict[str, str] = {
+    "codex": "codex_local",
+    "claude-code": "claude_local",
+    "grok": "grok_local",
+    "opencode": "opencode_local",
+    "opencode-go": "opencode_local",
+    "muse": "muse_local",
+    "antigravity": "antigravity_local",
+    "openrouter": "openrouter",
+    "deepseek": "deepseek",
+}
 
 
 def shared_limit_lanes(database_path: Path | str) -> dict[str, dict[str, str]]:
@@ -1511,17 +1483,16 @@ def default_quota_collectors(
     from spend_app.connections import Service, Store, lock_for, external_key
     from spend_app.config import load_settings
     from spend_app.providers import REGISTRY
-    from dataclasses import replace
     settings = replace(load_settings(), database_path=Path(database_path))
-    sources = {"codex": "codex_local", "claude-code": "claude_local", "grok": "grok_local", "opencode": "opencode_local", "opencode-go": "opencode_local", "muse": "muse_local", "antigravity": "antigravity_local", "openrouter": "openrouter", "deepseek": "deepseek"}
     def guarded(provider, reader):
         def collect():
             key = None
             with lock_for(database_path):
                 state = Store(database_path).read()
-                binding = state["bindings"].get(sources.get(provider))
+                source_key = _PROVIDER_TO_SOURCE.get(provider)
+                binding = state["bindings"].get(source_key)
                 if binding and provider not in BALANCE_SOURCES:
-                    if suppresses_default_profile(sources.get(provider), binding):
+                    if suppresses_default_profile(source_key, binding):
                         return unavailable_samples(provider, "Managed location grants usage only. Activity/quota at custom locations are not supported; no default profile was read.")
                     binding = None  # the default location: read the default profile as usual
                 if binding:
@@ -1558,7 +1529,7 @@ def _persist_fields(sample: QuotaSample) -> tuple:
     )
 
 
-from spend_app.connections import lock_for, serialize_collection, suppresses_default_profile
+from spend_app.connections import lock_for, suppresses_default_profile
 from spend_app.capacity_forecast import record_balance_sample, record_pace_samples
 
 
@@ -1716,7 +1687,6 @@ def poll_quotas(
                 )
         polled_samples.append((provider_key, samples, lane_active, throttled, failed))
 
-    sources_by_provider = {"codex": "codex_local", "claude-code": "claude_local", "grok": "grok_local", "opencode": "opencode_local", "opencode-go": "opencode_local", "antigravity": "antigravity_local", "muse": "muse_local", "openrouter": "openrouter"}
     try:
         with lock_for(path):
             current_bindings = {}
@@ -1725,7 +1695,7 @@ def poll_quotas(
                 current_bindings = Store(path).read()["bindings"]
             with connect(path) as connection:
                 for provider_key, samples, _active, _throttled, _failed in polled_samples:
-                    source_key = sources_by_provider.get(provider_key)
+                    source_key = _PROVIDER_TO_SOURCE.get(provider_key)
                     if (collectors is None and provider_key not in BALANCE_SOURCES
                             and suppresses_default_profile(source_key, current_bindings.get(source_key))):
                         samples = unavailable_samples(
@@ -1803,7 +1773,6 @@ def poll_quotas(
             if completed:
                 from spend_app.connections import Service
                 from spend_app.config import load_settings
-                from dataclasses import replace
                 service = Service(replace(load_settings(), database_path=path))
                 for source in completed:
                     service.completion(source, managed_completion[source]["revision"],
@@ -1868,74 +1837,54 @@ def agent_run_records(activity: dict) -> list[AgentRunRecord]:
     return records
 
 
-def _grok_run_record(session: dict) -> AgentRunRecord | None:
-    if not isinstance(session, dict):
+def _build_run_record(
+    item: dict,
+    *,
+    id_field: str,
+    prefix: str,
+    default_name: str,
+    state: str = AGENT_LIVE_STATE,
+    last_seen_field: str = "lastSeenAt",
+) -> AgentRunRecord | None:
+    if not isinstance(item, dict):
         return None
-    session_id = str(session.get("sessionId") or "").strip()
-    started_at = session.get("startedAt")
-    if not session_id or not started_at:
+    item_id = str(item.get(id_field) or "").strip()
+    started_at = item.get("startedAt")
+    last_seen_at = item.get(last_seen_field)
+    if not item_id or not started_at or not last_seen_at:
         return None
     return AgentRunRecord(
-        id=f"grok:{session_id}",
-        name=str(session.get("title") or "Grok Build session"),
-        model_key=str(session["model"]) if session.get("model") else None,
-        state=AGENT_LIVE_STATE,
+        id=f"{prefix}:{item_id}",
+        name=str(item.get("title") or default_name),
+        model_key=str(item["model"]) if item.get("model") else None,
+        state=state,
         started_at=str(started_at),
-        last_seen_at=str(started_at),
+        last_seen_at=str(last_seen_at),
+    )
+
+
+def _grok_run_record(session: dict) -> AgentRunRecord | None:
+    return _build_run_record(
+        session, id_field="sessionId", prefix="grok", default_name="Grok Build session", last_seen_field="startedAt"
     )
 
 
 def _codex_run_record(session: dict) -> AgentRunRecord | None:
-    if not isinstance(session, dict):
-        return None
-    session_id = str(session.get("sessionId") or "").strip()
-    started_at = session.get("startedAt")
-    last_seen_at = session.get("lastSeenAt")
-    if not session_id or not started_at or not last_seen_at:
-        return None
-    return AgentRunRecord(
-        id=f"codex:{session_id}",
-        name=str(session.get("title") or "Codex task"),
-        model_key=str(session["model"]) if session.get("model") else None,
-        state=AGENT_LIVE_STATE,
-        started_at=str(started_at),
-        last_seen_at=str(last_seen_at),
-    )
+    return _build_run_record(session, id_field="sessionId", prefix="codex", default_name="Codex task")
 
 
 def _local_run_record(session: dict, *, prefix: str) -> AgentRunRecord | None:
-    if not isinstance(session, dict):
-        return None
-    session_id = str(session.get("sessionId") or "").strip()
-    started_at = session.get("startedAt")
-    last_seen_at = session.get("lastSeenAt")
-    if not session_id or not started_at or not last_seen_at:
-        return None
-    return AgentRunRecord(
-        id=f"{prefix}:{session_id}",
-        name=str(session.get("title") or f"{prefix.title()} session"),
-        model_key=str(session["model"]) if session.get("model") else None,
-        state=AGENT_LIVE_STATE,
-        started_at=str(started_at),
-        last_seen_at=str(last_seen_at),
-    )
+    return _build_run_record(session, id_field="sessionId", prefix=prefix, default_name=f"{prefix.title()} session")
 
 
 def _run_record(agent: dict, *, state: str, last_seen_field: str) -> AgentRunRecord | None:
-    if not isinstance(agent, dict):
-        return None
-    chat_id = str(agent.get("chatId") or "").strip()
-    started_at = agent.get("startedAt")
-    last_seen_at = agent.get(last_seen_field)
-    if not chat_id or not started_at or not last_seen_at:
-        return None
-    return AgentRunRecord(
-        id=f"traycer:{chat_id}",
-        name=str(agent.get("title") or "Untitled agent"),
-        model_key=str(agent["model"]) if agent.get("model") else None,
+    return _build_run_record(
+        agent,
+        id_field="chatId",
+        prefix="traycer",
+        default_name="Untitled agent",
         state=state,
-        started_at=str(started_at),
-        last_seen_at=str(last_seen_at),
+        last_seen_field=last_seen_field,
     )
 
 

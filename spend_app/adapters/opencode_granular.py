@@ -250,7 +250,7 @@ WATERMARK_MIN_ROWS = 2000
 
 
 def _pricing_digest(pricing) -> str:
-    from spend_app.adapters.unchanged import pricing_digest
+    from spend_app.pricing import pricing_digest
 
     return pricing_digest(pricing)
 
@@ -283,19 +283,19 @@ def _watermark_digest(file_identity: str, table_marks: dict, pricing, snapshots_
     return hashlib.blake2b(json.dumps(payload, separators=(",", ":")).encode("utf-8"), digest_size=16).hexdigest()
 
 
-def _load_watermark_records(database_path) -> dict:
+def _load_cache_records(database_path, source: str, *, include_events: bool = False) -> dict:
     db_path = Path(database_path)
     if not db_path.is_file():
         return {}
+    cols = "cache_key, signature, events" if include_events else "cache_key, signature"
     try:
         with connect(db_path) as connection:
-            has_table = connection.execute(
+            if not connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_file_cache'"
-            ).fetchone()
-            if not has_table:
+            ).fetchone():
                 return {}
             rows = connection.execute(
-                "SELECT cache_key, signature, events FROM ingest_file_cache WHERE source=?", (SESSION_WATERMARK_RECORD,)
+                f"SELECT {cols} FROM ingest_file_cache WHERE source=?", (source,)
             ).fetchall()
     except sqlite3.Error:
         return {}
@@ -305,116 +305,82 @@ def _load_watermark_records(database_path) -> dict:
             digest, issues = json.loads(row["signature"])
         except (ValueError, TypeError):
             continue
-        records[row["cache_key"]] = (digest, list(issues), int(row["events"] or 0))
+        records[row["cache_key"]] = (
+            (digest, list(issues), int(row["events"] or 0))
+            if include_events
+            else (digest, list(issues))
+        )
     return records
 
 
-def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | None = None):
-    """Fast path for large SQLite OpenCode stores: scan lightweight per-session
-    (COUNT, MAX(time_updated), MAX(id)) first without touching the multi-GB
-    ``data`` column, and only read/parse messages for sessions whose watermark
-    actually changed. Returns None whenever a full scan is safer."""
+def _collect_cumulative(*, database_path, pricing, cumulative, issues: list[str]) -> tuple[list[dict], dict | None]:
+    from spend_app.adapters.common import failed_result
     from spend_app.adapters.opencode_local import _ingest_cumulative, read_session_snapshots
-    from spend_app.connection_paths import cache_identity
 
-    threshold = WATERMARK_MIN_ROWS if min_rows is None else min_rows
-    source_files = list(opencode_files(path))
-    if len(source_files) != 1 or source_files[0].suffix.lower() == ".json":
-        return None
-    db_file = source_files[0]
-    try:
-        db = sqlite_read_only(db_file)
-    except (OSError, ValueError, sqlite3.Error):
-        return None
-    try:
-        columns = schema_columns(db)
-        chosen_formats = recognize(columns)
-        if chosen_formats == ("cumulative",):
-            return None
-        wm_info = read_session_watermarks(db, columns)
-        if wm_info is None:
-            return None
-        watermarks, total_rows, force_full = wm_info
-        if total_rows < threshold:
-            return None
-        cumulative = [db_file] if "cumulative" in chosen_formats else []
-        formats = sorted(chosen_formats)
-        issues: list[str] = []
-        legacy_results = []
-        snapshots: dict | None = {}
-        for legacy in cumulative:
-            try:
-                legacy_snapshots = read_session_snapshots(legacy) if legacy.is_file() else []
-            except (OSError, ValueError, sqlite3.Error):
-                legacy_snapshots = None
-                snapshots = None
-            if snapshots is not None:
-                for snapshot in legacy_snapshots:
-                    snapshots.setdefault(snapshot.session_id, []).append(snapshot)
-            try:
-                res = _ingest_cumulative(
-                    database_path=database_path, pricing=pricing, source_database=legacy, snapshots=legacy_snapshots
+    legacy_results = []
+    # One read of the cumulative totals serves both the cumulative step and
+    # the session fingerprints, so the two never see different totals.
+    snapshots: dict | None = {}
+    for legacy in cumulative:
+        try:
+            legacy_snapshots = read_session_snapshots(legacy) if legacy.is_file() else []
+        except (OSError, ValueError, sqlite3.Error):
+            legacy_snapshots = None
+            snapshots = None
+        if snapshots is not None:
+            for snapshot in legacy_snapshots:
+                snapshots.setdefault(snapshot.session_id, []).append(snapshot)
+        try:
+            res = _ingest_cumulative(
+                database_path=database_path, pricing=pricing, source_database=legacy, snapshots=legacy_snapshots
+            )
+            legacy_results.append(res)
+            issues.extend(res.get("issues", []))
+        except (OSError, ValueError, sqlite3.Error):
+            issues.append("opencode_cumulative_source_unavailable")
+            legacy_results.append(
+                failed_result(
+                    database_path=database_path,
+                    source="opencode_local",
+                    reason="OpenCode cumulative source could not be read.",
                 )
-                legacy_results.append(res)
-                issues.extend(res.get("issues", []))
-            except (OSError, ValueError, sqlite3.Error):
-                issues.append("opencode_cumulative_source_unavailable")
-                from spend_app.adapters.common import failed_result
+            )
+    return legacy_results, snapshots
 
-                legacy_results.append(
-                    failed_result(
-                        database_path=database_path,
-                        source="opencode_local",
-                        reason="OpenCode cumulative source could not be read.",
-                    )
-                )
+
+def _persist_granular_sessions(
+    *,
+    database_path,
+    pricing,
+    scope: str,
+    messages,
+    cumulative,
+    snapshots: dict | None,
+    legacy_results: list[dict],
+    issues: list[str],
+    formats: list[str],
+    extra_skipped_messages: int = 0,
+    extra_skipped_sessions: int = 0,
+    invalidate_on_unknown_cumulative: bool = False,
+    on_finalize=None,
+) -> dict:
+    fingerprints = _session_fingerprints(messages, pricing, snapshots, scope=scope) if messages else {}
+    records = _load_cache_records(database_path, SESSION_RECORD) if fingerprints else {}
+    if invalidate_on_unknown_cumulative and snapshots is None:
         legacy_wrote = any(
             (r.get("eventsWritten") or 0) + (r.get("unpricedEventsWritten") or 0) for r in legacy_results
         )
-        if snapshots is None and legacy_wrote:
-            return None
-        file_ident = str(cache_identity(database_path, db_file, "opencode-wm-v1"))
-        scope = _session_scope(database_path, path)
-        prior_wms = _load_watermark_records(database_path)
-        current_wms = {
-            sid: _watermark_digest(file_ident, marks, pricing, (snapshots or {}).get(sid, ()))
-            for sid, marks in watermarks.items()
-        }
-        unchanged_wm = {
-            sid
-            for sid, digest in current_wms.items()
-            if sid not in force_full and prior_wms.get(_scoped_session_key(scope, sid), (None,))[0] == digest
-        }
-        dirty_sessions = sorted(sid for sid in watermarks if sid not in unchanged_wm)
-        raw_messages, bad = read_messages(db, columns, session_ids=dirty_sessions) if dirty_sessions else ([], 0)
-    except (OSError, ValueError, sqlite3.Error):
-        return None
-    finally:
-        db.close()
-
-    if bad:
-        issues.append("opencode_malformed_message")
-    chosen, ambiguous = merge_messages(raw_messages)
-    if ambiguous:
-        issues.append("opencode_equal_revision_conflict")
-
-    skipped_messages = sum(prior_wms[_scoped_session_key(scope, sid)][2] for sid in unchanged_wm)
-    for sid in unchanged_wm:
-        issues.extend(prior_wms[_scoped_session_key(scope, sid)][1])
-
-    # Run standard fingerprint check on the dirty subset too (handles identical
-    # content with a bumped time_updated cleanly without rewriting rows).
-    fingerprints = _session_fingerprints(chosen, pricing, snapshots, scope=scope) if chosen else {}
-    records = _load_session_records(database_path) if fingerprints else {}
+        if legacy_wrote:
+            records = {}
     unchanged_fp = {
         sid
         for sid, (fp, _cnt) in fingerprints.items()
         if records.get(_scoped_session_key(scope, sid), (None,))[0] == fp
     }
-    skipped_messages += sum(fingerprints[sid][1] for sid in unchanged_fp)
+    skipped_messages = extra_skipped_messages + sum(fingerprints[sid][1] for sid in unchanged_fp)
     for sid in unchanged_fp:
         issues.extend(records[_scoped_session_key(scope, sid)][1])
-    changed = [m for m in chosen if m.row.session_id not in unchanged_fp]
+    changed = [m for m in messages if m.row.session_id not in unchanged_fp]
     session_issues: dict = {}
     historical: dict = {}
     repaired_sessions: set = set()
@@ -422,6 +388,8 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
     def prepare(connection, rows):
         from spend_app.adapters.opencode_cumulative_repair import repair_retained_provider_switches
 
+        # A source can now be granular-only even though this database still
+        # has pre-upgrade cumulative history recorded for closed sessions.
         if not cumulative:
             corrected, repaired, unresolved, pending = repair_retained_provider_switches(connection, pricing)
             repaired_sessions.update(repaired)
@@ -460,32 +428,8 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
                     for sid in sessions_written
                 ],
             )
-        # Only cache watermarks for clean dirty sessions (no malformed/ambiguous issues in batch).
-        if dirty_sessions and not bad and not ambiguous:
-            counts_by_sid: dict[str, int] = {}
-            for m in chosen:
-                counts_by_sid[m.row.session_id] = counts_by_sid.get(m.row.session_id, 0) + 1
-            wm_rows = []
-            for sid in dirty_sessions:
-                if sid in force_full:
-                    continue
-                if sid in unchanged_fp:
-                    sid_issues = sorted(set(records[_scoped_session_key(scope, sid)][1]))
-                else:
-                    sid_issues = sorted(set(session_issues.get(sid, [])))
-                wm_rows.append(
-                    (
-                        SESSION_WATERMARK_RECORD,
-                        _scoped_session_key(scope, sid),
-                        json.dumps([current_wms[sid], sid_issues]),
-                        counts_by_sid.get(sid, 0),
-                    )
-                )
-            if wm_rows:
-                connection.executemany(
-                    "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)",
-                    wm_rows,
-                )
+        if on_finalize is not None:
+            on_finalize(connection, unchanged_fp, records, session_issues)
         if sessions_written or repaired_sessions:
             reconcile_opencode_mirrors(connection, sessions_written | repaired_sessions)
 
@@ -504,9 +448,122 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
             **result,
             "eventsSeen": result.get("eventsSeen", 0) + skipped_messages,
             "eventsAccepted": result.get("eventsAccepted", 0) + skipped_messages,
-            "sessionsSkippedUnchanged": len(unchanged_wm) + len(unchanged_fp),
+            "sessionsSkippedUnchanged": extra_skipped_sessions + len(unchanged_fp),
         }
     return combine_results([*legacy_results, result], issues=issues, formats=formats)
+
+
+def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | None = None):
+    """Fast path for large SQLite OpenCode stores: scan lightweight per-session
+    (COUNT, MAX(time_updated), MAX(id)) first without touching the multi-GB
+    ``data`` column, and only read/parse messages for sessions whose watermark
+    actually changed. Returns None whenever a full scan is safer."""
+    from spend_app.connection_paths import cache_identity
+
+    threshold = WATERMARK_MIN_ROWS if min_rows is None else min_rows
+    source_files = list(opencode_files(path))
+    if len(source_files) != 1 or source_files[0].suffix.lower() == ".json":
+        return None
+    db_file = source_files[0]
+    try:
+        db = sqlite_read_only(db_file)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    try:
+        columns = schema_columns(db)
+        chosen_formats = recognize(columns)
+        if chosen_formats == ("cumulative",):
+            return None
+        wm_info = read_session_watermarks(db, columns)
+        if wm_info is None:
+            return None
+        watermarks, total_rows, force_full = wm_info
+        if total_rows < threshold:
+            return None
+        cumulative = [db_file] if "cumulative" in chosen_formats else []
+        formats = sorted(chosen_formats)
+        issues: list[str] = []
+        legacy_results, snapshots = _collect_cumulative(
+            database_path=database_path, pricing=pricing, cumulative=cumulative, issues=issues
+        )
+        legacy_wrote = any(
+            (r.get("eventsWritten") or 0) + (r.get("unpricedEventsWritten") or 0) for r in legacy_results
+        )
+        if snapshots is None and legacy_wrote:
+            return None
+        file_ident = str(cache_identity(database_path, db_file, "opencode-wm-v1"))
+        scope = _session_scope(database_path, path)
+        prior_wms = _load_cache_records(database_path, SESSION_WATERMARK_RECORD, include_events=True)
+        current_wms = {
+            sid: _watermark_digest(file_ident, marks, pricing, (snapshots or {}).get(sid, ()))
+            for sid, marks in watermarks.items()
+        }
+        unchanged_wm = {
+            sid
+            for sid, digest in current_wms.items()
+            if sid not in force_full and prior_wms.get(_scoped_session_key(scope, sid), (None,))[0] == digest
+        }
+        dirty_sessions = sorted(sid for sid in watermarks if sid not in unchanged_wm)
+        raw_messages, bad = read_messages(db, columns, session_ids=dirty_sessions) if dirty_sessions else ([], 0)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    finally:
+        db.close()
+
+    if bad:
+        issues.append("opencode_malformed_message")
+    chosen, ambiguous = merge_messages(raw_messages)
+    if ambiguous:
+        issues.append("opencode_equal_revision_conflict")
+
+    wm_skipped_messages = sum(prior_wms[_scoped_session_key(scope, sid)][2] for sid in unchanged_wm)
+    for sid in unchanged_wm:
+        issues.extend(prior_wms[_scoped_session_key(scope, sid)][1])
+
+    def write_watermarks(connection, unchanged_fp, records, session_issues):
+        # Only cache watermarks for clean dirty sessions (no malformed/ambiguous issues in batch).
+        if not dirty_sessions or bad or ambiguous:
+            return
+        counts_by_sid: dict[str, int] = {}
+        for m in chosen:
+            counts_by_sid[m.row.session_id] = counts_by_sid.get(m.row.session_id, 0) + 1
+        wm_rows = [
+            (
+                SESSION_WATERMARK_RECORD,
+                _scoped_session_key(scope, sid),
+                json.dumps([
+                    current_wms[sid],
+                    sorted(set(
+                        records[_scoped_session_key(scope, sid)][1]
+                        if sid in unchanged_fp
+                        else session_issues.get(sid, [])
+                    )),
+                ]),
+                counts_by_sid.get(sid, 0),
+            )
+            for sid in dirty_sessions
+            if sid not in force_full
+        ]
+        if wm_rows:
+            connection.executemany(
+                "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)",
+                wm_rows,
+            )
+
+    return _persist_granular_sessions(
+        database_path=database_path,
+        pricing=pricing,
+        scope=scope,
+        messages=chosen,
+        cumulative=cumulative,
+        snapshots=snapshots,
+        legacy_results=legacy_results,
+        issues=issues,
+        formats=formats,
+        extra_skipped_messages=wm_skipped_messages,
+        extra_skipped_sessions=len(unchanged_wm),
+        on_finalize=write_watermarks,
+    )
 
 
 def _session_fingerprints(messages, pricing, snapshots: dict | None = None, *, scope: str = "") -> dict:
@@ -535,32 +592,6 @@ def _session_fingerprints(messages, pricing, snapshots: dict | None = None, *, s
     return fingerprints
 
 
-def _load_session_records(database_path) -> dict:
-    db_path = Path(database_path)
-    if not db_path.is_file():
-        return {}
-    try:
-        with connect(db_path) as connection:
-            has_table = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_file_cache'"
-            ).fetchone()
-            if not has_table:
-                return {}
-            rows = connection.execute(
-                "SELECT cache_key, signature FROM ingest_file_cache WHERE source=?", (SESSION_RECORD,)
-            ).fetchall()
-    except sqlite3.Error:
-        return {}
-    records = {}
-    for row in rows:
-        try:
-            fingerprint, issues = json.loads(row["signature"])
-        except (ValueError, TypeError):
-            continue
-        records[row["cache_key"]] = (fingerprint, list(issues))
-    return records
-
-
 def ingest(*, database_path, pricing, source_database):
     from spend_app.adapters import unchanged
     path = Path(source_database)
@@ -583,94 +614,22 @@ def _collect(*, database_path, pricing, path):
     if fast is not None:
         return fast
     messages, cumulative, issues, formats = read_source(path)
-    from spend_app.adapters.opencode_local import _ingest_cumulative, read_session_snapshots
-    legacy_results = []
-    # One read of the cumulative totals serves both the cumulative step and
-    # the session fingerprints, so the two never see different totals.
-    snapshots: dict | None = {}
-    for legacy in cumulative:
-        try:
-            legacy_snapshots = read_session_snapshots(legacy) if legacy.is_file() else []
-        except (OSError, ValueError, sqlite3.Error):
-            legacy_snapshots = None
-            snapshots = None
-        if snapshots is not None:
-            for snapshot in legacy_snapshots:
-                snapshots.setdefault(snapshot.session_id, []).append(snapshot)
-        try:
-            result = _ingest_cumulative(database_path=database_path, pricing=pricing, source_database=legacy,
-                                        snapshots=legacy_snapshots)
-            legacy_results.append(result)
-            issues.extend(result.get("issues", []))
-        except (OSError, ValueError, sqlite3.Error):
-            issues.append("opencode_cumulative_source_unavailable")
-            from spend_app.adapters.common import failed_result
-            legacy_results.append(failed_result(database_path=database_path, source="opencode_local", reason="OpenCode cumulative source could not be read."))
+    legacy_results, snapshots = _collect_cumulative(
+        database_path=database_path, pricing=pricing, cumulative=cumulative, issues=issues
+    )
     if cumulative and not legacy_results and not messages:
         raise ValueError("OpenCode cumulative source could not be read.")
     if not messages and cumulative:
         return combine_results(legacy_results, issues=issues, formats=formats)
-    scope = _session_scope(database_path, path)
-    fingerprints = _session_fingerprints(messages, pricing, snapshots, scope=scope)
-    records = _load_session_records(database_path)
-    # Without the totals a fingerprint cannot see a cumulative change, so a
-    # cumulative step that wrote rows keeps every session in.
-    legacy_wrote = any((result.get("eventsWritten") or 0) + (result.get("unpricedEventsWritten") or 0)
-                       for result in legacy_results)
-    if snapshots is None and legacy_wrote:
-        records = {}
-    unchanged = {session for session, (fingerprint, _count) in fingerprints.items()
-                 if records.get(_scoped_session_key(scope, session), (None,))[0] == fingerprint}
-    skipped_messages = sum(fingerprints[session][1] for session in unchanged)
-    for session in unchanged:
-        issues.extend(records[_scoped_session_key(scope, session)][1])
-    changed = [message for message in messages if message.row.session_id not in unchanged]
-    session_issues: dict = {}
-    historical = {}
-    repaired_sessions = set()
-
-    def prepare(connection, rows):
-        from spend_app.adapters.opencode_cumulative_repair import repair_retained_provider_switches
-
-        # A source can now be granular-only even though this database still
-        # has pre-upgrade cumulative history recorded for closed sessions.
-        if not cumulative:
-            corrected, repaired, unresolved, pending = repair_retained_provider_switches(connection, pricing)
-            repaired_sessions.update(repaired)
-            historical["historicalCorrections"] = corrected
-            if unresolved:
-                issues.append("opencode_retained_provider_switches_could_not_be_verified")
-                historical["retainedHistoricalUnresolved"] = unresolved
-            if pending:
-                historical["historicalRepairPending"] = True
-        outputs = []
-        by_session = {}
-        for message in changed:
-            by_session.setdefault(message.row.session_id, []).append(message)
-        for session, group in by_session.items():
-            found = session_issues.setdefault(session, [])
-            outputs.extend(reconcile_messages(connection, group, found))
-            issues.extend(found)
-        return outputs
-
-    def finalize(connection):
-        from spend_app.adapters import file_cache
-        from spend_app.adapters.traycer_local import reconcile_opencode_mirrors
-
-        connection.execute(file_cache.TABLE_SQL)
-        sessions = {message.row.session_id for message in changed}
-        connection.executemany(
-            "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)",
-            [(SESSION_RECORD, _scoped_session_key(scope, session), json.dumps([fingerprints[session][0], sorted(set(session_issues.get(session, [])))]),
-              fingerprints[session][1]) for session in sessions])
-        if sessions or repaired_sessions:
-            reconcile_opencode_mirrors(connection, sessions | repaired_sessions)
-
-    result = persist_rows(database_path=database_path, pricing=pricing, source="opencode_local", usage_rows=[m.row for m in changed],
-                          prepare=prepare, finalize=finalize, issues=issues)
-    result.update(historical)
-    if skipped_messages:
-        result = {**result, "eventsSeen": result.get("eventsSeen", 0) + skipped_messages,
-                  "eventsAccepted": result.get("eventsAccepted", 0) + skipped_messages,
-                  "sessionsSkippedUnchanged": len(unchanged)}
-    return combine_results([*legacy_results, result], issues=issues, formats=formats)
+    return _persist_granular_sessions(
+        database_path=database_path,
+        pricing=pricing,
+        scope=_session_scope(database_path, path),
+        messages=messages,
+        cumulative=cumulative,
+        snapshots=snapshots,
+        legacy_results=legacy_results,
+        issues=issues,
+        formats=formats,
+        invalidate_on_unknown_cumulative=True,
+    )

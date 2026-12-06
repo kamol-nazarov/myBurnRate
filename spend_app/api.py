@@ -40,17 +40,22 @@ CONTENT_SECURITY_POLICY = (
 SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 
 
-def _scheduler_shutdown_timeout_seconds() -> float:
-    raw = os.getenv("BURNRATE_SCHEDULER_SHUTDOWN_SECONDS", "").strip()
+def _env_nonneg_float(name: str, default: float, *, maximum: float | None = None) -> float:
+    raw = os.getenv(name, "").strip()
     if not raw:
-        return SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS
+        return default
     try:
         value = float(raw)
     except ValueError:
-        return SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS
+        return default
     if not math.isfinite(value):
-        return SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS
-    return max(0.0, value)
+        return default
+    clamped = max(0.0, value)
+    return min(maximum, clamped) if maximum is not None else clamped
+
+
+def _scheduler_shutdown_timeout_seconds() -> float:
+    return _env_nonneg_float("BURNRATE_SCHEDULER_SHUTDOWN_SECONDS", SCHEDULER_SHUTDOWN_TIMEOUT_SECONDS)
 
 
 def _scheduler_accepts_timeout(shutdown_fn) -> bool:
@@ -69,7 +74,13 @@ def _scheduler_accepts_timeout(shutdown_fn) -> bool:
     return False
 
 
-async def _run_daemon_with_timeout(func, *args, timeout: float, **kwargs) -> None:
+async def _run_daemon_with_timeout(
+    func,
+    *args,
+    timeout: float,
+    thread_name: str = "burnrate-scheduler-shutdown",
+    **kwargs,
+) -> None:
     """Run a blocking shutdown step on a daemon thread with a hard asyncio timeout.
 
     Unlike ``asyncio.to_thread``, a timed-out call does not pin the event loop's
@@ -99,7 +110,7 @@ async def _run_daemon_with_timeout(func, *args, timeout: float, **kwargs) -> Non
 
     threading.Thread(
         target=_runner,
-        name="burnrate-scheduler-shutdown",
+        name=thread_name,
         daemon=True,
     ).start()
     await asyncio.wait_for(done, timeout=timeout)
@@ -154,7 +165,6 @@ from spend_app.aggregate import (
     aggregate_entity,
     aggregate_health_cached,
     aggregate_nav,
-    aggregate_summary,
     aggregate_summary_cached,
     canonicalize_window,
     data_clock,
@@ -241,7 +251,7 @@ def create_app(
         # also keeps collection active, without building dashboard summaries.
         if request.headers.get("x-burnrate-view") == "dashboard":
             request_collection()
-    from spend_app.diagnostics import detect_local_sources, source_reports
+    from spend_app.diagnostics import source_reports
 
     def source_guidance():
         presence = {}
@@ -375,15 +385,6 @@ def create_app(
             headers["Retry-After"] = retry_after
         payload = error_payload(code) if code is not None else {"error": message}
         return JSONResponse(payload, status_code=status, headers=headers)
-
-    @app.middleware("http")
-    async def host_boundary(request, call_next):
-        """Exact Host allowlist for reads and writes (DNS-rebinding defence)."""
-        from spend_app.connection_api import host_allowed
-
-        if not host_allowed(request.headers.get("host", "")):
-            return boundary_error(403, "Request rejected: unrecognized Host header.", code="NET-002")
-        return await call_next(request)
 
     # The local listener and the central hub have distinct credentials.
     _access_token = os.getenv("BURNRATE_ACCESS_TOKEN", "").strip()
@@ -916,16 +917,12 @@ def create_app(
 
         from spend_app import aggregate as _agg
         from spend_app import pricing_audit
-        from spend_app import reference_rates as _ref_rates
         from spend_app.adapters.common import (
             promote_priced_unpriced_events,
             resolve_pricing_gaps,
         )
         from spend_app.db import sync_model_prices
-        from spend_app.plans_value_store import (
-            clear_plans_value_cache,
-            evict_plans_value_cache,
-        )
+        from spend_app.plans_value_store import clear_plans_value_cache
         from spend_app.pricing_refresh import expiring_cards
         from spend_app.setup_wizard import maybe_run_configured_spoke_sync
         from spend_app.sync import STREAM_BROKER, expire_hub_proxy_cache
@@ -950,10 +947,7 @@ def create_app(
         _agg.reset_memo()
         if hasattr(_agg, "_enrich_one") and hasattr(_agg._enrich_one, "cache_clear"):
             _agg._enrich_one.cache_clear()
-        evict_plans_value_cache(settings.database_path)
         clear_plans_value_cache()
-        if hasattr(_ref_rates, "_engine") and hasattr(_ref_rates._engine, "cache_clear"):
-            _ref_rates._engine.cache_clear()
         if repriced_count > 0:
             try:
                 maybe_run_configured_spoke_sync(settings, pricing)

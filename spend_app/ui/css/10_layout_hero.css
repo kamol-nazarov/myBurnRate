@@ -1,29 +1,3 @@
-/* Inline preview mode so chat renders the exact 384px compact window without inner scrollbars */
-html.preview-mode,
-html.preview-mode body {
-  height: auto;
-  overflow: visible;
-  background: transparent;
-}
-html.preview-mode body {
-  padding: 8px 0;
-}
-html.preview-mode .app-shell {
-  max-width: 384px;
-  height: auto;
-  margin: 0 auto;
-  border-radius: 12px;
-  border: 1px solid var(--preview-border);
-  box-shadow: var(--shadow-preview);
-  overflow: hidden;
-}
-html.preview-mode .scroll-body {
-  overflow: visible;
-}
-html.preview-mode .rz {
-  display: none;
-}
-
 button, input {
   font-family: inherit;
 }

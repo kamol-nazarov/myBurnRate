@@ -14,8 +14,9 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from spend_app.plan_math import Expense, PlanTerms, accrue, compare, forecast, underuse_verdict
-from spend_app.timeutil import local_day
+from spend_app.plans_value import assemble_group_valuation
+from spend_app.plans_value_groups import build_groups
+from spend_app.plans_value_periods import accrue_term_cost
 from spend_app.value_summary import ValueSummary, ratio_with_coverage
 
 UTC = timezone.utc
@@ -93,7 +94,7 @@ def test_no_events_ratio_unavailable():
 
 
 # ---------------------------------------------------------------------------
-# A10 plan comparison mathematics.
+# A10 plan comparison mathematics (via plans_value_periods / plans_value_groups / plans_value).
 # ---------------------------------------------------------------------------
 
 NY = ZoneInfo("America/New_York")
@@ -103,124 +104,57 @@ SEP_1_2026 = datetime(2026, 9, 1, 4, tzinfo=UTC)  # local midnight in New York
 def test_hypothetical_100dollar_september_plan_three_day_ratio():
     """Task-card fixture: $100 September plan; after three complete days,
     $30 of reference usage corresponds to ~$10 accrued and a 3x same-period
-    ratio — and is NOT underuse because $30 < $100."""
-    plan = PlanTerms("codex", "ChatGPT Pro", Decimal("100"), "monthly", date(2026, 9, 1))
-    window = (SEP_1_2026, SEP_1_2026 + timedelta(days=3))
-    comparison = compare(
-        plans=[plan],
-        window=window,
-        zone=NY,
-        usage_value=Decimal("30"),
-        usage_complete=True,
-        tool_key="codex",
-        coverage_ratio=1.0,
+    ratio — never comparing against the full $100 month cost."""
+    start, end = SEP_1_2026, SEP_1_2026 + timedelta(days=3)
+    plan = {
+        "plan_id": 1,
+        "tool_key": "codex",
+        "name": "ChatGPT Pro",
+        "amount_usd": Decimal("100"),
+        "cadence": "monthly",
+        "start_date": date(2026, 9, 1),
+    }
+    groups = build_groups([plan], start, end, NY)
+    assert len(groups) == 1
+    assert Decimal("9.90") < groups[0].accrued_cost <= Decimal("10.00")
+    row = assemble_group_valuation(
+        groups[0],
+        [{"tool_key": "codex", "computed_cost_usd": Decimal("30"), "input_tokens": 1_000_000, "occurred_at": start}],
+        [],
+        [],
     )
-    assert Decimal("9.90") < comparison.accrued_cost <= Decimal("10.00")
-    assert comparison.ratio["basis"] == "ratio"
-    assert 2.9 < comparison.ratio["value"] < 3.1
-    # Full month cost is $100; the comparison must NOT have used it.
-    assert comparison.cost_total < Decimal("11")
-    verdict = underuse_verdict(comparison)
-    assert verdict["verdict"] == "none"
+    assert row["multipleBasis"] == "ratio"
+    assert 2.9 < row["multiple"] < 3.1
 
 
 def test_thirty_one_day_month_and_leap_year_accrual_sums_to_price():
-    plan = PlanTerms("codex", "Plan", Decimal("100"), "monthly", date(2026, 1, 1), end_date=date(2026, 12, 31))
-    leap_plan = PlanTerms("codex", "Plan", Decimal("100"), "monthly", date(2024, 1, 1), end_date=date(2024, 12, 31))
-    january_days = [local_day(date(2026, 1, d), NY) for d in range(1, 32)]
-    february_days = [local_day(date(2024, 2, d), NY) for d in range(1, 30)]
-    january = accrue([plan], january_days)
-    february = accrue([leap_plan], february_days)
-    # Daily proration sums to the configured price within decimal precision.
+    jan_start = datetime(2026, 1, 1, 5, tzinfo=UTC)
+    jan_end = datetime(2026, 2, 1, 5, tzinfo=UTC)
+    feb_start = datetime(2024, 2, 1, 5, tzinfo=UTC)
+    feb_end = datetime(2024, 3, 1, 5, tzinfo=UTC)
+    january = accrue_term_cost(Decimal("100"), "monthly", date(2026, 1, 1), date(2026, 12, 31), jan_start, jan_end, NY)
+    february = accrue_term_cost(Decimal("100"), "monthly", date(2024, 1, 1), date(2024, 12, 31), feb_start, feb_end, NY)
     assert abs(january - Decimal("100")) < Decimal("0.000001")
     assert abs(february - Decimal("100")) < Decimal("0.000001")
 
 
 def test_future_plan_and_end_date_are_inert():
-    plan = PlanTerms("codex", "Future", Decimal("100"), "monthly", date(2026, 10, 1))
-    plan_ended = PlanTerms("grok", "Retired", Decimal("80"), "monthly", date(2026, 1, 1), end_date=date(2026, 8, 31))
-    window = (SEP_1_2026, SEP_1_2026 + timedelta(days=5))
-    comparison = compare(
-        plans=[plan, plan_ended],
-        window=window,
-        zone=NY,
-        usage_value=Decimal("10"),
-        usage_complete=True,
+    plans = [
+        {"plan_id": 1, "tool_key": "codex", "name": "Future", "amount_usd": Decimal("100"), "cadence": "monthly", "start_date": date(2026, 10, 1)},
+        {"plan_id": 2, "tool_key": "grok", "name": "Retired", "amount_usd": Decimal("80"), "cadence": "monthly", "start_date": date(2026, 1, 1), "end_date": date(2026, 8, 31)},
+    ]
+    assert build_groups(plans, SEP_1_2026, SEP_1_2026 + timedelta(days=5), NY) == []
+
+
+def test_zero_cost_plan_never_yields_a_ratio():
+    start, end = SEP_1_2026, SEP_1_2026 + timedelta(days=3)
+    plan = {"plan_id": 1, "tool_key": "opencode", "name": "Free tier", "amount_usd": Decimal("0"), "cadence": "monthly", "start_date": date(2026, 9, 1)}
+    groups = build_groups([plan], start, end, NY)
+    row = assemble_group_valuation(
+        groups[0],
+        [{"tool_key": "opencode", "computed_cost_usd": Decimal("12"), "input_tokens": 100_000, "occurred_at": start}],
+        [],
+        [],
     )
-    assert comparison.accrued_cost == 0
-    assert comparison.ratio["basis"] == "unavailable"
-    assert comparison.plan_names == []
-
-
-def test_zero_cost_plan_never_yields_a_ratio_or_verdict():
-    plan = PlanTerms("opencode", "Free tier", Decimal("0"), "monthly", date(2026, 9, 1))
-    window = (SEP_1_2026, SEP_1_2026 + timedelta(days=3))
-    comparison = compare(
-        plans=[plan], window=window, zone=NY, usage_value=Decimal("12"), usage_complete=True, tool_key="opencode"
-    )
-    assert comparison.ratio["basis"] == "unavailable"
-    assert underuse_verdict(comparison)["verdict"] == "unavailable"
-
-
-def test_extras_count_and_caps_do_not():
-    plan = PlanTerms("cursor", "Ultra", Decimal("200"), "monthly", date(2026, 9, 1))
-    window = (SEP_1_2026, SEP_1_2026 + timedelta(days=3))
-    comparison = compare(
-        plans=[plan],
-        window=window,
-        zone=NY,
-        usage_value=Decimal("50"),
-        usage_complete=True,
-        expenses=[Expense("cursor", Decimal("12.50"), note="verified overage")],
-        tool_key="cursor",
-    )
-    # Verified extras are typed input; a cap is simply not an expense.
-    assert comparison.extra_expenses == Decimal("12.50")
-    assert comparison.cost_total == comparison.accrued_cost + Decimal("12.50")
-    assert "reported extras" in comparison.cost_scope
-
-
-def test_partial_coverage_blocks_the_verdict():
-    plan = PlanTerms("codex", "Pro", Decimal("100"), "monthly", date(2026, 9, 1))
-    window = (SEP_1_2026, SEP_1_2026 + timedelta(days=10))
-    comparison = compare(
-        plans=[plan],
-        window=window,
-        zone=NY,
-        usage_value=Decimal("2"),
-        usage_complete=False,
-        tool_key="codex",
-        coverage_ratio=0.4,
-    )
-    assert underuse_verdict(comparison)["verdict"] == "unavailable"
-
-
-def test_forecast_uses_observed_pace_and_states_assumptions():
-    plan = PlanTerms("codex", "Pro", Decimal("100"), "monthly", date(2026, 9, 1))
-    month_days = 30 * 24 * 3600
-    result = forecast(
-        plans=[plan],
-        month_local_date=date(2026, 9, 6),
-        zone=NY,
-        mtd_usage_value=Decimal("45"),
-        mtd_usage_complete=True,
-        elapsed_seconds=5 * 24 * 3600,
-    )
-    assert result["available"] is True
-    # 45 observed over 5 days extrapolates to ~270 for the month.
-    assert 260 < result["value"] < 285
-    assert result["planCost"] == 100.0
-    assert "not a bill" in result["assumptions"]
-
-
-def test_forecast_refuses_insufficient_samples():
-    plan = PlanTerms("codex", "Pro", Decimal("100"), "monthly", date(2026, 9, 1))
-    result = forecast(
-        plans=[plan],
-        month_local_date=date(2026, 9, 2),
-        zone=NY,
-        mtd_usage_value=Decimal("1"),
-        mtd_usage_complete=True,
-        elapsed_seconds=2 * 3600,
-    )
-    assert result["available"] is False
+    assert row["multipleBasis"] == "unavailable"
+    assert row["multiple"] is None

@@ -44,13 +44,7 @@ def session_id_for_path(path: Path) -> str:
     return path.stem.lower()
 
 
-def _plain_dir(path: Path) -> bool:
-    from spend_app.connection_paths import is_junction
-
-    try:
-        return not path.is_symlink() and not is_junction(path) and path.is_dir()
-    except OSError:
-        return False
+from spend_app.connection_paths import is_plain_dir as _plain_dir
 
 
 def _session_ids(config_dir: Path) -> set[str]:

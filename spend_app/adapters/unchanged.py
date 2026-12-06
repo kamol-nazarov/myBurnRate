@@ -19,6 +19,7 @@ from pathlib import Path
 
 from spend_app.db import connect, initialize
 from spend_app.ingest import IngestRun
+from spend_app.pricing import pricing_digest
 
 FORCE_SECONDS = 300
 _LOCK = threading.Lock()
@@ -60,22 +61,6 @@ def _fingerprint(path: Path) -> tuple:
         return (str(path), *file_signature(path))
     except Exception as exc:  # unreadable or outside the approved location
         return (str(path), "unreadable", type(exc).__name__)
-
-
-def pricing_digest(pricing) -> str:
-    import hashlib
-
-    prices = getattr(pricing, "prices", ())
-    cached = getattr(pricing, "_content_digest_cache", None)
-    if cached is not None and isinstance(prices, tuple) and cached[0] is prices:
-        return cached[1]
-    digest = hashlib.blake2b(repr(prices).encode("utf-8"), digest_size=8).hexdigest()
-    if isinstance(prices, tuple):
-        try:
-            setattr(pricing, "_content_digest_cache", (prices, digest))
-        except (AttributeError, TypeError):
-            pass
-    return digest
 
 
 def signature(files: Iterable[Path], pricing) -> tuple:

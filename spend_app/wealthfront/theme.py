@@ -127,19 +127,17 @@ def _win32_dwmapi():
     """Return a private ``dwmapi`` WinDLL handle with explicit 64-bit HWND prototypes."""
     import ctypes
     from ctypes import wintypes
+    from spend_app.wealthfront import _win32_dll
 
-    windll = getattr(ctypes, "windll", None)
-    loader = getattr(ctypes, "LibraryLoader", None)
-    if windll is not None and (loader is None or not isinstance(windll, loader)):
-        return windll.dwmapi
-    dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-    dwmapi.DwmSetWindowAttribute.argtypes = [
-        wintypes.HWND,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+    dwmapi, is_private = _win32_dll("dwmapi")
+    if is_private:
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
     return dwmapi
 
 

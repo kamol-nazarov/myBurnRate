@@ -826,7 +826,7 @@ def maybe_run_configured_spoke_sync(
             return None
         from spend_app.config import resolve_hub_url
         from spend_app.hub_origin import bound_hub_origin
-        from spend_app.sync import SyncPushError, _vault_get_secret, migrate_legacy_spoke_secrets
+        from spend_app.sync import SyncPushError, migrate_legacy_spoke_secrets
         from spend_app.sync_backoff import (
             record_spoke_sync_failure,
             record_spoke_sync_success,
@@ -834,7 +834,7 @@ def maybe_run_configured_spoke_sync(
             should_skip_spoke_sync,
             token_fingerprint,
         )
-        from spend_app.connection_secrets import credential_origin_allowed
+        from spend_app.connection_secrets import credential_origin_allowed, read_vault_secret
 
         migrated = migrate_legacy_spoke_secrets(settings.database_path)
         if migrated.get("token") or migrated.get("ownerSession"):
@@ -846,7 +846,7 @@ def maybe_run_configured_spoke_sync(
                 pass
 
         token = str(spoke.get("token") or "").strip() or (
-            _vault_get_secret(settings.database_path, "burnrate-machine-token") or ""
+            read_vault_secret(settings.database_path, "burnrate-machine-token") or ""
         )
         if not token:
             return None
@@ -871,7 +871,7 @@ def maybe_run_configured_spoke_sync(
             except ValueError:
                 return False
             latest_tok = str(latest_spoke.get("token") or "").strip() or (
-                _vault_get_secret(settings.database_path, "burnrate-machine-token") or ""
+                read_vault_secret(settings.database_path, "burnrate-machine-token") or ""
             )
             return latest_tok == token and latest_hub == hub_url
 
@@ -2471,11 +2471,12 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             spoke = state.get("spokeConfig") or {}
             if state.get("role") != "spoke" or not spoke.get("enabled"):
                 return error_response("AUTH-107", status_code=409)
-            from spend_app.sync import HubMutationError, _vault_get_secret
+            from spend_app.connection_secrets import read_vault_secret
+            from spend_app.sync import HubMutationError
 
             if not (
                 str(spoke.get("ownerSession") or "").strip()
-                or (_vault_get_secret(settings.database_path, "burnrate-owner-session") or "").strip()
+                or (read_vault_secret(settings.database_path, "burnrate-owner-session") or "").strip()
             ):
                 return error_response("AUTH-107", status_code=401)
             from starlette.concurrency import run_in_threadpool
@@ -2555,11 +2556,12 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             spoke = state.get("spokeConfig") or {}
             if state.get("role") != "spoke" or not spoke.get("enabled"):
                 return error_response("AUTH-107", status_code=409)
-            from spend_app.sync import HubMutationError, _vault_get_secret
+            from spend_app.connection_secrets import read_vault_secret
+            from spend_app.sync import HubMutationError
 
             if not (
                 str(spoke.get("ownerSession") or "").strip()
-                or (_vault_get_secret(settings.database_path, "burnrate-owner-session") or "").strip()
+                or (read_vault_secret(settings.database_path, "burnrate-owner-session") or "").strip()
             ):
                 return error_response("AUTH-107", status_code=401)
             from starlette.concurrency import run_in_threadpool

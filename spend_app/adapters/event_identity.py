@@ -18,6 +18,9 @@ class Observation:
     field_conflicts: tuple = ()
     request_envelopes: tuple = ()
 
+    def __getattr__(self, name: str):
+        return getattr(self.row, name)
+
 
 def stored_event(connection, raw_id):
     for table in ("usage_events", "unpriced_usage_events"):

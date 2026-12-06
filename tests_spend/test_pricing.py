@@ -18,7 +18,6 @@ import pytest
 from spend_app import aggregate
 from spend_app.adapters.common import event_is_exact
 from spend_app.pricing import PricingEngine, UnpricedModelError
-from spend_app.reference_rates import compute as compute_reference_cost
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -452,7 +451,7 @@ def test_openrouter_yaml_row_matches_recorded_official_fixture(pricing_engine: P
     assert price.provider == "openrouter"
 
 
-def test_reference_wrapper_delegates_to_unified_engine(pricing_engine: PricingEngine) -> None:
+def test_derived_reference_cards_compute_via_unified_engine(pricing_engine: PricingEngine) -> None:
     cases = [
         (
             "cursor:grok-4.6",
@@ -462,7 +461,7 @@ def test_reference_wrapper_delegates_to_unified_engine(pricing_engine: PricingEn
             25,
             50,
             Decimal("0.00095"),
-            "Cursor published usage rate",
+            "cursor",
             None,
         ),
         (
@@ -473,7 +472,7 @@ def test_reference_wrapper_delegates_to_unified_engine(pricing_engine: PricingEn
             0,
             1_000,
             Decimal("1.012"),
-            "xAI API-equivalent rate",
+            "xai",
             "https://docs.x.ai/developers/pricing",
         ),
         (
@@ -484,7 +483,7 @@ def test_reference_wrapper_delegates_to_unified_engine(pricing_engine: PricingEn
             0,
             1_000_000,
             Decimal("0.325"),
-            "Z.AI published rate",
+            "zai",
             None,
         ),
         (
@@ -495,7 +494,7 @@ def test_reference_wrapper_delegates_to_unified_engine(pricing_engine: PricingEn
             0,
             1_000_000,
             Decimal("0.325"),
-            "OpenRouter official model rate",
+            "openrouter",
             None,
         ),
         (
@@ -506,27 +505,26 @@ def test_reference_wrapper_delegates_to_unified_engine(pricing_engine: PricingEn
             0,
             1_000_000,
             Decimal("4.50"),
-            "Google API-equivalent rate",
+            "google",
             "https://ai.google.dev/gemini-api/docs/pricing",
         ),
     ]
-    for model_key, at_iso, in_tok, cached_tok, cw_tok, out_tok, expected, label, expected_url in cases:
+    for model_key, at_iso, in_tok, cached_tok, cw_tok, out_tok, expected, provider, expected_url in cases:
         occurred = _ts(at_iso)
-        kwargs = dict(
+        price = pricing_engine.resolve(model_key, occurred)
+        computed = pricing_engine.compute(
             model_key=model_key,
             occurred_at=occurred,
             input_tokens=in_tok,
             cached_input_tokens=cached_tok,
             cache_write_tokens=cw_tok,
+            cache_write_1h_tokens=0,
             output_tokens=out_tok,
         )
-        wrapper_value, wrapper_rate = compute_reference_cost(**kwargs)
-        assert wrapper_value == expected
-        assert wrapper_value == pricing_engine.compute(cache_write_1h_tokens=0, **kwargs)
-        assert wrapper_rate is not None
-        assert wrapper_rate.label == label
+        assert computed == expected
+        assert price.provider == provider
         if expected_url is not None:
-            assert wrapper_rate.source_url == expected_url
+            assert price.source_url == expected_url
 
 
 def test_every_priced_entry_is_official_effective_dated_and_nonnegative(pricing_engine: PricingEngine) -> None:
@@ -551,16 +549,6 @@ def test_every_priced_entry_is_official_effective_dated_and_nonnegative(pricing_
         assert price.cache_write_1h_per_mtok is None or price.cache_write_1h_per_mtok >= 0
         if price.long_context_threshold is not None:
             assert price.long_context_threshold > 0
-
-
-def test_reference_rates_module_has_no_personal_plan_defaults() -> None:
-    import spend_app.reference_rates as reference_rates
-
-    assert not hasattr(reference_rates, "PLAN_REFERENCES")
-    source = (ROOT / "spend_app" / "reference_rates.py").read_text(encoding="utf-8")
-    assert "monthlyUsd" not in source
-    assert "133.333" not in source
-    assert source.count("Decimal(") == 1
 
 
 def test_no_third_party_rate_authority_in_pricing_sources(pricing_engine: PricingEngine) -> None:

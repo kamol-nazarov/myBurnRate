@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import importlib
 import json
 import os
 import shutil
@@ -759,48 +760,19 @@ def _clear_database_caches(path: Path) -> None:
         _GROK_DEDUPE_CHECKED.difference_update(targets)
     with _MUSE_ROLLUP_LOCK:
         _MUSE_ROLLUP_CHECKED.difference_update(targets)
-    try:
-        from spend_app.aggregate import evict_database_memo
-
-        evict_database_memo(path)
-    except Exception:
-        pass
-    try:
-        from spend_app.plans_value_store import evict_plans_value_cache
-
-        evict_plans_value_cache(path)
-    except Exception:
-        pass
-    try:
-        from spend_app.adapters import file_cache
-
-        file_cache.clear_cache(path)
-    except Exception:
-        pass
-    try:
-        from spend_app.adapters import unchanged
-
-        unchanged.clear_cache(path)
-    except Exception:
-        pass
-    try:
-        from spend_app.adapters import codex_local
-
-        codex_local.clear_cache(path)
-    except Exception:
-        pass
-    try:
-        from spend_app.adapters import claude_local
-
-        claude_local.clear_cache(path)
-    except Exception:
-        pass
-    try:
-        from spend_app.adapters import muse_local
-
-        muse_local.clear_cache(path)
-    except Exception:
-        pass
+    for mod_name, fn_name in (
+        ("spend_app.aggregate", "evict_database_memo"),
+        ("spend_app.plans_value_store", "evict_plans_value_cache"),
+        ("spend_app.adapters.file_cache", "clear_cache"),
+        ("spend_app.adapters.unchanged", "clear_cache"),
+        ("spend_app.adapters.codex_local", "clear_cache"),
+        ("spend_app.adapters.claude_local", "clear_cache"),
+        ("spend_app.adapters.muse_local", "clear_cache"),
+    ):
+        try:
+            getattr(importlib.import_module(mod_name), fn_name)(path)
+        except Exception:
+            pass
 
 
 def _is_verified_restore_candidate(candidate: Path) -> bool:
@@ -1584,6 +1556,20 @@ def _usage_cache_bucket_sql(reference: str) -> str:
     )
 
 
+@contextmanager
+def _once_meta_migration(path: Path, marker: str) -> Iterator[sqlite3.Connection | None]:
+    """Double-checked ``app_meta`` guard under ``BEGIN IMMEDIATE``."""
+    with connect(path) as connection:
+        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
+            yield None
+            return
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
+            yield None
+            return
+        yield connection
+
+
 def ensure_usage_cache_revisions(path: Path) -> None:
     """Track changed usage hours independently of the compacted sync journal.
 
@@ -1592,11 +1578,8 @@ def ensure_usage_cache_revisions(path: Path) -> None:
     The additive table, triggers, seed and readiness marker commit together.
     """
     marker = "cache.usage-revisions.v1"
-    with connect(path) as connection:
-        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
-            return
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
+    with _once_meta_migration(path, marker) as connection:
+        if connection is None:
             return
         connection.execute(
             "CREATE TABLE IF NOT EXISTS usage_cache_revisions ("
@@ -1944,11 +1927,8 @@ def ensure_sync_storage(path: Path) -> None:
     from spend_app.organization import PROVIDER_COST_ID_SQL
 
     marker = "sync.safe_storage.v1"
-    with connect(path) as connection:
-        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
-            return
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
+    with _once_meta_migration(path, marker) as connection:
+        if connection is None:
             return
         for table in ("sync_usage_receipts", "sync_usage_conflicts"):
             columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
@@ -1989,11 +1969,8 @@ def ensure_sync_storage(path: Path) -> None:
 def ensure_quota_origin_uniqueness(path: Path) -> None:
     """Preserve quota observations from distinct sources at the same instant."""
     marker = "quotas.origin_uniqueness.v1"
-    with connect(path) as connection:
-        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
-            return
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (marker,)).fetchone():
+    with _once_meta_migration(path, marker) as connection:
+        if connection is None:
             return
         schema = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='quotas'"
@@ -2214,6 +2191,48 @@ _RETIRED_USAGE_CHECKED: set[str] = set()
 _RETIRED_USAGE_LOCK = threading.Lock()
 
 
+def _run_one_time_repair(
+    path: Path,
+    *,
+    lock: threading.Lock,
+    checked: set[str],
+    meta_key: str,
+    probe_sql: str,
+    backup_prefix: str,
+    backup_error: str,
+    apply_repair,
+) -> int:
+    path = Path(path)
+    marker = str(path.resolve())
+    if marker in checked:
+        return 0
+    with lock:
+        if marker in checked:
+            return 0
+        with connect(path) as connection:
+            if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (meta_key,)).fetchone():
+                checked.add(marker)
+                return 0
+            recorded = bool(connection.execute(probe_sql).fetchone()[0])
+        if recorded:
+            target = path.parent / "backups" / (
+                f"{backup_prefix}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}.db"
+            )
+            backup_database(path, target)
+            with closing(sqlite3.connect(target)) as backup:
+                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise RuntimeError(backup_error)
+        with connect(path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            removed = apply_repair(connection, recorded)
+            connection.execute(
+                "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (meta_key, json.dumps({"removedEvents": removed, "at": utc_now()})),
+            )
+        checked.add(marker)
+        return removed
+
+
 def retire_cursor_usage(path: Path) -> int:
     """Remove recorded Cursor usage once per database, after a verified backup.
 
@@ -2221,38 +2240,10 @@ def retire_cursor_usage(path: Path) -> int:
     computers) and records a marker so later calls are a single lookup. The
     schema version is unchanged, so an older BURNRATE can still open the file.
     """
-    path = Path(path)
-    marker = str(path.resolve())
-    if marker in _RETIRED_USAGE_CHECKED:
-        return 0
-    with _RETIRED_USAGE_LOCK:
-        return _retire_cursor_usage(path, marker)
-
-
-def _retire_cursor_usage(path: Path, marker: str) -> int:
-    if marker in _RETIRED_USAGE_CHECKED:
-        return 0
-    with connect(path) as connection:
-        if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (RETIRED_USAGE_KEY,)).fetchone():
-            _RETIRED_USAGE_CHECKED.add(marker)
-            return 0
-        recorded = connection.execute(
-            "SELECT EXISTS(SELECT 1 FROM usage_events WHERE tool_key='cursor') "
-            "OR EXISTS(SELECT 1 FROM unpriced_usage_events WHERE tool_key='cursor')"
-        ).fetchone()[0]
-    if recorded:
-        target = path.parent / "backups" / (
-            "pre-cursor-removal-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + ".db"
-        )
-        backup_database(path, target)
-        with closing(sqlite3.connect(target)) as backup:
-            if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise RuntimeError("Backup before removing Cursor usage failed; nothing was removed")
-    sources = sorted(RETIRED_SOURCES)
-    marks = ",".join("?" for _ in sources)
-    removed = 0
-    with connect(path) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    def _apply(connection: sqlite3.Connection, _recorded: bool) -> int:
+        sources = sorted(RETIRED_SOURCES)
+        marks = ",".join("?" for _ in sources)
+        removed = 0
         for table in ("usage_events", "unpriced_usage_events"):
             removed += connection.execute(f"DELETE FROM {table} WHERE tool_key='cursor'").rowcount
         connection.execute("DELETE FROM sessions WHERE tool_key='cursor'")
@@ -2268,15 +2259,22 @@ def _retire_cursor_usage(path: Path, marker: str) -> int:
         connection.execute(
             "DELETE FROM app_meta WHERE key LIKE 'usage.alias.v1:cursor%' OR key LIKE 'usage.identity.v1:cursor%'"
         )
-        connection.execute(
-            "DELETE FROM usage_keys WHERE source LIKE 'cursor%'"
-        )
-        connection.execute(
-            "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (RETIRED_USAGE_KEY, json.dumps({"removedEvents": removed, "at": utc_now()})),
-        )
-    _RETIRED_USAGE_CHECKED.add(marker)
-    return removed
+        connection.execute("DELETE FROM usage_keys WHERE source LIKE 'cursor%'")
+        return removed
+
+    return _run_one_time_repair(
+        path,
+        lock=_RETIRED_USAGE_LOCK,
+        checked=_RETIRED_USAGE_CHECKED,
+        meta_key=RETIRED_USAGE_KEY,
+        probe_sql=(
+            "SELECT EXISTS(SELECT 1 FROM usage_events WHERE tool_key='cursor') "
+            "OR EXISTS(SELECT 1 FROM unpriced_usage_events WHERE tool_key='cursor')"
+        ),
+        backup_prefix="pre-cursor-removal",
+        backup_error="Backup before removing Cursor usage failed; nothing was removed",
+        apply_repair=_apply,
+    )
 
 
 # Grok Build usage used to be stored twice: once per model call (unified.jsonl)
@@ -2293,40 +2291,26 @@ def dedupe_grok_calls(path: Path) -> int:
     Takes a verified backup first when there is anything to remove, and
     records a marker so later calls are a single lookup.
     """
-    path = Path(path)
-    marker = str(path.resolve())
-    if marker in _GROK_DEDUPE_CHECKED:
-        return 0
-    with _GROK_DEDUPE_LOCK:
-        if marker in _GROK_DEDUPE_CHECKED:
+    def _apply(connection: sqlite3.Connection, recorded: bool) -> int:
+        if not recorded:
             return 0
-        with connect(path) as connection:
-            if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (GROK_DEDUPE_KEY,)).fetchone():
-                _GROK_DEDUPE_CHECKED.add(marker)
-                return 0
-            recorded = connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM unpriced_usage_events WHERE grok_turn_elapsed_ms IS NOT NULL) "
-                "OR EXISTS(SELECT 1 FROM usage_events WHERE grok_turn_elapsed_ms IS NOT NULL)"
-            ).fetchone()[0]
-        if recorded:
-            target = path.parent / "backups" / (
-                "pre-grok-dedupe-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + ".db"
-            )
-            backup_database(path, target)
-            with closing(sqlite3.connect(target)) as backup:
-                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise RuntimeError("Backup before removing duplicate Grok usage failed; nothing was removed")
         from spend_app.adapters.grok_native import drop_covered_calls
 
-        with connect(path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            removed = drop_covered_calls(connection) if recorded else 0
-            connection.execute(
-                "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (GROK_DEDUPE_KEY, json.dumps({"removedEvents": removed, "at": utc_now()})),
-            )
-        _GROK_DEDUPE_CHECKED.add(marker)
-        return removed
+        return drop_covered_calls(connection)
+
+    return _run_one_time_repair(
+        path,
+        lock=_GROK_DEDUPE_LOCK,
+        checked=_GROK_DEDUPE_CHECKED,
+        meta_key=GROK_DEDUPE_KEY,
+        probe_sql=(
+            "SELECT EXISTS(SELECT 1 FROM unpriced_usage_events WHERE grok_turn_elapsed_ms IS NOT NULL) "
+            "OR EXISTS(SELECT 1 FROM usage_events WHERE grok_turn_elapsed_ms IS NOT NULL)"
+        ),
+        backup_prefix="pre-grok-dedupe",
+        backup_error="Backup before removing duplicate Grok usage failed; nothing was removed",
+        apply_repair=_apply,
+    )
 
 
 MUSE_ROLLUP_CLEANUP_KEY = "repair.muse_rollup_cleanup.v1"
@@ -2342,56 +2326,41 @@ def retire_muse_rollup_events(path: Path) -> int:
     ``muse:unknown`` rows once per database (local and Hub) clears false
     ``Partial`` badges while ``muse-session-4`` re-parses real turns in place.
     """
-    path = Path(path)
-    marker = str(path.resolve())
-    if marker in _MUSE_ROLLUP_CHECKED:
-        return 0
-    with _MUSE_ROLLUP_LOCK:
-        if marker in _MUSE_ROLLUP_CHECKED:
+    def _apply(connection: sqlite3.Connection, recorded: bool) -> int:
+        if not recorded:
             return 0
-        with connect(path) as connection:
-            if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (MUSE_ROLLUP_CLEANUP_KEY,)).fetchone():
-                _MUSE_ROLLUP_CHECKED.add(marker)
-                return 0
-            recorded = connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM unpriced_usage_events "
-                "WHERE tool_key='muse' AND model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%'))"
-            ).fetchone()[0]
-        if recorded:
-            target = path.parent / "backups" / (
-                "pre-muse-rollup-cleanup-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + ".db"
-            )
-            backup_database(path, target)
-            with closing(sqlite3.connect(target)) as backup:
-                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise RuntimeError("Backup before removing Muse rollup events failed; nothing was removed")
-        removed = 0
-        with connect(path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if recorded:
-                removed = connection.execute(
-                    "DELETE FROM unpriced_usage_events "
-                    "WHERE tool_key='muse' AND model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%')"
-                ).rowcount
-                connection.execute(
-                    "DELETE FROM coverage_gap_events "
-                    "WHERE tool_key='muse' AND model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%')"
-                )
-                connection.execute(
-                    "DELETE FROM pricing_gap_events "
-                    "WHERE model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%')"
-                )
-                connection.execute(
-                    "DELETE FROM pricing_gaps "
-                    "WHERE model_key='muse:unknown' "
-                    "AND NOT EXISTS (SELECT 1 FROM unpriced_usage_events WHERE model_key='muse:unknown')"
-                )
-            connection.execute(
-                "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (MUSE_ROLLUP_CLEANUP_KEY, json.dumps({"removedEvents": removed, "at": utc_now()})),
-            )
-        _MUSE_ROLLUP_CHECKED.add(marker)
+        removed = connection.execute(
+            "DELETE FROM unpriced_usage_events "
+            "WHERE tool_key='muse' AND model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%')"
+        ).rowcount
+        connection.execute(
+            "DELETE FROM coverage_gap_events "
+            "WHERE tool_key='muse' AND model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%')"
+        )
+        connection.execute(
+            "DELETE FROM pricing_gap_events "
+            "WHERE model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%')"
+        )
+        connection.execute(
+            "DELETE FROM pricing_gaps "
+            "WHERE model_key='muse:unknown' "
+            "AND NOT EXISTS (SELECT 1 FROM unpriced_usage_events WHERE model_key='muse:unknown')"
+        )
         return removed
+
+    return _run_one_time_repair(
+        path,
+        lock=_MUSE_ROLLUP_LOCK,
+        checked=_MUSE_ROLLUP_CHECKED,
+        meta_key=MUSE_ROLLUP_CLEANUP_KEY,
+        probe_sql=(
+            "SELECT EXISTS(SELECT 1 FROM unpriced_usage_events "
+            "WHERE tool_key='muse' AND model_key='muse:unknown' AND (source='muse_local' OR source LIKE 'sync:%'))"
+        ),
+        backup_prefix="pre-muse-rollup-cleanup",
+        backup_error="Backup before removing Muse rollup events failed; nothing was removed",
+        apply_repair=_apply,
+    )
 
 
 def _initialize_base(path: Path) -> None:
@@ -2601,29 +2570,34 @@ def backfill_event_epochs(connection: sqlite3.Connection, *, batch_size: int = 5
     return updated
 
 
-def upsert_usage_event(connection: sqlite3.Connection, event: UsageEvent) -> bool:
+def _upsert_event_row(
+    connection: sqlite3.Connection, event: UsageEvent | UnpricedUsageEvent, *, target: str, opposite: str
+) -> bool:
     values = asdict(event)
     values["occurred_epoch_us"] = _event_epoch(event.occurred_at)
     columns = tuple(values)
     existing = connection.execute(
-        f"SELECT {','.join(columns)} FROM usage_events WHERE raw_id = ?", (event.raw_id,)
+        f"SELECT {','.join(columns)} FROM {target} WHERE raw_id=?", (event.raw_id,)
     ).fetchone()
-    existed = existing is not None
     if _same_content(existing, values):
         # Read-only local stores (OpenCode, Traycer) are re-read every
         # cycle; rewriting unchanged rows only churned the WAL and made
         # ingested_at meaningless as a change marker.
-        connection.execute("DELETE FROM unpriced_usage_events WHERE raw_id=?", (event.raw_id,))
+        connection.execute(f"DELETE FROM {opposite} WHERE raw_id=?", (event.raw_id,))
         return False
     placeholders = ",".join("?" for _ in columns)
     updates = ",".join(f"{column}=excluded.{column}" for column in columns if column != "raw_id")
     connection.execute(
-        f"INSERT INTO usage_events({','.join(columns)}) VALUES({placeholders}) "
+        f"INSERT INTO {target}({','.join(columns)}) VALUES({placeholders}) "
         f"ON CONFLICT(raw_id) DO UPDATE SET {updates}",
         tuple(values[column] for column in columns),
     )
-    connection.execute("DELETE FROM unpriced_usage_events WHERE raw_id=?", (event.raw_id,))
-    return not existed
+    connection.execute(f"DELETE FROM {opposite} WHERE raw_id=?", (event.raw_id,))
+    return existing is None
+
+
+def upsert_usage_event(connection: sqlite3.Connection, event: UsageEvent) -> bool:
+    return _upsert_event_row(connection, event, target="usage_events", opposite="unpriced_usage_events")
 
 
 def upsert_cost_bucket(connection: sqlite3.Connection, bucket: ProviderCostBucket) -> bool:
@@ -2656,25 +2630,7 @@ def upsert_cost_bucket(connection: sqlite3.Connection, bucket: ProviderCostBucke
 
 
 def upsert_unpriced_event(connection: sqlite3.Connection, event: UnpricedUsageEvent) -> bool:
-    values = asdict(event)
-    values["occurred_epoch_us"] = _event_epoch(event.occurred_at)
-    columns = tuple(values)
-    existing = connection.execute(
-        f"SELECT {','.join(columns)} FROM unpriced_usage_events WHERE raw_id=?", (event.raw_id,)
-    ).fetchone()
-    existed = existing is not None
-    if _same_content(existing, values):
-        connection.execute("DELETE FROM usage_events WHERE raw_id=?", (event.raw_id,))
-        return False
-    placeholders = ",".join("?" for _ in columns)
-    updates = ",".join(f"{column}=excluded.{column}" for column in columns if column != "raw_id")
-    connection.execute(
-        f"INSERT INTO unpriced_usage_events({','.join(columns)}) VALUES({placeholders}) "
-        f"ON CONFLICT(raw_id) DO UPDATE SET {updates}",
-        tuple(values[column] for column in columns),
-    )
-    connection.execute("DELETE FROM usage_events WHERE raw_id=?", (event.raw_id,))
-    return not existed
+    return _upsert_event_row(connection, event, target="unpriced_usage_events", opposite="usage_events")
 
 
 def upsert_quota(
@@ -2866,29 +2822,6 @@ def record_pricing_gap(
         """,
         (model_key, source, occurred_at, occurred_at, raw_id),
     )
-
-
-def read_opencode_progress(
-    connection: sqlite3.Connection, *, session_id: str, provider_id: str
-) -> dict | None:
-    row = connection.execute(
-        "SELECT input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, "
-        "reasoning_tokens, cost_usd, model_id, observed_at "
-        "FROM opencode_session_progress WHERE session_id=? AND provider_id=?",
-        (session_id, provider_id),
-    ).fetchone()
-    if row is None:
-        return None
-    return {
-        "input_tokens": row[0],
-        "cached_input_tokens": row[1],
-        "cache_write_tokens": row[2],
-        "output_tokens": row[3],
-        "reasoning_tokens": row[4],
-        "cost_usd": row[5],
-        "model_id": row[6],
-        "observed_at": row[7],
-    }
 
 
 def write_opencode_progress(

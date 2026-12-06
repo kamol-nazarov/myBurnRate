@@ -27,6 +27,29 @@ class SampleLimit(LocationError):
     pass
 
 
+def _lstat_reparse(path):
+    """Return ``(fail_closed, stat_result_or_none)`` for Windows reparse checks."""
+    if os.name != "nt":
+        return False, None
+    try:
+        target = os.fspath(path)
+    except (TypeError, ValueError):
+        return True, None
+    try:
+        return False, os.lstat(target)
+    except OSError as exc:
+        if _long_path_error(exc, target) and not str(target).startswith("\\\\?\\"):
+            try:
+                return False, os.lstat(_extended_path(target))
+            except FileNotFoundError:
+                return False, None
+            except (OSError, ValueError):
+                return True, None
+        return (False, None) if isinstance(exc, FileNotFoundError) else (True, None)
+    except ValueError:
+        return True, None
+
+
 def is_junction(path) -> bool:
     """True when ``path`` is a Windows reparse point, or cannot be inspected.
 
@@ -35,28 +58,9 @@ def is_junction(path) -> bool:
     paths (``FileNotFoundError``) return ``False``; any other ``OSError`` or
     ``ValueError`` fails closed (returns ``True``) so callers skip the entry.
     """
-    if os.name != "nt":
-        return False
-    try:
-        target = os.fspath(path)
-    except (TypeError, ValueError):
-        return True
-    try:
-        info = os.lstat(target)
-    except OSError as exc:
-        if _long_path_error(exc, target) and not str(target).startswith("\\\\?\\"):
-            try:
-                info = os.lstat(_extended_path(target))
-            except FileNotFoundError:
-                return False
-            except (OSError, ValueError):
-                return True
-        elif isinstance(exc, FileNotFoundError):
-            return False
-        else:
-            return True
-    except ValueError:
-        return True
+    fail, info = _lstat_reparse(path)
+    if info is None:
+        return fail
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     try:
         return bool(info.st_file_attributes & reparse)
@@ -72,43 +76,72 @@ def is_name_surrogate(path) -> bool:
     (``FileNotFoundError``) return ``False``; any other ``OSError``,
     ``ValueError``, or unreadable reparse metadata fails closed (``True``).
     """
-    if os.name != "nt":
-        return False
-    try:
-        target = os.fspath(path)
-    except (TypeError, ValueError):
-        return True
-    try:
-        info = os.lstat(target)
-    except OSError as exc:
-        if _long_path_error(exc, target) and not str(target).startswith("\\\\?\\"):
-            try:
-                info = os.lstat(_extended_path(target))
-            except FileNotFoundError:
-                return False
-            except (OSError, ValueError):
-                return True
-        elif isinstance(exc, FileNotFoundError):
-            return False
-        else:
-            return True
-    except ValueError:
-        return True
+    fail, info = _lstat_reparse(path)
+    if info is None:
+        return fail
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     try:
-        attrs = info.st_file_attributes
-    except AttributeError:
+        if not (info.st_file_attributes & reparse):
+            return False
+        return bool(info.st_reparse_tag & 0x20000000)
+    except (AttributeError, TypeError):
         return True
-    if not (attrs & reparse):
+
+
+def is_plain_dir(path: Path) -> bool:
+    """True when ``path`` is a real local directory (not a symlink or junction)."""
+    try:
+        return not path.is_symlink() and not is_junction(path) and path.is_dir()
+    except OSError:
         return False
+
+
+def is_plain_file(path: Path) -> bool:
+    """True when ``path`` is a real local regular file (not a symlink or junction)."""
     try:
-        tag = info.st_reparse_tag
-    except AttributeError:
-        return True
+        return not path.is_symlink() and not is_junction(path) and path.is_file()
+    except OSError:
+        return False
+
+
+def slug_from_name(
+    raw: str, *, prefixes: tuple[str, ...] = (), fallback: str = "profile"
+) -> str:
+    name = raw.lower()
+    for prefix in prefixes:
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+            break
+    else:
+        name = name.lstrip(".")
+    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:24].strip("-")
+    return slug or fallback
+
+
+def label_from_slug(
+    slug: str, *, fallback: str = "Profile", numeric_prefix: bool = False
+) -> str:
+    if numeric_prefix and slug.isdigit():
+        return f"Profile {slug}"
+    return " ".join(part.capitalize() for part in slug.split("-") if part) or fallback
+
+
+def scan_profile_candidates(
+    home: Path, environ, glob_pattern: str, extra_env: str
+) -> list[Path]:
+    found: list[Path] = []
     try:
-        return bool(tag & 0x20000000)
-    except TypeError:
-        return True
+        for entry in sorted(home.glob(glob_pattern)):
+            if is_plain_dir(entry):
+                found.append(entry)
+    except OSError:
+        pass
+    for raw in str(environ.get(extra_env) or "").split(os.pathsep):
+        if raw.strip():
+            path = Path(raw.strip()).expanduser()
+            if is_plain_dir(path):
+                found.append(path)
+    return found
 
 
 def _lstat_existing(path):
@@ -640,12 +673,7 @@ class Inspector:
                             raise LocationError("The database has an incompatible source schema.")
                         # Metadata-only columns; no prompts, projections or credential documents.
                         column = meta.columns[0]
-                        predicate = ""
-                        if source == "opencode_local":
-                            predicate = " WHERE COALESCE(tokens_input,0)+COALESCE(tokens_output,0)>0"
-                        elif source == "zcode_local":
-                            predicate = " WHERE status='completed' AND COALESCE(input_tokens,0)+COALESCE(output_tokens,0)>0"
-                        usable |= db.execute(f'SELECT "{column}" FROM "{meta.table}"{predicate} LIMIT 1').fetchone() is not None
+                        usable |= db.execute(f'SELECT "{column}" FROM "{meta.table}" LIMIT 1').fetchone() is not None
                 else:
                     with file.open("rb") as handle:
                         sample = handle.read(131072)
@@ -682,18 +710,10 @@ class Inspector:
                             recognized |= row.get("role") in {"user", "assistant", "system"}
                             usable |= bool(reduce_records([row])[0])
                         elif source == "grok_local":
-                            from spend_app.adapters.grok_native import reduce_updates, signal_row
+                            from spend_app.adapters.grok_native import reduce_updates
                             from spend_app.adapters.grok_records import reduce_records
                             recognized |= "msg" in row and "sid" in row or isinstance(row.get("params"), dict)
                             usable |= bool(reduce_updates([row])[0] or reduce_records([row])[0])
-                            if file.name == "signals.json":
-                                from datetime import datetime, UTC
-                                recognized = "totalTokens" in row
-                                if recognized:
-                                    try:
-                                        usable |= signal_row(row, file.parent.name, datetime.now(UTC)).unclassified_tokens > 0
-                                    except ValueError:
-                                        raise LocationError("Incompatible Grok signal metadata.") from None
                     if not recognized:
                         raise LocationError("The sample is not a supported usage log.")
                 if found >= 3:

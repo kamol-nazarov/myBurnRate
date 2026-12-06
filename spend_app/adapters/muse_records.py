@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 
 from spend_app.adapters.local_common import project_name
 from spend_app.adapters.common import UsageRow, stable_id
-from spend_app.adapters.opencode_schema import count
+from spend_app.adapters.local_common import count
 from spend_app.source_health import quarantine
 from spend_app.timeutil import parse_utc
 

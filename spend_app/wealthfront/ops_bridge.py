@@ -15,7 +15,7 @@ from uuid import uuid4
 from spend_app.error_codes import format_error
 from spend_app.native_desktop import DesktopError
 from spend_app.native_onboarding import build_setup_scan_data
-from spend_app.wealthfront import _wf_attr
+from spend_app.wealthfront import _wf_attr, _win32_dll
 from spend_app.wealthfront.clipboard import (
     _demo_freshness,
     _demo_health,
@@ -30,25 +30,19 @@ LOGGER = logging.getLogger("spend_app.wealthfront_window")
 
 def _win32_resize_user32():
     """Return a private ``user32`` WinDLL handle with explicit 64-bit resize prototypes."""
-    import ctypes
     from ctypes import wintypes
 
-    # Preserve compatibility with Windows unit tests that monkeypatch ctypes.windll.
-    windll = getattr(ctypes, "windll", None)
-    loader = getattr(ctypes, "LibraryLoader", None)
-    if windll is not None and loader is not None and not isinstance(windll, loader):
-        return windll.user32
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.ReleaseCapture.argtypes = []
-    user32.ReleaseCapture.restype = wintypes.BOOL
-    user32.PostMessageW.argtypes = [
-        wintypes.HWND,
-        wintypes.UINT,
-        wintypes.WPARAM,
-        wintypes.LPARAM,
-    ]
-    user32.PostMessageW.restype = wintypes.BOOL
+    user32, is_private = _win32_dll("user32")
+    if is_private:
+        user32.ReleaseCapture.argtypes = []
+        user32.ReleaseCapture.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.PostMessageW.restype = wintypes.BOOL
     return user32
 
 
@@ -105,14 +99,15 @@ class _OpsBridgeMixin:
 
     # -- H11 settings ------------------------------------------------------
 
-    def _ensure_ready(self) -> None:
+    def _ensure_ready(self):
         with self._lock:
-            if self._demo or self._service_ready:
-                return
             client = self._client
+            if self._demo or self._service_ready:
+                return client
         client.ensure_service()
         with self._lock:
             self._service_ready = True
+        return client
 
     @staticmethod
     def _h11_error(exc: BaseException, fallback_code: str = "APP-901") -> dict:
@@ -430,8 +425,6 @@ class _OpsBridgeMixin:
     def get_diagnostics_data(self) -> dict:
         with self._lock:
             demo = self._demo
-            client = self._client
-            need_ensure = not self._service_ready
         if demo:
             return {
                 "ok": True,
@@ -440,10 +433,7 @@ class _OpsBridgeMixin:
                 "pendingRevokeCount": 0,
             }
         try:
-            if need_ensure:
-                client.ensure_service()
-                with self._lock:
-                    self._service_ready = True
+            client = self._ensure_ready()
             health = self._safe_request("/api/spend/health", client=client)
             freshness = self._safe_request("/api/spend/freshness", client=client)
             if health is None and freshness is None:
@@ -470,16 +460,11 @@ class _OpsBridgeMixin:
     def get_week_share_data(self, machine: str = "all") -> dict:
         with self._lock:
             demo = self._demo
-            client = self._client
-            need_ensure = not self._service_ready
         if demo:
             return {"ok": True, "week": _wf_attr("_demo_week_share", _demo_week_share)()}
         use_machine = machine or "all"
         try:
-            if need_ensure:
-                client.ensure_service()
-                with self._lock:
-                    self._service_ready = True
+            client = self._ensure_ready()
             data = client.request(
                 "/api/spend/share/week?" + urlencode({"machine": use_machine})
             )
@@ -492,15 +477,10 @@ class _OpsBridgeMixin:
     def get_setup_check(self) -> dict:
         with self._lock:
             demo = self._demo
-            client = self._client
-            need_ensure = not self._service_ready
         if demo:
             return {"ok": True, "check": {"plans": {"active": [], "suggestions": []}}}
         try:
-            if need_ensure:
-                client.ensure_service()
-                with self._lock:
-                    self._service_ready = True
+            client = self._ensure_ready()
             data = self._safe_request("/api/setup/check", client=client)
             if not isinstance(data, dict):
                 return {"ok": False, "error": "Setup check unavailable."}
@@ -513,15 +493,10 @@ class _OpsBridgeMixin:
     def _request_plan_settings(self, path: str, body: dict | None = None) -> dict:
         with self._lock:
             demo = self._demo
-            client = self._client
-            need_ensure = not self._service_ready
         if demo:
             return {"ok": False, "error": "Plan settings are unavailable in sample data."}
         try:
-            if need_ensure:
-                client.ensure_service()
-                with self._lock:
-                    self._service_ready = True
+            client = self._ensure_ready()
             response = client.request(path) if body is None else client.request(path, body)
             if body is None and (
                 not isinstance(response.get("plans"), list)

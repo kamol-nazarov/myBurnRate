@@ -63,14 +63,11 @@ def _win32_user32():
     """Return a private ``user32`` WinDLL handle with explicit 64-bit HWND prototypes."""
     import ctypes
     from ctypes import wintypes
+    from spend_app.wealthfront import _win32_dll
 
-    # Preserve compatibility with Windows unit tests that monkeypatch ctypes.windll.
-    windll = getattr(ctypes, "windll", None)
-    loader = getattr(ctypes, "LibraryLoader", None)
-    if windll is not None and loader is not None and not isinstance(windll, loader):
-        return windll.user32
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32, is_private = _win32_dll("user32")
+    if not is_private:
+        return user32
     user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.FindWindowW.restype = wintypes.HWND
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -106,13 +103,11 @@ def _win32_kernel32():
     """Return a private ``kernel32`` WinDLL handle with explicit 64-bit HANDLE prototypes."""
     import ctypes
     from ctypes import wintypes
+    from spend_app.wealthfront import _win32_dll
 
-    windll = getattr(ctypes, "windll", None)
-    loader = getattr(ctypes, "LibraryLoader", None)
-    if windll is not None and loader is not None and not isinstance(windll, loader):
-        return windll.kernel32
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32, is_private = _win32_dll("kernel32")
+    if not is_private:
+        return kernel32
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.GetExitCodeProcess.argtypes = [

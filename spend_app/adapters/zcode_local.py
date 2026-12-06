@@ -27,8 +27,8 @@ import json
 import sqlite3
 from pathlib import Path
 
-from spend_app.adapters.common import UsageRow, persist_rows, stable_id
-from spend_app.adapters.local_common import optional_number, parse_millis, sqlite_read_only, project_name
+from spend_app.adapters.common import UsageRow, persist_rows
+from spend_app.adapters.local_common import optional_number, sqlite_read_only
 from spend_app.pricing import PricingEngine
 
 
@@ -38,12 +38,6 @@ TOOL_KEY = "zcode"
 
 def canonical_model(model: object) -> str:
     return "zcode:" + (str(model or "unknown").strip().lower() or "unknown")
-
-
-def _project_name(value: object) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    return project_name(value)
 
 
 def _reasoning_tokens(value: object, raw_usage: object) -> int | None:

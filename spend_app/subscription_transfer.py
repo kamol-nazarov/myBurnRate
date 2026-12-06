@@ -12,6 +12,7 @@ from spend_app.plan_service import (
     FIELDS,
     PlanConflict,
     PlanError,
+    TERM_FIELDS as _TERM_FIELDS,
     _validate_overlap,
     iso_date,
     list_plans,
@@ -19,7 +20,6 @@ from spend_app.plan_service import (
 )
 
 _STORE_KEY = "subscription_store.v1"
-_TERM_FIELDS = ("name", "tool_key", "amount_usd", "cadence", "start_date", "end_date")
 _REQUEST_LIMIT = 65536
 
 

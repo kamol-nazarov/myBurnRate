@@ -1,159 +1,132 @@
-# Pricing
+# Pricing, Plans & Value
 
-BURNRATE never invents a dollar amount. Every figure is billed-exact, a published-rate equivalent, operator-configured subscription proration, a labeled forecast, or unavailable.
+myBurnRate never invents a dollar amount. Every displayed figure is billed-exact, a published-rate equivalent (`≈`), operator-configured subscription proration, a labeled forecast, or unavailable (`—`).
 
-Runtime authority is the packaged YAML under `pricing/`, applied by `PricingEngine`. Cards are effective-dated. `effective_to` is exclusive (`when < effective_to`).
+Runtime authority is the packaged effective-dated YAML catalog under `pricing/`, evaluated by `PricingEngine` (`effective_to` is exclusive: `when < effective_to`).
 
 ## Methodology
 
-One rule produces every token count and every API-rate value (the HUD's "today", burn rate, the weekly card, the dashboard):
+One rule produces every token count and API-equivalent dollar figure across the HUD, hero total, burn rate, weekly share card, and analytics:
 
-1. **Unit: one model request.** Claude Code and Codex record a request each; OpenCode records a step; Grok Build records each model call in `unified.jsonl` and each completed turn in `updates.jsonl`. A Grok turn counts once: the per-call lines it covers are dropped, and calls from a turn that never completed (the CLI was stopped, or the turn is still running) stay counted on their own.
-2. **Tokens = fresh input + cache reads + cache writes + output.** Reasoning counts once, inside output: Claude, Codex and Grok already include it there; OpenCode Go and the DeepSeek API report it apart, so it is added.
-3. **Value = the provider's published API list price for that request,** from the rate cards, with every modifier the provider publishes and the logs let us apply: long-context tiers per request (OpenAI over 272K, xAI from 200K, Claude Haiku 5.5 over 100K), cache-write durations, and peak hours (DeepSeek V4.1 Flash and V4 Pro, 01:00–04:00 and 06:00–10:00 UTC on weekdays).
-4. **A provider's own charge for a request wins over the card.** That is OpenRouter's billed cost through Traycer, the admin APIs' cost reports, and Grok Build's `costUsdTicks` (1 USD = 10^10 ticks), which is Grok Build's sum of each call at xAI's list price. A Grok turn adds several calls together, so this charge is its only exact price; the card applied to the summed prompt would put the whole turn on the long-context tier.
-5. **A tool's own estimate never outranks a card.** OpenCode's per-step `cost` is computed by OpenCode from its local model table, without peak hours. It is used only for a model with no card and complete token telemetry.
-6. **Missing token components are not zero.** Incomplete observations retain their measured tokens, but their computed value is unavailable: an unknown cache split cannot be charged as entirely fresh input. An authoritative reported charge remains usable. If other observations have reliable values, their subtotal is a floor (`≥`); if none do, the amount is unavailable (`—`). A measured zero remains `$0`.
-7. **Totals and breakdowns use the same observations.** A previously unpriced observation is revalued when an effective rate becomes available, including repository and weekly tool breakdowns. Cache reads and one-hour cache writes are subsets, counted once in token totals.
-8. **Time.** A request belongs to the instant it finished; "today" starts at local midnight. Rolling durations use elapsed UTC time, so a rolling day is always 24 hours while a local calendar day can be 23 or 25 hours.
+1. **Unit = one model request.** Claude Code and Codex record one request each; OpenCode records a step; Grok Build records per-call lines in `unified.jsonl` and completed turns in `updates.jsonl` (covered calls fold into the completed turn so each request counts once; incomplete turns keep their call rows).
+2. **Tokens = fresh input + cache reads + cache writes + output.** Reasoning counts once inside output: Claude, Codex, and Grok already include it there; OpenCode Go and DeepSeek report it separately, so it is added. Cache reads and 1-hour cache writes are subsets, never added twice.
+3. **Value = published API list price effective when the request ran,** applying every published modifier supported by telemetry: long-context tiers per request (OpenAI > 272K, xAI ≥ 200K, Meta Muse Ember > 200K, Claude Haiku 5.5 > 100K), 5-minute vs. 1-hour cache-write rates, and weekday UTC peak hours (DeepSeek V4.1 Flash and V4 Pro: 01:00–04:00 and 06:00–10:00 UTC, Monday–Friday).
+4. **Authoritative provider charge wins over the card.** OpenRouter's billed cost through Traycer, OpenAI/Anthropic admin cost reports, and Grok Build's `costUsdTicks` (1 USD = `10^10` ticks, summed per call by Grok Build before turn aggregation) take precedence over re-pricing the summed turn.
+5. **A tool's own local estimate never outranks a card.** OpenCode's per-step `cost` omits peak hours and is used only when no YAML card exists and token telemetry is complete.
+6. **Missing components are never zero.** Incomplete observations retain measured tokens while computed value stays unavailable (an unknown cache split is never billed as fresh input). When other events in the window have reliable values, the subtotal renders as a known floor (`≥`); when none do, it renders as `—`. A genuine measured zero remains `$0`.
+7. **Revaluation & time boundaries.** Adding a dated price card revalues previously unpriced events automatically across totals, models, and repo breakdowns. A request belongs to its completion instant; "Today" starts at local midnight (`SPEND_TIMEZONE`), whereas rolling windows use elapsed UTC seconds.
 
-The 2026-10-26 reconciliation that set these rules: [burnrate-pricing-reconciliation-oct26.md](burnrate-pricing-reconciliation-oct26.md).
+## Exact, derived, unpriced & `$0`
 
-## Price cards
-
-Each file declares `provider`, `exactness` (`exact` or `derived`), and a list of rows:
-
-| Field | Role |
-| --- | --- |
-| `model_key` | Canonical id (and optional `aliases`) |
-| `input_per_mtok` / `cached_input_per_mtok` / `cache_write_per_mtok` / `cache_write_1h_per_mtok` / `output_per_mtok` | USD per million tokens |
-| `long_context_threshold` plus input/output multipliers | Optional; inclusive or exclusive per provider rules |
-| `peak_hours_utc` / `peak_weekdays` / `peak_multiplier` | Optional time-of-day pricing: half-open UTC hour ranges (`[[1, 4], [6, 10]]`), weekday names, and the multiplier on every token class |
-| `effective_from` / `effective_to` | UTC instants |
-| `source_url` | `https://` citation |
-| `source_policy` | `official` (default) or `owner-asserted` (derived only) |
-
-`source_url` must be HTTPS. Official-host prefixes include:
-
-- `https://developers.openai.com/`
-- `https://platform.claude.com/`
-- `https://cursor.com/`
-- `https://docs.x.ai/`
-- `https://docs.z.ai/`
-- `https://ai.google.dev/`
-- `https://opencode.ai/`
-- `https://api-docs.deepseek.com/`
-- `https://openrouter.ai/` (OpenRouter’s own listings, for OpenRouter traffic only)
-
-Third-party aggregator pages are **not** invoice authority for another provider’s bill. Requesty is forbidden as a rate source: it must not appear in `pricing/*.yaml` or `reference_rates.py`.
-
-## Exact vs derived vs unpriced
-
-Invoice-exact spend (`usage_events.is_exact = 1`) requires both:
+Invoice-exact spend (`usage_events.is_exact = 1`) requires **both**:
 
 1. `source` in `codex_local`, `openai_admin`, `claude_local`, `anthropic_admin`
 2. A matching YAML card with `exactness: exact`
 
-Everything else that can be priced is **derived** (dashboard `≈`). OpenRouter session cost and Z.AI credits are stored as observed numbers where the adapter has them, but computed spend still follows the YAML card’s exactness.
+Everything else priced from a card is **derived** (`≈` — a published-rate equivalent, not a bill). Owner-asserted cards (such as Codex preview/auto-review IDs without an official price page yet) must set `exactness: derived`, `source_policy: owner-asserted`, and a `source_note`.
 
-| State | Behavior |
+| State | Display & behavior |
 | --- | --- |
 | Priced + exact source + exact card | Plain currency |
-| Priced + derived card | `≈` published-rate equivalent, not a bill |
-| Unpriced model | Row goes to `unpriced_usage_events`; spend is not invented |
-| Incomplete token classes | Computed value, cache rate and savings stay unavailable; authoritative reported charges remain usable |
-| Promo window ended | Model becomes unpriced until a new dated revision is added |
+| Priced + derived card | `≈` published-rate equivalent |
+| Mixed priced + unpriced / incomplete | Partial known subtotal (`≥`) with unpriced models named |
+| Unpriced model / expired promo window | Stored in `unpriced_usage_events`; spend stays `—` (never `$0`) |
+| Measured zero (priced model, 0 tokens or genuine `$0` card) | `$0` |
 
-`$0` means “measured zero,” never “we do not know.” The UI uses `—` for unknown.
-
-Diagnostics report separate reasons for an unidentified model, no current verified
-rate, a missing historical rate interval, incomplete token components, and invalid
-usage timestamps. The report follows the current cards rather than old ingest-time
-gap records, so a verified new card can resolve a warning without reimporting usage.
-
-For a read-only audit of all recorded model IDs:
+Run a read-only audit of all recorded model IDs and historical rate coverage:
 
 ```powershell
 python -m spend_app.pricing_audit --database "C:\path\to\spend.db"
 ```
 
-The JSON includes current and historical rate coverage plus component availability.
-The command never initializes or migrates the database, contacts a provider, or
-fills an unknown price. A model having a card does not prove its telemetry is
-complete or its historical dates are covered.
+The audit never migrates the database, calls a network endpoint, or fills in an unknown price.
 
-Owner-asserted cards (for example Codex auto-review when OpenAI has not published a page) must be `exactness: derived` and carry a `source_note`. They always render `≈`.
+## What each money field & cache metric means
 
-## What each money field means
-
-| Field | Includes | Does not |
+| Field | Includes | Excludes |
 | --- | --- | --- |
-| Priced / billed-exact | YAML cost for exact sources | Subscriptions, forecasts |
-| Published-rate / API-equivalent | YAML cost for derived sources | Subscription proration |
-| Usage value / today / burn rate | Priced + published-rate usage value | Subscription daily cost; do not read this as an invoice |
-| Effective cost per million tokens | Measured token classes with reliable pricing coverage | Unpriced tokens; subscriptions |
-| Cache savings | Per-event no-cache counterfactual | Blended cache-hit × list price |
-| Forecast | Labeled projection | Complete if pricing is incomplete — then it is a known-spend floor |
+| **Billed-exact / published-rate value** | YAML-priced or provider-billed usage | Subscription fees, forecasts |
+| **Today / burn rate / usage value** | Exact + published-rate equivalent usage | Subscription proration (not an invoice) |
+| **Effective cost / 1M tokens** | Measured token classes with reliable pricing | Unpriced tokens, subscriptions |
+| **Cache hit rate** | `cache_read_input / total_input` (writes and output excluded) | Incomplete telemetry (renders `—`, never estimated) |
+| **Cache savings** | Per-event no-cache counterfactual minus actual cached-input cost | Blended averages; renders `—` if any cached event is unpriced or incomplete |
+| **Forecast** | Labeled projection from paced usage | Complete projection when pricing is incomplete (becomes a known-spend floor) |
 
-## Cache hit and cache savings
+Anthropic 5-minute and 1-hour cache writes use separate YAML rates when reported. OpenAI cache writes follow the 1.25× uncached-input convention. Providers with no separately billed cache-write class store `0` ("not billed", not "unknown").
 
-Cache hit rate = measured cache-read input ÷ measured total input. Writes and output are not in the denominator. If any contributing event has incomplete telemetry, the rate is unavailable rather than estimated.
+## Packaged price cards
 
-Cache savings reprices each event with the same total input and output but **zero cache reads**, then subtracts the actual cached-input price. That is the no-cache counterfactual.
+Each file under `pricing/` declares `provider`, `exactness`, and effective-dated rows with an HTTPS `source_url` from an official provider host (third-party aggregators are not rate authorities; Requesty is forbidden).
 
-If **any** cached event in the window is unpriced or `telemetry_complete = 0`, savings is **unavailable** (`—`), not a smaller complete-looking number.
+| File | Exactness | Typical coverage |
+| --- | --- | --- |
+| `pricing/openai.yaml` | exact | Codex Desktop, OpenAI Admin |
+| `pricing/anthropic.yaml` | exact | Claude Code, Anthropic Admin |
+| `pricing/openai-auto-review.yaml` | derived *(owner-asserted)* | Codex auto-review IDs without a published price page |
+| `pricing/openai-daybreak.yaml` | derived *(owner-asserted)* | Codex CLI Daybreak preview ID |
+| `pricing/deepseek.yaml` | derived | DeepSeek API (incl. weekday UTC `peak_hours_utc` 2× on V4.1 Flash / V4 Pro) |
+| `pricing/google.yaml` | derived | Antigravity Gemini API-equivalent (`ai.google.dev`) |
+| `pricing/inception.yaml` | derived | Inception Mercury models |
+| `pricing/meta.yaml` | derived | Muse Code (`dev.meta.ai`, incl. >200K long-context tier) |
+| `pricing/opencode-go.yaml` | derived | OpenCode Go & Go Plus (incl. DeepSeek peak hours) |
+| `pricing/openrouter.yaml` | derived | OpenRouter-listed models; promo rows close on `effective_to` |
+| `pricing/xai.yaml` | derived | SuperGrok / Grok Build at published xAI API rates |
+| `pricing/zai.yaml` | derived | OpenCode / ZCode Z.AI Coding Plan (credits ≠ invoice USD) |
+| `pricing/cursor.yaml` | derived | Legacy backup compatibility only (Cursor is no longer collected) |
 
-Anthropic 5-minute vs 1-hour cache writes use distinct YAML rates when the harness reports them. OpenAI cache writes follow the published 1.25× uncached-input convention on the official cards. Providers that list no cache-write fee store `0`, which is “not billed,” not “unknown.”
+Rates change; read each YAML file's `source_url` for current published numbers.
 
-## Subscriptions
+## Configured subscriptions
 
-There is no seeded household plan table. `burnrate init` leaves `subscriptions` empty.
+Fresh `burnrate init` creates no seeded subscriptions. Manage plans in the desktop app (**Settings → Plans** or **Manage** on the Plans card) or via the CLI:
 
 ```powershell
 burnrate subscription add --tool-key claude-code --name "Claude Code" --amount-usd 20 --cadence monthly --start-date 2026-09-01
 burnrate subscription list
+burnrate subscription apply --json '{"action": ...}'
 ```
 
-Cadences: `monthly`, `quarterly`, `annual`. Daily cost is `amount_usd / days in that period` (calendar month, calendar quarter, 365/366). That number is **your** amortization, not a provider invoice, and it is excluded from API-equivalent fields.
+- **Effective-dated nonoverlapping terms:** Every logical plan has an ID, version, and nonoverlapping terms. `start_date` and `end_date` (last active day) are both **inclusive**: a new term starting Sep 15 closes its predecessor on Sep 14; ending a plan today moves it to **Ended plans** while keeping charges through today.
+- **Change price vs. Correct:** Use **Change price** for a real price change going forward (preserves earlier terms). Use **Correct** to fix a historical typo after reviewing the server-generated before/after preview and affected-day count. Permanent deletion is intentionally unavailable; stale edits receive a conflict until reloaded.
+- **Not a provider cancellation:** Ending a plan in myBurnRate never cancels your subscription with the vendor. Pay-as-you-go balances (OpenRouter, DeepSeek) set `is_payg=1` and never invent a plan cap.
+- **Hub plan adoption:** Signing in to a hub imports each dated local plan once so the hub owns the shared plan history. Subsequent sign-ins preserve hub edits and refresh linked local copies.
 
-PAYG remaining-credit cards (OpenRouter) must not look like a plan allowance: `is_payg = 1`, no invented cap.
+## Plans and value
 
-## Forecasts
+Plans & Value (`/api/subscriptions/value` and the desktop Plans tab) places **calendar-prorated configured plan cost** beside **API-equivalent reference usage** over the exact same half-open UTC interval `[start_utc, end_utc)` in `SPEND_TIMEZONE`:
 
-Forecasts are labeled as forecasts. Method text names the basis (for example month-to-date published-rate equivalent). Incomplete pricing cannot produce a complete projection.
+- **`this_month`:** Local month-start (`00:00` on the 1st) through `asOf` (month-to-date, never mixed with a full-month plan fee).
+- **`last_month`:** Full previous local calendar month.
 
-## Packaged cards (v0.1)
+### Proration & grouping rules
 
-| File | Exactness | Typical use |
-| --- | --- | --- |
-| `pricing/openai.yaml` | exact | Codex Desktop / OpenAI admin |
-| `pricing/anthropic.yaml` | exact | Claude Code / Anthropic admin |
-| `pricing/openai-auto-review.yaml` | derived, owner-asserted | Codex auto-review when no official page exists |
-| `pricing/openai-daybreak.yaml` | derived, owner-asserted | Codex CLI Daybreak preview id (Sol rates until OpenAI publishes a page) |
-| `pricing/cursor.yaml` | derived | Cursor model rates, kept only so an older backup can still be read; Cursor usage is no longer collected or counted |
-| `pricing/google.yaml` | derived | Antigravity Gemini API-equivalent; not an Antigravity bill |
-| `pricing/xai.yaml` | derived | SuperGrok / Grok Build at published xAI API rates |
-| `pricing/zai.yaml` | derived | OpenCode / ZCode Coding Plan attribution (credits ≠ invoice USD) |
-| `pricing/openrouter.yaml` | derived | OpenRouter-listed models; promo rows close on `effective_to` |
+- **Exact `Decimal` calendar proration:** Each intersecting local day contributes `daily_rate × (overlap_seconds / day_duration_seconds)` using the day's real length across DST transitions (23, 24, or 25 hours). Daily rates divide by actual calendar days in that month, calendar quarter, or year (365/366).
+- **Tool grouping:** Plans sharing inseparable telemetry form **one group** — **OpenCode and ZCode** share canonical tool key `opencode`, and legacy `cursor` plans group into `grok`. Group cost sums contributing accruals; each eligible event is matched to the **union** of active intervals and counted **once**. Usage outside configured plans appears under **Unassigned / no configured plan**.
+- **Reference value exclusions:** Admin/invoice streams (`openai_admin`, `anthropic_admin`, `provider_cost_buckets`), configured plan fees, and unpriced/incomplete events are excluded from the reference-value numerator.
 
-Rates change. Read the YAML `source_url` rather than copying numbers out of this document.
+### Reference-value multiple
 
-Beta.6 recognizes current Cursor model effort/speed identifiers, OpenCode
-sessions whose recorded provider is OpenAI, xAI or Cursor, and ZCode GLM-5.3
-Coding Plan usage. Those remain published-rate equivalents, not subscription
-invoices. DeepSeek Flash and OpenRouter DeepSeek V4.1 Flash remain unpriced:
-their published rates vary by UTC time window, which this date-based card format
-cannot express without inventing a rate for peak traffic.
+$$\text{multiple} = \frac{\text{reference value}}{\text{positive configured accrued group cost}}$$
 
-Antigravity / Gemini attribution cites Google’s published API pricing (`https://ai.google.dev/gemini-api/docs/pricing`), not a third-party listing, and does not treat aggregator cache-write SKUs as Google storage fees. Cursor model rows follow Cursor’s own usage-rate table.
+This shows how recorded API-equivalent consumption compares to the fixed plan price accrued over the **same** interval — it is **not** ROI, cash saved, profit, or a cancel/downgrade recommendation.
 
-Direct xAI has a derived card so diagnostics can say “no telemetry”; there is no ingest adapter.
+| Condition | Display |
+| --- | --- |
+| Complete positive value ÷ complete positive cost | Exact ratio (e.g., `30.00×`) |
+| Partial positive value ÷ complete positive cost | Qualified lower bound (e.g., `≥ 30.00×`) |
+| Zero/missing cost, no priced usage, or incompatible scope | Unavailable with reason — never `∞` or fake `0×` |
 
-## Adding a dated revision
+### Pricing coverage vs. collection evidence
 
-1. Confirm an official `https://` source (or `owner-asserted` + `source_note` for derived-only).
-2. Add a new row with `effective_from` set to the rate-change instant. Close the previous row with exclusive `effective_to`.
-3. Do not silently extend a promo: when the window ends, omit a successor so events become unpriced.
-4. Cover the boundary with a hermetic fixture test. Do not call live pricing endpoints from tests.
+These two signals are never collapsed:
 
-Contributor detail lives in [CONTRIBUTING.md](../CONTRIBUTING.md).
+- **Pricing coverage** asks: of the usage *recorded* for this group, how much could be valued at documented rates (complete, partial with named unpriced models, or unavailable)?
+- **Collection evidence** asks: does source health for the group's relevant tools suggest history was actively captured (fresh, stale, partial, disabled, or failing)? Unrelated source failures never taint another group, and **Last month** collection health is a current snapshot rather than proof of past completeness.
+
+Each group's **"Why this number?"** breakdown lists exact period bounds, contributing plans and accrual math, included tools, unpriced gaps, source freshness, and the multiple formula.
+
+## Adding a dated price revision
+
+1. Confirm an official `https://` source URL (or `source_policy: owner-asserted` + `source_note` for derived-only cards).
+2. Close the previous row with exclusive `effective_to` equal to the new row's `effective_from` (never back-date or silently extend an expired promo).
+3. Add an offline fixture test covering the boundary (see [CONTRIBUTING.md](../CONTRIBUTING.md)).

@@ -15,6 +15,7 @@ from spend_app.capacity_forecast import (
 )
 from spend_app.db import connect_readonly, usage_cache_revision
 from spend_app.native_usage import ORGANIZATION_SOURCES
+from spend_app.pricing import snapshot_pricing
 from spend_app.sync import list_machines
 from spend_app.timeutil import epoch_micros
 
@@ -52,6 +53,50 @@ MODEL_WORDS = {"glm": "GLM", "gpt": "GPT", "oss": "OSS", "deepseek": "DeepSeek",
 WINDOW_LENGTHS = {"5h": timedelta(hours=5), "weekly": timedelta(days=7)}
 
 
+def _fetch_open_lane_burn_rows(
+    connection,
+    capacity: list[dict],
+    *,
+    now: datetime,
+    machine: str,
+    skip_payg: bool = False,
+    require_known_span: bool = False,
+    floor_since: datetime | None = None,
+    memo_tag: str = "",
+) -> tuple[list[tuple[str, str, datetime]], dict[str, list]]:
+    lanes: list[tuple[str, str, datetime]] = []
+    for card in capacity:
+        provider_key = card.get("providerKey") or ""
+        if _burn_tools(provider_key) is None or (skip_payg and card.get("isPayg")):
+            continue
+        for row in card.get("rows") or []:
+            limit_key = row.get("limitKey") or ""
+            if require_known_span and _window_span(limit_key) not in WINDOW_LENGTHS:
+                continue
+            start = _window_start(limit_key, row.get("resetsAt"))
+            if start is not None and start <= now < aggregate._parse(row["resetsAt"]):
+                lanes.append((provider_key, limit_key, start))
+    if not lanes:
+        return [], {}
+    since = min(start for *_, start in lanes)
+    if floor_since is not None:
+        since = min(since, floor_since)
+    tools = tuple(sorted({tool for provider_key, *_ in lanes for tool in _burn_tools(provider_key)}))
+    cutoff = max(since, now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1))
+    key = (
+        aggregate._connection_identity(connection),
+        *( (memo_tag,) if memo_tag else () ),
+        machine,
+        tools,
+        since,
+        cutoff,
+        _usage_fingerprint(connection, since, cutoff),
+    )
+    settled = aggregate._memo("hud_burn_rows", key, lambda: _burn_rows(connection, tools, since, cutoff, machine))
+    recent = _burn_rows(connection, tools, cutoff, now, machine)
+    return lanes, {tool: settled[tool] + recent[tool] for tool in tools}
+
+
 def lane_usage_pace(connection, capacity: list[dict], *, now: datetime, machine: str = "all") -> dict[tuple[str, str], dict]:
     """Measured token burn inside each open 5h/weekly window, from local usage records.
 
@@ -61,28 +106,17 @@ def lane_usage_pace(connection, capacity: list[dict], *, now: datetime, machine:
     Settled hours are memoized behind the same row fingerprint window_burn
     uses; only the latest hour is read on each poll.
     """
-    lanes = []
-    for card in capacity:
-        provider_key = card.get("providerKey") or ""
-        if _burn_tools(provider_key) is None or card.get("isPayg"):
-            continue
-        for row in card.get("rows") or []:
-            limit_key = row.get("limitKey") or ""
-            if _window_span(limit_key) not in WINDOW_LENGTHS:
-                continue
-            start = _window_start(limit_key, row.get("resetsAt"))
-            if start is not None and start <= now < aggregate._parse(row["resetsAt"]):
-                lanes.append((provider_key, limit_key, start))
+    lanes, rows_by_tool = _fetch_open_lane_burn_rows(
+        connection,
+        capacity,
+        now=now,
+        machine=machine,
+        skip_payg=True,
+        require_known_span=True,
+        memo_tag="pace",
+    )
     if not lanes:
         return {}
-    since = min(start for *_, start in lanes)
-    tools = tuple(sorted({tool for provider_key, *_ in lanes for tool in _burn_tools(provider_key)}))
-    cutoff = max(since, now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1))
-    key = (aggregate._connection_identity(connection), "pace", machine, tools, since, cutoff,
-           _usage_fingerprint(connection, since, cutoff))
-    settled = aggregate._memo("hud_burn_rows", key, lambda: _burn_rows(connection, tools, since, cutoff, machine))
-    recent = _burn_rows(connection, tools, cutoff, now, machine)
-    rows_by_tool = {tool: settled[tool] + recent[tool] for tool in tools}
     hour_ago_us = epoch_micros(now - timedelta(hours=1))
     pace: dict[tuple[str, str], dict] = {}
     for provider_key, limit_key, start in lanes:
@@ -122,6 +156,11 @@ def _last_success_stamp(connection) -> str | None:
     ).fetchone()[0]
 
 
+def _ingest_staleness(last_ingest: str | None, now: datetime) -> tuple[int | None, bool]:
+    age = None if last_ingest is None else max(0, int((now - aggregate._parse(last_ingest)).total_seconds()))
+    return age, age is not None and age > DATA_STALE_AFTER_SECONDS
+
+
 def live_snapshot(settings, *, now: datetime, machine: str = "all") -> dict:
     with connect_readonly(settings.database_path) as connection:
         machines = list_machines(connection, now=now)
@@ -137,12 +176,11 @@ def live_snapshot(settings, *, now: datetime, machine: str = "all") -> dict:
         activity = aggregate._activity_from_rows(
             aggregate._load_activity_rows(connection, machine), {m["id"]: m["name"] for m in machines}
         )
-    last_ingest_age = None if last_ingest is None else max(
-        0, int((now - aggregate._parse(last_ingest)).total_seconds()))
+    last_ingest_age, is_stale = _ingest_staleness(last_ingest, now)
     return {"generatedAt": aggregate._iso(now), "status": "live", "capacity": capacity,
             "activity": activity, "selectedMachine": machine,
             "lastIngestAt": last_ingest, "lastIngestAgeSeconds": last_ingest_age,
-            "stale": last_ingest_age is not None and last_ingest_age > DATA_STALE_AFTER_SECONDS}
+            "stale": is_stale}
 
 
 
@@ -169,9 +207,7 @@ def local_usage_machine(settings, machine: str) -> str:
 
 
 def recorded_usage(settings, pricing, *, now: datetime, machine: str = "all") -> dict:
-    snapshot_fn = getattr(pricing, "snapshot_engine", None)
-    if callable(snapshot_fn):
-        pricing = snapshot_fn()
+    pricing = snapshot_pricing(pricing)
     zone = ZoneInfo(settings.timezone)
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
@@ -189,18 +225,15 @@ def recorded_usage(settings, pricing, *, now: datetime, machine: str = "all") ->
                 continue
             mix.add_event(event)
         repos = repo_breakdown([event for event in recent if event["when"] >= today_start])
-        last_import = connection.execute(
-            "SELECT MAX(finished_at) FROM ingest_runs WHERE status IN ('success','partial')"
-        ).fetchone()[0]
+        last_import = _last_success_stamp(connection)
         capacity = aggregate._capacity_from_rows(
             aggregate._load_quota_rows(connection, now=now), now=now, month_to_date={}
         )
         window_tokens = window_burn(connection, capacity, now=now, today_start=today_start, machine=machine)
-    last_import_age = None if last_import is None else max(
-        0, int((now - aggregate._parse(last_import)).total_seconds()))
+    last_import_age, is_stale = _ingest_staleness(last_import, now)
     return {"generatedAt": aggregate._iso(now), "historyUpdatedAt": last_import,
             "lastIngestAt": last_import, "lastIngestAgeSeconds": last_import_age,
-            "stale": last_import_age is not None and last_import_age > DATA_STALE_AFTER_SECONDS,
+            "stale": is_stale,
             "navigation": {"burnRatePerDay": float(burn) if burn is not None else None,
                            "todayUsd": float(today.usage_value) if today.records and today.usage_value is not None else None,
                            "todayTokens": int(today.tokens) if today.records else 0,
@@ -219,9 +252,7 @@ def week_card(settings, pricing, *, now: datetime, machine: str = "all") -> dict
 
     Totals and tool names only; repository names stay off a card meant for sharing.
     """
-    snapshot_fn = getattr(pricing, "snapshot_engine", None)
-    if callable(snapshot_fn):
-        pricing = snapshot_fn()
+    pricing = snapshot_pricing(pricing)
     start = now - timedelta(days=7)
     with connect_readonly(settings.database_path) as connection:
         parts = aggregate._tracked_value(connection, pricing, start, now, "all", settings.timezone, machine=machine)
@@ -349,29 +380,16 @@ def window_burn(connection, capacity: list[dict], *, now: datetime, today_start:
 
     Weekly lanes also carry today's tokens since local midnight by model.
     """
-    lanes = []
-    for card in capacity:
-        provider_key = card.get("providerKey") or ""
-        if _burn_tools(provider_key) is None:
-            continue
-        for row in card.get("rows") or []:
-            limit_key = row.get("limitKey") or ""
-            start = _window_start(limit_key, row.get("resetsAt"))
-            if start is not None and start <= now < aggregate._parse(row["resetsAt"]):
-                lanes.append((provider_key, limit_key, start))
+    lanes, rows_by_tool = _fetch_open_lane_burn_rows(
+        connection,
+        capacity,
+        now=now,
+        machine=machine,
+        floor_since=today_start,
+    )
     if not lanes:
         return {}
-    since = min(min(start for *_, start in lanes), today_start)
-    tools = tuple(sorted({tool for provider_key, *_ in lanes for tool in _burn_tools(provider_key)}))
-    # Usage before the last full hour rarely changes: reuse it until its own
-    # fingerprint moves (a late spoke sync, a backfill) and read only the
-    # latest hour or two on each poll.
-    cutoff = max(since, now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1))
-    key = (aggregate._connection_identity(connection), machine, tools, since, cutoff,
-           _usage_fingerprint(connection, since, cutoff))
-    settled = aggregate._memo("hud_burn_rows", key, lambda: _burn_rows(connection, tools, since, cutoff, machine))
-    recent = _burn_rows(connection, tools, cutoff, now, machine)
-    return _burn_lanes(lanes, {tool: settled[tool] + recent[tool] for tool in tools}, today_start)
+    return _burn_lanes(lanes, rows_by_tool, today_start)
 
 
 def _usage_fingerprint(connection, start: datetime, end: datetime) -> tuple:

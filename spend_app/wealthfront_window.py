@@ -2,40 +2,23 @@
 
 from __future__ import annotations
 
-import base64
 import importlib
 import json
 import logging
 import math
-import os
 import queue
-import re
-import shutil
-import struct
 import sqlite3
-import sys
-from datetime import UTC, datetime, timedelta
-from uuid import uuid4
-import zlib
 import tempfile
 import threading
 import time
 from pathlib import Path
 from urllib.parse import urlencode
 
-from spend_app import __version__, native_geometry
+from spend_app import __version__, native_geometry, native_glass, native_hotkey, native_recovery
 from spend_app.codex_speed import configured_codex_speed
-from spend_app.error_codes import (
-    HUB_PROTOCOL_VERSION,
-    CodedError,
-    error_message,
-    format_error,
-    map_http_error,
-    map_transport_error,
-)
-from spend_app.redact import redact_hub_urls
-from spend_app.native_alerts import QuotaWatcher
+from spend_app.error_codes import format_error
 from spend_app.native_activation import ActivationListener, signal_running_instance
+from spend_app.native_alerts import QuotaWatcher
 from spend_app.native_autoupdate import UpdateChecker
 from spend_app.native_desktop import (
     PERIOD_LABELS,
@@ -47,23 +30,11 @@ from spend_app.native_desktop import (
 from spend_app.native_links import is_allowed_external_url
 from spend_app.native_onboarding import build_onboarding_data, build_setup_scan_data
 from spend_app.native_prefs import PreferenceStore, store_for
-from spend_app import native_glass, native_hotkey, native_recovery
 from spend_app.native_tray import TrayController, run_on_ui
-from spend_app.opencode_providers import provider_tool_name
-from spend_app.provider_urgency import (
-    PROFILE_FAMILIES,
-    assign_display_rank,
-    build_funds_runway,
-    build_pace,
-    compute_urgency,
-    window_has_current_reading,
-)
 from spend_app.tab_window import (
     PILL_LIMIT_KEY,
     SURFACE_KEY,
     SURFACES,
-    TAB_HEIGHT,
-    TAB_PREFERENCE_KEY,
     SurfaceController,
     TabBridge,
     TabHost,
@@ -74,13 +45,8 @@ from spend_app.tab_window import (
 
 LOGGER = logging.getLogger(__name__)
 
-from spend_app.wealthfront.account_bridge import (  # noqa: F401
-    _CREDENTIAL_UNSET,
-    _AccountBridgeMixin,
-    _StaleOwnerLifecycle,
-)
+from spend_app.wealthfront.account_bridge import _AccountBridgeMixin
 from spend_app.wealthfront.clipboard import (  # noqa: F401
-    _alloc_hglobal,
     _demo_activity,
     _demo_freshness,
     _demo_health,
@@ -97,12 +63,7 @@ from spend_app.wealthfront.fade import (  # noqa: F401
 )
 from spend_app.wealthfront.host import (  # noqa: F401
     _DESKTOP_LOG_MARK,
-    DESKTOP_LOG_NAME,
-    TAB_DARK_BACKGROUND,
-    TAB_FADE_DELAY,
-    TAB_LIGHT_BACKGROUND,
     TAB_WINDOW_TITLE,
-    TRAY_HINT_KEY,
     WindowHost,
     _focus_existing_window,
     _pid_is_alive,
@@ -113,21 +74,10 @@ from spend_app.wealthfront.host import (  # noqa: F401
 )
 from spend_app.wealthfront.ops_bridge import _OpsBridgeMixin
 from spend_app.wealthfront.providers import (  # noqa: F401
-    _MULTI_PRIMARY_KEYS,
-    _SOURCE_DISPLAY_NAMES,
-    ANALYTICS_WINDOW_ALIASES,
     ANALYTICS_WINDOWS,
     EDGE_HITS,
-    LABEL_SEPARATOR,
-    SESSION_KEYS,
-    SHORT_WINDOW_LABELS,
-    WEEKLY_KEYS,
-    WINDOW_TIE_ORDER,
     _clean_window_label,
-    _combine_tool_entries,
-    _compact_count,
     _default_provider_rank,
-    _store_profile_index,
     merge_provider_entries,
     normalize_analytics_window,
     period_for_analytics_window,
@@ -135,13 +85,9 @@ from spend_app.wealthfront.providers import (  # noqa: F401
 from spend_app.wealthfront.theme import (  # noqa: F401
     DARK_BACKGROUND,
     DARK_BORDER,
-    GLASS_ATTRIBUTE,
     HOST_PAGE_METHODS,
     LIGHT_BACKGROUND,
     LIGHT_BORDER,
-    PERSONALIZE_KEY,
-    THEME_ATTRIBUTE,
-    THEME_CHOICES,
     _apply_win11_chrome,
     _set_theme_chrome,
     _set_window_topmost,
@@ -1158,13 +1104,7 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         use_tool = str(tool or "all").strip() or "all"
         use_machine = str(machine or "all").strip() or "all"
         try:
-            with self._lock:
-                client = self._client
-                need_ensure = not self._service_ready
-            if need_ensure:
-                client.ensure_service()
-                with self._lock:
-                    self._service_ready = True
+            client = self._ensure_ready()
             query = urlencode(
                 {"window": use_window, "tool": use_tool, "machine": use_machine}
             )
@@ -1192,13 +1132,7 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         if use_tool:
             params["tool"] = use_tool
         try:
-            with self._lock:
-                client = self._client
-                need_ensure = not self._service_ready
-            if need_ensure:
-                client.ensure_service()
-                with self._lock:
-                    self._service_ready = True
+            client = self._ensure_ready()
             entity = client.request("/api/spend/entity?" + urlencode(params))
             if use_tool and (not isinstance(entity, dict) or entity.get("selectedTool") != use_tool):
                 return {"ok": False, "error": "Detail for this tool profile is unavailable."}
@@ -1210,13 +1144,7 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
 
     def get_settings_data(self) -> dict:
         try:
-            with self._lock:
-                client = self._client
-                need_ensure = not self._service_ready
-            if need_ensure:
-                client.ensure_service()
-                with self._lock:
-                    self._service_ready = True
+            client = self._ensure_ready()
             connections = client.request("/api/connections")
             machines = client.request("/api/machines")
             setup = client.request("/api/setup/state")

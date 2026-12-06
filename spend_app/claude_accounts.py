@@ -21,15 +21,20 @@ Further roots can be listed in ``BURNRATE_CLAUDE_HARNESS_DIRS``.
 
 from __future__ import annotations
 
-from contextlib import closing
 import json
 import os
-import re
-import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from spend_app.connection_paths import (
+    is_plain_dir as _plain_dir,
+    is_plain_file as _plain_state_file,
+    label_from_slug,
+    scan_profile_candidates,
+    slug_from_name,
+)
 
 PRIMARY_KEY = "claude-code"
 PREFIX = "claude-code-"
@@ -37,6 +42,7 @@ EXTRA_DIRS_ENV = "BURNRATE_CLAUDE_ACCOUNT_DIRS"
 HARNESS_DIRS_ENV = "BURNRATE_CLAUDE_HARNESS_DIRS"  # extra harness roots, os.pathsep-separated
 DISCOVERY_TTL_SECONDS = 60
 MAX_HARNESS_CHILDREN = 128
+MAX_HARNESS_SCAN_ENTRIES = 8192
 
 _LOCK = threading.Lock()
 _DISCOVERED: dict = {"at": None, "key": None, "accounts": ()}
@@ -101,32 +107,15 @@ def primary_state_path(home: Path, environ) -> Path:
 
 
 def slug_for(directory: Path) -> str:
-    name = directory.name.lower()
-    name = name[len(".claude-"):] if name.startswith(".claude-") else name.lstrip(".")
-    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:24].strip("-")
-    return slug or "account"
+    return slug_from_name(directory.name, prefixes=(".claude-",), fallback="account")
 
 
 def label_for(slug: str) -> str:
-    return " ".join(part.capitalize() for part in slug.split("-") if part) or "Account"
+    return label_from_slug(slug, fallback="Account")
 
 
 def _candidates(home: Path, environ) -> list[Path]:
-    from spend_app.connection_paths import is_junction
-
-    found = []
-    try:
-        for entry in sorted(home.glob(".claude-*")):
-            if entry.is_dir() and not entry.is_symlink() and not is_junction(entry):
-                found.append(entry)
-    except OSError:
-        pass
-    for raw in str(environ.get(EXTRA_DIRS_ENV) or "").split(os.pathsep):
-        if raw.strip():
-            path = Path(raw.strip()).expanduser()
-            if path.is_dir() and not path.is_symlink() and not is_junction(path):
-                found.append(path)
-    return found
+    return scan_profile_candidates(home, environ, ".claude-*", EXTRA_DIRS_ENV)
 
 
 def discover(home: Path | None = None, environ=None) -> tuple[ClaudeAccount, ...]:
@@ -174,24 +163,6 @@ def extra_accounts() -> tuple[ClaudeAccount, ...]:
     return accounts
 
 
-def _plain_dir(path: Path) -> bool:
-    from spend_app.connection_paths import is_junction
-
-    try:
-        return not path.is_symlink() and not is_junction(path) and path.is_dir()
-    except OSError:
-        return False
-
-
-def _plain_state_file(path: Path) -> bool:
-    from spend_app.connection_paths import is_junction
-
-    try:
-        return not path.is_symlink() and not is_junction(path) and path.is_file()
-    except OSError:
-        return False
-
-
 def harness_roots(home: Path, environ) -> list[Path]:
     """Roots holding one Claude config folder per profile for tools that run Claude Code."""
     roots = [Path(home) / ".traycer" / "host" / "harness-accounts" / "claude-code"]
@@ -202,11 +173,39 @@ def harness_roots(home: Path, environ) -> list[Path]:
 
 
 def _harness_children(root: Path) -> list[Path]:
+    """Return up to MAX_HARNESS_CHILDREN plain subdirs under ``root`` that contain a plain ``.claude.json``.
+
+    Tools like Traycer accumulate hundreds of empty per-task UUID directories alongside
+    the active account folders. Skip directories without a ``.claude.json`` before
+    applying ``MAX_HARNESS_CHILDREN`` so empty siblings never crowd out live profiles.
+    """
     try:
-        names = sorted(os.listdir(root))
+        entries = list(os.scandir(root))
     except OSError:
         return []
-    return [root / name for name in names[:MAX_HARNESS_CHILDREN] if _plain_dir(root / name)]
+    if len(entries) > MAX_HARNESS_SCAN_ENTRIES:
+        def _mtime(entry: os.DirEntry[str]) -> float:
+            try:
+                return entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                return 0.0
+        entries.sort(key=_mtime, reverse=True)
+        entries = entries[:MAX_HARNESS_SCAN_ENTRIES]
+    entries.sort(key=lambda entry: entry.name)
+    found: list[Path] = []
+    for entry in entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        child = Path(entry.path)
+        if not _plain_dir(child) or not _plain_state_file(child / ".claude.json"):
+            continue
+        found.append(child)
+        if len(found) >= MAX_HARNESS_CHILDREN:
+            break
+    return found
 
 
 def _scan_folders(home: Path, environ) -> tuple[tuple[AccountFolder, str], ...]:
@@ -262,49 +261,13 @@ def _safe_identity(path: Path) -> str | None:
 def _store_profiles(database_path: Path | str | None = None, *, include_default: bool = False):
     from spend_app import profile_store
 
-    raw = database_path if database_path is not None else os.environ.get("SPEND_DATABASE_PATH")
-    if not raw:
-        return []
-    db_path = Path(raw)
-    try:
-        db_path.stat()
-    except OSError:
-        return []
-    try:
-        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
-            db.execute("PRAGMA query_only=ON")
-            state = profile_store.load_config_if_present(db)
-    except Exception:
-        return []
-    if not state:
-        return []
-    found = profile_store.profiles(state, provider="claude_local")
-    if include_default:
-        return found
-    return [profile for profile in found if profile.key != "default"]
+    return profile_store.store_profiles("claude_local", database_path, include_default=include_default)
 
 
 def _store_sharing_info(key: str, database_path: Path | str | None = None) -> dict | None:
-    all_profiles = [p for p in _store_profiles(database_path, include_default=True) if p.enabled]
-    if not all_profiles:
-        return None
-    ordered = sorted(all_profiles, key=lambda p: 0 if p.key == "default" else 1)
-    seen: dict[str, tuple[str, str]] = {}
-    for profile in ordered:
-        tkey = profile.tool_key or (PRIMARY_KEY if profile.key == "default" else profile.key)
-        digest = profile.account_digest
-        if not digest:
-            continue
-        if digest in seen:
-            if tkey == key:
-                owner_key, owner_name = seen[digest]
-                return {
-                    "sharesLimitsWith": owner_key,
-                    "sharesLimitsLabel": f"Shares limits with {owner_name}",
-                }
-        else:
-            seen[digest] = (tkey, profile.name or ("Default" if profile.key == "default" else tkey))
-    return None
+    from spend_app import profile_store
+
+    return profile_store.store_sharing_info("claude_local", PRIMARY_KEY, key, database_path)
 
 
 def account_for_key(key: str, database_path: Path | str | None = None) -> ClaudeAccount | None:

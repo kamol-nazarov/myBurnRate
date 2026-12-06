@@ -8,31 +8,26 @@ at most once against the UNION of active intervals.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-UTC = timezone.utc
+from spend_app.plan_service import TOOLS as _PLAN_TOOLS
+from spend_app.plans_value_periods import (
+    _coerce_date,
+    _intersect,
+    accrue_term_cost,
+    term_effective_window,
+)
+from spend_app.timeutil import ensure_utc
+
 ZERO = Decimal(0)
 
 # Tool keys accepted on plan terms. OpenCode and ZCode share Z.AI telemetry.
 # A plan saved for Cursor, which shares SuperGrok's pool, groups with SuperGrok;
 # Cursor usage itself is not counted.
-SUPPORTED_TOOLS = (
-    "codex",
-    "claude-code",
-    "cursor",
-    "grok",
-    "opencode",
-    "opencode-go",
-    "zcode",
-    "openrouter",
-    "xai",
-    "antigravity",
-    "muse",
-    "custom",
-)
+SUPPORTED_TOOLS = (*_PLAN_TOOLS, "cursor")
 
 # Canonical association -> event tool_keys that share inseparable telemetry.
 TOOL_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
@@ -100,8 +95,8 @@ def union_intervals(
     for start, end in intervals:
         if start is None or end is None:
             continue
-        start_utc = start.astimezone(UTC) if start.tzinfo else start.replace(tzinfo=UTC)
-        end_utc = end.astimezone(UTC) if end.tzinfo else end.replace(tzinfo=UTC)
+        start_utc = ensure_utc(start)
+        end_utc = ensure_utc(end)
         if end_utc <= start_utc:
             continue
         cleaned.append((start_utc, end_utc))
@@ -123,22 +118,8 @@ def is_in_intervals(
     moment: datetime, intervals: list[tuple[datetime, datetime]]
 ) -> bool:
     """True when ``moment`` falls in any half-open interval ``[start, end)``."""
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    else:
-        moment = moment.astimezone(UTC)
-    for start, end in intervals:
-        if start <= moment < end:
-            return True
-    return False
-
-
-def _parse_date(value: date | str | None) -> date | None:
-    if value is None:
-        return None
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value
-    return date.fromisoformat(str(value))
+    moment = ensure_utc(moment)
+    return any(start <= moment < end for start, end in intervals)
 
 
 def _as_decimal(value: Any) -> Decimal:
@@ -147,44 +128,6 @@ def _as_decimal(value: Any) -> Decimal:
     if value is None:
         return ZERO
     return Decimal(str(value))
-
-
-def term_window_utc(
-    start_date: date, end_date: date | None, zone: ZoneInfo
-) -> tuple[datetime, datetime | None]:
-    """Inclusive local dates -> half-open UTC ``[start, end)`` (end may be open)."""
-    from spend_app.plans_value_periods import term_effective_window
-
-    return term_effective_window(start_date, end_date, zone)
-
-
-def _clip_interval(
-    start: datetime,
-    end: datetime | None,
-    period_start: datetime,
-    period_end: datetime,
-) -> tuple[datetime, datetime] | None:
-    clipped_start = max(start, period_start)
-    clipped_end = period_end if end is None else min(end, period_end)
-    if clipped_end <= clipped_start:
-        return None
-    return clipped_start, clipped_end
-
-
-def _accrue_term(
-    amount_usd: Any,
-    cadence: str,
-    term_start: date,
-    term_end: date | None,
-    window_start: datetime,
-    window_end: datetime,
-    zone: ZoneInfo,
-) -> Decimal:
-    from spend_app.plans_value_periods import accrue_term_cost
-
-    return accrue_term_cost(
-        amount_usd, cadence, term_start, term_end, window_start, window_end, zone
-    )
 
 
 @dataclass
@@ -232,10 +175,7 @@ def _group_display_name(canonical: str, contributing: list[dict]) -> str:
         return GROUP_DISPLAY_NAMES[canonical]
     if len(contributing) == 1:
         return _plan_display_name(contributing[0])
-    if canonical in GROUP_DISPLAY_NAMES:
-        return GROUP_DISPLAY_NAMES[canonical]
-    names = [_plan_display_name(item) for item in contributing]
-    return " + ".join(names)
+    return " + ".join(_plan_display_name(item) for item in contributing)
 
 
 def build_groups(
@@ -255,14 +195,8 @@ def build_groups(
     across groups. Multiple plans that share a canonical tool form one group
     whose ``active_intervals`` are the union of clipped term windows.
     """
-    if period_start_utc.tzinfo is None:
-        period_start_utc = period_start_utc.replace(tzinfo=UTC)
-    else:
-        period_start_utc = period_start_utc.astimezone(UTC)
-    if period_end_utc.tzinfo is None:
-        period_end_utc = period_end_utc.replace(tzinfo=UTC)
-    else:
-        period_end_utc = period_end_utc.astimezone(UTC)
+    period_start_utc = ensure_utc(period_start_utc)
+    period_end_utc = ensure_utc(period_end_utc)
 
     buckets: dict[str, list[dict]] = {}
     intervals_by_canonical: dict[str, list[tuple[datetime, datetime]]] = {}
@@ -272,13 +206,13 @@ def build_groups(
         if not tool_key:
             continue
         canonical = canonical_tool_key(tool_key)
-        start_date = _parse_date(plan.get("start_date"))
+        start_date = _coerce_date(plan.get("start_date"))
         if start_date is None:
             continue
-        end_date = _parse_date(plan.get("end_date"))
-        term_start_utc, term_end_utc = term_window_utc(start_date, end_date, zone)
-        clipped = _clip_interval(
-            term_start_utc, term_end_utc, period_start_utc, period_end_utc
+        end_date = _coerce_date(plan.get("end_date"))
+        term_start_utc, term_end_utc = term_effective_window(start_date, end_date, zone)
+        clipped = _intersect(
+            period_start_utc, period_end_utc, term_start_utc, term_end_utc
         )
         # Scheduled-only (no overlap with period): omit from active comparison.
         if clipped is None:
@@ -287,7 +221,7 @@ def build_groups(
         if "accrued_cost" in plan and plan["accrued_cost"] is not None:
             cost = _as_decimal(plan["accrued_cost"])
         else:
-            cost = _accrue_term(
+            cost = accrue_term_cost(
                 plan.get("amount_usd", 0),
                 str(plan.get("cadence") or "monthly"),
                 start_date,

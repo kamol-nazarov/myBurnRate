@@ -16,15 +16,14 @@ named after the directory ("Profile 2" for ``~/.opencode-go-2``, "Work" for
 
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import os
-import re
-import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from spend_app.connection_paths import label_from_slug, scan_profile_candidates, slug_from_name
 
 PRIMARY_KEY = "opencode-go"
 PREFIX = "opencode-go-"
@@ -49,21 +48,11 @@ def reset_cache() -> None:
 
 
 def slug_for(directory: Path) -> str:
-    name = directory.name.lower()
-    for prefix in (".opencode-go-", ".opencode-"):
-        if name.startswith(prefix):
-            name = name[len(prefix):]
-            break
-    else:
-        name = name.lstrip(".")
-    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:24].strip("-")
-    return slug or "profile"
+    return slug_from_name(directory.name, prefixes=(".opencode-go-", ".opencode-"), fallback="profile")
 
 
 def label_for(slug: str) -> str:
-    if slug.isdigit():
-        return f"Profile {slug}"
-    return " ".join(part.capitalize() for part in slug.split("-") if part) or "Profile"
+    return label_from_slug(slug, fallback="Profile", numeric_prefix=True)
 
 
 def database_for(directory: Path) -> Path | None:
@@ -75,21 +64,7 @@ def database_for(directory: Path) -> Path | None:
 
 
 def _candidates(home: Path, environ) -> list[Path]:
-    from spend_app.connection_paths import is_junction
-
-    found = []
-    try:
-        for entry in sorted(home.glob(".opencode-*")):
-            if entry.is_dir() and not entry.is_symlink() and not is_junction(entry):
-                found.append(entry)
-    except OSError:
-        pass
-    for raw in str(environ.get(EXTRA_DIRS_ENV) or "").split(os.pathsep):
-        if raw.strip():
-            path = Path(raw.strip()).expanduser()
-            if path.is_dir() and not path.is_symlink() and not is_junction(path):
-                found.append(path)
-    return found
+    return scan_profile_candidates(home, environ, ".opencode-*", EXTRA_DIRS_ENV)
 
 
 def _fingerprints(keys: list[str]) -> set[str]:
@@ -150,49 +125,13 @@ def extra_profiles() -> tuple[OpenCodeProfile, ...]:
 def _store_profiles(database_path: Path | str | None = None, *, include_default: bool = False):
     from spend_app import profile_store
 
-    raw = database_path if database_path is not None else os.environ.get("SPEND_DATABASE_PATH")
-    if not raw:
-        return []
-    db_path = Path(raw)
-    try:
-        db_path.stat()
-    except OSError:
-        return []
-    try:
-        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
-            db.execute("PRAGMA query_only=ON")
-            state = profile_store.load_config_if_present(db)
-    except Exception:
-        return []
-    if not state:
-        return []
-    found = profile_store.profiles(state, provider="opencode_local")
-    if include_default:
-        return found
-    return [profile for profile in found if profile.key != "default"]
+    return profile_store.store_profiles("opencode_local", database_path, include_default=include_default)
 
 
 def _store_sharing_info(key: str, database_path: Path | str | None = None) -> dict | None:
-    all_profiles = [p for p in _store_profiles(database_path, include_default=True) if p.enabled]
-    if not all_profiles:
-        return None
-    ordered = sorted(all_profiles, key=lambda p: 0 if p.key == "default" else 1)
-    seen: dict[str, tuple[str, str]] = {}
-    for profile in ordered:
-        tkey = profile.tool_key or (PRIMARY_KEY if profile.key == "default" else profile.key)
-        digest = profile.account_digest
-        if not digest:
-            continue
-        if digest in seen:
-            if tkey == key:
-                owner_key, owner_name = seen[digest]
-                return {
-                    "sharesLimitsWith": owner_key,
-                    "sharesLimitsLabel": f"Shares limits with {owner_name}",
-                }
-        else:
-            seen[digest] = (tkey, profile.name or ("Default" if profile.key == "default" else tkey))
-    return None
+    from spend_app import profile_store
+
+    return profile_store.store_sharing_info("opencode_local", PRIMARY_KEY, key, database_path)
 
 
 def _database_from_location(location: str | None) -> Path | None:

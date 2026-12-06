@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 
 from spend_app.adapters.common import UsageRow, stable_id
-from spend_app.adapters.local_common import parse_millis, positive_cost, project_name
+from spend_app.adapters.local_common import count, parse_millis, positive_cost, project_name
 from spend_app.opencode_providers import GO_PROVIDER, tool_key_for_provider
 
 PARSER_VERSION = "opencode-message-providers-v2"
@@ -49,14 +49,6 @@ def recognize(columns):
 def schema_columns(connection):
     return {name: {row[1] for row in connection.execute(f'PRAGMA table_info("{name}")')}
             for name in ("session_message", "message", "session")}
-
-
-def count(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    if not math.isfinite(value) or value < 0 or int(value) != value:
-        return None
-    return int(value)
 
 
 @dataclass(frozen=True)

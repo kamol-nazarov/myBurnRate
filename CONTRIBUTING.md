@@ -51,7 +51,23 @@ burnrate desktop --check-only   # verify native widget support
 ```
 
 `burnrate demo` writes to a temporary folder, never reads your tools, and never contacts a provider.
-Its dataset is what the README screenshots use.
+Its dataset is what the README screenshots use. Pass `--data-root DIR` to keep a demo DB between runs.
+Set `BURNRATE_DEV=1` to keep development SQLite data repo-relative instead of under `%LOCALAPPDATA%\BURNRATE`.
+
+### Windows one-command clone install & lifecycle scripts
+
+On Windows, `.\install.ps1` (or `.\scripts\install-burnrate.ps1`) creates `.venv`, initializes `%LOCALAPPDATA%\BURNRATE\spend.db`, registers the auto-start (`BURNRATE Dashboard`) and 5-minute watchdog (`BURNRATE Watchdog`) scheduled tasks, creates shortcuts, and opens the native window.
+
+```powershell
+.\scripts\install-burnrate.ps1    # Register auto-start + watchdog scheduled tasks and launch
+.\scripts\start-burnrate.ps1      # Start background service
+.\scripts\status-burnrate.ps1     # Health, PID, watchdog state, and DB path
+.\scripts\restart-burnrate.ps1    # Restart owned listener only
+.\scripts\stop-burnrate.ps1       # Stop background service (watchdog leaves it stopped)
+.\scripts\uninstall-burnrate.ps1  # Remove tasks (keeps spend.db unless -PurgeData is passed)
+```
+
+Optional localhost benchmark (dev only, never point at a tailnet host): `.\scripts\Bench-Burnrate.ps1` against `http://127.0.0.1:17331`.
 
 ### Where things live
 
@@ -59,11 +75,12 @@ Its dataset is what the README screenshots use.
 | --- | --- |
 | `spend_app/` | Python API service, aggregation, pricing, adapters, and the native desktop window |
 | `spend_app/adapters/` | One local or API reader per source |
+| `spend_app/ui/` | Modular CSS, HTML, and JS partials compiled into `spend_app/wealthfront_ui.html` |
 | `pricing/` | Effective-dated YAML rate cards |
 | `tests_spend/` | Hermetic pytest suite, fixtures and browser contracts |
 | `packaging/` | PyInstaller, NSIS and release-manifest tooling |
 | `scripts/` | Install, lifecycle, validation and smoke-test scripts |
-| `deploy/hub/` | Docker Compose reference deployment for a self-hosted hub |
+| `deploy/hub/` · `deploy/cloud/` | Docker Compose deployments for self-hosted hub and multi-tenant Cloud |
 | `docs/` | User, provider, privacy, architecture and release documentation |
 
 ## Checks to run
@@ -74,8 +91,12 @@ Run these before opening a pull request. CI enforces the same gates.
 # Full hermetic suite
 .\.venv\Scripts\python.exe -m pytest
 
+# Rebuild and verify the desktop UI bundle after editing spend_app/ui/{css,html,js}/
+.\.venv\Scripts\python.exe -m spend_app.ui.build
+.\.venv\Scripts\python.exe -m spend_app.ui.build --check
+
 # Native window UI and layout guardrails (run after any UI edit)
-.\.venv\Scripts\python.exe -m pytest tests_spend/test_wealthfront_ui.py tests_spend/test_wealthfront_layout.py -q
+.\.venv\Scripts\python.exe -m pytest tests_spend/test_ui_bundle_freshness.py tests_spend/test_wealthfront_ui.py tests_spend/test_wealthfront_layout.py -q
 
 # Python correctness, plus lint and format on files you touched
 python -m ruff check --select E9,F63,F7,F82 spend_app tests_spend
@@ -86,18 +107,19 @@ python -m ruff format --check spend_app\your_module.py
 python scripts/validate-browser.py
 ```
 
-The native window has hard visual rules, checked by `test_wealthfront_ui.py` and
-`test_wealthfront_layout.py`:
+Edit the desktop UI partials under `spend_app/ui/{css,html,js}/` (never edit generated
+`spend_app/wealthfront_ui.html` directly) and rebuild with `python -m spend_app.ui.build`.
+The native window enforces hard visual rules via `test_ui_bundle_freshness.py`, `test_wealthfront_ui.py`,
+and `test_wealthfront_layout.py`:
 
 - **No literal colors** outside `:root` and `html[data-theme="dark"]` in
-  `spend_app/wealthfront_ui.html`. A new dark token must also exist in `:root`.
+  `spend_app/ui/css/00_tokens.css`. A new dark token must also exist in `:root`.
 - **Minimum text size of 10.5 px** for all non-SVG text.
 - **WCAG AA contrast of at least 4.5:1** in both Light and Dark themes.
 - **No horizontal clipping or overlap** at widths `304, 320, 336, 364, 380` and `480`.
 
-Keep existing desktop UI element IDs and CSS classes in `spend_app/wealthfront_ui.html`
-unless a change requires otherwise, and update `tests_spend/test_wealthfront_ui.py` and
-`tests_spend/test_wealthfront_layout.py` alongside UI changes.
+Keep existing desktop UI element IDs and CSS classes unless a change requires otherwise, and update
+`tests_spend/test_wealthfront_ui.py` and `tests_spend/test_wealthfront_layout.py` alongside UI changes.
 
 ### Dependency locks
 
