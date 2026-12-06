@@ -4,7 +4,7 @@ from pathlib import Path
 
 from spend_app.adapters.common import UsageRow, stable_id, persist_rows
 from spend_app.adapters.local_common import parse_millis
-from spend_app.adapters.opencode_schema import count
+from spend_app.adapters.local_common import count
 from spend_app.connection_paths import source_files, confined
 
 

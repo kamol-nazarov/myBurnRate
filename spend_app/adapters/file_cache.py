@@ -107,6 +107,26 @@ def forget(source: str) -> None:
             continue
 
 
+def evict_memory_caches(db_path: Path | str | None, mappings, *, lock: threading.Lock | None = None) -> None:
+    """Clear adapter in-memory cache dicts for ``db_path`` (or all when None) without opening SQLite."""
+    from contextlib import nullcontext
+
+    ctx = lock if lock is not None else nullcontext()
+    if db_path is None:
+        with ctx:
+            for mapping in mappings:
+                mapping.clear()
+        return
+    from spend_app.connection_paths import _database_identity
+
+    db_id = _database_identity(db_path)
+    with ctx:
+        for mapping in mappings:
+            for cache_key in list(mapping):
+                if isinstance(cache_key, tuple) and cache_key and cache_key[0] == db_id:
+                    mapping.pop(cache_key, None)
+
+
 def clear_cache(db_path: Path | str | None = None) -> None:
     """Clear in-memory warm markers without opening SQLite (e.g. after DB recovery)."""
     if db_path is None:

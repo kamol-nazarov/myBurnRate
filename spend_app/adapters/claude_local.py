@@ -26,21 +26,20 @@ Live-session rule:
 from __future__ import annotations
 
 from collections import OrderedDict
-import glob
 import hashlib
-import os
 import threading
-from spend_app.connection_paths import APPROVED_ROOT, adapter_files, confined, readonly_fd
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
-from spend_app.adapters.common import UsageRow, persist_rows, failed_result, public_error, stable_id
-from spend_app.source_health import SourceHealth, parse_jsonl_record
-from spend_app.timeutil import parse_utc
-from spend_app.adapters.local_common import open_text_read_only
-from spend_app.db import connect, initialize, upsert_session
+from spend_app.adapters.common import failed_result, persist_rows, public_error, stable_id
+from spend_app.adapters.event_identity import Observation
+from spend_app.adapters.local_common import open_binary_read_only, read_jsonl_records
+from spend_app.connection_paths import APPROVED_ROOT, adapter_files
+from spend_app.db import initialize, upsert_session
 from spend_app.pricing import PricingEngine
+from spend_app.source_health import SourceHealth, parse_jsonl_record
+from spend_app.timeutil import iso_utc as _iso, parse_utc
 
 
 SOURCE = "claude_local"
@@ -63,21 +62,11 @@ _TAIL_STATE: OrderedDict[tuple, dict] = OrderedDict()
 
 def clear_cache(db_path: Path | str | None = None) -> None:
     """Clear in-memory file signature, count, quarantine, and tail caches without opening SQLite."""
-    if db_path is None:
-        with _CACHE_LOCK:
-            _FILE_SIGNATURES.clear()
-            _FILE_COUNTS.clear()
-            _FILE_QUARANTINED.clear()
-            _TAIL_STATE.clear()
-        return
-    from spend_app.connection_paths import _database_identity
+    from spend_app.adapters import file_cache
 
-    db_id = _database_identity(db_path)
-    with _CACHE_LOCK:
-        for mapping in (_FILE_SIGNATURES, _FILE_COUNTS, _FILE_QUARANTINED, _TAIL_STATE):
-            for cache_key in list(mapping):
-                if isinstance(cache_key, tuple) and cache_key and cache_key[0] == db_id:
-                    mapping.pop(cache_key, None)
+    file_cache.evict_memory_caches(
+        db_path, (_FILE_SIGNATURES, _FILE_COUNTS, _FILE_QUARANTINED, _TAIL_STATE), lock=_CACHE_LOCK
+    )
 
 
 def reset_file_cache() -> None:
@@ -87,90 +76,57 @@ def reset_file_cache() -> None:
     file_cache.forget(SOURCE)
 
 
-def _iso(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _nonneg_int(value: object) -> int:
-    if isinstance(value, bool) or value is None:
-        return 0
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _optional_nonneg_int(value: object) -> int | None:
-    """Missing detail stays NULL; only a reported number becomes a count."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return None
-
-
-@dataclass(frozen=True)
-class ParsedEvent:
-    session_id: str
-    project: str | None
-    model_key: str
-    occurred_at: datetime
-    input_tokens: int
-    cached_input_tokens: int
-    cache_write_tokens: int
-    cache_write_1h_tokens: int
-    output_tokens: int
-    reasoning_tokens: int | None
-    raw_id: str
-    observation: object = None
-
-
-def parse_file(path: Path) -> tuple[dict, list[ParsedEvent]]:
+def parse_file(path: Path) -> tuple[dict, list[Observation]]:
     session, events, _health = parse_file_with_health(path)
     return session, events
 
 
-def _events_from_observations(observations) -> list[ParsedEvent]:
-    return [
-        ParsedEvent(
-            session_id=o.row.session_id,
-            project=o.row.project,
-            model_key=o.row.model_key,
-            occurred_at=o.row.occurred_at,
-            input_tokens=o.row.input_tokens,
-            cached_input_tokens=o.row.cached_input_tokens,
-            cache_write_tokens=o.row.cache_write_tokens,
-            cache_write_1h_tokens=o.row.cache_write_1h_tokens,
-            output_tokens=o.row.output_tokens,
-            reasoning_tokens=o.row.reasoning_tokens,
-            raw_id=o.row.raw_id,
-            observation=o,
-        )
-        for o in observations
-    ]
-
-
-def parse_file_with_health(path: Path) -> tuple[dict, list[ParsedEvent], SourceHealth]:
+def parse_file_with_health(path: Path) -> tuple[dict, list[Observation], SourceHealth]:
     from spend_app.adapters.claude_records import reduce_records
     health = SourceHealth()
-    records = []
-    with open_text_read_only(path) as handle:
-        for index, line in enumerate(handle, 1):
-            record, _ = parse_jsonl_record(line, line_number=index, location="claude", health=health)
-            if record is not None:
-                records.append(record)
+    records = read_jsonl_records(path, "claude", health)
     parsed_lines = health.parsed
     session, observations = reduce_records(records, health, path.stem)
     # The reducer's accepted-observation accounting is separate from JSON lines.
     health.parsed = parsed_lines
-    return session, _events_from_observations(observations), health
+    return session, observations, health
 
 
 _DEFAULT_PARSE_FILE_WITH_HEALTH = parse_file_with_health
 
 
-def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[ParsedEvent], int, int, bool, int, dict | None]:
+def _build_tail_state(
+    *,
+    ino: int,
+    ctime_ns: int,
+    offset: int,
+    prefix_hash: str,
+    line_number: int,
+    session: dict,
+    observations: dict,
+    known_scope: dict,
+    unusable: int,
+    partial: bool,
+    parsed_lines: int,
+    latest_time: datetime | None,
+) -> dict:
+    return {
+        "ino": ino,
+        "ctime_ns": ctime_ns,
+        "offset": offset,
+        "prefix_hash": prefix_hash,
+        "line_number": line_number,
+        "session": session,
+        "observations": observations,
+        "known_scope": known_scope,
+        "unusable": unusable,
+        "partial": partial,
+        "parsed_lines": parsed_lines,
+        "latest_time": latest_time,
+    }
+
+
+def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[Observation], int, int, bool, int, dict | None]:
     """Parse a transcript, reading only newly appended bytes when safe.
 
     Returns ``(session, changed_events, total_events, total_unusable, is_partial, raw_usage_lines, next_tail)``.
@@ -197,7 +153,7 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[P
         and ctime_ns == tail["ctime_ns"]
     ):
         try:
-            with os.fdopen(readonly_fd(confined(path)), "rb") as raw_handle:
+            with open_binary_read_only(path) as raw_handle:
                 first = raw_handle.read(4096)
                 if hashlib.blake2b(first, digest_size=16).hexdigest() == tail["prefix_hash"]:
                     raw_handle.seek(tail["offset"])
@@ -233,7 +189,7 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[P
                             known_scope=known_scope,
                             session=session,
                         )
-                        changed_events = _events_from_observations(observations[k] for k in touched)
+                        changed_events = [observations[k] for k in touched]
                         latest_time = tail["latest_time"]
                         for ev in changed_events:
                             if latest_time is None or ev.occurred_at > latest_time:
@@ -241,20 +197,20 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[P
                         total_unusable = tail["unusable"] + delta_health.quarantined + delta_health.skipped
                         total_partial = tail["partial"] or delta_health.partial
                         total_parsed_lines = tail["parsed_lines"] + delta_parsed_lines
-                        next_tail = {
-                            "ino": ino,
-                            "ctime_ns": ctime_ns,
-                            "offset": offset,
-                            "prefix_hash": tail["prefix_hash"],
-                            "line_number": line_num,
-                            "session": session,
-                            "observations": observations,
-                            "known_scope": known_scope,
-                            "unusable": total_unusable,
-                            "partial": total_partial,
-                            "parsed_lines": total_parsed_lines,
-                            "latest_time": latest_time,
-                        }
+                        next_tail = _build_tail_state(
+                            ino=ino,
+                            ctime_ns=ctime_ns,
+                            offset=offset,
+                            prefix_hash=tail["prefix_hash"],
+                            line_number=line_num,
+                            session=session,
+                            observations=observations,
+                            known_scope=known_scope,
+                            unusable=total_unusable,
+                            partial=total_partial,
+                            parsed_lines=total_parsed_lines,
+                            latest_time=latest_time,
+                        )
                         return (
                             session,
                             changed_events,
@@ -276,7 +232,7 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[P
     offset = 0
     line_num = 0
     last_ended_nl = True
-    with os.fdopen(readonly_fd(confined(path)), "rb") as raw_handle:
+    with open_binary_read_only(path) as raw_handle:
         for raw_line in raw_handle:
             if len(prefix_buf) < 4096:
                 prefix_buf.extend(raw_line[: 4096 - len(prefix_buf)])
@@ -304,25 +260,27 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[P
         session=session,
     )
     health.parsed = parsed_lines
-    events = _events_from_observations(observations.values())
+    events = list(observations.values())
     unusable = health.quarantined + health.skipped
     latest_time = max((ev.occurred_at for ev in events), default=None)
-    next_tail = None
-    if offset >= _TAIL_MIN_BYTES and last_ended_nl:
-        next_tail = {
-            "ino": ino,
-            "ctime_ns": ctime_ns,
-            "offset": offset,
-            "prefix_hash": hashlib.blake2b(bytes(prefix_buf), digest_size=16).hexdigest(),
-            "line_number": line_num,
-            "session": session,
-            "observations": observations,
-            "known_scope": known_scope,
-            "unusable": unusable,
-            "partial": health.partial,
-            "parsed_lines": parsed_lines,
-            "latest_time": latest_time,
-        }
+    next_tail = (
+        _build_tail_state(
+            ino=ino,
+            ctime_ns=ctime_ns,
+            offset=offset,
+            prefix_hash=hashlib.blake2b(bytes(prefix_buf), digest_size=16).hexdigest(),
+            line_number=line_num,
+            session=session,
+            observations=observations,
+            known_scope=known_scope,
+            unusable=unusable,
+            partial=health.partial,
+            parsed_lines=parsed_lines,
+            latest_time=latest_time,
+        )
+        if offset >= _TAIL_MIN_BYTES and last_ended_nl
+        else None
+    )
     return session, events, len(events), unusable, health.partial, parsed_lines, next_tail
 
 
@@ -498,33 +456,12 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         parsed_events += len(events)
         confirmed_events += max(0, total_events - len(events))
         latest_time: datetime | None = next_tail["latest_time"] if next_tail is not None else None
-        for parsed in events:
-            if parsed.observation:
-                batch["observations"].append(
-                    replace(parsed.observation, row=replace(parsed.observation.row, tool_key=tool_key))
-                )
-            batch["usage_rows"].append(
-                UsageRow(
-                    source=SOURCE,
-                    tool_key=tool_key,
-                    model_key=parsed.model_key,
-                    occurred_at=parsed.occurred_at,
-                    session_id=parsed.session_id,
-                    project=parsed.project,
-                    input_tokens=parsed.input_tokens,
-                    cached_input_tokens=parsed.cached_input_tokens,
-                    cache_write_tokens=parsed.cache_write_tokens,
-                    cache_write_1h_tokens=parsed.cache_write_1h_tokens,
-                    output_tokens=parsed.output_tokens,
-                    reasoning_tokens=parsed.reasoning_tokens,
-                    cost_usd=None,
-                    raw_id=parsed.raw_id,
-                    telemetry_complete=parsed.observation.row.telemetry_complete if parsed.observation else True,
-                    unclassified_tokens=parsed.observation.row.unclassified_tokens if parsed.observation else 0,
-                )
-            )
-            if latest_time is None or parsed.occurred_at > latest_time:
-                latest_time = parsed.occurred_at
+        for obs in events:
+            row = replace(obs.row, tool_key=tool_key)
+            batch["observations"].append(replace(obs, row=row))
+            batch["usage_rows"].append(row)
+            if latest_time is None or row.occurred_at > latest_time:
+                latest_time = row.occurred_at
         if latest_time is not None:
             batch["session_rows"].append(
                 {

@@ -17,17 +17,16 @@ Official vs observed:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 from spend_app.adapters.common import UsageRow, failed_result, persist_rows, public_error
+from spend_app.adapters.local_common import read_jsonl_records
+from spend_app.adapters.muse_records import PARSER_VERSION, reduce_records
 from spend_app.connection_paths import adapter_files
 from spend_app.db import initialize, upsert_session
 from spend_app.pricing import PricingEngine
-from spend_app.source_health import parse_jsonl_record
-
-from spend_app.adapters.local_common import open_text_read_only
-from spend_app.adapters.muse_records import PARSER_VERSION, reduce_records
+from spend_app.timeutil import iso_utc as _iso
 
 SOURCE = "muse_local"
 _FILE_COUNTS = {}
@@ -36,17 +35,9 @@ _FILE_SIGNATURES: dict[str, tuple[int, int]] = {}
 
 def clear_cache(db_path: Path | str | None = None) -> None:
     """Clear in-memory file signature/count caches without opening SQLite."""
-    if db_path is None:
-        _FILE_SIGNATURES.clear()
-        _FILE_COUNTS.clear()
-        return
-    from spend_app.connection_paths import _database_identity
+    from spend_app.adapters import file_cache
 
-    db_id = _database_identity(db_path)
-    for mapping in (_FILE_SIGNATURES, _FILE_COUNTS):
-        for cache_key in list(mapping):
-            if isinstance(cache_key, tuple) and cache_key and cache_key[0] == db_id:
-                mapping.pop(cache_key, None)
+    file_cache.evict_memory_caches(db_path, (_FILE_SIGNATURES, _FILE_COUNTS))
 
 
 def reset_file_cache() -> None:
@@ -56,20 +47,11 @@ def reset_file_cache() -> None:
     clear_cache()
 
 
-def _iso(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
 def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
     from spend_app.source_health import SourceHealth
 
     health = SourceHealth()
-    records = []
-    with open_text_read_only(path) as handle:
-        for index, line in enumerate(handle, 1):
-            record, _ = parse_jsonl_record(line, line_number=index, location="muse", health=health)
-            if record is not None:
-                records.append(record)
+    records = read_jsonl_records(path, "muse", health)
     parsed_lines = health.parsed
     rows, session = reduce_records(records, file_key=path.stem, health=health)
     # Accepted-observation accounting is separate from JSON line counts.

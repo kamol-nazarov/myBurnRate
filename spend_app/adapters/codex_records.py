@@ -4,12 +4,11 @@ Known CLI originator codex_cli_rs also appears in OpenAI codex state/extract.rs
 at 6924ce636b2186948f2332ac9460b5871b50aa2f. See NOTICE.
 """
 import re
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
-from spend_app.adapters.local_common import project_name
 from spend_app.adapters.common import UsageRow, stable_id
 from spend_app.adapters.event_identity import Observation
-from spend_app.adapters.opencode_schema import count
+from spend_app.adapters.local_common import count, project_name
 from spend_app.source_health import quarantine
 from spend_app.timeutil import parse_utc
 

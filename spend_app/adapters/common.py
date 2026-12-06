@@ -33,16 +33,13 @@ from spend_app.organization import (
 )
 from spend_app.redact import redact
 from spend_app.pricing import Price, PricingEngine, UncertainAggregatePriceError, UnpricedModelError
+from spend_app.timeutil import iso_utc
 
 HEALTHY_INGEST_STATUSES = frozenset({"success", "partial"})
 INCOMPLETE_TELEMETRY_ISSUE = (
     "Token components are incomplete; cache rate is unavailable for this event."
 )
 UNKNOWN_REQUEST_TIER_ISSUE = "Reporting bucket does not determine a request pricing tier."
-
-
-def iso_utc(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def stable_id(prefix: str, *parts: object) -> str:

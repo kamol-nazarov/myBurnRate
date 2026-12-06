@@ -21,6 +21,14 @@ from urllib.parse import quote
 from spend_app.timeutil import parse_utc
 
 
+def count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0 or int(value) != value:
+        return None
+    return int(value)
+
+
 def number(value: object) -> int:
     if isinstance(value, bool):
         return 0
@@ -159,6 +167,18 @@ def open_binary_read_only(path: Path):
     from spend_app.connection_paths import confined, readonly_fd
 
     return os.fdopen(readonly_fd(confined(path)), "rb")
+
+
+def read_jsonl_records(path: Path, location: str, health) -> list[dict]:
+    from spend_app.source_health import parse_jsonl_record
+
+    records: list[dict] = []
+    with open_text_read_only(path) as handle:
+        for index, line in enumerate(handle, 1):
+            record, _ = parse_jsonl_record(line, line_number=index, location=location, health=health)
+            if record is not None:
+                records.append(record)
+    return records
 
 
 def parse_iso_time(value: object) -> datetime | None:

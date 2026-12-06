@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from spend_app.timeutil import ensure_utc, iso_utc as _iso
+
 BACKOFF_STEPS_SECONDS: tuple[int, ...] = (30, 60, 120, 300, 900)
 MAX_BACKOFF_SECONDS: int = 900
 RETRY_AFTER_MIN_SECONDS: int = 5
@@ -61,12 +63,8 @@ def _coerce_now(now: datetime | float | None) -> datetime:
     if now is None:
         return datetime.now(UTC)
     if isinstance(now, datetime):
-        return now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
+        return ensure_utc(now)
     return datetime.fromtimestamp(float(now), tz=UTC)
-
-
-def _iso(moment: datetime) -> str:
-    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _normalize_code(code: object) -> str:

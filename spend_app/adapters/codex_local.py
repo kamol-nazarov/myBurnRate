@@ -24,23 +24,20 @@ Live-session rule:
 
 from __future__ import annotations
 
-import glob
-from spend_app.connection_paths import adapter_files
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
-from spend_app.adapters.common import UsageRow, persist_rows, failed_result, public_error
-from spend_app.source_health import SourceHealth, parse_jsonl_record
-from spend_app.timeutil import parse_utc
-from spend_app.adapters.local_common import number
-from spend_app.adapters.local_common import open_text_read_only
-from spend_app.db import connect, initialize, upsert_session
+from spend_app.adapters.common import failed_result, persist_rows, public_error
+from spend_app.adapters.event_identity import Observation
+from spend_app.adapters.local_common import read_jsonl_records
+from spend_app.connection_paths import adapter_files
+from spend_app.db import initialize, upsert_session
 from spend_app.pricing import PricingEngine
+from spend_app.source_health import SourceHealth
+from spend_app.timeutil import iso_utc as _iso
 
 
 SOURCE = "codex_local"
-DESKTOP_ORIGINATOR = "Codex Desktop"
 from spend_app.adapters.codex_records import ORIGINATORS, PARSER_VERSION
 SUPPORTED_ORIGINATORS = set(ORIGINATORS)
 _FILE_COUNTS = {}
@@ -49,17 +46,9 @@ _FILE_SIGNATURES: dict[str, tuple[int, int]] = {}
 
 def clear_cache(db_path: Path | str | None = None) -> None:
     """Clear in-memory file signature/count caches without opening SQLite."""
-    if db_path is None:
-        _FILE_SIGNATURES.clear()
-        _FILE_COUNTS.clear()
-        return
-    from spend_app.connection_paths import _database_identity
+    from spend_app.adapters import file_cache
 
-    db_id = _database_identity(db_path)
-    for mapping in (_FILE_SIGNATURES, _FILE_COUNTS):
-        for cache_key in list(mapping):
-            if isinstance(cache_key, tuple) and cache_key and cache_key[0] == db_id:
-                mapping.pop(cache_key, None)
+    file_cache.evict_memory_caches(db_path, (_FILE_SIGNATURES, _FILE_COUNTS))
 
 
 def reset_file_cache() -> None:
@@ -69,50 +58,17 @@ def reset_file_cache() -> None:
     file_cache.forget(SOURCE)
 
 
-def _parse_time(value: str) -> datetime | None:
-
-    return parse_utc(value)
-
-
-def _iso(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-@dataclass(frozen=True)
-class ParsedEvent:
-    session_id: str
-    project: str | None
-    model_key: str
-    occurred_at: datetime
-    input_tokens: int
-    cached_input_tokens: int
-    cache_write_tokens: int
-    output_tokens: int
-    reasoning_tokens: int | None
-    raw_id: str
-    observation: object = None
-
-
-def parse_file(path: Path) -> tuple[dict, list[ParsedEvent]]:
+def parse_file(path: Path) -> tuple[dict, list[Observation]]:
     session, events, _health = parse_file_with_health(path)
     return session, events
 
 
-def parse_file_with_health(path: Path) -> tuple[dict, list[ParsedEvent], SourceHealth]:
+def parse_file_with_health(path: Path) -> tuple[dict, list[Observation], SourceHealth]:
     from spend_app.adapters.codex_records import reduce_records
     health = SourceHealth()
-    records = []
-    with open_text_read_only(path) as handle:
-        for index, line in enumerate(handle, 1):
-            record, _ = parse_jsonl_record(line, line_number=index, location="codex", health=health)
-            if record is not None:
-                records.append(record)
+    records = read_jsonl_records(path, "codex", health)
     session, observations = reduce_records(records, health, path.stem)
-    events = [ParsedEvent(session_id=o.row.session_id, project=o.row.project, model_key=o.row.model_key,
-                          occurred_at=o.row.occurred_at, input_tokens=o.row.input_tokens, cached_input_tokens=o.row.cached_input_tokens,
-                          cache_write_tokens=o.row.cache_write_tokens, output_tokens=o.row.output_tokens,
-                          reasoning_tokens=o.row.reasoning_tokens, raw_id=o.row.raw_id, observation=o) for o in observations]
-    return session, events, health
+    return session, observations, health
 
 
 def ingest(
@@ -223,31 +179,11 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         parsed_events += len(events)
         latest_time: datetime | None = None
         latest_model: str | None = None
-        for parsed in events:
-            if parsed.observation is not None:
-                batch["observations"].append(parsed.observation)
-            batch["usage_rows"].append(
-                UsageRow(
-                    source=SOURCE,
-                    tool_key="codex",
-                    model_key=parsed.model_key,
-                    occurred_at=parsed.occurred_at,
-                    session_id=parsed.session_id,
-                    project=parsed.project,
-                    input_tokens=parsed.input_tokens,
-                    cached_input_tokens=parsed.cached_input_tokens,
-                    cache_write_tokens=parsed.cache_write_tokens,
-                    cache_write_1h_tokens=0,
-                    output_tokens=parsed.output_tokens,
-                    reasoning_tokens=parsed.reasoning_tokens,
-                    cost_usd=None,
-                    raw_id=parsed.raw_id,
-                    telemetry_complete=parsed.observation.row.telemetry_complete if parsed.observation else True,
-                    unclassified_tokens=parsed.observation.row.unclassified_tokens if parsed.observation else 0,
-                )
-            )
-            latest_time = parsed.occurred_at
-            latest_model = parsed.model_key
+        for obs in events:
+            batch["observations"].append(obs)
+            batch["usage_rows"].append(obs.row)
+            latest_time = obs.row.occurred_at
+            latest_model = obs.row.model_key
         if latest_time and latest_model:
             batch["session_rows"].append(
                 {

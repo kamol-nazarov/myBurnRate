@@ -36,6 +36,8 @@ from spend_app.error_codes import (
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from spend_app.adapters.usage_repair import delete_event as _delete_usage_event
+from spend_app.connection_secrets import read_vault_secret as _vault_get_secret
 from spend_app.db import (
     EXACT_USAGE_SOURCES,
     RETIRED_SOURCES,
@@ -188,11 +190,6 @@ def _default_hub_name() -> str:
     return node or "This computer"
 
 
-def _slugify(name: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
-    return (slug[:28] or "machine").strip("-")
-
-
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -261,16 +258,7 @@ def machines_fingerprint(connection: sqlite3.Connection) -> str:
     return json.dumps([state.get("hub_name"), items])
 
 
-def _parse_iso(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+from spend_app.timeutil import parse_utc as _parse_iso
 
 
 _MACHINE_LAST_SEEN_LOCK = threading.Lock()
@@ -452,14 +440,28 @@ def _register_in_connection(
             "expiresAt": state["machines"][matched_id]["expires_at"]}
 
 
-def register_or_reconnect_machine(
-    database_path: Path, *, name: str, os_name: str = "", device_id: str | None = None, now=None, actor=None, source: str | None = None
+def _register_machine_common(
+    database_path: Path,
+    *,
+    name: str,
+    os_name: str = "",
+    device_id: str | None = None,
+    now=None,
+    actor=None,
+    source: str | None = None,
+    reconnect: bool = False,
 ) -> dict:
     initialize(database_path)
     with connect(database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
         result = _register_in_connection(
-            connection, name=name, os_name=os_name, device_id=device_id, now=now, reconnect=True, actor=actor
+            connection,
+            name=name,
+            os_name=os_name,
+            device_id=device_id,
+            now=now,
+            reconnect=reconnect,
+            actor=actor,
         )
         if actor:
             from spend_app.auth_model import audit
@@ -468,18 +470,20 @@ def register_or_reconnect_machine(
     return result
 
 
+def register_or_reconnect_machine(
+    database_path: Path, *, name: str, os_name: str = "", device_id: str | None = None, now=None, actor=None, source: str | None = None
+) -> dict:
+    return _register_machine_common(
+        database_path, name=name, os_name=os_name, device_id=device_id, now=now, actor=actor, source=source, reconnect=True
+    )
+
+
 def register_machine(
     database_path: Path, *, name: str, os_name: str = "", device_id: str | None = None, now=None, actor=None, source: str | None = None
 ) -> dict:
-    initialize(database_path)
-    with connect(database_path) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        result = _register_in_connection(connection, name=name, os_name=os_name, device_id=device_id, now=now, actor=actor)
-        if actor:
-            from spend_app.auth_model import audit
-            audit(connection, actor, "machine.register", result["machine"]["id"], now=now, source=source)
-    STREAM_BROKER.publish({"type": "machines", "machineId": result["machine"]["id"], "at": utc_now()})
-    return result
+    return _register_machine_common(
+        database_path, name=name, os_name=os_name, device_id=device_id, now=now, actor=actor, source=source, reconnect=False
+    )
 
 
 def rotate_machine_token(database_path: Path, token: str, *, now=None, actor=None, source: str | None = None) -> dict | None:
@@ -918,125 +922,69 @@ def apply_sync_push(
                     }
                 usage_changed = bool(usage_items or unpriced_items or deleted)
                 for identifier in deleted:
-                    raw_id = prefix_machine_id(machine_id, identifier)
-                    for table in ("usage_events", "unpriced_usage_events", "coverage_gap_events", "pricing_gap_events"):
-                        connection.execute(f"DELETE FROM {table} WHERE raw_id=?", (raw_id,))
+                    _delete_usage_event(connection, prefix_machine_id(machine_id, identifier))
             if provider_cost_batch is not None:
                 cost_ack, costs_changed = apply_provider_costs(
                     connection, machine_id, provider_cost_batch, now=moment,
                 )
-            for item in usage_items:
+
+            def _common_pushed_fields(item: dict) -> dict:
                 _validate_usage_timestamp(item)
                 raw_id = prefix_machine_id(machine_id, str(item["raw_id"]))
                 session_id = prefix_machine_id(
                     machine_id,
                     str(item["session_id"]) if item.get("session_id") else None,
                 )
-                try:
-                    computed_cost, is_exact = _price_pushed_event(pricing, item)
-                except UnpricedModelError:
-                    unpriced = UnpricedUsageEvent(
-                        source=str(item.get("source") or "remote"),
-                        tool_key=str(item["tool_key"]),
-                        model_key=str(item["model_key"]),
-                        occurred_at=str(item["occurred_at"]),
-                        session_id=session_id,
-                        project=item.get("project"),
-                        input_tokens=int(item.get("input_tokens") or 0),
-                        cached_input_tokens=int(item.get("cached_input_tokens") or 0),
-                        cache_write_tokens=int(item.get("cache_write_tokens") or 0),
-                        cache_write_1h_tokens=int(item.get("cache_write_1h_tokens") or 0),
-                        output_tokens=int(item.get("output_tokens") or 0),
-                        reasoning_tokens=(
-                            int(item["reasoning_tokens"])
-                            if item.get("reasoning_tokens") is not None
-                            else None
-                        ),
-                        unclassified_tokens=int(item.get("unclassified_tokens") or 0),
-                        telemetry_complete=_pushed_telemetry_complete(item),
-                        cost_usd=(
-                            float(item["cost_usd"])
-                            if item.get("cost_usd") is not None
-                            else None
-                        ),
-                        raw_id=raw_id,
-                        ingested_at=str(item.get("ingested_at") or stamp),
-                        grok_turn_elapsed_ms=pushed_turn_elapsed_ms(connection, item, raw_id),
-                        **admin_event_metadata(item),
-                    )
-                    if upsert_unpriced_event(connection, unpriced):
-                        written += 1
-                    continue
-
-                event = UsageEvent(
-                    source=str(item.get("source") or "remote"),
-                    tool_key=str(item["tool_key"]),
-                    model_key=str(item["model_key"]),
-                    occurred_at=str(item["occurred_at"]),
-                    session_id=session_id,
-                    project=item.get("project"),
-                    input_tokens=int(item.get("input_tokens") or 0),
-                    cached_input_tokens=int(item.get("cached_input_tokens") or 0),
-                    cache_write_tokens=int(item.get("cache_write_tokens") or 0),
-                    cache_write_1h_tokens=int(item.get("cache_write_1h_tokens") or 0),
-                    output_tokens=int(item.get("output_tokens") or 0),
-                    reasoning_tokens=(
+                return {
+                    "source": str(item.get("source") or "remote"),
+                    "tool_key": str(item["tool_key"]),
+                    "model_key": str(item["model_key"]),
+                    "occurred_at": str(item["occurred_at"]),
+                    "session_id": session_id,
+                    "project": item.get("project"),
+                    "input_tokens": int(item.get("input_tokens") or 0),
+                    "cached_input_tokens": int(item.get("cached_input_tokens") or 0),
+                    "cache_write_tokens": int(item.get("cache_write_tokens") or 0),
+                    "cache_write_1h_tokens": int(item.get("cache_write_1h_tokens") or 0),
+                    "output_tokens": int(item.get("output_tokens") or 0),
+                    "reasoning_tokens": (
                         int(item["reasoning_tokens"])
                         if item.get("reasoning_tokens") is not None
                         else None
                     ),
-                    cost_usd=(
+                    "cost_usd": (
                         float(item["cost_usd"])
                         if item.get("cost_usd") is not None
                         else None
                     ),
-                    computed_cost_usd=computed_cost,
-                    raw_id=raw_id,
-                    ingested_at=str(item.get("ingested_at") or stamp),
-                    is_exact=is_exact,
-                    grok_turn_elapsed_ms=pushed_turn_elapsed_ms(connection, item, raw_id),
+                    "raw_id": raw_id,
+                    "ingested_at": str(item.get("ingested_at") or stamp),
+                    "grok_turn_elapsed_ms": pushed_turn_elapsed_ms(connection, item, raw_id),
                     **admin_event_metadata(item),
+                }
+
+            def _build_pushed_unpriced(item: dict, common: dict) -> UnpricedUsageEvent:
+                return UnpricedUsageEvent(
+                    **common,
+                    unclassified_tokens=int(item.get("unclassified_tokens") or 0),
+                    telemetry_complete=_pushed_telemetry_complete(item),
                 )
+
+            for item in usage_items:
+                common = _common_pushed_fields(item)
+                try:
+                    computed_cost, is_exact = _price_pushed_event(pricing, item)
+                except UnpricedModelError:
+                    if upsert_unpriced_event(connection, _build_pushed_unpriced(item, common)):
+                        written += 1
+                    continue
+                event = UsageEvent(**common, computed_cost_usd=computed_cost, is_exact=is_exact)
                 if upsert_usage_event(connection, event):
                     written += 1
 
             for item in unpriced_items:
-                _validate_usage_timestamp(item)
-                raw_id = prefix_machine_id(machine_id, str(item["raw_id"]))
-                session_id = prefix_machine_id(
-                    machine_id,
-                    str(item["session_id"]) if item.get("session_id") else None,
-                )
-                unpriced = UnpricedUsageEvent(
-                    source=str(item.get("source") or "remote"),
-                    tool_key=str(item["tool_key"]),
-                    model_key=str(item["model_key"]),
-                    occurred_at=str(item["occurred_at"]),
-                    session_id=session_id,
-                    project=item.get("project"),
-                    input_tokens=int(item.get("input_tokens") or 0),
-                    cached_input_tokens=int(item.get("cached_input_tokens") or 0),
-                    cache_write_tokens=int(item.get("cache_write_tokens") or 0),
-                    cache_write_1h_tokens=int(item.get("cache_write_1h_tokens") or 0),
-                    output_tokens=int(item.get("output_tokens") or 0),
-                    reasoning_tokens=(
-                        int(item["reasoning_tokens"])
-                        if item.get("reasoning_tokens") is not None
-                        else None
-                    ),
-                    unclassified_tokens=int(item.get("unclassified_tokens") or 0),
-                    telemetry_complete=_pushed_telemetry_complete(item),
-                    cost_usd=(
-                        float(item["cost_usd"])
-                        if item.get("cost_usd") is not None
-                        else None
-                    ),
-                    raw_id=raw_id,
-                    ingested_at=str(item.get("ingested_at") or stamp),
-                    grok_turn_elapsed_ms=pushed_turn_elapsed_ms(connection, item, raw_id),
-                    **admin_event_metadata(item),
-                )
-                if upsert_unpriced_event(connection, unpriced):
+                common = _common_pushed_fields(item)
+                if upsert_unpriced_event(connection, _build_pushed_unpriced(item, common)):
                     written += 1
 
             # A Grok turn and its component calls can arrive out of order.
@@ -1983,30 +1931,6 @@ _HUB_TEST_CLIENTS: dict[str, object] = {}
 def register_hub_test_client(hub_url: str, client: object) -> None:
     """Allow in-process unit tests to route spoke read-through calls to a TestClient."""
     _HUB_TEST_CLIENTS[hub_url.strip().rstrip("/")] = client
-
-
-def _vault_get_secret(database_path: Path, ref: str) -> str | None:
-    try:
-        from spend_app.connection_secrets import get_vault
-
-        vault = get_vault(database_path)
-        if vault is None:
-            return None
-        val = vault.get(ref)
-        return str(val).strip() if isinstance(val, str) and val.strip() else None
-    except Exception:
-        return None
-
-
-def _vault_put_secret(database_path: Path, ref: str, value: str) -> bool:
-    try:
-        from spend_app.connection_secrets import get_vault, verified_vault_put
-
-        vault = get_vault(database_path)
-        verified_vault_put(vault, value, ref)
-        return True
-    except Exception:
-        return False
 
 
 _OWNER_ROTATION_LOCKS_GUARD = threading.Lock()
