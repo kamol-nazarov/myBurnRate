@@ -223,9 +223,13 @@ def _opencode_hmac_key() -> bytes:
     if not in_pytest or has_explicit_root:
         try:
             from spend_app.config import default_database_path
-            from spend_app.local_access import ensure_local_key
+            from spend_app.local_access import ensure_local_key, read_local_key
 
-            return ensure_local_key(default_database_path()).encode("ascii")
+            db_path = default_database_path()
+            token = read_local_key(db_path)
+            if token is None:
+                token = ensure_local_key(db_path)
+            return token.encode("ascii")
         except Exception:
             pass
     if _EPHEMERAL_OPENCODE_HMAC_KEY is None:

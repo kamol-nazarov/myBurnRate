@@ -89,7 +89,7 @@ def run_profile_pass(settings, pricing, timings: dict, results: dict, errors: li
 
 
 def _trim_process_memory() -> None:
-    """Reclaim Python cyclic garbage and (on glibc/Linux) unused heap pages."""
+    """Reclaim Python cyclic garbage and unused OS pages (Linux glibc / Windows working set)."""
     import gc
 
     gc.collect()
@@ -99,6 +99,17 @@ def _trim_process_memory() -> None:
 
             libc = ctypes.CDLL("libc.so.6")
             libc.malloc_trim(0)
+        except Exception:
+            pass
+    elif os.name == "nt":
+        try:
+            import ctypes
+
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            k32.SetProcessWorkingSetSize.restype = ctypes.c_int
+            k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
         except Exception:
             pass
 

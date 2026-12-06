@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from spend_app.db import EXACT_USAGE_SOURCES, connect_readonly, usage_cache_revision
+from spend_app.db import EXACT_USAGE_SOURCES, connect_readonly, has_usage_cache_revisions, usage_cache_revision
 from spend_app.organization import (
     ORGANIZATION_SOURCES,
     PROVIDER_COST_ID_SQL,
@@ -61,7 +61,7 @@ _MEMO: dict[str, OrderedDict[tuple, object]] = {}
 _MEMO_LOCK = threading.Lock()
 _MEMO_INFLIGHT: dict[tuple[str, tuple], threading.Event] = {}
 _SUMMARY_COMPUTE_LOCK = threading.RLock()
-_MEMO_ENTRIES_PER_NAME = 16
+_MEMO_ENTRIES_PER_NAME = 6
 
 
 def _memo(name: str, key: tuple, compute):
@@ -201,14 +201,25 @@ def _summary_state_fingerprint(connection, window: ResolvedWindow, tool: str) ->
     """Everything a summary depends on besides the rate card and the clock."""
     return (
         _range_fingerprint(connection, window.start, window.end, tool),
-        tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(polled_at) FROM quotas").fetchone()),
+        tuple(
+            connection.execute(
+                "SELECT (SELECT COUNT(*) FROM quotas), "
+                "(SELECT MAX(id) FROM quotas), "
+                "(SELECT MAX(polled_at) FROM quotas)"
+            ).fetchone()
+        ),
         tuple(
             tuple(row)
             for row in connection.execute(
                 "SELECT id, name, model_key, state, started_at, last_seen_at FROM agent_runs ORDER BY id"
             )
         ),
-        tuple(connection.execute("SELECT MAX(id), MAX(finished_at) FROM ingest_runs").fetchone()),
+        tuple(
+            connection.execute(
+                "SELECT (SELECT MAX(id) FROM ingest_runs), "
+                "(SELECT MAX(finished_at) FROM ingest_runs)"
+            ).fetchone()
+        ),
         pace_fingerprint(connection),
         alert_fingerprint(connection),
         machines_fingerprint(connection),
@@ -272,6 +283,20 @@ def aggregate_summary_cached(
 
 
 def _range_fingerprint(connection, start: datetime, end: datetime, tool: str) -> tuple:
+    buckets = tuple(
+        connection.execute(
+            "SELECT COUNT(*), MAX(id), MAX(ingested_at), SUM(cost_usd) FROM provider_cost_buckets "
+            "WHERE starting_at < ? AND ending_at > ?",
+            (_iso(end), _iso(start)),
+        ).fetchone()
+    )
+    subscriptions = tuple(
+        tuple(row) for row in connection.execute("SELECT * FROM subscriptions ORDER BY id")
+    )
+    plans = tuple(tuple(row) for row in connection.execute("SELECT * FROM subscription_plans ORDER BY id"))
+    revisions = usage_cache_revision(connection, start, end)
+    if has_usage_cache_revisions(connection):
+        return ("rev", revisions), buckets, subscriptions, plans
     tool_sql = "" if tool == "all" else " AND tool_key = ?"
     params = _epoch_params(start, end, tool)
     usage = tuple(
@@ -292,18 +317,7 @@ def _range_fingerprint(connection, start: datetime, end: datetime, tool: str) ->
             params,
         ).fetchone()
     )
-    buckets = tuple(
-        connection.execute(
-            "SELECT COUNT(*), MAX(id), MAX(ingested_at), SUM(cost_usd) FROM provider_cost_buckets "
-            "WHERE starting_at < ? AND ending_at > ?",
-            (_iso(end), _iso(start)),
-        ).fetchone()
-    )
-    subscriptions = tuple(
-        tuple(row) for row in connection.execute("SELECT * FROM subscriptions ORDER BY id")
-    )
-    plans = tuple(tuple(row) for row in connection.execute("SELECT * FROM subscription_plans ORDER BY id"))
-    return usage, unpriced, buckets, subscriptions, plans, usage_cache_revision(connection, start, end)
+    return usage, unpriced, buckets, subscriptions, plans, revisions
 WINDOW_ALIASES = {
     "7d": "1w",
     "30d": "1mo",
@@ -712,17 +726,36 @@ def _money(value: Decimal | None) -> float | None:
 
 
 def _fresh(event: dict) -> int:
-    return max(int(event.get("input_tokens") or 0) - int(event.get("cached_input_tokens") or 0), 0)
+    inp = event.get("input_tokens") or 0
+    cached = event.get("cached_input_tokens") or 0
+    if type(inp) is not int:
+        inp = int(inp)
+    if type(cached) is not int:
+        cached = int(cached)
+    diff = inp - cached
+    return diff if diff > 0 else 0
 
 
 def _measured(event: dict) -> int:
-    return (
-        int(event.get("cached_input_tokens") or 0)
-        + _fresh(event)
-        + int(event.get("cache_write_tokens") or 0)
-        + int(event.get("output_tokens") or 0)
-        + int(event.get("unclassified_tokens") or 0)
-    )
+    inp = event.get("input_tokens") or 0
+    cached = event.get("cached_input_tokens") or 0
+    writes = event.get("cache_write_tokens") or 0
+    out = event.get("output_tokens") or 0
+    unclass = event.get("unclassified_tokens") or 0
+    if (
+        type(inp) is not int
+        or type(cached) is not int
+        or type(writes) is not int
+        or type(out) is not int
+        or type(unclass) is not int
+    ):
+        inp = int(inp)
+        cached = int(cached)
+        writes = int(writes)
+        out = int(out)
+        unclass = int(unclass)
+    base = inp if inp >= cached else cached
+    return base + writes + out + unclass
 
 
 def _event_is_exact(event: dict) -> bool:
@@ -1302,7 +1335,7 @@ def _try_price_event(pricing: PricingEngine, event: dict) -> Decimal | None:
 
 _ENRICH_CACHE: OrderedDict[tuple[tuple, str], dict] = OrderedDict()
 _ENRICH_CACHE_LOCK = threading.Lock()
-_ENRICH_CACHE_MAX = 100000
+_ENRICH_CACHE_MAX = 16384
 
 
 def _clear_enrich_cache() -> None:
@@ -1363,11 +1396,16 @@ def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cac
         digest = pricing_digest(pricing)
         return [_enrich_one(tuple(event.items()), pricing, digest) for event in events]
     output = []
+    price_and_components = pricing.price_and_components
+    resolve = pricing.resolve
+    append = output.append
     for event in events:
         when = _event_when(event)
-        corrupt_cost = any(
-            event.get(key) is not None and _stored_cost(event[key]) is None
-            for key in ("cost_usd", "computed_cost_usd")
+        raw_cost = event.get("cost_usd")
+        raw_comp = event.get("computed_cost_usd")
+        corrupt_cost = (
+            (raw_cost is not None and _stored_cost(raw_cost) is None)
+            or (raw_comp is not None and _stored_cost(raw_comp) is None)
         )
         complete = bool(event.get("telemetry_complete", True)) and not corrupt_cost
         price = None
@@ -1376,7 +1414,7 @@ def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cac
         input_multiplier: Decimal | None = None
         if complete and not event.get("unclassified_tokens"):
             try:
-                price, components, input_multiplier = pricing.price_and_components(
+                price, components, input_multiplier = price_and_components(
                     model_key=event["model_key"],
                     occurred_at=when,
                     input_tokens=event["input_tokens"],
@@ -1402,19 +1440,19 @@ def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cac
                 complete = False
             except ValueError:
                 try:
-                    price = pricing.resolve(event["model_key"], when)
+                    price = resolve(event["model_key"], when)
                 except UnpricedModelError:
                     pass
         else:
             try:
-                price = pricing.resolve(event["model_key"], when)
+                price = resolve(event["model_key"], when)
             except UnpricedModelError:
                 pass
-        output.append(
+        append(
             {
                 **event,
-                "cost_usd": None if corrupt_cost else event.get("cost_usd"),
-                "computed_cost_usd": None if corrupt_cost else event.get("computed_cost_usd"),
+                "cost_usd": None if corrupt_cost else raw_cost,
+                "computed_cost_usd": None if corrupt_cost else raw_comp,
                 "when": when,
                 "computed_total": computed_total,
                 "spend": None if corrupt_cost else _reported_value(event, computed_total),
@@ -1861,6 +1899,35 @@ def providers_in_use(connection, now: datetime) -> set[str]:
     plan, so its card shows with the missing meter blank; a tool that is not
     installed shows no card at all.
     """
+    if isinstance(connection, sqlite3.Connection) and has_usage_cache_revisions(connection):
+        quota_stamp = tuple(
+            connection.execute("SELECT COUNT(*), MAX(id), MAX(polled_at) FROM quotas").fetchone()
+        )
+        rev_stamp = tuple(
+            connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM usage_cache_revisions"
+            ).fetchone()
+        )
+        sub_stamp = tuple(
+            connection.execute(
+                "SELECT COUNT(*), MAX(id), MAX(end_date) FROM subscriptions"
+            ).fetchone()
+        )
+        plan_stamp = tuple(
+            connection.execute(
+                "SELECT COUNT(*), MAX(id), MAX(end_date) FROM subscription_plans"
+            ).fetchone()
+        )
+        # Bucket `now` to 1-minute resolution so repeated HUD polls hit memo while
+        # still letting 30-day rolling inactivity windows expire promptly.
+        now_minute = int(now.timestamp()) // 60
+        key = (_connection_identity(connection), quota_stamp, rev_stamp, sub_stamp, plan_stamp, now_minute)
+        cached = _memo("providers_in_use", key, lambda: frozenset(_compute_providers_in_use(connection, now)))
+        return set(cached)
+    return _compute_providers_in_use(connection, now)
+
+
+def _compute_providers_in_use(connection, now: datetime) -> set[str]:
     keys = {row[0] for row in connection.execute(
         "SELECT provider_key FROM quotas WHERE unit != 'unavailable' GROUP BY provider_key")}
     candidates = set(SUMMARY_CAPACITY_PROVIDERS) | {
@@ -2372,58 +2439,113 @@ def aggregate_nav(
     }
 
 
+def _merge_tracked_parts(a: TrackedParts, b: TrackedParts) -> TrackedParts:
+    merged_unpriced = dict(a.unpriced_models)
+    for model_key, count in b.unpriced_models.items():
+        merged_unpriced[model_key] = merged_unpriced.get(model_key, 0) + count
+    return TrackedParts(
+        priced=a.priced + b.priced,
+        published=a.published + b.published,
+        subscriptions=a.subscriptions + b.subscriptions,
+        complete=a.complete and b.complete,
+        tokens=a.tokens + b.tokens,
+        records=a.records + b.records,
+        valued_records=a.valued_records + b.valued_records,
+        session_ids=a.session_ids | b.session_ids,
+        unpriced_models=merged_unpriced,
+        unpriced_tokens=a.unpriced_tokens + b.unpriced_tokens,
+    )
+
+
+def _compute_month_usage_slice(
+    connection,
+    pricing: PricingEngine,
+    start: datetime,
+    end: datetime,
+    tool: str,
+    machine: str,
+) -> tuple[TrackedParts, dict[str, Decimal], dict[str, bool]]:
+    events, unpriced = _load_usage_events(connection, start, end, tool, machine)
+    enriched = _enrich(events, pricing)
+    enriched_unpriced = _enrich(unpriced, pricing)
+    parts = _tracked_from_loaded(
+        enriched=enriched,
+        subscriptions=Decimal(0),
+        pricing=pricing,
+        enriched_unpriced=enriched_unpriced,
+    )
+    usage: dict[str, Decimal] = defaultdict(Decimal)
+    complete: dict[str, bool] = defaultdict(lambda: True)
+    for event in enriched:
+        if event["spend"] is not None:
+            usage[event["tool_key"]] += event["spend"]
+        else:
+            complete[event["tool_key"]] = False
+    for event in enriched_unpriced:
+        value = event["spend"]
+        if value is not None:
+            usage[event["tool_key"]] += value
+        else:
+            complete[event["tool_key"]] = False
+        if not event.get("telemetry_complete", True):
+            complete[event["tool_key"]] = False
+    return parts, dict(usage), dict(complete)
+
+
 def _month_usage(
     connection, pricing: PricingEngine, start: datetime, end: datetime, tool: str,
     machine: str = "all",
 ) -> tuple[TrackedParts, dict[str, Decimal], dict[str, bool]]:
     """Month-to-date usage value per tool plus completeness, loaded once.
 
-    The same rows previously went through ``_enrich`` twice per request (once
-    for the tracked parts, once for the per-tool usage map). Subscription
-    proration is excluded on purpose: callers only read priced, published and
-    completeness from the parts. The per-tool completeness map records
-    whether that tool's month-to-date reference value is fully priced, which
-    gates any plan-underuse commentary.
+    Splits settled full hours ``[start, settled_end)`` from the current partial
+    hour ``[settled_end, end)`` so 15-second ticks only enrich the live hour.
     """
-
     pricing = _snapshot_pricing(pricing)
-
-    def compute() -> tuple[TrackedParts, dict[str, Decimal], dict[str, bool]]:
-        events, unpriced = _load_usage_events(connection, start, end, tool, machine)
-        enriched = _enrich(events, pricing)
-        enriched_unpriced = _enrich(unpriced, pricing)
-        parts = _tracked_from_loaded(
-            enriched=enriched,
-            subscriptions=Decimal(0),
-            pricing=pricing,
-            enriched_unpriced=enriched_unpriced,
+    conn_id = _connection_identity(connection)
+    p_digest = pricing_digest(pricing)
+    settled_end = end.replace(minute=0, second=0, microsecond=0)
+    if settled_end > start:
+        settled_key = (
+            conn_id,
+            p_digest,
+            tool,
+            machine,
+            _iso(start),
+            _iso(settled_end),
+            _range_fingerprint(connection, start, settled_end, tool),
         )
-        usage: dict[str, Decimal] = defaultdict(Decimal)
-        complete: dict[str, bool] = defaultdict(lambda: True)
-        for event in enriched:
-            if event["spend"] is not None:
-                usage[event["tool_key"]] += event["spend"]
-            else:
-                complete[event["tool_key"]] = False
-        for event in enriched_unpriced:
-            value = event["spend"]
-            if value is not None:
-                usage[event["tool_key"]] += value
-            else:
-                complete[event["tool_key"]] = False
-            if not event.get("telemetry_complete", True):
-                complete[event["tool_key"]] = False
-        return parts, dict(usage), dict(complete)
+        settled_parts, settled_usage, settled_complete = _memo(
+            "month_usage_settled",
+            settled_key,
+            lambda: _compute_month_usage_slice(connection, pricing, start, settled_end, tool, machine),
+        )
+        if end <= settled_end:
+            return settled_parts, dict(settled_usage), dict(settled_complete)
+        live_parts, live_usage, live_complete = _compute_month_usage_slice(
+            connection, pricing, settled_end, end, tool, machine
+        )
+        merged_usage = dict(settled_usage)
+        for tk, val in live_usage.items():
+            merged_usage[tk] = merged_usage.get(tk, Decimal(0)) + val
+        merged_complete = dict(settled_complete)
+        for tk, ok in live_complete.items():
+            merged_complete[tk] = merged_complete.get(tk, True) and ok
+        return _merge_tracked_parts(settled_parts, live_parts), merged_usage, merged_complete
 
     key = (
-        _connection_identity(connection),
-        pricing_digest(pricing),
+        conn_id,
+        p_digest,
         tool,
         machine,
         _iso(start),
         _range_fingerprint(connection, start, end, tool),
     )
-    parts, usage, complete = _memo("month_usage", key, compute)
+    parts, usage, complete = _memo(
+        "month_usage",
+        key,
+        lambda: _compute_month_usage_slice(connection, pricing, start, end, tool, machine),
+    )
     return parts, dict(usage), dict(complete)
 
 
@@ -2448,21 +2570,54 @@ def _heatmap_cells(
     machine: str = "all",
 ) -> dict[tuple[int, int], Decimal]:
     pricing = _snapshot_pricing(pricing)
+    conn_id = _connection_identity(connection)
+    p_digest = pricing_digest(pricing)
+    zone_key = str(zone)
 
-    def compute() -> dict[tuple[int, int], Decimal]:
-        events, unpriced = _load_usage_events(connection, start, end, tool, machine)
+    def _compute_slice(s: datetime, e: datetime) -> dict[tuple[int, int], Decimal]:
+        events, unpriced = _load_usage_events(connection, s, e, tool, machine)
         return _accumulate_heatmap((*_enrich(events, pricing), *_enrich(unpriced, pricing)), zone)
 
+    # Split rolling [start, end) into settled full hours [settled_start, settled_end)
+    # plus at most two partial-hour edges so 4-week heatmap stays warm all hour.
+    settled_end = end.replace(minute=0, second=0, microsecond=0)
+    settled_start = start.replace(minute=0, second=0, microsecond=0)
+    if settled_start < start:
+        settled_start += timedelta(hours=1)
+    if settled_end > settled_start:
+        settled_key = (
+            conn_id,
+            p_digest,
+            tool,
+            machine,
+            zone_key,
+            _iso(settled_start),
+            _iso(settled_end),
+            _range_fingerprint(connection, settled_start, settled_end, tool),
+        )
+        merged = dict(
+            _memo(
+                "heatmap_settled",
+                settled_key,
+                lambda: _compute_slice(settled_start, settled_end),
+            )
+        )
+        for edge_start, edge_end in ((start, settled_start), (settled_end, end)):
+            if edge_end > edge_start:
+                for cell, amount in _compute_slice(edge_start, edge_end).items():
+                    merged[cell] = merged.get(cell, Decimal(0)) + amount
+        return merged
+
     key = (
-        _connection_identity(connection),
-        pricing_digest(pricing),
+        conn_id,
+        p_digest,
         tool,
         machine,
-        str(zone),
+        zone_key,
         _iso(start),
         _range_fingerprint(connection, start, end, tool),
     )
-    return dict(_memo("heatmap", key, compute))
+    return dict(_memo("heatmap", key, lambda: _compute_slice(start, end)))
 
 
 def _waste_bundle(

@@ -11,6 +11,7 @@ from collections import OrderedDict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 import re
+import sqlite3
 import threading
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -403,32 +404,76 @@ def load_source_health(connection, as_of: datetime | None = None) -> list[dict]:
     successful import, while no report GET needs to read every ingest attempt.
     """
     captured = _captured_as_of(as_of)
-    latest_rows = _rows(
-        connection.execute(
-            """
-            SELECT r.source, r.started_at, r.finished_at, r.status,
-                   r.events_written, r.error
-            FROM ingest_runs AS r
-            JOIN (
-                SELECT source, MAX(id) AS latest_id
+    if isinstance(connection, sqlite3.Connection):
+        distinct_sources = [
+            row[0]
+            for row in connection.execute(
+                """
+                WITH RECURSIVE sources(s) AS (
+                    SELECT MIN(source) FROM ingest_runs
+                    UNION ALL
+                    SELECT (SELECT MIN(source) FROM ingest_runs WHERE source > s)
+                    FROM sources WHERE s IS NOT NULL
+                )
+                SELECT s FROM sources WHERE s IS NOT NULL ORDER BY s
+                """
+            )
+        ]
+        latest_rows = []
+        success_rows = []
+        for src in distinct_sources:
+            latest = connection.execute(
+                """
+                SELECT source, started_at, finished_at, status, events_written, error
                 FROM ingest_runs
+                WHERE source = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (src,),
+            ).fetchone()
+            if latest is not None:
+                latest_rows.append(latest)
+            last_ok_row = connection.execute(
+                """
+                SELECT
+                    (SELECT MAX(finished_at) FROM ingest_runs
+                     WHERE source = ? AND status = 'success' AND finished_at IS NOT NULL),
+                    (SELECT MAX(finished_at) FROM ingest_runs
+                     WHERE source = ? AND status = 'partial' AND finished_at IS NOT NULL)
+                """,
+                (src, src),
+            ).fetchone()
+            candidates = [ts for ts in (last_ok_row or ()) if ts is not None]
+            if candidates:
+                success_rows.append({"source": src, "last_success_at": max(candidates)})
+    else:
+        latest_rows = _rows(
+            connection.execute(
+                """
+                SELECT r.source, r.started_at, r.finished_at, r.status,
+                       r.events_written, r.error
+                FROM ingest_runs AS r
+                JOIN (
+                    SELECT source, MAX(id) AS latest_id
+                    FROM ingest_runs
+                    GROUP BY source
+                ) AS latest ON latest.source = r.source AND latest.latest_id = r.id
+                ORDER BY r.source
+                """
+            )
+        )
+        success_rows = _rows(
+            connection.execute(
+                """
+                SELECT source, MAX(finished_at) AS last_success_at
+                FROM ingest_runs
+                WHERE status IN ('success', 'partial') AND finished_at IS NOT NULL
                 GROUP BY source
-            ) AS latest ON latest.source = r.source AND latest.latest_id = r.id
-            ORDER BY r.source
-            """
+                ORDER BY source
+                """
+            )
         )
-    )
-    success_rows = _rows(
-        connection.execute(
-            """
-            SELECT source, MAX(finished_at) AS last_success_at
-            FROM ingest_runs
-            WHERE status IN ('success', 'partial') AND finished_at IS NOT NULL
-            GROUP BY source
-            ORDER BY source
-            """
-        )
-    )
     bindings = _read_bindings(connection)
 
     latest_by_source: dict[str, dict] = {}

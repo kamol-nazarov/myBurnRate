@@ -589,6 +589,7 @@ def create_app(
             settings,
             "/api/spend/summary",
             {"window": resolved, "tool": tool, "machine": machine},
+            ttl_seconds=10.0,
         )
         if hub_data is not None:
             return hub_data
@@ -631,6 +632,7 @@ def create_app(
             settings,
             "/api/spend/usage",
             {"period": period, "machine": machine},
+            ttl_seconds=10.0,
             read_timeout=20.0,
         )
         if hub is not None and isinstance(hub.get("total"), dict):

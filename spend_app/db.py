@@ -1164,12 +1164,40 @@ LOCAL_USAGE_HISTORY_INDEXES = {
     "idx_unpriced_usage_local_source_ingested": "unpriced_usage_events",
 }
 
+TRAYCER_SOURCE_INDEXES = {
+    "idx_usage_events_traycer_session": "usage_events",
+    "idx_unpriced_usage_traycer_session": "unpriced_usage_events",
+}
+
 
 def ensure_local_usage_history_indexes(connection: sqlite3.Connection) -> None:
     for index, table in LOCAL_USAGE_HISTORY_INDEXES.items():
         connection.execute(
             f"CREATE INDEX IF NOT EXISTS {index} ON {table}(source, ingested_at DESC) "
             "WHERE raw_id NOT LIKE 'm:%'"
+        )
+
+
+def ensure_traycer_source_indexes(connection: sqlite3.Connection) -> None:
+    for index, table in TRAYCER_SOURCE_INDEXES.items():
+        connection.execute(
+            f"CREATE INDEX IF NOT EXISTS {index} ON {table}(session_id, tool_key) "
+            "WHERE source = 'traycer_local'"
+        )
+    tables = {
+        row[0]
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "quotas" in tables:
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_quotas_polled_at ON quotas(polled_at)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quotas_lane_polled "
+            "ON quotas(provider_key, limit_key, polled_at DESC, id DESC)"
+        )
+    if "ingest_runs" in tables:
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ingest_runs_source_status_finished "
+            "ON ingest_runs(source, status, finished_at)"
         )
 
 
@@ -1225,6 +1253,10 @@ REQUIRED_SCHEMA_OBJECTS = frozenset(
         "idx_usage_events_epoch",
         "idx_unpriced_usage_epoch",
         *LOCAL_USAGE_HISTORY_INDEXES,
+        *TRAYCER_SOURCE_INDEXES,
+        "idx_quotas_polled_at",
+        "idx_quotas_lane_polled",
+        "idx_ingest_runs_source_status_finished",
     }
 )
 
@@ -1243,7 +1275,10 @@ def schema_is_current(connection: sqlite3.Connection) -> bool:
     externally modified file still takes the full path.
     """
     try:
-        rows = connection.execute("SELECT key, value FROM app_meta").fetchall()
+        rows = connection.execute(
+            "SELECT key, value FROM app_meta WHERE key IN ('schema_version', ?)",
+            (SUBSCRIPTION_SEED_VERSION_KEY,),
+        ).fetchall()
     except sqlite3.OperationalError:
         return False
     meta = {row[0]: row[1] for row in rows}
@@ -1620,6 +1655,19 @@ def ensure_usage_cache_revisions(path: Path) -> None:
         connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (marker,))
 
 
+def has_usage_cache_revisions(connection: sqlite3.Connection) -> bool:
+    """True when usage_events / unpriced_usage_events mutation triggers are installed."""
+    try:
+        return (
+            connection.execute(
+                "SELECT 1 FROM app_meta WHERE key = 'cache.usage-revisions.v1' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        return False
+
+
 def usage_cache_revision(
     connection: sqlite3.Connection, start: datetime, end: datetime
 ) -> tuple[tuple[int, int], ...]:
@@ -1857,22 +1905,71 @@ def migrate_setup_hub_url(path: Path) -> bool:
         return True
 
 
+_INITIALIZE_ONCE_MARKERS = (
+    "quotas.origin_uniqueness.v1",
+    "usage_changes.initialized.v1",
+    "usage_changes.checkpoints.v2",
+    "provider_cost_changes.initialized.v1",
+    "cache.usage-revisions.v1",
+    "sync.safe_storage.v1",
+    "usage_keys.migrated.v1",
+    "retired_usage.cursor.v1",
+    "repair.grok_call_dedupe.v1",
+    "repair.muse_rollup_cleanup.v1",
+    "repair.ingest_error_redaction.v1",
+    "repair.spoke_sync_error_redaction.v1",
+    "sync.activity_tool_labels.v1",
+)
+
+
+def _present_init_markers(path: Path) -> set[str]:
+    if str(path) == ":memory:" or not Path(path).is_file():
+        return set()
+    placeholders = ",".join("?" for _ in _INITIALIZE_ONCE_MARKERS)
+    try:
+        with connect_readonly(Path(path)) as connection:
+            return {
+                row[0]
+                for row in connection.execute(
+                    f"SELECT key FROM app_meta WHERE key IN ({placeholders})",
+                    _INITIALIZE_ONCE_MARKERS,
+                )
+            }
+    except sqlite3.Error:
+        return set()
+
+
 def _initialize_steps(path: Path) -> None:
     from spend_app.subscription_schema import upgrade_database
     upgrade_database(path, _initialize_base)
-    ensure_quota_origin_uniqueness(path)
-    ensure_usage_change_journal(path)
-    from spend_app.provider_cost_sync import ensure_provider_cost_journal
-    ensure_provider_cost_journal(path)
-    ensure_usage_cache_revisions(path)
-    ensure_sync_storage(path)
-    migrate_usage_keys(path)
-    retire_cursor_usage(path)
-    dedupe_grok_calls(path)
-    retire_muse_rollup_events(path)
-    redact_legacy_ingest_errors(path)
-    from spend_app.sync_privacy import scrub_synced_activity_titles
-    scrub_synced_activity_titles(path)
+    done = _present_init_markers(path)
+    if "quotas.origin_uniqueness.v1" not in done:
+        ensure_quota_origin_uniqueness(path)
+    if "usage_changes.initialized.v1" not in done or "usage_changes.checkpoints.v2" not in done:
+        ensure_usage_change_journal(path)
+    if "provider_cost_changes.initialized.v1" not in done:
+        from spend_app.provider_cost_sync import ensure_provider_cost_journal
+        ensure_provider_cost_journal(path)
+    if "cache.usage-revisions.v1" not in done:
+        ensure_usage_cache_revisions(path)
+    if "sync.safe_storage.v1" not in done:
+        ensure_sync_storage(path)
+    if "usage_keys.migrated.v1" not in done:
+        migrate_usage_keys(path)
+    if "retired_usage.cursor.v1" not in done:
+        retire_cursor_usage(path)
+    if "repair.grok_call_dedupe.v1" not in done:
+        dedupe_grok_calls(path)
+    if "repair.muse_rollup_cleanup.v1" not in done:
+        retire_muse_rollup_events(path)
+    if (
+        "repair.ingest_error_redaction.v1" not in done
+        or "repair.spoke_sync_error_redaction.v1" not in done
+    ):
+        redact_legacy_ingest_errors(path)
+    if "sync.activity_tool_labels.v1" not in done:
+        from spend_app.sync_privacy import scrub_synced_activity_titles
+        scrub_synced_activity_titles(path)
     migrate_setup_hub_url(path)
     from spend_app.auth_model import ensure_schema
     ensure_schema(path)
@@ -2498,6 +2595,7 @@ def migrate_release_a(connection: sqlite3.Connection) -> None:
     if cost_columns and "organization_scope" not in cost_columns:
         connection.execute("ALTER TABLE provider_cost_buckets ADD COLUMN organization_scope TEXT")
     ensure_local_usage_history_indexes(connection)
+    ensure_traycer_source_indexes(connection)
     connection.executescript(
         """
         CREATE INDEX IF NOT EXISTS idx_usage_events_epoch ON usage_events(occurred_epoch_us);

@@ -499,15 +499,69 @@ def nudge_quota_lanes(
         scheduler.nudge(provider_key, reset_failure_backoff=reset_failure_backoff)
 
 
-def lane_is_active(database_path: Path | str, provider_key: str, *, now: datetime | None = None) -> bool:
-    """True when the lane's tool produced usage or has a live agent within the activity window."""
-    moment = now or datetime.now(UTC)
-    from spend_app.claude_accounts import account_for_key, is_account_key
-    from spend_app.opencode_profiles import is_profile_key, profile_for_key
+def _recent_active_tools_and_runs(
+    database_path: Path, moment: datetime
+) -> tuple[set[str], list[str], set[str], set[str]]:
+    """Single read-only lookup of tools, live runs, and extra profile keys."""
+    if not database_path.exists():
+        return set(), [], set(), set()
+    from spend_app import profile_store
+    from spend_app.db import connect_readonly
+    from spend_app.timeutil import epoch_micros
 
-    if is_profile_key(provider_key, database_path=database_path):
-        # OpenCode writes the profile's own database while that profile is in use.
-        profile = profile_for_key(provider_key, database_path=database_path)
+    since_dt = moment - timedelta(seconds=QUOTA_ACTIVITY_WINDOW_SECONDS)
+    since_iso = since_dt.isoformat().replace("+00:00", "Z")
+    since_us = epoch_micros(since_dt)
+    active_tools: set[str] = set()
+    live_run_ids: list[str] = []
+    extra_opencode_keys: set[str] = set()
+    extra_claude_keys: set[str] = set()
+    with connect_readonly(database_path) as connection:
+        for table in ("usage_events", "unpriced_usage_events"):
+            for (tool_key,) in connection.execute(
+                f"SELECT DISTINCT +tool_key FROM {table} "
+                "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ?",
+                (since_us,),
+            ):
+                if tool_key:
+                    active_tools.add(str(tool_key))
+        for (run_id,) in connection.execute(
+            "SELECT id FROM agent_runs WHERE lower(state) IN ('live', 'running') AND last_seen_at >= ?",
+            (since_iso,),
+        ):
+            if run_id:
+                live_run_ids.append(str(run_id))
+        try:
+            state = profile_store.load_config_if_present(connection)
+        except Exception:
+            state = None
+        if state:
+            for profile in profile_store.profiles(state, provider="opencode_local"):
+                if profile.key != "default":
+                    extra_opencode_keys.add(profile.tool_key or profile.key)
+            for profile in profile_store.profiles(state, provider="claude_local"):
+                if profile.key != "default":
+                    extra_claude_keys.add(profile.tool_key or profile.key)
+    return active_tools, live_run_ids, extra_opencode_keys, extra_claude_keys
+
+
+def _provider_active_from_snapshot(
+    database_path: Path | str,
+    provider_key: str,
+    *,
+    moment: datetime,
+    active_tools: set[str],
+    live_run_ids: list[str],
+    extra_opencode_keys: set[str],
+    extra_claude_keys: set[str],
+) -> bool:
+    from spend_app import claude_accounts, opencode_profiles
+
+    if (
+        provider_key not in {opencode_profiles.PRIMARY_KEY, "opencode"}
+        and (provider_key.startswith(opencode_profiles.PREFIX) or provider_key in extra_opencode_keys)
+    ):
+        profile = opencode_profiles.profile_for_key(provider_key, database_path=database_path)
         stamps = []
         for path in ((profile.database, profile.database.with_name(profile.database.name + "-wal")) if profile else ()):
             try:
@@ -517,46 +571,46 @@ def lane_is_active(database_path: Path | str, provider_key: str, *, now: datetim
         modified = max(stamps, default=None)
         if modified is not None and moment.timestamp() - modified <= QUOTA_ACTIVITY_WINDOW_SECONDS:
             return True
-        if not Path(database_path).exists():
-            return False
-    if is_account_key(provider_key, database_path=database_path):
-        # Claude Code rewrites the profile's state file while that account is in use.
-        account = account_for_key(provider_key, database_path=database_path)
+    if (
+        provider_key != claude_accounts.PRIMARY_KEY
+        and (provider_key.startswith(claude_accounts.PREFIX) or provider_key in extra_claude_keys)
+    ):
+        account = claude_accounts.account_for_key(provider_key, database_path=database_path)
         try:
             modified = account.state_path.stat().st_mtime if account else None
         except OSError:
             modified = None
         if modified is not None and moment.timestamp() - modified <= QUOTA_ACTIVITY_WINDOW_SECONDS:
             return True
-        if not Path(database_path).exists():
-            return False
-    since = (moment - timedelta(seconds=QUOTA_ACTIVITY_WINDOW_SECONDS)).isoformat().replace("+00:00", "Z")
     tool_keys = ("opencode", "zcode") if provider_key == "opencode" else (provider_key,)
-    placeholders = ",".join("?" for _ in tool_keys)
+    if any(tk in active_tools for tk in tool_keys):
+        return True
     run_prefixes = {
-        "codex": ("codex:%",),
-        "claude-code": ("claude:%",),
-        "grok": ("grok:%",),
-        "opencode": ("zcode:%", "opencode:%"),
-        "antigravity": ("antigravity:%",),
+        "codex": ("codex:",),
+        "claude-code": ("claude:",),
+        "grok": ("grok:",),
+        "opencode": ("zcode:", "opencode:"),
+        "antigravity": ("antigravity:",),
     }.get(provider_key, ())
-    with connect(Path(database_path)) as connection:
-        row = connection.execute(
-            f"SELECT 1 FROM usage_events WHERE occurred_at >= ? AND tool_key IN ({placeholders}) LIMIT 1",
-            (since, *tool_keys),
-        ).fetchone()
-        if row is None:
-            row = connection.execute(
-                f"SELECT 1 FROM unpriced_usage_events WHERE occurred_at >= ? AND tool_key IN ({placeholders}) LIMIT 1",
-                (since, *tool_keys),
-            ).fetchone()
-        if row is None and run_prefixes:
-            like_clauses = " OR ".join("id LIKE ?" for _ in run_prefixes)
-            row = connection.execute(
-                f"SELECT 1 FROM agent_runs WHERE lower(state) IN ('live', 'running') AND last_seen_at >= ? AND ({like_clauses}) LIMIT 1",
-                (since, *run_prefixes),
-            ).fetchone()
-    return row is not None
+    if run_prefixes and any(rid.startswith(run_prefixes) for rid in live_run_ids):
+        return True
+    return False
+
+
+def lane_is_active(database_path: Path | str, provider_key: str, *, now: datetime | None = None) -> bool:
+    """True when the lane's tool produced usage or has a live agent within the activity window."""
+    moment = now or datetime.now(UTC)
+    db_path = Path(database_path)
+    active_tools, live_run_ids, extra_opencode_keys, extra_claude_keys = _recent_active_tools_and_runs(db_path, moment)
+    return _provider_active_from_snapshot(
+        database_path,
+        provider_key,
+        moment=moment,
+        active_tools=active_tools,
+        live_run_ids=live_run_ids,
+        extra_opencode_keys=extra_opencode_keys,
+        extra_claude_keys=extra_claude_keys,
+    )
 
 
 def _apply_throttle(samples: list[QuotaSample], payload: dict) -> list[QuotaSample]:
@@ -1593,14 +1647,24 @@ def poll_quotas(
                 _DATABASE_LANES[db_key] = scheduler
     else:
         scheduler = None
-    is_active = activity or (lambda provider: lane_is_active(path, provider))
-    managed_completion: dict[str, dict] = {}
-    if collectors is None:
-        from spend_app.connections import Store
-        with lock_for(path):
-            bindings = Store(path).read()["bindings"]
-            managed_completion = {source: bindings[source] for source in BALANCE_SOURCES if bindings.get(source)}
-    balance_ok: dict[str, bool] = {}
+    if activity is not None:
+        is_active = activity
+    elif scheduler is not None:
+        active_moment = datetime.now(UTC)
+        active_tools, live_run_ids, extra_opencode_keys, extra_claude_keys = _recent_active_tools_and_runs(
+            path, active_moment
+        )
+        is_active = lambda provider: _provider_active_from_snapshot(
+            path,
+            provider,
+            moment=active_moment,
+            active_tools=active_tools,
+            live_run_ids=live_run_ids,
+            extra_opencode_keys=extra_opencode_keys,
+            extra_claude_keys=extra_claude_keys,
+        )
+    else:
+        is_active = lambda _provider: False
     written = 0
     skipped = 0
     polled: list[str] = []
@@ -1614,6 +1678,24 @@ def poll_quotas(
             continue
         polled.append(provider_key)
         due_lanes.append((provider_key, lane_active))
+
+    if not due_lanes:
+        return {
+            "polledAt": polled_at,
+            "written": 0,
+            "skipped": 0,
+            "providers": sorted(resolved),
+            "polledProviders": [],
+            "deferredProviders": deferred,
+        }
+
+    managed_completion: dict[str, dict] = {}
+    if collectors is None:
+        from spend_app.connections import Store
+        with lock_for(path):
+            bindings = Store(path).read()["bindings"]
+            managed_completion = {source: bindings[source] for source in BALANCE_SOURCES if bindings.get(source)}
+    balance_ok: dict[str, bool] = {}
 
     timeout = _effective_lane_timeout(lane_timeout)
     submitted: dict[str, Future] = {}

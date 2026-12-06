@@ -10,6 +10,8 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+_REAL_LSTAT = os.lstat
+
 APPROVED_ROOT = ContextVar("connection_root", default=None)
 APPROVED_REVISION = ContextVar("connection_revision", default=0)
 APPROVED_PATTERNS = ContextVar("connection_patterns", default=None)
@@ -437,15 +439,32 @@ def _entry_kind(entry):
         return "other"
 
     try:
-        if entry.is_symlink() or is_junction(entry.path):
+        if entry.is_symlink():
             return "link"
+        if os.name == "nt":
+            if os.lstat is _REAL_LSTAT:
+                reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    attrs = getattr(info, "st_file_attributes", None)
+                    if attrs is None:
+                        if is_junction(entry.path):
+                            return "link"
+                    elif attrs & reparse:
+                        return "link"
+                except OSError as exc:
+                    if _long_path_error(exc, getattr(entry, "path", "")):
+                        raise
+                    return "link"
+            elif is_junction(entry.path):
+                return "link"
         if entry.is_dir(follow_symlinks=False):
             return "dir"
         if entry.is_file(follow_symlinks=False):
             return "file"
         return "other"
     except OSError as exc:
-        if not _long_path_error(exc, entry.path):
+        if not _long_path_error(exc, getattr(entry, "path", "")):
             raise
     extended = _extended_path(_plain_path(entry.path))
     try:
@@ -482,11 +501,20 @@ def _confined_child(path, base):
     return resolved
 
 
-def source_files(root, suffix, budget=100000):
-    base = Path(root)
-    confined(base, root)
+def source_file_entries(root, suffix, budget=100000, *, skip_dirs=frozenset()):
+    """Yield ``(path, stat_result_or_none)`` inside ``root`` without re-resolving every file.
+
+    ``confined(base, root)`` verifies the approved root and its ancestors once;
+    ``_entry_kind`` rejects every symlink and Windows reparse point/junction at
+    every directory and file step (fail-closed); opening any file still runs
+    full ``confined`` verification.
+    """
+    base = confined(Path(root), root)
     if base.is_file():
-        yield base
+        try:
+            yield base, stat_path(base)
+        except OSError:
+            yield base, None
         return
     visited = 0
     patterns = [p.split("/") for p in ((suffix,) if isinstance(suffix, str) else suffix)]
@@ -508,15 +536,29 @@ def source_files(root, suffix, budget=100000):
                 kind = _entry_kind(entry)
                 if kind == "link":
                     continue
-                entry_path = Path(_plain_path(entry.path))
                 if kind == "dir":
+                    if skip_dirs and entry.name in skip_dirs:
+                        continue
+                    entry_path = Path(_plain_path(entry.path))
                     relative = entry_path.relative_to(base).parts
                     if any(matches_parts(relative, pattern, prefix=True) for pattern in patterns):
                         stack.append(entry_path)
                 elif kind == "file":
+                    entry_path = Path(_plain_path(entry.path))
                     relative = entry_path.relative_to(base).as_posix()
                     if any(matches_parts(relative.split("/"), pattern) for pattern in patterns):
-                        yield _confined_child(entry_path, base) if root else confined(entry_path, root)
+                        if not entry_path.is_relative_to(base):
+                            raise LocationError("A source link points outside the approved location.")
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            info = None
+                        yield entry_path, info
+
+
+def source_files(root, suffix, budget=100000):
+    for path, _info in source_file_entries(root, suffix, budget=budget):
+        yield path
 
 
 def opencode_files(root, budget=100000):
@@ -584,9 +626,59 @@ def _relative_pattern(pattern, root) -> str | None:
     return "/".join(combined) or "*"
 
 
-def adapter_files(pattern):
+def _walk_pattern_files(pattern: str, *, skip_dirs=frozenset()) -> list[str] | None:
+    """Fast scandir walk for an unconfined glob with a concrete root directory."""
+    raw = str(pattern or "").replace("\\", "/")
+    if not raw or not any(ch in raw for ch in "*?["):
+        return None
+    parts = Path(pattern).parts
+    wildcard_idx = next(
+        (i for i, part in enumerate(parts) if any(ch in part for ch in "*?[")),
+        len(parts),
+    )
+    if wildcard_idx == 0:
+        return None
+    base = Path(*parts[:wildcard_idx])
+    if not base.is_dir():
+        return []
+    rel_pattern = [p for p in parts[wildcard_idx:] if p and p != "."]
+    if not rel_pattern or ".." in rel_pattern:
+        return None
+    found: list[str] = []
+    stack = [base]
+    while stack:
+        directory = stack.pop()
+        try:
+            scan = _open_scandir(directory)
+        except OSError:
+            continue
+        with scan as entries:
+            for entry in entries:
+                kind = _entry_kind(entry)
+                if kind == "link":
+                    continue
+                if kind == "dir":
+                    if skip_dirs and entry.name in skip_dirs:
+                        continue
+                    entry_path = Path(_plain_path(entry.path))
+                    relative = entry_path.relative_to(base).parts
+                    if matches_parts(relative, rel_pattern, prefix=True):
+                        stack.append(entry_path)
+                elif kind == "file":
+                    entry_path = Path(_plain_path(entry.path))
+                    relative = entry_path.relative_to(base).parts
+                    if matches_parts(relative, rel_pattern):
+                        found.append(str(entry_path))
+    return found
+
+
+def adapter_files(pattern, *, skip_dirs=frozenset()):
     root = APPROVED_ROOT.get()
     if not root:
+        if skip_dirs:
+            walked = _walk_pattern_files(pattern, skip_dirs=skip_dirs)
+            if walked is not None:
+                return walked
         import glob
         return glob.glob(pattern, recursive=True)
     patterns = APPROVED_PATTERNS.get()
@@ -595,7 +687,7 @@ def adapter_files(pattern):
         if relative is None:
             return []
         patterns = relative
-    return [str(p) for p in source_files(root, patterns)]
+    return [str(p) for p, _info in source_file_entries(root, patterns, skip_dirs=skip_dirs)]
 
 
 def transcript_patterns(source, root, fallback="**/*.jsonl"):

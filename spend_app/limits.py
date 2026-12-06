@@ -12,7 +12,6 @@ Claude Desktop and Claude Code cache on disk, or from Traycer.
 from __future__ import annotations
 
 import copy
-import glob
 import json
 import os
 import re
@@ -21,6 +20,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +33,7 @@ import httpx
 
 from spend_app.adapters.local_common import sqlite_read_only, folder_name
 from spend_app.adapters.traycer_local import projection_index, settings_candidates
+from spend_app.connection_paths import source_files as _DEFAULT_CP_SOURCE_FILES
 from spend_app.db import connect
 from spend_app.integration_policy import authorize, identity_headers
 from spend_app.platform_paths import app_support_dir, process_command_lines, process_running
@@ -64,7 +65,19 @@ _TRAYCER_ACTIVITY_LOCK = threading.Lock()
 # produced max_instances skips. A projection only changes when its op-log
 # position (through_seq) advances; that column precedes the JSON so listing it
 # is cheap, whereas reading updated_at walks every overflow page.
-_LIFECYCLE_CACHE: dict[tuple[str, str], tuple[object, int, dict | None]] = {}
+_LIFECYCLE_CACHE_MAX = 512
+_LIFECYCLE_CACHE: OrderedDict[tuple[str, str], tuple[object, int, dict | None]] = OrderedDict()
+_ACTIVITY_CACHE_LOCK = threading.Lock()
+_CODEX_ACTIVITY_CACHE: OrderedDict[tuple[str, str], tuple[tuple, list[tuple]]] = OrderedDict()
+_ZCODE_ACTIVITY_CACHE: OrderedDict[str, tuple[tuple, list[tuple]]] = OrderedDict()
+_CLAUDE_ACTIVITY_CACHE: OrderedDict[str, tuple[int, int, tuple | None]] = OrderedDict()
+_TRAYCER_CHAT_DB_CACHE: OrderedDict[str, tuple[tuple, str | None, list[tuple[str, dict, int]]]] = OrderedDict()
+_CODEX_TAIL_CACHE: OrderedDict[str, tuple[int, int, tuple | None]] = OrderedDict()
+_OPENCODE_CRED_CACHE: OrderedDict[tuple[str, str], tuple[tuple, str | None]] = OrderedDict()
+_CLAUDE_ACTIVITY_SKIP_DIRS = frozenset({"tool-results", "memory", "workflows"})
+_ACTIVITY_DEEP_SWEEP_SECONDS = 30.0
+_CLAUDE_SCAN_STATE: dict = {}
+_TRAYCER_SCAN_STATE: dict = {}
 OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 CLAUDE_DESKTOP_HISTORY_MAX_AGE_SECONDS = 45 * 60
@@ -88,7 +101,39 @@ OPENCODE_CONSOLE_SERVER = "https://opencode.ai/console"
 
 
 def reset_activity_cache() -> None:
-    _LIFECYCLE_CACHE.clear()
+    with _ACTIVITY_CACHE_LOCK:
+        _LIFECYCLE_CACHE.clear()
+        _CODEX_ACTIVITY_CACHE.clear()
+        _ZCODE_ACTIVITY_CACHE.clear()
+        _CLAUDE_ACTIVITY_CACHE.clear()
+        _TRAYCER_CHAT_DB_CACHE.clear()
+        _CODEX_TAIL_CACHE.clear()
+        _OPENCODE_CRED_CACHE.clear()
+        _CLAUDE_SCAN_STATE.clear()
+        _TRAYCER_SCAN_STATE.clear()
+
+
+def _sqlite_file_sig(path: Path) -> tuple | None:
+    """Cheap stat signature of a SQLite file and its WAL sidecar."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    main_sig = (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0), getattr(st, "st_ctime_ns", 0))
+    wal = Path(f"{path}-wal")
+    try:
+        wst = wal.stat()
+        wal_sig = (wst.st_size, wst.st_mtime_ns, getattr(wst, "st_ino", 0))
+    except OSError:
+        wal_sig = None
+    return (main_sig, wal_sig)
+
+
+def _lru_put(cache: OrderedDict, key, value, max_entries: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
 
 
 def _assert_allowed_https_host(url: str, allowed_hosts: frozenset[str]) -> None:
@@ -516,13 +561,42 @@ def _codex_limits(root: Path | None = None, key: str = "codex") -> dict:
                 or not _same_physical(raw_root, resolved_root)
             ):
                 return {**missing, "detail": "Codex quota source location changed; re-verify the connection before reading."}
-        candidates = sorted(source_files(resolved_root, "**/*.jsonl", budget=5000),
-                            key=lambda path: stat_path(path).st_mtime, reverse=True)[:40]
+        from spend_app import connection_paths as _cp
+
         latest = None
-        for path in candidates:
-            row = _tail_rate_limit(confined(path, resolved_root), now=datetime.now(UTC))
-            latest = newest(latest, row)
         now = datetime.now(UTC)
+        now_ts = now.timestamp()
+        if _cp.source_files is _DEFAULT_CP_SOURCE_FILES:
+            entries = []
+            for path, info in _cp.source_file_entries(resolved_root, "**/*.jsonl", budget=5000):
+                st = info if info is not None else stat_path(path)
+                entries.append((path, st.st_size, st.st_mtime_ns))
+            entries.sort(key=lambda item: item[2], reverse=True)
+            for path, size, mtime_ns in entries[:40]:
+                cache_key = os.path.normcase(os.fspath(path))
+                with _ACTIVITY_CACHE_LOCK:
+                    cached = _CODEX_TAIL_CACHE.get(cache_key)
+                    if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+                        _CODEX_TAIL_CACHE.move_to_end(cache_key)
+                        row = cached[2]
+                        if row is not None and row[0] > now_ts:
+                            row = False
+                    else:
+                        row = False
+                if row is False:
+                    row = _tail_rate_limit(confined(path, resolved_root), now=now)
+                    with _ACTIVITY_CACHE_LOCK:
+                        _lru_put(_CODEX_TAIL_CACHE, cache_key, (size, mtime_ns, row), 128)
+                latest = newest(latest, row)
+        else:
+            candidates = sorted(
+                source_files(resolved_root, "**/*.jsonl", budget=5000),
+                key=lambda path: stat_path(path).st_mtime,
+                reverse=True,
+            )[:40]
+            for path in candidates:
+                row = _tail_rate_limit(confined(path, resolved_root), now=now)
+                latest = newest(latest, row)
     except (OSError, LocationError, ValueError):
         return {**missing, "detail": "Codex quota source is unavailable, outside its approved scope, exceeds the bounded inspection budget, or contains conflicting observations. Check the configured location."}
     if latest is None:
@@ -1062,8 +1136,16 @@ def _opencode_credential(integration_id: str, database: Path | None = None) -> s
     from spend_app.providers import default_opencode_database
 
     path = Path(database) if database is not None else Path(os.environ.get("OPENCODE_DB") or default_opencode_database())
-    if not path.is_file():
+    sig = _sqlite_file_sig(path)
+    if sig is None:
         return None
+    cache_key = (integration_id, os.path.normcase(os.path.abspath(os.fspath(path))))
+    with _ACTIVITY_CACHE_LOCK:
+        cached = _OPENCODE_CRED_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _OPENCODE_CRED_CACHE.move_to_end(cache_key)
+            return cached[1]
+    result: str | None = None
     try:
         connection = sqlite_read_only(path)
         try:
@@ -1077,13 +1159,14 @@ def _opencode_credential(integration_id: str, database: Path | None = None) -> s
         value = json.loads(row[0]) if row and row[0] else {}
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
-    if not isinstance(value, dict) or value.get("type") not in {"key", "api"}:
-        return None
-    server = str(((value.get("metadata") or {}) if isinstance(value.get("metadata"), dict) else {}).get("server") or "")
-    if integration_id == "opencode" and server and server.rstrip("/") != OPENCODE_CONSOLE_SERVER:
-        return None
-    key = value.get("key")
-    return key.strip() if isinstance(key, str) and key.strip() else None
+    if isinstance(value, dict) and value.get("type") in {"key", "api"}:
+        server = str(((value.get("metadata") or {}) if isinstance(value.get("metadata"), dict) else {}).get("server") or "")
+        if not (integration_id == "opencode" and server and server.rstrip("/") != OPENCODE_CONSOLE_SERVER):
+            key = value.get("key")
+            result = key.strip() if isinstance(key, str) and key.strip() else None
+    with _ACTIVITY_CACHE_LOCK:
+        _lru_put(_OPENCODE_CRED_CACHE, cache_key, (sig, result), 16)
+    return result
 
 
 def _opencode_go_keys(database: Path | None = None) -> list[str]:
@@ -1784,64 +1867,86 @@ def _codex_active_sessions(
     now: datetime | None = None,
 ) -> list[dict]:
     """Active Codex turns from the desktop app's read-only projection stores."""
-    if not state_path.is_file() or not history_path.is_file():
+    state_sig = _sqlite_file_sig(state_path)
+    history_sig = _sqlite_file_sig(history_path)
+    if state_sig is None or history_sig is None:
         return []
     current = (now or datetime.now(UTC)).astimezone(UTC)
     cutoff = int(current.timestamp()) - CODEX_ACTIVITY_MAX_AGE_SECONDS
-    history = None
-    state = None
-    try:
-        history = sqlite_read_only(history_path)
-        state = sqlite_read_only(state_path)
-        turns = history.execute(
-            """
-            SELECT thread_id, MAX(started_at) AS started_at
-            FROM thread_turns
-            WHERE lower(status) IN ('inprogress','in_progress','running')
-              AND completed_at IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM thread_turns AS newer
-                  WHERE newer.thread_id = thread_turns.thread_id
-                    AND newer.completed_at IS NOT NULL
-                    AND newer.started_at >= thread_turns.started_at
-              )
-            GROUP BY thread_id
-            """
-        ).fetchall()
-        sessions = []
-        for turn in turns:
-            if int(turn[1] or 0) < cutoff:
-                continue
-            thread = state.execute(
+    cache_key = (str(state_path), str(history_path))
+    combined_sig = (state_sig, history_sig)
+    with _ACTIVITY_CACHE_LOCK:
+        cached = _CODEX_ACTIVITY_CACHE.get(cache_key)
+        raw_rows = cached[1] if cached is not None and cached[0] == combined_sig else None
+    if raw_rows is None:
+        history = None
+        state = None
+        try:
+            history = sqlite_read_only(history_path)
+            state = sqlite_read_only(state_path)
+            turns = history.execute(
                 """
-                SELECT id,name,title,model,updated_at,archived
-                FROM threads WHERE id=?
-                """,
-                (turn[0],),
-            ).fetchone()
-            if thread is None or thread[5] or int(thread[4] or 0) < cutoff:
-                continue
-            started_at = _iso_from_seconds(turn[1])
-            last_seen_at = _iso_from_seconds(thread[4])
-            if not started_at or not last_seen_at:
-                continue
-            sessions.append(
-                {
-                    "sessionId": str(thread[0]),
-                    "title": str(thread[1] or thread[2] or "Codex task"),
-                    "model": str(thread[3] or "codex"),
-                    "startedAt": started_at,
-                    "lastSeenAt": last_seen_at,
-                }
-            )
-        return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
-    except (OSError, ValueError, sqlite3.Error):
-        return []
-    finally:
-        if history is not None:
-            history.close()
-        if state is not None:
-            state.close()
+                SELECT thread_id, MAX(started_at) AS started_at
+                FROM thread_turns
+                WHERE lower(status) IN ('inprogress','in_progress','running')
+                  AND completed_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM thread_turns AS newer
+                      WHERE newer.thread_id = thread_turns.thread_id
+                        AND newer.completed_at IS NOT NULL
+                        AND newer.started_at >= thread_turns.started_at
+                  )
+                GROUP BY thread_id
+                """
+            ).fetchall()
+            raw_rows = []
+            for turn in turns:
+                turn_started = int(turn[1] or 0)
+                thread = state.execute(
+                    """
+                    SELECT id,name,title,model,updated_at,archived
+                    FROM threads WHERE id=?
+                    """,
+                    (turn[0],),
+                ).fetchone()
+                if thread is None or thread[5]:
+                    continue
+                raw_rows.append(
+                    (
+                        turn_started,
+                        int(thread[4] or 0),
+                        str(thread[0]),
+                        str(thread[1] or thread[2] or "Codex task"),
+                        str(thread[3] or "codex"),
+                    )
+                )
+        except (OSError, ValueError, sqlite3.Error):
+            return []
+        finally:
+            if history is not None:
+                history.close()
+            if state is not None:
+                state.close()
+        with _ACTIVITY_CACHE_LOCK:
+            _lru_put(_CODEX_ACTIVITY_CACHE, cache_key, (combined_sig, raw_rows), 8)
+    sessions = []
+    for turn_started, updated_at, thread_id, title, model in raw_rows:
+        if turn_started < cutoff or updated_at < cutoff:
+            continue
+        started_at = _iso_from_seconds(turn_started)
+        last_seen_at = _iso_from_seconds(updated_at)
+        if not started_at or not last_seen_at:
+            continue
+        sessions.append(
+            {
+                "sessionId": thread_id,
+                "title": title,
+                "model": model,
+                "startedAt": started_at,
+                "lastSeenAt": last_seen_at,
+            }
+        )
+    return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
 
 
 def _zcode_active_sessions(
@@ -1850,49 +1955,68 @@ def _zcode_active_sessions(
     now: datetime | None = None,
 ) -> list[dict]:
     """Active ZCode turns from its structured, read-only local metrics DB."""
-    if not path.is_file():
+    sig = _sqlite_file_sig(path)
+    if sig is None:
         return []
     current = (now or datetime.now(UTC)).astimezone(UTC)
     cutoff_ms = int(current.timestamp() * 1000) - LOCAL_ACTIVITY_MAX_AGE_SECONDS * 1000
-    connection = None
-    try:
-        connection = sqlite_read_only(path)
-        rows = connection.execute(
-            """
-            SELECT t.session_id,t.turn_id,t.started_at,s.time_updated,s.title,
-                   (SELECT model_id FROM model_usage m
-                    WHERE m.session_id=t.session_id AND m.turn_id=t.turn_id
-                    ORDER BY CASE WHEN m.status='running' THEN 0 ELSE 1 END,
-                             m.started_at DESC LIMIT 1)
-            FROM turn_usage t
-            JOIN session s ON s.id=t.session_id
-            WHERE t.status='running' AND t.completed_at IS NULL
-              AND s.time_archived IS NULL AND s.time_updated>=?
-            """,
-            (cutoff_ms,),
-        ).fetchall()
-        sessions = []
-        for session_id, turn_id, started_at, updated_at, title, model in rows:
-            started = _iso_from_millis(started_at)
-            last_seen = _iso_from_millis(updated_at)
-            if not started or not last_seen:
-                continue
-            model_key = "zcode:" + (str(model or "unknown").strip().lower() or "unknown")
-            sessions.append(
-                {
-                    "sessionId": f"{session_id}:{turn_id}",
-                    "title": str(title or "ZCode session"),
-                    "model": model_key,
-                    "startedAt": started,
-                    "lastSeenAt": last_seen,
-                }
-            )
-        return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
-    except (OSError, ValueError, sqlite3.Error):
-        return []
-    finally:
-        if connection is not None:
-            connection.close()
+    cache_key = str(path)
+    with _ACTIVITY_CACHE_LOCK:
+        cached = _ZCODE_ACTIVITY_CACHE.get(cache_key)
+        raw_rows = cached[1] if cached is not None and cached[0] == sig else None
+    if raw_rows is None:
+        connection = None
+        try:
+            connection = sqlite_read_only(path)
+            rows = connection.execute(
+                """
+                SELECT t.session_id,t.turn_id,t.started_at,s.time_updated,s.title,
+                       (SELECT model_id FROM model_usage m
+                        WHERE m.session_id=t.session_id AND m.turn_id=t.turn_id
+                        ORDER BY CASE WHEN m.status='running' THEN 0 ELSE 1 END,
+                                 m.started_at DESC LIMIT 1)
+                FROM turn_usage t
+                JOIN session s ON s.id=t.session_id
+                WHERE t.status='running' AND t.completed_at IS NULL
+                  AND s.time_archived IS NULL
+                """
+            ).fetchall()
+            raw_rows = [
+                (
+                    str(session_id),
+                    str(turn_id),
+                    started_at,
+                    int(updated_at or 0),
+                    str(title or "ZCode session"),
+                    "zcode:" + (str(model or "unknown").strip().lower() or "unknown"),
+                )
+                for session_id, turn_id, started_at, updated_at, title, model in rows
+            ]
+        except (OSError, ValueError, sqlite3.Error):
+            return []
+        finally:
+            if connection is not None:
+                connection.close()
+        with _ACTIVITY_CACHE_LOCK:
+            _lru_put(_ZCODE_ACTIVITY_CACHE, cache_key, (sig, raw_rows), 8)
+    sessions = []
+    for session_id, turn_id, started_at, updated_at, title, model_key in raw_rows:
+        if updated_at < cutoff_ms:
+            continue
+        started = _iso_from_millis(started_at)
+        last_seen = _iso_from_millis(updated_at)
+        if not started or not last_seen:
+            continue
+        sessions.append(
+            {
+                "sessionId": f"{session_id}:{turn_id}",
+                "title": title,
+                "model": model_key,
+                "startedAt": started,
+                "lastSeenAt": last_seen,
+            }
+        )
+    return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
 
 
 def _antigravity_active_sessions(*, now: datetime | None = None) -> list[dict]:
@@ -1971,76 +2095,184 @@ def _claude_active_sessions(
     terminal_reasons = {"end_turn", "stop_sequence", "max_tokens", "refusal"}
     sessions = []
     from spend_app.adapters.local_common import open_binary_read_only
-    from spend_app.connection_paths import LocationError, SampleLimit, source_files, stat_path
+    from spend_app.connection_paths import LocationError, SampleLimit, source_file_entries, stat_path
 
     try:
         candidates = []
-        for path in source_files(projects_dir, "**/*.jsonl"):
+        root_key = os.path.normcase(os.fspath(projects_dir))
+        now_mono = time.monotonic()
+        use_fast_hot = now is None
+        with _ACTIVITY_CACHE_LOCK:
+            scan_state = _CLAUDE_SCAN_STATE.get(root_key) if use_fast_hot else None
+            do_full = (
+                not use_fast_hot
+                or scan_state is None
+                or (now_mono - scan_state["at"]) >= _ACTIVITY_DEEP_SWEEP_SECONDS
+            )
+            hot_paths = list(scan_state["hot"]) if scan_state and not do_full else []
+            prev_proj_mtimes = dict(scan_state["proj_mtimes"]) if scan_state and not do_full else {}
+        if do_full:
+            hot_cutoff = current.timestamp() - max(CLAUDE_ACTIVITY_MAX_AGE_SECONDS * 2, 1200)
+            new_hot: list[Path] = []
+            proj_mtimes: dict[str, int] = {}
             try:
-                if stat_path(path).st_mtime >= cutoff:
-                    candidates.append(path)
+                with os.scandir(projects_dir) as top_entries:
+                    for top in top_entries:
+                        if top.is_dir(follow_symlinks=False):
+                            try:
+                                proj_mtimes[top.name] = top.stat(follow_symlinks=False).st_mtime_ns
+                            except OSError:
+                                pass
             except OSError:
-                continue
+                pass
+            for path, info in source_file_entries(
+                projects_dir, "**/*.jsonl", skip_dirs=_CLAUDE_ACTIVITY_SKIP_DIRS
+            ):
+                try:
+                    st = info if info is not None else stat_path(path)
+                    if st.st_mtime >= hot_cutoff:
+                        new_hot.append(path)
+                    if st.st_mtime >= cutoff:
+                        candidates.append((path, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+            if use_fast_hot:
+                with _ACTIVITY_CACHE_LOCK:
+                    _CLAUDE_SCAN_STATE[root_key] = {
+                        "at": now_mono,
+                        "hot": new_hot[:128],
+                        "proj_mtimes": proj_mtimes,
+                    }
+        else:
+            seen_candidates: set[str] = set()
+            for path in hot_paths:
+                try:
+                    st = stat_path(path)
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff:
+                    norm = os.path.normcase(os.fspath(path))
+                    if norm not in seen_candidates:
+                        seen_candidates.add(norm)
+                        candidates.append((path, st.st_size, st.st_mtime_ns))
+            # Check top-level project dirs for any newly created transcripts (1 scandir call).
+            updated_proj_mtimes = dict(prev_proj_mtimes)
+            newly_hot: list[Path] = []
+            try:
+                with os.scandir(projects_dir) as top_entries:
+                    for top in top_entries:
+                        if not top.is_dir(follow_symlinks=False) or top.name in _CLAUDE_ACTIVITY_SKIP_DIRS:
+                            continue
+                        try:
+                            mt = top.stat(follow_symlinks=False).st_mtime_ns
+                        except OSError:
+                            continue
+                        if updated_proj_mtimes.get(top.name) != mt:
+                            updated_proj_mtimes[top.name] = mt
+                            for path, info in source_file_entries(
+                                Path(top.path), "**/*.jsonl", skip_dirs=_CLAUDE_ACTIVITY_SKIP_DIRS
+                            ):
+                                try:
+                                    st = info if info is not None else stat_path(path)
+                                except OSError:
+                                    continue
+                                if st.st_mtime >= cutoff:
+                                    norm = os.path.normcase(os.fspath(path))
+                                    if norm not in seen_candidates:
+                                        seen_candidates.add(norm)
+                                        candidates.append((path, st.st_size, st.st_mtime_ns))
+                                        newly_hot.append(path)
+            except OSError:
+                pass
+            if newly_hot or updated_proj_mtimes != prev_proj_mtimes:
+                with _ACTIVITY_CACHE_LOCK:
+                    cur_state = _CLAUDE_SCAN_STATE.get(root_key)
+                    if cur_state is not None:
+                        merged_hot = list(dict.fromkeys([*cur_state["hot"], *newly_hot]))[:128]
+                        cur_state["hot"] = merged_hot
+                        cur_state["proj_mtimes"] = updated_proj_mtimes
     except (OSError, LocationError, SampleLimit):
         return []
-    for path in candidates:
-        try:
-            size = stat_path(path).st_size
-            with open_binary_read_only(path) as handle:
-                handle.seek(max(0, size - 1_000_000))
-                lines = handle.read().decode("utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        active = False
-        active_started = None
-        last_seen = None
-        model = None
-        slug = None
-        title = None
-        session_id = path.stem
-        for line in lines:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            event_type = event.get("type")
-            if event_type == "custom-title" and event.get("customTitle"):
-                title = str(event["customTitle"])
-                continue
-            timestamp = event.get("timestamp")
-            if timestamp:
-                last_seen = str(timestamp)
-            slug = event.get("slug") or slug
-            session_id = str(event.get("sessionId") or session_id)
-            if event_type == "user" and timestamp:
-                if not active:
-                    active_started = str(timestamp)
-                active = True
-                continue
-            if event_type != "assistant":
-                continue
-            message = event.get("message") if isinstance(event.get("message"), dict) else {}
-            model = message.get("model") or model
-            stop_reason = message.get("stop_reason")
-            if stop_reason in terminal_reasons:
-                active = False
-                active_started = None
+    for path, size, mtime_ns in candidates:
+        cache_key = str(path)
+        with _ACTIVITY_CACHE_LOCK:
+            cached = _CLAUDE_ACTIVITY_CACHE.get(cache_key)
+            if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+                _CLAUDE_ACTIVITY_CACHE.move_to_end(cache_key)
+                parsed = cached[2]
             else:
-                active = True
-                active_started = active_started or str(timestamp or last_seen or "")
-        if not active or not active_started or not last_seen:
+                parsed = False
+        if parsed is False:
+            try:
+                with open_binary_read_only(path) as handle:
+                    handle.seek(max(0, size - 1_000_000))
+                    lines = handle.read().decode("utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            active = False
+            active_started = None
+            last_seen = None
+            model = None
+            slug = None
+            title = None
+            session_id = path.stem
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                event_type = event.get("type")
+                if event_type == "custom-title" and event.get("customTitle"):
+                    title = str(event["customTitle"])
+                    continue
+                timestamp = event.get("timestamp")
+                if timestamp:
+                    last_seen = str(timestamp)
+                slug = event.get("slug") or slug
+                session_id = str(event.get("sessionId") or session_id)
+                if event_type == "user" and timestamp:
+                    if not active:
+                        active_started = str(timestamp)
+                    active = True
+                    continue
+                if event_type != "assistant":
+                    continue
+                message = event.get("message") if isinstance(event.get("message"), dict) else {}
+                model = message.get("model") or model
+                stop_reason = message.get("stop_reason")
+                if stop_reason in terminal_reasons:
+                    active = False
+                    active_started = None
+                else:
+                    active = True
+                    active_started = active_started or str(timestamp or last_seen or "")
+            parsed = None
+            if active and active_started and last_seen:
+                try:
+                    last_seen_epoch = datetime.fromisoformat(last_seen.replace("Z", "+00:00")).timestamp()
+                except (TypeError, ValueError):
+                    last_seen_epoch = None
+                if last_seen_epoch is not None:
+                    parsed = (
+                        last_seen_epoch,
+                        session_id,
+                        title or (str(slug).replace("-", " ").title() if slug else "Claude Code task"),
+                        str(model or "claude-code"),
+                        active_started,
+                        last_seen,
+                    )
+            with _ACTIVITY_CACHE_LOCK:
+                _lru_put(_CLAUDE_ACTIVITY_CACHE, cache_key, (size, mtime_ns, parsed), 128)
+        if parsed is None:
             continue
-        try:
-            last_seen_epoch = datetime.fromisoformat(last_seen.replace("Z", "+00:00")).timestamp()
-        except (TypeError, ValueError):
-            continue
+        last_seen_epoch, session_id, title, model, active_started, last_seen = parsed
         if last_seen_epoch < cutoff:
             continue
         sessions.append(
             {
                 "sessionId": session_id,
-                "title": title or (str(slug).replace("-", " ").title() if slug else "Claude Code task"),
-                "model": str(model or "claude-code"),
+                "title": title,
+                "model": model,
                 "startedAt": active_started,
                 "lastSeenAt": last_seen,
             }
@@ -2229,83 +2461,155 @@ def _activity_from_lifecycle(
     return active, unmetered
 
 
+def _traycer_chat_databases() -> list[tuple[Path, tuple]]:
+    """Locate ``~/.traycer/host/epic-state/<epic>/chat/chat.db`` without a recursive walk.
+
+    Full epic enumeration runs every 30s (or when ``epic-state``'s directory mtime
+    changes); 4-second ticks in between only re-stat recently active chat DBs.
+    """
+    epic_root = Path.home() / ".traycer" / "host" / "epic-state"
+    try:
+        root_st = epic_root.stat()
+    except OSError:
+        return []
+    root_key = os.path.normcase(os.fspath(epic_root))
+    now_mono = time.monotonic()
+    with _ACTIVITY_CACHE_LOCK:
+        state = _TRAYCER_SCAN_STATE.get(root_key)
+        do_full = (
+            state is None
+            or state["root_mtime_ns"] != root_st.st_mtime_ns
+            or (now_mono - state["at"]) >= _ACTIVITY_DEEP_SWEEP_SECONDS
+        )
+        hot_dbs = list(state["hot"]) if state and not do_full else []
+    if not do_full:
+        found: list[tuple[Path, tuple]] = []
+        for candidate in hot_dbs:
+            sig = _sqlite_file_sig(candidate)
+            if sig is not None:
+                found.append((candidate, sig))
+        return found
+    found = []
+    hot_cutoff_ns = int((time.time() - 7 * 60 * 60) * 1_000_000_000)
+    next_hot: list[Path] = []
+    try:
+        with os.scandir(epic_root) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                candidate = Path(entry.path) / "chat" / "chat.db"
+                sig = _sqlite_file_sig(candidate)
+                if sig is not None:
+                    found.append((candidate, sig))
+                    main_mtime_ns = sig[0][1]
+                    wal_mtime_ns = sig[1][1] if sig[1] is not None else 0
+                    if max(main_mtime_ns, wal_mtime_ns) >= hot_cutoff_ns:
+                        next_hot.append(candidate)
+    except OSError:
+        return []
+    found.sort(key=lambda item: item[0])
+    next_hot.sort()
+    with _ACTIVITY_CACHE_LOCK:
+        _TRAYCER_SCAN_STATE[root_key] = {
+            "at": now_mono,
+            "root_mtime_ns": root_st.st_mtime_ns,
+            "hot": next_hot[:64],
+        }
+    return found
+
+
 def _traycer_activity() -> dict:
     active: list[dict] = []
     unmetered: list[dict] = []
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
     recent_cutoff_ms = now_ms - 6 * 60 * 60 * 1000
-    database_glob = str(
-        Path.home() / ".traycer" / "host" / "epic-state" / "**" / "chat" / "chat.db"
-    )
-    for file_name in glob.glob(database_glob, recursive=True):
-        connection = sqlite_read_only(Path(file_name))
-        cache_prefix = str(Path(file_name).resolve())
-        try:
-            epic_id = Path(file_name).parents[1].name
-            index = projection_index(connection)
-            if index is None:
-                continue
-            projections: list[tuple[str, dict, int]] = []
-            potential_activity = False
-            sender_id: str | None = None
-            sender_stamp = -1
-            for chat_id, version in index:
-                key = (cache_prefix, chat_id)
-                cached = _LIFECYCLE_CACHE.get(key) if version is not None else None
-                if cached is not None and cached[0] == version:
-                    _version, stamp, summary = cached
-                else:
-                    fetched = connection.execute(
-                        "SELECT updated_at,projection_json FROM chat_projection WHERE chat_id=?",
-                        (chat_id,),
-                    ).fetchone()
-                    stamp = int((fetched[0] if fetched else 0) or 0)
-                    try:
-                        projection = json.loads(fetched[1]) if fetched and fetched[1] else None
-                    except (TypeError, json.JSONDecodeError):
-                        projection = None
-                    summary = _projection_lifecycle(projection) if isinstance(projection, dict) else None
-                    if version is not None:
-                        _LIFECYCLE_CACHE[key] = (version, stamp, summary)
-                if stamp > sender_stamp:
-                    sender_stamp, sender_id = stamp, chat_id
-                if summary is None or stamp < recent_cutoff_ms:
+    for db_path, sig in _traycer_chat_databases():
+        cache_prefix = os.path.normcase(os.path.abspath(os.fspath(db_path)))
+        epic_id = db_path.parents[1].name
+        with _ACTIVITY_CACHE_LOCK:
+            db_cached = _TRAYCER_CHAT_DB_CACHE.get(cache_prefix)
+            if db_cached is not None and db_cached[0] == sig:
+                _TRAYCER_CHAT_DB_CACHE.move_to_end(cache_prefix)
+                sender_id, all_summaries = db_cached[1], db_cached[2]
+            else:
+                sender_id, all_summaries = None, None
+        if all_summaries is None:
+            connection = sqlite_read_only(db_path)
+            try:
+                index = projection_index(connection)
+                if index is None:
                     continue
-                projections.append((chat_id, summary, stamp))
-                recent_candidate, _ = _activity_from_lifecycle(
-                    chat_id=chat_id,
-                    summary=summary,
-                    updated_at_ms=stamp,
-                    active_ids=None,
-                    now_ms=now_ms,
-                )
-                potential_activity = potential_activity or recent_candidate is not None
-            present = {(cache_prefix, chat_id) for chat_id, _version in index}
-            for key in [key for key in _LIFECYCLE_CACHE if key[0] == cache_prefix and key not in present]:
-                _LIFECYCLE_CACHE.pop(key, None)
-            active_ids = (
-                _traycer_active_agent_ids(
-                    epic_id,
-                    sender_id,
-                    potential_activity=potential_activity,
-                )
-                if sender_id
-                else set()
+                all_summaries = []
+                sender_id = None
+                sender_stamp = -1
+                for chat_id, version in index:
+                    key = (cache_prefix, chat_id)
+                    with _ACTIVITY_CACHE_LOCK:
+                        cached = _LIFECYCLE_CACHE.get(key) if version is not None else None
+                        if cached is not None and cached[0] == version:
+                            _LIFECYCLE_CACHE.move_to_end(key)
+                    if cached is not None and cached[0] == version:
+                        _version, stamp, summary = cached
+                    else:
+                        fetched = connection.execute(
+                            "SELECT updated_at,projection_json FROM chat_projection WHERE chat_id=?",
+                            (chat_id,),
+                        ).fetchone()
+                        stamp = int((fetched[0] if fetched else 0) or 0)
+                        try:
+                            projection = json.loads(fetched[1]) if fetched and fetched[1] else None
+                        except (TypeError, json.JSONDecodeError):
+                            projection = None
+                        summary = _projection_lifecycle(projection) if isinstance(projection, dict) else None
+                        if version is not None:
+                            with _ACTIVITY_CACHE_LOCK:
+                                _lru_put(_LIFECYCLE_CACHE, key, (version, stamp, summary), _LIFECYCLE_CACHE_MAX)
+                    if stamp > sender_stamp:
+                        sender_stamp, sender_id = stamp, chat_id
+                    if summary is not None:
+                        all_summaries.append((chat_id, summary, stamp))
+                present = {(cache_prefix, chat_id) for chat_id, _version in index}
+                with _ACTIVITY_CACHE_LOCK:
+                    for key in [k for k in _LIFECYCLE_CACHE if k[0] == cache_prefix and k not in present]:
+                        _LIFECYCLE_CACHE.pop(key, None)
+                    _lru_put(_TRAYCER_CHAT_DB_CACHE, cache_prefix, (sig, sender_id, all_summaries), 64)
+            finally:
+                connection.close()
+        projections: list[tuple[str, dict, int]] = []
+        potential_activity = False
+        for chat_id, summary, stamp in all_summaries:
+            if stamp < recent_cutoff_ms:
+                continue
+            projections.append((chat_id, summary, stamp))
+            recent_candidate, _ = _activity_from_lifecycle(
+                chat_id=chat_id,
+                summary=summary,
+                updated_at_ms=stamp,
+                active_ids=None,
+                now_ms=now_ms,
             )
-            for chat_id, summary, updated_at in projections:
-                candidate, missing_usage = _activity_from_lifecycle(
-                    chat_id=chat_id,
-                    summary=summary,
-                    updated_at_ms=updated_at,
-                    active_ids=active_ids,
-                    now_ms=now_ms,
-                )
-                if candidate:
-                    active.append(candidate)
-                if missing_usage:
-                    unmetered.append(missing_usage)
-        finally:
-            connection.close()
+            potential_activity = potential_activity or recent_candidate is not None
+        active_ids = (
+            _traycer_active_agent_ids(
+                epic_id,
+                sender_id,
+                potential_activity=potential_activity,
+            )
+            if sender_id and projections
+            else set()
+        )
+        for chat_id, summary, updated_at in projections:
+            candidate, missing_usage = _activity_from_lifecycle(
+                chat_id=chat_id,
+                summary=summary,
+                updated_at_ms=updated_at,
+                active_ids=active_ids,
+                now_ms=now_ms,
+            )
+            if candidate:
+                active.append(candidate)
+            if missing_usage:
+                unmetered.append(missing_usage)
     return {
         "activeAgents": sorted(active, key=lambda row: row.get("startedAt") or "", reverse=True),
         "unmeteredTurns": sorted(unmetered, key=lambda row: row.get("stoppedAt") or "", reverse=True),

@@ -6,6 +6,7 @@ rate card. Reported charges, plans, balances and quotas are not added to it.
 
 from __future__ import annotations
 
+from array import array
 from collections import defaultdict
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
@@ -154,6 +155,194 @@ def _rows(connection, start: datetime, end: datetime, machine: str) -> list[dict
     return [item.row for item in rows]
 
 
+def _merge_parts(target: dict, src: dict) -> None:
+    for key in (
+        "tokens",
+        "input",
+        "cached",
+        "writes",
+        "output",
+        "unclassified",
+        "events",
+        "pricedEvents",
+        "unpricedEvents",
+        "reasoning",
+        "reasoningEvents",
+    ):
+        target[key] += src[key]
+    target["knownValue"] += src["knownValue"]
+
+
+def _accumulate_rows(
+    rows: list[dict],
+    pricing: PricingEngine,
+) -> tuple[dict, dict, int, dict[str, dict], dict[str, dict[str, dict]], array, array, array, float | None]:
+    total, organizations = _empty(), _empty()
+    organization_scope_unknown = 0
+    tools: dict[str, dict] = {}
+    models: dict[str, dict[str, dict]] = defaultdict(dict)
+    sample_ts = array("d")
+    sample_usd = array("d")
+    sample_tok = array("q")
+    earliest_ts: float | None = None
+    compute_price = pricing.compute
+    event_when = aggregate._event_when
+    for row in rows:
+        cached_raw = row.get("cached_input_tokens") or 0
+        inp_raw = row.get("input_tokens") or 0
+        writes_raw = row.get("cache_write_tokens") or 0
+        output_raw = row.get("output_tokens") or 0
+        unknown_raw = row.get("unclassified_tokens") or 0
+        cached = cached_raw if cached_raw > 0 else 0
+        inp = inp_raw if inp_raw > 0 else 0
+        writes = writes_raw if writes_raw > 0 else 0
+        output = output_raw if output_raw > 0 else 0
+        unknown = unknown_raw if unknown_raw > 0 else 0
+        fresh = inp - cached
+        if fresh < 0:
+            fresh = 0
+        tokens = inp + writes + output + unknown
+        parts = {
+            "input": fresh,
+            "cached": cached,
+            "writes": writes,
+            "output": output,
+            "unclassified": unknown,
+            "tokens": tokens,
+            "reasoning": row.get("reasoning_tokens"),
+        }
+        when: datetime | None = None
+        try:
+            when = event_when(row)
+        except Exception:
+            when = parse_utc(row.get("occurred_at"))
+        value = None
+        if row.get("telemetry_complete", True) and when is not None:
+            try:
+                value = compute_price(
+                    model_key=row["model_key"],
+                    occurred_at=when,
+                    input_tokens=inp,
+                    cached_input_tokens=cached,
+                    cache_write_tokens=writes,
+                    cache_write_1h_tokens=int(row.get("cache_write_1h_tokens") or 0),
+                    output_tokens=output,
+                    **admin_row_pricing_args(row),
+                )
+            except (UnpricedModelError, ValueError):
+                pass
+        org = row.get("source") in ORGANIZATION_SOURCES
+        if org and verified_bucket_id(row) is None:
+            organization_scope_unknown += 1
+        tool = ("api:" + row["source"]) if org else row["tool_key"]
+        model = row["model_key"]
+        group = tools.get(tool)
+        if group is None:
+            group = _empty()
+            tools[tool] = group
+        tool_models = models[tool]
+        detail = tool_models.get(model)
+        if detail is None:
+            detail = _empty()
+            tool_models[model] = detail
+        _add(group, parts, value)
+        _add(detail, parts, value)
+        _add(organizations if org else total, parts, value)
+        if not org and when is not None:
+            ts = when.timestamp()
+            sample_ts.append(ts)
+            sample_usd.append(float(value) if value is not None else 0.0)
+            sample_tok.append(tokens)
+            if earliest_ts is None or ts < earliest_ts:
+                earliest_ts = ts
+    return (
+        total,
+        organizations,
+        organization_scope_unknown,
+        tools,
+        {tk: dict(m) for tk, m in models.items()},
+        sample_ts,
+        sample_usd,
+        sample_tok,
+        earliest_ts,
+    )
+
+
+def _build_series_from_arrays(
+    chunks: list[tuple[array, array, array]],
+    *,
+    earliest_ts: float | None,
+    period: str,
+    start: datetime,
+    now: datetime,
+    timezone: str,
+) -> list[dict]:
+    zone = ZoneInfo(timezone)
+    if period == "all":
+        earliest = (
+            datetime.fromtimestamp(earliest_ts, tz=UTC)
+            if earliest_ts is not None
+            else now - timedelta(days=14)
+        )
+        span_start = min(earliest, now - timedelta(days=1))
+    else:
+        span_start = start
+    total_seconds = max(3600.0, (now - span_start).total_seconds())
+    if period == "today":
+        hours = max(4, int(total_seconds // 3600) + 1)
+        bucket_count = min(24, hours)
+    elif period == "week":
+        bucket_count = 14
+    elif period == "month":
+        days = max(
+            2,
+            (now.astimezone(zone).date() - span_start.astimezone(zone).date()).days + 1,
+        )
+        bucket_count = min(31, max(7, days))
+    else:
+        bucket_count = 20
+
+    step = total_seconds / bucket_count
+    span_start_ts = span_start.timestamp()
+    bucket_usd = [0.0] * bucket_count
+    bucket_tok = [0] * bucket_count
+    last_bucket = bucket_count - 1
+    for ts_arr, usd_arr, tok_arr in chunks:
+        for i in range(len(ts_arr)):
+            idx = int((ts_arr[i] - span_start_ts) / step)
+            if idx < 0:
+                idx = 0
+            elif idx > last_bucket:
+                idx = last_bucket
+            bucket_usd[idx] += usd_arr[i]
+            bucket_tok[idx] += tok_arr[i]
+
+    points: list[dict] = []
+    running_usd = 0.0
+    running_tok = 0
+    for idx in range(bucket_count):
+        point_end = span_start + timedelta(seconds=step * (idx + 1))
+        local_end = point_end.astimezone(zone)
+        if period == "today":
+            label = local_end.strftime("%I:%M %p").lstrip("0")
+        elif period in {"week", "month"}:
+            label = local_end.strftime("%b %d").replace(" 0", " ")
+        else:
+            label = local_end.strftime("%b %d, %Y").replace(" 0", " ")
+        running_usd += bucket_usd[idx]
+        running_tok += bucket_tok[idx]
+        points.append(
+            {
+                "label": label,
+                "bucketUsd": float(bucket_usd[idx]),
+                "cumulativeUsd": float(running_usd),
+                "tokens": bucket_tok[idx],
+                "cumulativeTokens": running_tok,
+            }
+        )
+    return points
+
+
 def usage_report(
     settings,
     pricing: PricingEngine,
@@ -165,12 +354,14 @@ def usage_report(
     pricing = snapshot_pricing(pricing)
     now = now.astimezone(UTC)
     start = period_start(period, now, settings.timezone)
+    db_resolved = str(settings.database_path.resolve())
+    p_digest = pricing_digest(pricing)
     with connect_readonly(settings.database_path) as connection:
         fingerprint = aggregate._range_fingerprint(connection, start, now, "all")
         machines = list_machines(connection, now=now)
         key = (
-            str(settings.database_path.resolve()),
-            pricing_digest(pricing),
+            db_resolved,
+            p_digest,
             period,
             machine,
             settings.timezone,
@@ -180,58 +371,65 @@ def usage_report(
         )
 
     def compute():
-        with connect_readonly(settings.database_path) as connection:
-            rows = _rows(connection, start, now, machine)
         total, organizations = _empty(), _empty()
         organization_scope_unknown = 0
         tools: dict[str, dict] = {}
         models: dict[str, dict[str, dict]] = defaultdict(dict)
-        timeline_samples: list[tuple[datetime, Decimal, int]] = []
-        for row in rows:
-            cached = max(0, int(row.get("cached_input_tokens") or 0))
-            inp = max(0, int(row.get("input_tokens") or 0))
-            writes = max(0, int(row.get("cache_write_tokens") or 0))
-            output = max(0, int(row.get("output_tokens") or 0))
-            unknown = max(0, int(row.get("unclassified_tokens") or 0))
-            parts = {
-                "input": max(0, inp - cached),
-                "cached": cached,
-                "writes": writes,
-                "output": output,
-                "unclassified": unknown,
-                "tokens": inp + writes + output + unknown,
-            }
-            parts["reasoning"] = row.get("reasoning_tokens")
-            when = parse_utc(row.get("occurred_at"))
-            value = None
-            if row.get("telemetry_complete", True) and when is not None:
-                try:
-                    value = pricing.compute(
-                        model_key=row["model_key"],
-                        occurred_at=when,
-                        input_tokens=inp,
-                        cached_input_tokens=cached,
-                        cache_write_tokens=writes,
-                        cache_write_1h_tokens=int(
-                            row.get("cache_write_1h_tokens") or 0
-                        ),
-                        output_tokens=output,
-                        **admin_row_pricing_args(row),
-                    )
-                except (UnpricedModelError, ValueError):
-                    pass
-            org = row.get("source") in ORGANIZATION_SOURCES
-            if org and verified_bucket_id(row) is None:
-                organization_scope_unknown += 1
-            tool = ("api:" + row["source"]) if org else row["tool_key"]
-            model = row["model_key"]
-            group = tools.setdefault(tool, _empty())
-            detail = models[tool].setdefault(model, _empty())
-            _add(group, parts, value)
-            _add(detail, parts, value)
-            _add(organizations if org else total, parts, value)
-            if not org and when is not None:
-                timeline_samples.append((when, value or Decimal(0), parts["tokens"]))
+        sample_chunks: list[tuple[array, array, array]] = []
+        earliest_ts: float | None = None
+
+        def merge_slice(acc) -> None:
+            nonlocal organization_scope_unknown, earliest_ts
+            s_tot, s_org, s_unk, s_tools, s_models, s_ts, s_usd, s_tok, s_early = acc
+            _merge_parts(total, s_tot)
+            _merge_parts(organizations, s_org)
+            organization_scope_unknown += s_unk
+            for tk, parts in s_tools.items():
+                dst = tools.get(tk)
+                if dst is None:
+                    dst = _empty()
+                    tools[tk] = dst
+                _merge_parts(dst, parts)
+            for tk, m_map in s_models.items():
+                dst_models = models[tk]
+                for mk, parts in m_map.items():
+                    dst = dst_models.get(mk)
+                    if dst is None:
+                        dst = _empty()
+                        dst_models[mk] = dst
+                    _merge_parts(dst, parts)
+            if len(s_ts):
+                sample_chunks.append((s_ts, s_usd, s_tok))
+            if s_early is not None and (earliest_ts is None or s_early < earliest_ts):
+                earliest_ts = s_early
+
+        settled_end = now.replace(minute=0, second=0, microsecond=0)
+        settled_start = start.replace(minute=0, second=0, microsecond=0)
+        if settled_start < start:
+            settled_start += timedelta(hours=1)
+
+        with connect_readonly(settings.database_path) as connection:
+            if settled_end > settled_start:
+                settled_key = (
+                    db_resolved,
+                    p_digest,
+                    machine,
+                    iso_utc(settled_start),
+                    iso_utc(settled_end),
+                    aggregate._range_fingerprint(connection, settled_start, settled_end, "all"),
+                )
+                settled_acc = aggregate._memo(
+                    "native_usage_settled",
+                    settled_key,
+                    lambda: _accumulate_rows(_rows(connection, settled_start, settled_end, machine), pricing),
+                )
+                merge_slice(settled_acc)
+                for edge_start, edge_end in ((start, settled_start), (settled_end, now)):
+                    if edge_end > edge_start:
+                        merge_slice(_accumulate_rows(_rows(connection, edge_start, edge_end, machine), pricing))
+            else:
+                merge_slice(_accumulate_rows(_rows(connection, start, now, machine), pricing))
+
         result = []
         for tool, parts in tools.items():
             org = tool.startswith("api:")
@@ -265,14 +463,15 @@ def usage_report(
                 item["name"],
             )
         )
-        series = _build_series(
-            timeline_samples,
+        series = _build_series_from_arrays(
+            sample_chunks,
+            earliest_ts=earliest_ts,
             period=period,
             start=start,
             now=now,
             timezone=settings.timezone,
         )
-        earliest = min((when for when, _, _ in timeline_samples), default=None)
+        earliest = datetime.fromtimestamp(earliest_ts, tz=UTC) if earliest_ts is not None else None
         active_from = earliest if period == "all" else start
         return {
             "period": period,
