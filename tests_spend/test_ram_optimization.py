@@ -384,7 +384,7 @@ def test_surface_controller_polls_tab_only_while_tab_visible_and_main_hidden() -
 
 def test_traycer_and_antigravity_in_memory_caches_are_bounded() -> None:
     traycer_local.reset_projection_cache()
-    assert traycer_local.MAX_PROJECTION_CACHE_ENTRIES == 512
+    assert traycer_local.MAX_PROJECTION_CACHE_ENTRIES == 64
     assert antigravity_local.MAX_TRAJECTORY_SIGNATURES == 4096
 
 
@@ -410,5 +410,5 @@ def test_docker_and_compose_include_malloc_tuning() -> None:
 
 def test_ui_gates_polling_on_document_hidden_and_refreshes_on_visibilitychange() -> None:
     html = (ROOT / "spend_app" / "wealthfront_ui.html").read_text(encoding="utf-8")
-    assert "if (!document.hidden) loadUsage(false, false);" in html
+    assert "if (!document.hidden) loadUsage(false, false, { background: true });" in html
     assert 'document.addEventListener("visibilitychange"' in html
