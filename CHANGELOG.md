@@ -9,6 +9,22 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.19] - Unreleased
+
+### Fixed
+
+- **Claude Code secondary account (`Work`) quota readings stuck at `100% left`.** Updated `_harness_children()` in `spend_app/claude_accounts.py` to skip empty harness directories before applying the `MAX_HARNESS_CHILDREN` (128) cap, preventing hundreds of empty Traycer UUID folders from crowding out live `.claude.json` profiles. Added a regression test in `tests_spend/test_claude_accounts.py`.
+- **Exact `Decimal` day-overlap proration in Plans & Value.** Replaced IEEE-754 float division (`overlap / day_len`) with exact `Decimal` division in `spend_app/plans_value_periods.py` (`accrue_term_cost`).
+- **Windows test hermeticity.** Isolated `USERPROFILE`/`APPDATA`/`LOCALAPPDATA` in `tests_spend/test_ram_optimization.py` and `BURNRATE_DATA_ROOT`/`LOCALAPPDATA` in `tests_spend/test_desktop_self_healing.py` so local runs never scan or inspect the host user's profile or live PID files.
+
+### Changed
+
+- **Production code simplification (−2,258 net lines across `spend_app/`, −2 orphaned files).**
+  - **Pricing & aggregation:** Removed orphaned `spend_app/plan_math.py` and `spend_app/reference_rates.py`, unified `aggregate_summary` and `aggregate_entity` event loops and subscription accrual onto `accrue_term_cost`, removed 3 redundant `_cost_buckets` SQL queries, and cached `attention_store.pricing_revision`.
+  - **Ingestion, storage & sync:** Unified `opencode_granular.py` watermarked/full-scan orchestration, factored `db.py` repair/upsert/cache-clear helpers, eliminated `ParsedEvent` double-conversion in `claude_local.py` and `codex_local.py`, extracted `report_pages` admin collection helpers, and deduplicated `connection_paths.py`, `profile_store.py`, `connection_secrets.py`, and `sync.py`.
+  - **Desktop, UI, API, quotas & cloud:** Removed dead `#glanceBar`/`.preview-mode` CSS/JS (rebuilt `spend_app/wealthfront_ui.html`), pruned 49 dead re-exports in `spend_app/wealthfront_window.py`, removed unreachable duplicate `host_boundary` middleware in `spend_app/api.py`, and deduplicated `account_bridge.py`, `ops_bridge.py`, Win32 DLL loaders, `quotas.py`, `limits.py`, `hud_data.py`, and `spend_app/cloud/`.
+- **Documentation consolidation (−53 files / −30,726 words in `docs/`, −70.1%).** Consolidated overlapping provider, pricing/plans, troubleshooting, desktop, self-hosting, and contributor guides into a 12-file `docs/` tree with a "Start here" guide in `README.md`, fixed 6 factual drift items, repaired all internal links and anchors, and pruned 44 superseded `docs/releases/*.md` files.
+
 ## [0.6.18] - 2026-12-05
 
 ### Changed

@@ -1,0 +1,6 @@
+# BURNRATE 0.6.19
+
+- **Fixed Claude Code secondary account (`Work`) limits not updating.** Empty Traycer harness directories under `~/.traycer/host/harness-accounts/claude-code` are now skipped before applying the `MAX_HARNESS_CHILDREN` (128) cap in `spend_app/claude_accounts.py`, so live `.claude.json` profiles are no longer crowded out by empty UUID folders.
+- **Exact `Decimal` day-overlap proration in Plans & Value.** Replaced float division with exact `Decimal` division in `spend_app/plans_value_periods.py` (`accrue_term_cost`).
+- **Full production-code simplification (−2,258 net lines across `spend_app/`).** Removed orphaned `plan_math.py` and `reference_rates.py`, unified pricing/aggregation/ingestion/sync/bridge/quota/cloud helpers, pruned dead desktop UI rules and re-exports, and verified full equivalence against `v0.6.18` via deterministic offline fixture replay across API and HUD payloads.
+- **Consolidated documentation (−53 files / −30,726 words in `docs/`).** Merged overlapping provider, pricing/plans, troubleshooting, desktop, self-hosting, and development guides into a 12-file `docs/` tree with a "Start here" strip in `README.md`, fixed factual drift, repaired all incoming links and anchors, and pruned superseded historical release files.
