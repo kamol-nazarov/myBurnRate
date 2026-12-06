@@ -32,7 +32,7 @@ from spend_app.aggregate import (
     canonicalize_window,
     evict_database_memo,
 )
-from spend_app.auth_model import scoped_machine_read
+from spend_app.api import CONTENT_SECURITY_POLICY, _env_nonneg_float, _run_daemon_with_timeout
 from spend_app.auth_throttle import Throttle
 from spend_app.bounded_reads import BoundedReadExecutor, ReadCapacityExceeded
 from spend_app.cloud import cloud_auth_db_path, cloud_data_root
@@ -78,10 +78,6 @@ from spend_app.sync_validation import reject_json_constant
 LOGGER = logging.getLogger("burnrate.cloud")
 SPEND_WINDOWS = set(WINDOW_SPECS) | {"7d", "30d", "MTD", "YTD", "All"}
 MAX_SYNC_PUSH_BYTES = 16 * 1024 * 1024  # 16 MB
-CONTENT_SECURITY_POLICY = (
-    "default-src 'none'; base-uri 'none'; form-action 'none'; "
-    "object-src 'none'; frame-ancestors 'none'"
-)
 _PUBLIC_CLOUD_POST_PATHS = frozenset(
     {
         "/api/cloud/register",
@@ -105,48 +101,7 @@ DRAIN_TIMEOUT_SECONDS = 10.0
 
 
 def _drain_timeout_seconds() -> float:
-    raw = os.getenv("BURNRATE_SHUTDOWN_DRAIN_SECONDS", "").strip()
-    if not raw:
-        return DRAIN_TIMEOUT_SECONDS
-    try:
-        value = float(raw)
-    except ValueError:
-        return DRAIN_TIMEOUT_SECONDS
-    if not math.isfinite(value):
-        return DRAIN_TIMEOUT_SECONDS
-    return max(0.0, value)
-
-
-async def _run_daemon_with_timeout(func, *args, timeout: float, **kwargs) -> None:
-    """Run a blocking teardown step on a daemon thread with a hard asyncio timeout."""
-    loop = asyncio.get_running_loop()
-    done: asyncio.Future[None] = loop.create_future()
-
-    def _finish(exc: BaseException | None) -> None:
-        if done.done():
-            return
-        if exc is not None:
-            done.set_exception(exc)
-        else:
-            done.set_result(None)
-
-    def _runner() -> None:
-        exc: BaseException | None = None
-        try:
-            func(*args, **kwargs)
-        except BaseException as err:
-            exc = err
-        try:
-            loop.call_soon_threadsafe(_finish, exc)
-        except RuntimeError:
-            pass
-
-    threading.Thread(
-        target=_runner,
-        name="burnrate-cloud-shutdown",
-        daemon=True,
-    ).start()
-    await asyncio.wait_for(done, timeout=timeout)
+    return _env_nonneg_float("BURNRATE_SHUTDOWN_DRAIN_SECONDS", DRAIN_TIMEOUT_SECONDS)
 
 
 def create_cloud_app(
@@ -260,7 +215,11 @@ def create_cloud_app(
                     )
             close_timeout = min(3.0, max(0.25, drain_timeout))
             try:
-                await _run_daemon_with_timeout(bounded_reads.close, timeout=close_timeout)
+                await _run_daemon_with_timeout(
+                    bounded_reads.close,
+                    timeout=close_timeout,
+                    thread_name="burnrate-cloud-shutdown",
+                )
             except TimeoutError:
                 LOGGER.warning(
                     "Cloud bounded read pool close timed out after %.1fs; proceeding with shutdown",
@@ -272,7 +231,11 @@ def create_cloud_app(
                     pass
             finally:
                 try:
-                    await _run_daemon_with_timeout(_checkpoint_auth_db, timeout=3.0)
+                    await _run_daemon_with_timeout(
+                        _checkpoint_auth_db,
+                        timeout=3.0,
+                        thread_name="burnrate-cloud-shutdown",
+                    )
                 except TimeoutError:
                     LOGGER.warning("Best-effort auth.db WAL checkpoint timed out on shutdown")
                 except Exception:
@@ -310,6 +273,17 @@ def create_cloud_app(
 
     app.add_middleware(GZipMiddleware, minimum_size=1024)
 
+    def _security_headers(*, include_no_store: bool = False) -> dict[str, str]:
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+        }
+        if include_no_store:
+            headers["Cache-Control"] = "no-store"
+        return headers
+
     def _boundary_error(
         status: int,
         message: str,
@@ -317,13 +291,7 @@ def create_cloud_app(
         code: str | None = None,
         retry_after: int | None = None,
     ) -> JSONResponse:
-        headers = {
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
-            "Content-Security-Policy": CONTENT_SECURITY_POLICY,
-            "Cache-Control": "no-store",
-        }
+        headers = _security_headers(include_no_store=True)
         if retry_after is not None:
             headers["Retry-After"] = str(max(1, int(retry_after)))
         if code is not None:
@@ -336,10 +304,8 @@ def create_cloud_app(
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+        for name, value in _security_headers().items():
+            response.headers[name] = value
         if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         return response

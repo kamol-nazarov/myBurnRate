@@ -61,9 +61,6 @@
 .cloud-stage {
   animation: cloudStageIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.cloud-reveal {
-  animation: cloudRevealIn 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
 .cloud-code-input {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
   font-size: 15px !important;

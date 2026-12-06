@@ -122,8 +122,6 @@ function setOnboardingChrome(on) {
   document.getElementById("providersTitle").textContent = on ? "Get started" : "Active quotas";
   document.getElementById("providersSub").hidden = on;
   document.getElementById("footerStatus").hidden = on;
-  const gb = document.getElementById("glanceBar");
-  if (gb) gb.hidden = on;
 }
 
 async function loadOnboarding(opts = {}) {

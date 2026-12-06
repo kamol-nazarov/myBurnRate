@@ -130,18 +130,12 @@ class WebViewMemoryManager:
         self._native = None
         self._timer = None
         self._suspended = False
-        self._low_memory_applied = False
         self._disposed = False
 
     @property
     def is_suspended(self) -> bool:
         with self._lock:
             return self._suspended
-
-    @property
-    def low_memory_applied(self) -> bool:
-        with self._lock:
-            return self._low_memory_applied
 
     def _dispatch_ui(self, native, fn: Callable[[], None]) -> bool:
         if native is None:
@@ -168,8 +162,6 @@ class WebViewMemoryManager:
         except Exception:
             LOGGER.debug("Could not set MemoryUsageTargetLevel=Low (%s)", self._label, exc_info=True)
             return False
-        with self._lock:
-            self._low_memory_applied = True
         return True
 
     def attach(self, native) -> bool:

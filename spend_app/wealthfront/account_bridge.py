@@ -973,30 +973,10 @@ class _AccountBridgeMixin:
         if err is not None:
             return self._h5_err(str(err.get("code") or "NET-001"))
 
+        initial_gen, initial_signed_out, mem_initial_gen, local_history, snap_err = self._snapshot_pre_auth_state()
+        if snap_err is not None:
+            return snap_err
         db_path = self._db_path()
-        initial_gen: int | None = None
-        initial_signed_out = False
-        mem_initial_gen = self._owner_session_gen
-        local_history = None
-        settings = getattr(self._client, "settings", None)
-        if db_path is not None:
-            try:
-                from zoneinfo import ZoneInfo
-
-                from spend_app.db import connect, initialize
-                from spend_app.setup_wizard import read_setup_state
-
-                initialize(db_path)
-                with connect(db_path) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    sp_init = read_setup_state(conn)["spokeConfig"]
-                    today = datetime.now(UTC).astimezone(ZoneInfo(settings.timezone)).date()
-                    local_history = export_history(conn, today, native_only=True)
-                initial_gen = int(sp_init.get("credentialGeneration") or 0)
-                initial_signed_out = bool(sp_init.get("signedOut"))
-            except Exception:
-                LOGGER.debug("Could not read setup state snapshot before sign-in", exc_info=True)
-                return self._h5_err("APP-903")
 
         clean_comp = (computer_name or "").strip() or self._default_computer_name()
         auth_body = {
@@ -1020,11 +1000,8 @@ class _AccountBridgeMixin:
         remote_history = auth_data.get("subscriptionHistory")
 
         from spend_app.auth_model import extract_cookie
-        from spend_app.connection_secrets import (
-            revoke_or_queue_machine_token,
-            revoke_or_queue_owner_session,
-        )
-        from spend_app.sync import _HUB_TEST_CLIENTS, HubMutationError
+        from spend_app.connection_secrets import revoke_or_queue_owner_session
+        from spend_app.sync import _HUB_TEST_CLIENTS
 
         session_token = extract_cookie(auth_res)
         if not session_token:
@@ -1097,150 +1074,33 @@ class _AccountBridgeMixin:
             "machineId": machine_id,
         }
 
-        def _cleanup_issued_pair() -> str | None:
-            q_code: str | None = None
-            try:
-                revoke_or_queue_machine_token(
-                    db_path,
-                    hub_url,
-                    machine_token,
-                    machine_id=machine_id or None,
-                    vault=vault_for_cleanup,
-                    client=hub_client,
-                )
-            except CodedError as qe:
-                q_code = qe.code
-            try:
-                revoke_or_queue_owner_session(
-                    db_path,
-                    hub_url,
-                    session_token,
-                    vault=vault_for_cleanup,
-                    client=hub_client,
-                )
-            except CodedError as qe:
-                q_code = q_code or qe.code
-            return q_code
+        def _configure_self_hosted_spoke(spoke: dict) -> None:
+            if str(hub_url_override or "").strip():
+                spoke["hubUrl"] = hub_url
+                spoke["hubMode"] = "self_hosted"
+            else:
+                spoke.pop("hubUrl", None)
 
-        with self._owner_session_lock:
-            vault = vault_for_cleanup
-            try:
-                if db_path is not None:
-                    from spend_app.connection_secrets import publish_spoke_credentials
-                    from spend_app.sync import clear_hub_proxy_cache, prepare_spoke_sync_tx
-
-                    def _prepare_auth_state(_conn, state):
-                        sp = state.get("spokeConfig") or {}
-                        cur_gen = int(sp.get("credentialGeneration") or 0)
-                        if initial_gen is None or cur_gen != initial_gen or (
-                            not initial_signed_out and sp.get("signedOut")
-                        ):
-                            raise _StaleOwnerLifecycle()
-
-                    def _apply_auth_state(conn, state):
-                        receive_sign_in_history(
-                            conn, settings.timezone, hub_url, remote_history, auth_data.get("subscriptions")
-                        )
-                        state["role"] = "spoke"
-                        state["computerName"] = clean_comp
-                        state["account"] = account_meta
-                        spoke = dict(state.get("spokeConfig") or {})
-                        spoke.pop("token", None)
-                        spoke.pop("ownerSession", None)
-                        spoke.pop("lastSyncError", None)
-                        if str(hub_url_override or "").strip():
-                            spoke["hubUrl"] = hub_url
-                            spoke["hubMode"] = "self_hosted"
-                        else:
-                            spoke.pop("hubUrl", None)
-                        spoke["enabled"] = True
-                        spoke["hubConfigured"] = True
-                        spoke["ownerSessionExpiresAt"] = expires_at
-                        spoke["ownerSessionRotationRequired"] = False
-                        spoke["rotationRequired"] = False
-                        state["spokeConfig"] = spoke
-                        prepare_spoke_sync_tx(conn, hub_url, machine_token)
-
-                    saved_auth = publish_spoke_credentials(
-                        db_path,
-                        owner_session=session_token,
-                        machine_token=machine_token,
-                        authenticated_origin=hub_url,
-                        vault=vault,
-                        prepare_state=_prepare_auth_state,
-                        apply_state=_apply_auth_state,
-                    )
-                    clear_hub_proxy_cache()
-                    saved_gen = int(
-                        ((saved_auth.get("spokeConfig") or {}).get("credentialGeneration")) or 0
-                    )
-                else:
-                    from spend_app.connection_secrets import _restore_vault_secret, verified_vault_put
-
-                    if self._owner_session_gen != mem_initial_gen:
-                        raise _StaleOwnerLifecycle()
-                    prev_owner = None
-                    if vault is not None:
-                        try:
-                            raw_prev = vault.get(self.OWNER_SESSION_VAULT_REF)
-                            if isinstance(raw_prev, str) and raw_prev.strip():
-                                prev_owner = raw_prev.strip()
-                        except Exception:
-                            prev_owner = None
-                    verified_vault_put(vault, session_token, self.OWNER_SESSION_VAULT_REF)
-                    try:
-                        verified_vault_put(vault, machine_token, self.MACHINE_TOKEN_VAULT_REF)
-                    except Exception:
-                        _restore_vault_secret(vault, self.OWNER_SESSION_VAULT_REF, prev_owner)
-                        raise
-                    saved_gen = (self._owner_session_gen or 0) + 1
-            except _StaleOwnerLifecycle:
-                q_code = _cleanup_issued_pair()
-                return self._h5_err(q_code or "AUTH-107")
-            except CodedError as exc:
-                LOGGER.debug("Credential vault publication failed (%s)", exc.code, exc_info=True)
-                q_code = _cleanup_issued_pair()
-                return self._h5_err(q_code or exc.code)
-            except Exception:
-                LOGGER.debug("Credential vault publication failed (APP-903)", exc_info=True)
-                q_code = _cleanup_issued_pair()
-                return self._h5_err(q_code or "APP-903")
-
-            self._owner_session = session_token
-            self._owner_session_expires_at = expires_at
-            self._owner_session_gen = saved_gen
-            self._machine_token = machine_token
-            self._machine_token_gen = saved_gen
-
-        self._reset_local_sync_backoff(db_path)
-        self._clear_quota_cache()
-        pending_history = bool(local_history and local_history["plans"]) and (remote_history is None or deferred_history)
-        if deferred_history and remote_history is not None:
-            try:
-                complete_deferred_history(settings, saved_auth, hub_url, local_history, remote_history["store"])
-                pending_history = False
-            except (PlanError, HubMutationError, KeyError, OSError):
-                pass
-
-        with self._owner_session_lock:
-            self._sync_gen += 1
-            sync_gen = self._sync_gen
-            self._sync_status = "syncing"
-            self._sync_error_code = None
-            self._sync_error_message = None
-
-        _wf_attr("threading", threading).Thread(
-            target=self._run_background_first_sync,
-            kwargs={
-                "sync_gen": sync_gen,
-                "hub_url": hub_url,
-                "machine_token": machine_token,
-                "machine_name": clean_comp,
-                "db_path": db_path,
-            },
-            name="burnrate-first-sync",
-            daemon=True,
-        ).start()
+        pending_history, commit_err = self._commit_issued_credentials(
+            hub_url=hub_url,
+            session_token=session_token,
+            machine_token=machine_token,
+            machine_id=machine_id,
+            expires_at=expires_at,
+            clean_comp=clean_comp,
+            account_meta=account_meta,
+            initial_gen=initial_gen,
+            initial_signed_out=initial_signed_out,
+            mem_initial_gen=mem_initial_gen,
+            local_history=local_history,
+            remote_history=remote_history,
+            legacy_subscriptions=auth_data.get("subscriptions"),
+            deferred_history=deferred_history,
+            configure_spoke=_configure_self_hosted_spoke,
+            sync_thread_name="burnrate-first-sync",
+        )
+        if commit_err is not None:
+            return commit_err
 
         safe_machines = self._annotate_machines(reg_data.get("machines") or [], machine_id)
         result = {
@@ -1302,22 +1162,10 @@ class _AccountBridgeMixin:
             read_pending_revokes,
             response_is_terminal_revoke,
         )
-        from spend_app.sync import _HUB_TEST_CLIENTS, clear_hub_proxy_cache
+        from spend_app.sync import _HUB_TEST_CLIENTS
 
         db_path = self._db_path()
         vault = self._resolve_vault()
-
-        def _apply_signout(_conn, state):
-            if state.get("role") == "spoke":
-                state["role"] = "local"
-            state["account"] = {}
-            spoke = dict(state.get("spokeConfig") or {})
-            spoke.pop("lastSyncError", None)
-            spoke.pop("hubUrl", None)
-            spoke.pop("hubMode", None)
-            spoke.pop("passwordAuthenticated", None)
-            spoke["enabled"] = False
-            state["spokeConfig"] = spoke
 
         with self._owner_session_lock:
             mem_owner = self._owner_session
@@ -1332,7 +1180,7 @@ class _AccountBridgeMixin:
                     clear_machine_token=True,
                     mark_signed_out=True,
                     vault=vault,
-                    apply_state=_apply_signout,
+                    apply_state=self._apply_local_signout_state,
                     queue_revokes_mode="full_sign_out",
                     hub_url=pre_hub_url,
                     extra_owner_tokens=[mem_owner] if mem_owner else None,
@@ -1346,18 +1194,7 @@ class _AccountBridgeMixin:
                 LOGGER.debug("Could not clear local spoke state", exc_info=True)
                 return self._h5_err("APP-903")
 
-            if db_path is not None and db_path.is_file():
-                clear_hub_proxy_cache()
-
-            self._owner_session = None
-            self._owner_session_expires_at = None
-            self._owner_session_gen = None
-            self._machine_token = None
-            self._machine_token_gen = None
-            self._sync_gen += 1
-            self._sync_status = "idle"
-            self._sync_error_code = None
-            self._sync_error_message = None
+            self._clear_in_memory_session_locked(db_path)
 
         self._reset_local_sync_backoff(db_path)
         self._clear_quota_cache()
@@ -1473,12 +1310,10 @@ class _AccountBridgeMixin:
 
         if len(str(new_password or "")) < MIN_PASSWORD_LENGTH:
             return self._h5_err("AUTH-105")
-        hub_url, err = self._resolve_hub_origin()
+        hub_url, token, err = self._require_hub_owner()
         if err is not None:
-            return self._h5_err(str(err.get("code") or "NET-001"))
-        token = self._get_owner_session_token()
-        if not token:
-            return self._h5_err("AUTH-107")
+            return err
+        assert hub_url is not None and token is not None
         endpoint = "/api/cloud/password/change" if token.startswith("br_cs_") else "/api/account/password"
         _, _, call_err = self._call_hub(
             hub_url,
@@ -1547,57 +1382,85 @@ class _AccountBridgeMixin:
             LOGGER.debug("Could not read setup state snapshot before cloud auth", exc_info=True)
             return None, False, mem_initial_gen, None, self._h5_err("APP-903")
 
-    def _commit_cloud_credentials(
+    @staticmethod
+    def _apply_local_signout_state(_conn, state: dict) -> None:
+        if state.get("role") == "spoke":
+            state["role"] = "local"
+        state["account"] = {}
+        spoke = dict(state.get("spokeConfig") or {})
+        spoke.pop("lastSyncError", None)
+        spoke.pop("hubUrl", None)
+        spoke.pop("hubMode", None)
+        spoke.pop("passwordAuthenticated", None)
+        spoke["enabled"] = False
+        state["spokeConfig"] = spoke
+
+    def _clear_in_memory_session_locked(self, db_path) -> None:
+        from spend_app.sync import clear_hub_proxy_cache
+
+        if db_path is not None and db_path.is_file():
+            clear_hub_proxy_cache()
+        self._owner_session = None
+        self._owner_session_expires_at = None
+        self._owner_session_gen = None
+        self._machine_token = None
+        self._machine_token_gen = None
+        self._sync_gen += 1
+        self._sync_status = "idle"
+        self._sync_error_code = None
+        self._sync_error_message = None
+
+    def _require_hub_owner(self) -> tuple[str | None, str | None, dict | None]:
+        hub_url, err = self._resolve_hub_origin()
+        if err is not None or hub_url is None:
+            return None, None, self._h5_err(str((err or {}).get("code") or "NET-001"))
+        token = self._get_owner_session_token()
+        if not token:
+            return None, None, self._h5_err("AUTH-107")
+        return hub_url, token, None
+
+    def _commit_issued_credentials(
         self,
-        hub_url: str,
-        auth_data: dict,
         *,
+        hub_url: str,
+        session_token: str,
+        machine_token: str,
+        machine_id: str,
+        expires_at,
         clean_comp: str,
+        account_meta: dict,
         initial_gen: int | None,
         initial_signed_out: bool,
         mem_initial_gen: int | None,
         local_history: dict | None,
+        remote_history: dict | None,
+        legacy_subscriptions,
         deferred_history: bool,
-    ) -> dict:
+        configure_spoke,
+        sync_thread_name: str,
+    ) -> tuple[bool, dict | None]:
         from spend_app.connection_secrets import (
+            _restore_vault_secret,
             publish_spoke_credentials,
             revoke_or_queue_machine_token,
             revoke_or_queue_owner_session,
+            verified_vault_put,
         )
         from spend_app.plan_service import PlanError
-        from spend_app.setup_wizard import PLAN_HISTORY_PENDING, complete_deferred_history, receive_sign_in_history
+        from spend_app.setup_wizard import complete_deferred_history, receive_sign_in_history
         from spend_app.sync import _HUB_TEST_CLIENTS, HubMutationError, clear_hub_proxy_cache, prepare_spoke_sync_tx
-
-        session_token = str(auth_data.get("sessionToken") or "").strip()
-        machine_token = str(auth_data.get("machineToken") or "").strip()
-        machine = auth_data.get("machine") if isinstance(auth_data.get("machine"), dict) else {}
-        machine_id = str(machine.get("id") or "").strip()
-        user_obj = auth_data.get("user") if isinstance(auth_data.get("user"), dict) else {}
-        acct_email = str(user_obj.get("email") or "").strip()
-        expires_at = auth_data.get("sessionExpiresAt")
-        remote_history = auth_data.get("subscriptionHistory")
-        password_authenticated = not bool(auth_data.get("paired"))
-
-        if not session_token or not machine_token or not machine_id:
-            return self._h5_err("HUB-501")
 
         db_path = self._db_path()
         settings = getattr(self._client, "settings", None)
         tz = getattr(settings, "timezone", "UTC") if settings is not None else "UTC"
         vault = self._resolve_vault()
         hub_client = _HUB_TEST_CLIENTS.get(hub_url)
-        account_meta = {
-            "username": acct_email,
-            "email": acct_email,
-            "needsEmail": False,
-            "machineId": machine_id,
-        }
 
         def _cleanup_issued() -> str | None:
             q_code: str | None = None
             try:
                 revoke_or_queue_machine_token(
-                    db_path, hub_url, machine_token, machine_id=machine_id, vault=vault, client=hub_client
+                    db_path, hub_url, machine_token, machine_id=machine_id or None, vault=vault, client=hub_client
                 )
             except CodedError as qe:
                 q_code = qe.code
@@ -1621,7 +1484,7 @@ class _AccountBridgeMixin:
                             raise _StaleOwnerLifecycle()
 
                     def _apply_state(conn, state):
-                        receive_sign_in_history(conn, tz, hub_url, remote_history, None)
+                        receive_sign_in_history(conn, tz, hub_url, remote_history, legacy_subscriptions)
                         state["role"] = "spoke"
                         state["computerName"] = clean_comp
                         state["account"] = account_meta
@@ -1629,9 +1492,7 @@ class _AccountBridgeMixin:
                         spoke.pop("token", None)
                         spoke.pop("ownerSession", None)
                         spoke.pop("lastSyncError", None)
-                        spoke["hubUrl"] = hub_url
-                        spoke["hubMode"] = "cloud"
-                        spoke["passwordAuthenticated"] = password_authenticated
+                        configure_spoke(spoke)
                         spoke["enabled"] = True
                         spoke["hubConfigured"] = True
                         spoke["ownerSessionExpiresAt"] = expires_at
@@ -1652,8 +1513,6 @@ class _AccountBridgeMixin:
                     clear_hub_proxy_cache()
                     saved_gen = int(((saved_auth.get("spokeConfig") or {}).get("credentialGeneration")) or 0)
                 else:
-                    from spend_app.connection_secrets import _restore_vault_secret, verified_vault_put
-
                     if self._owner_session_gen != mem_initial_gen:
                         raise _StaleOwnerLifecycle()
                     prev_owner = None
@@ -1674,13 +1533,15 @@ class _AccountBridgeMixin:
                     saved_gen = (self._owner_session_gen or 0) + 1
             except _StaleOwnerLifecycle:
                 q_code = _cleanup_issued()
-                return self._h5_err(q_code or "AUTH-107")
+                return False, self._h5_err(q_code or "AUTH-107")
             except CodedError as exc:
+                LOGGER.debug("Credential vault publication failed (%s)", exc.code, exc_info=True)
                 q_code = _cleanup_issued()
-                return self._h5_err(q_code or exc.code)
+                return False, self._h5_err(q_code or exc.code)
             except Exception:
+                LOGGER.debug("Credential vault publication failed (APP-903)", exc_info=True)
                 q_code = _cleanup_issued()
-                return self._h5_err(q_code or "APP-903")
+                return False, self._h5_err(q_code or "APP-903")
 
             self._owner_session = session_token
             self._owner_session_expires_at = expires_at
@@ -1716,9 +1577,70 @@ class _AccountBridgeMixin:
                 "machine_name": clean_comp,
                 "db_path": db_path,
             },
-            name="burnrate-cloud-first-sync",
+            name=sync_thread_name,
             daemon=True,
         ).start()
+        return pending_history, None
+
+    def _commit_cloud_credentials(
+        self,
+        hub_url: str,
+        auth_data: dict,
+        *,
+        clean_comp: str,
+        initial_gen: int | None,
+        initial_signed_out: bool,
+        mem_initial_gen: int | None,
+        local_history: dict | None,
+        deferred_history: bool,
+    ) -> dict:
+        from spend_app.setup_wizard import PLAN_HISTORY_PENDING
+
+        session_token = str(auth_data.get("sessionToken") or "").strip()
+        machine_token = str(auth_data.get("machineToken") or "").strip()
+        machine = auth_data.get("machine") if isinstance(auth_data.get("machine"), dict) else {}
+        machine_id = str(machine.get("id") or "").strip()
+        user_obj = auth_data.get("user") if isinstance(auth_data.get("user"), dict) else {}
+        acct_email = str(user_obj.get("email") or "").strip()
+        expires_at = auth_data.get("sessionExpiresAt")
+        remote_history = auth_data.get("subscriptionHistory")
+        password_authenticated = not bool(auth_data.get("paired"))
+
+        if not session_token or not machine_token or not machine_id:
+            return self._h5_err("HUB-501")
+
+        account_meta = {
+            "username": acct_email,
+            "email": acct_email,
+            "needsEmail": False,
+            "machineId": machine_id,
+        }
+
+        def _configure_cloud_spoke(spoke: dict) -> None:
+            spoke["hubUrl"] = hub_url
+            spoke["hubMode"] = "cloud"
+            spoke["passwordAuthenticated"] = password_authenticated
+
+        pending_history, commit_err = self._commit_issued_credentials(
+            hub_url=hub_url,
+            session_token=session_token,
+            machine_token=machine_token,
+            machine_id=machine_id,
+            expires_at=expires_at,
+            clean_comp=clean_comp,
+            account_meta=account_meta,
+            initial_gen=initial_gen,
+            initial_signed_out=initial_signed_out,
+            mem_initial_gen=mem_initial_gen,
+            local_history=local_history,
+            remote_history=remote_history,
+            legacy_subscriptions=None,
+            deferred_history=deferred_history,
+            configure_spoke=_configure_cloud_spoke,
+            sync_thread_name="burnrate-cloud-first-sync",
+        )
+        if commit_err is not None:
+            return commit_err
 
         listed = self.list_computers()
         safe_machines = listed.get("machines") if listed.get("ok") else self._annotate_machines([machine], machine_id)
@@ -1736,6 +1658,49 @@ class _AccountBridgeMixin:
         if pending_history:
             result["warning"] = PLAN_HISTORY_PENDING
         return result
+
+    def _complete_cloud_auth(
+        self,
+        endpoint: str,
+        *,
+        payload: dict[str, object],
+        computer_name: str,
+        hub_url: str,
+    ) -> dict:
+        from spend_app.subscription_transfer import attach_sign_in_history
+        from spend_app.sync import get_or_create_device_id
+
+        origin, err = self._resolve_cloud_origin(hub_url)
+        if err is not None or origin is None:
+            return err or self._h5_err("NET-001")
+
+        initial_gen, initial_signed_out, mem_gen, local_history, snap_err = self._snapshot_pre_auth_state()
+        if snap_err is not None:
+            return snap_err
+        clean_comp = (computer_name or "").strip() or self._default_computer_name()
+        db_path = self._db_path()
+        device_id = get_or_create_device_id(db_path) if db_path is not None else None
+        body: dict[str, object] = {
+            **payload,
+            "computerName": clean_comp,
+            "os": sys.platform,
+        }
+        if device_id:
+            body["deviceId"] = device_id
+        deferred = attach_sign_in_history(body, local_history) if local_history is not None else False
+        data, _, call_err = self._call_hub(origin, "POST", endpoint, json_body=body, handshake=True)
+        if call_err is not None or not isinstance(data, dict):
+            return self._h5_err_from_call(call_err or {"code": "HUB-501"})
+        return self._commit_cloud_credentials(
+            origin,
+            data,
+            clean_comp=clean_comp,
+            initial_gen=initial_gen,
+            initial_signed_out=initial_signed_out,
+            mem_initial_gen=mem_gen,
+            local_history=local_history,
+            deferred_history=deferred,
+        )
 
     def cloud_register_start(self, email: str, password: str, hub_url: str = "") -> dict:
         if self._demo:
@@ -1776,8 +1741,6 @@ class _AccountBridgeMixin:
         if self._demo:
             return self._h5_err("HUB-501", message="Account actions are disabled in demo mode.")
         from spend_app.setup_wizard import normalize_email
-        from spend_app.subscription_transfer import attach_sign_in_history
-        from spend_app.sync import get_or_create_device_id
 
         clean_email = normalize_email(str(email or "").strip())
         clean_code = str(code or "").strip()
@@ -1785,37 +1748,11 @@ class _AccountBridgeMixin:
             return self._h5_err("AUTH-106")
         if not re.fullmatch(r"\d{6}", clean_code):
             return self._h5_err("AUTH-108")
-        origin, err = self._resolve_cloud_origin(hub_url)
-        if err is not None or origin is None:
-            return err or self._h5_err("NET-001")
-
-        initial_gen, initial_signed_out, mem_gen, local_history, snap_err = self._snapshot_pre_auth_state()
-        if snap_err is not None:
-            return snap_err
-        clean_comp = (computer_name or "").strip() or self._default_computer_name()
-        db_path = self._db_path()
-        device_id = get_or_create_device_id(db_path) if db_path is not None else None
-        body: dict[str, object] = {
-            "email": clean_email,
-            "code": clean_code,
-            "computerName": clean_comp,
-            "os": sys.platform,
-        }
-        if device_id:
-            body["deviceId"] = device_id
-        deferred = attach_sign_in_history(body, local_history) if local_history is not None else False
-        data, _, call_err = self._call_hub(origin, "POST", "/api/cloud/register/verify", json_body=body, handshake=True)
-        if call_err is not None or not isinstance(data, dict):
-            return self._h5_err_from_call(call_err or {"code": "HUB-501"})
-        return self._commit_cloud_credentials(
-            origin,
-            data,
-            clean_comp=clean_comp,
-            initial_gen=initial_gen,
-            initial_signed_out=initial_signed_out,
-            mem_initial_gen=mem_gen,
-            local_history=local_history,
-            deferred_history=deferred,
+        return self._complete_cloud_auth(
+            "/api/cloud/register/verify",
+            payload={"email": clean_email, "code": clean_code},
+            computer_name=computer_name,
+            hub_url=hub_url,
         )
 
     def cloud_login(
@@ -1828,56 +1765,26 @@ class _AccountBridgeMixin:
         if self._demo:
             return self._h5_err("HUB-501", message="Account actions are disabled in demo mode.")
         from spend_app.setup_wizard import normalize_email
-        from spend_app.subscription_transfer import attach_sign_in_history
-        from spend_app.sync import get_or_create_device_id
 
         clean_email = normalize_email(str(email or "").strip())
         if clean_email is None:
             return self._h5_err("AUTH-106")
         if not password:
             return self._h5_err("AUTH-101")
-        origin, err = self._resolve_cloud_origin(hub_url)
-        if err is not None or origin is None:
-            return err or self._h5_err("NET-001")
-
-        initial_gen, initial_signed_out, mem_gen, local_history, snap_err = self._snapshot_pre_auth_state()
-        if snap_err is not None:
-            return snap_err
-        clean_comp = (computer_name or "").strip() or self._default_computer_name()
-        db_path = self._db_path()
-        device_id = get_or_create_device_id(db_path) if db_path is not None else None
-        body: dict[str, object] = {
-            "email": clean_email,
-            "password": str(password),
-            "computerName": clean_comp,
-            "os": sys.platform,
-        }
-        if device_id:
-            body["deviceId"] = device_id
-        deferred = attach_sign_in_history(body, local_history) if local_history is not None else False
-        data, _, call_err = self._call_hub(origin, "POST", "/api/cloud/login", json_body=body, handshake=True)
-        if call_err is not None or not isinstance(data, dict):
-            return self._h5_err_from_call(call_err or {"code": "HUB-501"})
-        return self._commit_cloud_credentials(
-            origin,
-            data,
-            clean_comp=clean_comp,
-            initial_gen=initial_gen,
-            initial_signed_out=initial_signed_out,
-            mem_initial_gen=mem_gen,
-            local_history=local_history,
-            deferred_history=deferred,
+        return self._complete_cloud_auth(
+            "/api/cloud/login",
+            payload={"email": clean_email, "password": str(password)},
+            computer_name=computer_name,
+            hub_url=hub_url,
         )
 
     def cloud_create_pairing_code(self) -> dict:
         if self._demo:
             return self._h5_err("HUB-501", message="Account actions are disabled in demo mode.")
-        hub_url, err = self._resolve_hub_origin()
-        if err is not None or hub_url is None:
-            return self._h5_err(str((err or {}).get("code") or "NET-001"))
-        token = self._get_owner_session_token()
-        if not token:
-            return self._h5_err("AUTH-107")
+        hub_url, token, err = self._require_hub_owner()
+        if err is not None:
+            return err
+        assert hub_url is not None and token is not None
         data, _, call_err = self._call_hub(hub_url, "POST", "/api/cloud/pairing-code", json_body={}, token=token)
         if call_err is not None or not isinstance(data, dict):
             return self._h5_err_from_call(call_err or {"code": "HUB-501"})
@@ -1896,42 +1803,15 @@ class _AccountBridgeMixin:
     ) -> dict:
         if self._demo:
             return self._h5_err("HUB-501", message="Account actions are disabled in demo mode.")
-        from spend_app.subscription_transfer import attach_sign_in_history
-        from spend_app.sync import get_or_create_device_id
 
         clean_code = str(code or "").strip()
         if len(re.sub(r"[^A-Za-z0-9]", "", clean_code)) != 8:
             return self._h5_err("AUTH-108")
-        origin, err = self._resolve_cloud_origin(hub_url)
-        if err is not None or origin is None:
-            return err or self._h5_err("NET-001")
-
-        initial_gen, initial_signed_out, mem_gen, local_history, snap_err = self._snapshot_pre_auth_state()
-        if snap_err is not None:
-            return snap_err
-        clean_comp = (computer_name or "").strip() or self._default_computer_name()
-        db_path = self._db_path()
-        device_id = get_or_create_device_id(db_path) if db_path is not None else None
-        body: dict[str, object] = {
-            "code": clean_code,
-            "computerName": clean_comp,
-            "os": sys.platform,
-        }
-        if device_id:
-            body["deviceId"] = device_id
-        deferred = attach_sign_in_history(body, local_history) if local_history is not None else False
-        data, _, call_err = self._call_hub(origin, "POST", "/api/cloud/pair", json_body=body, handshake=True)
-        if call_err is not None or not isinstance(data, dict):
-            return self._h5_err_from_call(call_err or {"code": "HUB-501"})
-        return self._commit_cloud_credentials(
-            origin,
-            data,
-            clean_comp=clean_comp,
-            initial_gen=initial_gen,
-            initial_signed_out=initial_signed_out,
-            mem_initial_gen=mem_gen,
-            local_history=local_history,
-            deferred_history=deferred,
+        return self._complete_cloud_auth(
+            "/api/cloud/pair",
+            payload={"code": clean_code},
+            computer_name=computer_name,
+            hub_url=hub_url,
         )
 
     def cloud_password_reset_request(self, email: str, hub_url: str = "") -> dict:
@@ -2012,12 +1892,10 @@ class _AccountBridgeMixin:
             return self._h5_err("AUTH-106")
         if not password:
             return self._h5_err("AUTH-101")
-        hub_url, err = self._resolve_hub_origin()
-        if err is not None or hub_url is None:
-            return self._h5_err(str((err or {}).get("code") or "NET-001"))
-        token = self._get_owner_session_token()
-        if not token:
-            return self._h5_err("AUTH-107")
+        hub_url, token, err = self._require_hub_owner()
+        if err is not None:
+            return err
+        assert hub_url is not None and token is not None
         data, _, call_err = self._call_hub(
             hub_url,
             "POST",
@@ -2035,12 +1913,10 @@ class _AccountBridgeMixin:
         clean_code = str(code or "").strip()
         if not re.fullmatch(r"\d{6}", clean_code):
             return self._h5_err("AUTH-108")
-        hub_url, err = self._resolve_hub_origin()
-        if err is not None or hub_url is None:
-            return self._h5_err(str((err or {}).get("code") or "NET-001"))
-        token = self._get_owner_session_token()
-        if not token:
-            return self._h5_err("AUTH-107")
+        hub_url, token, err = self._require_hub_owner()
+        if err is not None:
+            return err
+        assert hub_url is not None and token is not None
         data, _, call_err = self._call_hub(
             hub_url,
             "POST",
@@ -2076,12 +1952,10 @@ class _AccountBridgeMixin:
             return self._h5_err("APP-901", message="Type DELETE to permanently delete your cloud account.")
         if not password:
             return self._h5_err("AUTH-101")
-        hub_url, err = self._resolve_hub_origin()
-        if err is not None or hub_url is None:
-            return self._h5_err(str((err or {}).get("code") or "NET-001"))
-        token = self._get_owner_session_token()
-        if not token:
-            return self._h5_err("AUTH-107")
+        hub_url, token, err = self._require_hub_owner()
+        if err is not None:
+            return err
+        assert hub_url is not None and token is not None
         _, _, call_err = self._call_hub(
             hub_url,
             "POST",
@@ -2093,22 +1967,9 @@ class _AccountBridgeMixin:
             return self._h5_err_from_call(call_err)
 
         from spend_app.connection_secrets import clear_spoke_credentials
-        from spend_app.sync import clear_hub_proxy_cache
 
         db_path = self._db_path()
         vault = self._resolve_vault()
-
-        def _reset_local(_conn, state):
-            if state.get("role") == "spoke":
-                state["role"] = "local"
-            state["account"] = {}
-            spoke = dict(state.get("spokeConfig") or {})
-            spoke.pop("lastSyncError", None)
-            spoke.pop("hubUrl", None)
-            spoke.pop("hubMode", None)
-            spoke.pop("passwordAuthenticated", None)
-            spoke["enabled"] = False
-            state["spokeConfig"] = spoke
 
         with self._owner_session_lock:
             try:
@@ -2118,21 +1979,11 @@ class _AccountBridgeMixin:
                     clear_machine_token=True,
                     mark_signed_out=True,
                     vault=vault,
-                    apply_state=_reset_local,
+                    apply_state=self._apply_local_signout_state,
                 )
             except Exception:
                 LOGGER.debug("Could not clear local credentials after cloud deletion", exc_info=True)
-            if db_path is not None and db_path.is_file():
-                clear_hub_proxy_cache()
-            self._owner_session = None
-            self._owner_session_expires_at = None
-            self._owner_session_gen = None
-            self._machine_token = None
-            self._machine_token_gen = None
-            self._sync_gen += 1
-            self._sync_status = "idle"
-            self._sync_error_code = None
-            self._sync_error_message = None
+            self._clear_in_memory_session_locked(db_path)
         self._reset_local_sync_backoff(db_path)
         self._clear_quota_cache()
         return {"ok": True, "deleted": True}
@@ -2147,12 +1998,10 @@ class _AccountBridgeMixin:
                 }
             except Exception:
                 return {"ok": True, "machines": []}
-        hub_url, err = self._resolve_hub_origin()
+        hub_url, token, err = self._require_hub_owner()
         if err is not None:
-            return self._h5_err(str(err.get("code") or "NET-001"))
-        token = self._get_owner_session_token()
-        if not token:
-            return self._h5_err("AUTH-107")
+            return err
+        assert hub_url is not None and token is not None
         data, _, call_err = self._call_hub(
             hub_url,
             "GET",
@@ -2177,12 +2026,10 @@ class _AccountBridgeMixin:
         local_mid = self._local_machine_id()
         if clean_id in {"local", "all"} or (local_mid and clean_id == local_mid):
             return self._h5_err("DEV-302", message="Use Sign out to disconnect this computer.")
-        hub_url, err = self._resolve_hub_origin()
+        hub_url, token, err = self._require_hub_owner()
         if err is not None:
-            return self._h5_err(str(err.get("code") or "NET-001"))
-        token = self._get_owner_session_token()
-        if not token:
-            return self._h5_err("AUTH-107")
+            return err
+        assert hub_url is not None and token is not None
         data, _, call_err = self._call_hub(
             hub_url,
             "POST",

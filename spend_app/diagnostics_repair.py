@@ -22,7 +22,7 @@ from pathlib import Path
 
 import yaml
 
-from spend_app import __version__, db, pricing_audit, pricing_refresh, support_report
+from spend_app import __version__, db, pricing_audit, pricing_refresh
 from spend_app.config import default_logs_path
 from spend_app.connection_paths import is_name_surrogate
 from spend_app.local_access import protect_file

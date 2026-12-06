@@ -249,29 +249,7 @@ def cloud_auth_router(
             return _cloud_error_response(exc)
 
         otp_throttle.succeed(tkey)
-        uid = verified["user"]["id"]
-        db_path = await run_in_threadpool(tenant_manager.provision_user_db, uid)
-        await run_in_threadpool(
-            _mirror_machine_to_tenant_db,
-            db_path,
-            verified["machine"],
-            now_iso=now_fn().astimezone(UTC).isoformat().replace("+00:00", "Z"),
-        )
-        try:
-            sub_history = await run_in_threadpool(
-                _merge_subscription_history,
-                db_path,
-                timezone,
-                body.get("subscriptionHistory"),
-            )
-        except PlanError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=422, headers={"Cache-Control": "no-store"})
-
-        return JSONResponse(
-            {"ok": True, **verified, "subscriptionHistory": sub_history},
-            status_code=200,
-            headers={"Cache-Control": "no-store"},
-        )
+        return await _finalize_cloud_auth(verified, body, provision=True)
 
     @router.post("/api/cloud/login")
     async def cloud_login(request: Request):
@@ -311,32 +289,7 @@ def cloud_auth_router(
             return _cloud_error_response(exc)
 
         login_throttle.succeed(tkey)
-        uid = logged["user"]["id"]
-        try:
-            db_path = await run_in_threadpool(tenant_manager.existing_user_db, uid)
-        except FileNotFoundError:
-            db_path = await run_in_threadpool(tenant_manager.provision_user_db, uid)
-        await run_in_threadpool(
-            _mirror_machine_to_tenant_db,
-            db_path,
-            logged["machine"],
-            now_iso=now_fn().astimezone(UTC).isoformat().replace("+00:00", "Z"),
-        )
-        try:
-            sub_history = await run_in_threadpool(
-                _merge_subscription_history,
-                db_path,
-                timezone,
-                body.get("subscriptionHistory"),
-            )
-        except PlanError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=422, headers={"Cache-Control": "no-store"})
-
-        return JSONResponse(
-            {"ok": True, **logged, "subscriptionHistory": sub_history},
-            status_code=200,
-            headers={"Cache-Control": "no-store"},
-        )
+        return await _finalize_cloud_auth(logged, body, provision=False, ensure_exists=True)
 
     @router.post("/api/cloud/pairing-code")
     async def create_pairing_code(request: Request):
@@ -390,12 +343,30 @@ def cloud_auth_router(
             return _cloud_error_response(exc)
 
         pair_throttle.succeed(ip)
-        uid = paired["user"]["id"]
-        db_path = await run_in_threadpool(tenant_manager.existing_user_db, uid)
+        return await _finalize_cloud_auth(paired, body, provision=False, extra={"paired": True})
+
+    async def _finalize_cloud_auth(
+        auth_result: dict,
+        body: dict,
+        *,
+        provision: bool,
+        ensure_exists: bool = False,
+        extra: dict | None = None,
+    ) -> JSONResponse:
+        uid = auth_result["user"]["id"]
+        if provision:
+            db_path = await run_in_threadpool(tenant_manager.provision_user_db, uid)
+        elif ensure_exists:
+            try:
+                db_path = await run_in_threadpool(tenant_manager.existing_user_db, uid)
+            except FileNotFoundError:
+                db_path = await run_in_threadpool(tenant_manager.provision_user_db, uid)
+        else:
+            db_path = await run_in_threadpool(tenant_manager.existing_user_db, uid)
         await run_in_threadpool(
             _mirror_machine_to_tenant_db,
             db_path,
-            paired["machine"],
+            auth_result["machine"],
             now_iso=now_fn().astimezone(UTC).isoformat().replace("+00:00", "Z"),
         )
         try:
@@ -409,7 +380,7 @@ def cloud_auth_router(
             return JSONResponse({"error": str(exc)}, status_code=422, headers={"Cache-Control": "no-store"})
 
         return JSONResponse(
-            {"ok": True, "paired": True, **paired, "subscriptionHistory": sub_history},
+            {"ok": True, **(extra or {}), **auth_result, "subscriptionHistory": sub_history},
             status_code=200,
             headers={"Cache-Control": "no-store"},
         )

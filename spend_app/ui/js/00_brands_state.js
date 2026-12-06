@@ -172,7 +172,6 @@ const state = {
   editingProfile: null,
   addingProvider: null,
   addDraft: null,
-  accountFormOpen: false,
   accountAuthMode: "login",
   accountBusy: false,
   // H5 + Cloud

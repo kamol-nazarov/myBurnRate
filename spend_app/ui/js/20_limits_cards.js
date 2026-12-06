@@ -615,49 +615,19 @@ function setActiveViewTab(view, animate = false) {
 }
 
 function updateGlanceBar(data, providers) {
-  const bar = document.getElementById("glanceBar");
-  const total = (data && data.total) || {};
-  const unavailable = data && data.scope === "unavailable";
-  const usdEl = document.getElementById("glanceUsd");
-  const subEl = document.getElementById("glanceSub");
-  const metaEl = document.getElementById("glanceMeta");
   const badgeEl = document.getElementById("glanceUrgentBadge");
-
-  if (usdEl) {
-    usdEl.textContent = unavailable
-      ? "Unavailable"
-      : fmtMoney(Number(total.valueUsd || 0), total.complete !== false, true);
-  }
-  const pName = ({ today: "today", week: "7d", month: "month", all: "all time" })[state.period] || "today";
-  if (subEl) {
-    subEl.textContent = unavailable
-      ? "offline"
-      : `${pName} · ${fmtTokens(total.tokens || 0)} tok`;
-  }
-  if (metaEl) {
-    const parts = [];
-    const rateVal = document.getElementById("metricRate")?.textContent || "—";
-    const rateUnit = state.period === "today" ? "/h" : "/d";
-    if (rateVal && rateVal !== "—") parts.push(`<span><b>${esc(rateVal)}</b>${rateUnit}</span>`);
-    const cacheVal = document.getElementById("metricCache")?.textContent || "—";
-    if (cacheVal && cacheVal !== "—") parts.push(`<span><b>${esc(cacheVal)}</b> cache</span>`);
-    const planVal = document.getElementById("metricPlans")?.textContent || "—";
-    if (planVal && planVal !== "—") parts.push(`<span><b>${esc(planVal)}</b> ROI</span>`);
-    metaEl.innerHTML = parts.join(" · ");
-  }
-  if (badgeEl) {
-    const urgent = (providers || []).filter(p => {
-      const lv = p.urgency && p.urgency.level;
-      return lv === "out" || lv === "soon" || lv === "warn";
-    });
-    if (urgent.length > 0) {
-      const hasDanger = urgent.some(p => p.urgency.level === "out" || p.urgency.level === "soon");
-      badgeEl.textContent = String(urgent.length);
-      badgeEl.classList.toggle("is-warn", !hasDanger);
-      badgeEl.hidden = false;
-    } else {
-      badgeEl.hidden = true;
-    }
+  if (!badgeEl) return;
+  const urgent = (providers || []).filter(p => {
+    const lv = p.urgency && p.urgency.level;
+    return lv === "out" || lv === "soon" || lv === "warn";
+  });
+  if (urgent.length > 0) {
+    const hasDanger = urgent.some(p => p.urgency.level === "out" || p.urgency.level === "soon");
+    badgeEl.textContent = String(urgent.length);
+    badgeEl.classList.toggle("is-warn", !hasDanger);
+    badgeEl.hidden = false;
+  } else {
+    badgeEl.hidden = true;
   }
 }
 

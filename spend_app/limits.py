@@ -261,22 +261,9 @@ def _antigravity_loopback_client(base_url: str, *, timeout: float = 8) -> httpx.
 
 def _antigravity_limits_uncached() -> dict:
     try:
-        base_url, csrf_token = _antigravity_local_connection()
-        request_payload = b"{}"
-        frame = b"\x00" + struct.pack(">I", len(request_payload)) + request_payload
-        with _antigravity_loopback_client(base_url, timeout=8) as client:
-            response = client.post(
-                base_url
-                + "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-                content=frame,
-                headers={
-                    "x-codeium-csrf-token": csrf_token,
-                    "content-type": "application/grpc-web+json",
-                    "x-grpc-web": "1",
-                },
-            )
-        response.raise_for_status()
-        return _antigravity_from_quota_result(_grpc_web_json_payload(response.content))
+        return _antigravity_from_quota_result(
+            _antigravity_rpc_json("RetrieveUserQuotaSummary", {}, timeout=8)
+        )
     except Exception as exc:
         closed = not _antigravity_running()
         return {
@@ -1418,57 +1405,66 @@ def traycer_cli_enabled(environ=None) -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def _run_traycer_cli(
+    args: list[str],
+    *,
+    epic_id: str,
+    agent_id: str,
+    timeout: int,
+    unavailable_msg: str,
+    empty_msg: str,
+) -> dict:
+    if not traycer_cli_enabled():
+        raise RuntimeError("Traycer CLI probing is disabled by BURNRATE_ENABLE_TRAYCER_CLI")
+    executable = Path.home() / ".traycer" / "cli" / "bin" / platform_executable("traycer")
+    if not executable.is_file():
+        raise RuntimeError(unavailable_msg)
+    environment = child_environment()
+    environment["TRAYCER_EPIC_ID"] = epic_id
+    environment["TRAYCER_AGENT_ID"] = agent_id
+    result = subprocess.run(
+        [str(executable), "--json", "--quiet", "--no-progress", "--no-bootstrap", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=environment,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    payloads = []
+    for line in result.stdout.splitlines():
+        try:
+            payloads.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    payload = next(
+        (
+            item.get("data")
+            for item in reversed(payloads)
+            if item.get("type") == "result" and item.get("status") == "ok"
+        ),
+        None,
+    )
+    if payload is None:
+        raise RuntimeError(empty_msg)
+    return payload
+
+
 def _traycer_profile_rate_limits_uncached(harness: str) -> dict:
     if not traycer_cli_enabled():
         raise RuntimeError("Traycer CLI probing is disabled by BURNRATE_ENABLE_TRAYCER_CLI")
     sender = _traycer_sender()
-    executable = Path.home() / ".traycer" / "cli" / "bin" / platform_executable("traycer")
-    if sender is None or not executable.is_file():
+    if sender is None:
         raise RuntimeError("Experimental Traycer CLI profile-rate-limits is unavailable")
     epic_id, agent_id = sender
-    environment = child_environment()
-    environment["TRAYCER_EPIC_ID"] = epic_id
-    environment["TRAYCER_AGENT_ID"] = agent_id
-    try:
-        result = subprocess.run(
-            [
-                str(executable),
-                "--json",
-                "--quiet",
-                "--no-progress",
-                "--no-bootstrap",
-                "agent",
-                "profile-rate-limits",
-                harness,
-                "--profile",
-                "ambient",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-            env=environment,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        payloads = []
-        for line in result.stdout.splitlines():
-            try:
-                payloads.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-        payload = next(
-            (
-                item.get("data")
-                for item in reversed(payloads)
-                if item.get("type") == "result" and item.get("status") == "ok"
-            ),
-            None,
-        )
-        if payload is None:
-            raise RuntimeError("Experimental Traycer CLI profile-rate-limits returned no successful quota result")
-        return payload
-    except Exception:
-        raise
+    return _run_traycer_cli(
+        ["agent", "profile-rate-limits", harness, "--profile", "ambient"],
+        epic_id=epic_id,
+        agent_id=agent_id,
+        timeout=20,
+        unavailable_msg="Experimental Traycer CLI profile-rate-limits is unavailable",
+        empty_msg="Experimental Traycer CLI profile-rate-limits returned no successful quota result",
+    )
 
 
 def _claude_limits_via_traycer() -> dict:
@@ -2053,44 +2049,13 @@ def _claude_active_sessions(
 
 
 def _traycer_active_agents_uncached(epic_id: str, sender_agent_id: str) -> dict:
-    if not traycer_cli_enabled():
-        raise RuntimeError("Traycer CLI probing is disabled by BURNRATE_ENABLE_TRAYCER_CLI")
-    executable = Path.home() / ".traycer" / "cli" / "bin" / platform_executable("traycer")
-    if not executable.is_file():
-        raise RuntimeError("Experimental Traycer CLI agent list is unavailable")
-    environment = child_environment()
-    environment["TRAYCER_EPIC_ID"] = epic_id
-    environment["TRAYCER_AGENT_ID"] = sender_agent_id
-    result = subprocess.run(
-        [
-            str(executable),
-            "--json",
-            "--quiet",
-            "--no-progress",
-            "--no-bootstrap",
-            "agent",
-            "list",
-        ],
-        capture_output=True,
-        text=True,
+    payload = _run_traycer_cli(
+        ["agent", "list"],
+        epic_id=epic_id,
+        agent_id=sender_agent_id,
         timeout=12,
-        check=False,
-        env=environment,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    payloads = []
-    for line in result.stdout.splitlines():
-        try:
-            payloads.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    payload = next(
-        (
-            item.get("data")
-            for item in reversed(payloads)
-            if item.get("type") == "result" and item.get("status") == "ok"
-        ),
-        None,
+        unavailable_msg="Experimental Traycer CLI agent list is unavailable",
+        empty_msg="Experimental Traycer CLI agent list returned no successful result",
     )
     agents = payload.get("agents") if isinstance(payload, dict) else None
     if not isinstance(agents, list):
@@ -2370,24 +2335,3 @@ def snapshot_limits(database_path: Path | None = None, *, now: datetime | None =
             item["status"] = "exact"
             item["windows"].append({"key": limit, "label": row["label"], **({"observedAt": row.get("observed_at")} if key == "codex" else {}), "usedPct": row["pct"], "used": row["used"], "limit": row["allowance"], "resetAt": row["resets_at"]})
     return {"providers": list(providers.values()), "snapshot": True, "activeAgents": [], "unmeteredTurns": []}
-
-
-def _collect_live_limits() -> dict:
-    loaders = [
-        _codex_limits,
-        lambda: _cached("claude", 90, _claude_limits_via_traycer),
-        lambda: _cached("grok", 90, _grok_limits_uncached),
-        lambda: _cached("zai", 60, _zai_limits_uncached),
-        lambda: _cached("muse", 60, _muse_limits_uncached),
-        lambda: _cached("opencode-go", 60, _opencode_go_limits_uncached),
-        lambda: _cached("antigravity", 90, _antigravity_limits_uncached),
-        lambda: _cached("openrouter", 60, _openrouter_credits_uncached),
-    ]
-    with ThreadPoolExecutor(max_workers=len(loaders)) as executor:
-        providers = list(executor.map(lambda loader: loader(), loaders))
-    activity = _traycer_activity()
-    return {
-        "generatedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "providers": providers,
-        **activity,
-    }

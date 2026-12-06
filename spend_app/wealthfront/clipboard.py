@@ -160,14 +160,11 @@ def _write_win32_clipboard(png_bytes: bytes, dib_bytes: bytes) -> None:
     import ctypes
     from ctypes import wintypes
 
-    windll = getattr(ctypes, "windll", None)
-    loader = getattr(ctypes, "LibraryLoader", None)
-    if windll is not None and (loader is None or not isinstance(windll, loader)):
-        kernel32 = windll.kernel32
-        user32 = windll.user32
-    else:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+    from spend_app.wealthfront import _win32_dll
+
+    kernel32, k_private = _win32_dll("kernel32")
+    user32, u_private = _win32_dll("user32")
+    if k_private and u_private:
 
         kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
         kernel32.GlobalAlloc.restype = ctypes.c_void_p

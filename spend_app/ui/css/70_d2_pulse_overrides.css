@@ -17,16 +17,12 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .h9-analytics-section[hidden] { display: none !important; }
 #noticeBanner { order: 0; }
 #errorBanner { order: 1; }
-#providersCard { order: 10; }
-#heroSection { order: 20; }
-#runningNowCard { order: 30; }
 #h9ModelsCard { order: 40; }
 #h9WasteCard { order: 50; }
 #h9ForecastCard { order: 51; }
 #h9MixCard { order: 60; }
 #h9PriceCard { order: 61; }
 #h9HeatCard { order: 70; }
-#plansCard { order: 80; }
 #h9CoverageBanner { order: 90; }
 #h9KpiGrid { order: 91; }
 #h9ChartCard { order: 92; }
@@ -75,27 +71,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .sec-hint[hidden] { display: none; }
 .h9-card-title { font-size: 14px; font-weight: 700; }
 .h9-card-sub { font-size: 11px; }
-
-/* Title bar */
-.topbar {
-  padding: 0 8px 0 14px;
-  min-height: 46px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}
-.topbar .icon-btn {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-}
-.scope-trigger {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 8px;
-  background: var(--surface);
-  font-size: 11.5px;
-}
-.brand-title { font-size: 13px; }
 
 /* Today */
 .sec.hero {
@@ -189,7 +164,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   transform-origin: left center;
   transition: width 0.42s var(--spring);
 }
-.plan-roi-fill.is-good { background: var(--mint); }
 .plan-roi-fill.is-warn { background: var(--amber); }
 .plan-roi-badge {
   font-size: 10.5px;
@@ -216,63 +190,7 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   gap: 6px;
 }
 
-/* Sticky KPI glance ribbon + section nav */
-.glance-bar {
-  position: relative;
-  z-index: 5;
-  flex-shrink: 0;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 6px 12px 7px;
-  display: grid;
-  gap: 6px;
-  transition: box-shadow 0.2s ease, border-color 0.2s ease;
-}
-.glance-bar.is-scrolled {
-  box-shadow: var(--seg-shadow);
-}
-.glance-bar[hidden] { display: none !important; }
-.glance-kpi {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 2px 8px;
-  min-width: 0;
-}
-.glance-kpi-left {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-}
-.glance-usd {
-  font-family: var(--display);
-  font-size: 16.5px;
-  font-weight: 800;
-  letter-spacing: -0.025em;
-  color: var(--ink);
-  line-height: 1.05;
-  font-variant-numeric: tabular-nums lining-nums;
-}
-.glance-sub {
-  font-size: 10.8px;
-  color: var(--ink-secondary);
-  white-space: nowrap;
-}
-.glance-kpi-right {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
-  font-size: 10.5px;
-  color: var(--ink-secondary);
-  font-variant-numeric: tabular-nums lining-nums;
-  white-space: nowrap;
-}
-.glance-kpi-right b {
-  color: var(--ink);
-  font-weight: 700;
-}
+/* Section nav */
 .view-tabs {
   position: relative;
   display: grid;
@@ -505,8 +423,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
    ========================================================================= */
 
 .balance-value,
-.glance-usd,
-.glance-kpi-right b,
 .limit-val,
 .burn-stat-val,
 .breakdown-val,
@@ -540,33 +456,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   transition: border-color 0.2s ease, box-shadow 0.22s var(--spring);
 }
 
-.topbar {
-  background: var(--bg-hero);
-  padding: 9px 11px 6px 14px;
-}
-
-.glance-bar {
-  background-color: var(--bg-hero);
-  background-image: var(--hero-grad);
-  padding: 7px 13px 8px;
-  gap: 7px;
-  box-shadow: var(--inner-hi);
-}
-.glance-bar.is-scrolled {
-  box-shadow: var(--seg-shadow), var(--inner-hi);
-}
-
-.hero {
-  background-color: var(--bg-hero);
-  background-image: var(--hero-grad);
-  padding: 12px 14px 12px;
-}
-
-.section-stack {
-  padding: 10px 11px 12px;
-  gap: 9px;
-}
-
 .view-tabs {
   padding: 2.5px;
   border-radius: 9px;
@@ -583,17 +472,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   padding: 4.5px 4px;
   border-radius: 6.5px;
   font-size: 11.2px;
-}
-
-.period-bar {
-  padding: 2.5px;
-  border-radius: 9px;
-}
-.period-indicator {
-  top: 2.5px;
-  bottom: 2.5px;
-  left: 2.5px;
-  border-radius: 6.5px;
 }
 
 .sheet-tabs {

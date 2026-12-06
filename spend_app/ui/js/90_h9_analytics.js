@@ -1010,8 +1010,6 @@ async function openH9Detail(kind, key, opts = {}) {
   resetH9DetailData();
   if (opts.triggerEl) state.h9DetailReturnFocus = opts.triggerEl;
   document.getElementById("sectionStack").hidden = true;
-  const gbOpen = document.getElementById("glanceBar");
-  if (gbOpen) gbOpen.hidden = true;
   const dv = document.getElementById("h9DetailView");
   dv.hidden = false;
   h9JumpScroll(scrollEl, 0);
@@ -1071,8 +1069,6 @@ function closeH9Detail(returnFocus = true) {
   state.h9DetailPinned = null;
   document.getElementById("h9DetailView").hidden = true;
   document.getElementById("sectionStack").hidden = false;
-  const gbClose = document.getElementById("glanceBar");
-  if (gbClose && !document.getElementById("providersCard").classList.contains("is-onboarding")) gbClose.hidden = false;
   const scrollEl = document.getElementById("scrollBody");
   const savedScroll = state.h9SavedScrollTop || 0;
   h9JumpScroll(scrollEl, savedScroll);

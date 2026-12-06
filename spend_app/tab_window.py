@@ -20,12 +20,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from spend_app import native_geometry
-from spend_app.error_codes import ERROR_CATALOG
 from spend_app.native_memory import WebViewMemoryManager
 from spend_app.native_recovery import WebViewCrashGuard
 from spend_app.native_tray import run_on_ui
 from spend_app.provider_urgency import (
-    LEVEL_RANK,
     compute_urgency,
     display_order,
     focus_window,
@@ -366,19 +364,6 @@ def _card_status(level: str, exact_big: str, status: str, short_status: str) -> 
     if level == "balance":
         return f"{exact_big} · {short_status}" if short_status else f"{exact_big} · PAYG"
     return f"{exact_big} · {status}" if status else exact_big
-
-
-def _headline(provider: dict, window: dict | None) -> tuple[str, str, float]:
-    """``(exact text, small unit label, fuel percent)`` for a segment."""
-    if (provider.get("remaining") or {}).get("kind") == "balance":
-        balance = provider.get("fundsRemainingUsd")
-        amount = max(0.0, float(balance)) if isinstance(balance, (int, float)) else 0.0
-        fuel = 100.0 if amount >= 25 else max(6.0, amount / 25 * 100)
-        return f"${amount:,.2f}", "balance", fuel
-    if window is None:
-        return "—", "", 0.0
-    left = _pct(window.get("remainingPct")) or 0.0
-    return f"{round(left)}%", window_label(window).lower(), left
 
 
 def _headline_forms(provider: dict, exact: str, level: str, name: str) -> tuple[str, str]:
@@ -1243,12 +1228,11 @@ class TabHost:
     def _win32_user32():
         import ctypes
         from ctypes import wintypes
+        from spend_app.wealthfront import _win32_dll
 
-        windll = getattr(ctypes, "windll", None)
-        loader = getattr(ctypes, "LibraryLoader", None)
-        if windll is not None and (loader is None or not isinstance(windll, loader)):
-            return windll.user32
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32, is_private = _win32_dll("user32")
+        if not is_private:
+            return user32
         user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
         user32.GetWindowLongW.restype = wintypes.LONG
         user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
@@ -1282,12 +1266,11 @@ class TabHost:
     def _win32_gdi32():
         import ctypes
         from ctypes import wintypes
+        from spend_app.wealthfront import _win32_dll
 
-        windll = getattr(ctypes, "windll", None)
-        loader = getattr(ctypes, "LibraryLoader", None)
-        if windll is not None and (loader is None or not isinstance(windll, loader)):
-            return windll.gdi32
-        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        gdi32, is_private = _win32_dll("gdi32")
+        if not is_private:
+            return gdi32
         gdi32.CreateRoundRectRgn.argtypes = [
             ctypes.c_int,
             ctypes.c_int,
@@ -1310,22 +1293,9 @@ class TabHost:
 
     @staticmethod
     def _win32_dwmapi():
-        import ctypes
-        from ctypes import wintypes
+        from spend_app.wealthfront.theme import _win32_dwmapi
 
-        windll = getattr(ctypes, "windll", None)
-        loader = getattr(ctypes, "LibraryLoader", None)
-        if windll is not None and (loader is None or not isinstance(windll, loader)):
-            return windll.dwmapi
-        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-        dwmapi.DwmSetWindowAttribute.argtypes = [
-            wintypes.HWND,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-        return dwmapi
+        return _win32_dwmapi()
 
     def prepare_layered(self) -> None:
         """Make the (still hidden) form a layered window at full alpha, so the

@@ -127,6 +127,70 @@ def _clean_computer_name(raw: str | None) -> str:
     return val
 
 
+def _validate_new_password(password: object) -> None:
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
+        raise CloudAuthError(
+            "AUTH-105",
+            f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
+            status_code=422,
+        )
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise CloudAuthError(
+            "AUTH-105",
+            f"Password must be at most {MAX_PASSWORD_LENGTH} characters.",
+            status_code=422,
+        )
+
+
+def _auth_result(uid: str, email: str, session: dict, paired: dict) -> dict:
+    return {
+        "user": {"id": uid, "email": email},
+        "sessionToken": session["sessionToken"],
+        "sessionId": session["sessionId"],
+        "sessionExpiresAt": session["expiresAt"],
+        "machineToken": paired["token"],
+        "machineExpiresAt": paired["expiresAt"],
+        "machine": paired["machine"],
+    }
+
+
+def _verify_otp_row(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    key_col: str,
+    key_val: str,
+    row: sqlite3.Row,
+    clean_code: str,
+    moment_now: datetime,
+    delete_on_done: bool,
+    expired_message: str,
+    invalid_message: str,
+) -> CloudAuthError | None:
+    stamp_now = _stamp(moment_now)
+    expires = _parse(row["expires_at"])
+    if expires is None or moment_now >= expires or int(row["attempts"]) >= OTP_MAX_ATTEMPTS:
+        if delete_on_done:
+            conn.execute(f"DELETE FROM {table} WHERE {key_col}=?", (key_val,))
+        else:
+            conn.execute(f"UPDATE {table} SET consumed_at=? WHERE {key_col}=?", (stamp_now, key_val))
+        return CloudAuthError("AUTH-108", expired_message, status_code=401)
+    if not hmac.compare_digest(_sha256(clean_code), row["code_hash"]):
+        new_attempts = int(row["attempts"]) + 1
+        if new_attempts >= OTP_MAX_ATTEMPTS:
+            if delete_on_done:
+                conn.execute(f"DELETE FROM {table} WHERE {key_col}=?", (key_val,))
+            else:
+                conn.execute(
+                    f"UPDATE {table} SET attempts=?, consumed_at=? WHERE {key_col}=?",
+                    (new_attempts, stamp_now, key_val),
+                )
+        else:
+            conn.execute(f"UPDATE {table} SET attempts=? WHERE {key_col}=?", (new_attempts, key_val))
+        return CloudAuthError("AUTH-108", invalid_message, status_code=401)
+    return None
+
+
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
@@ -472,18 +536,7 @@ class CloudAuthStore:
         clean_email = normalize_email(email)
         if clean_email is None:
             raise CloudAuthError("AUTH-106", "Enter a valid email address.", status_code=422)
-        if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
-            raise CloudAuthError(
-                "AUTH-105",
-                f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
-                status_code=422,
-            )
-        if len(password) > MAX_PASSWORD_LENGTH:
-            raise CloudAuthError(
-                "AUTH-105",
-                f"Password must be at most {MAX_PASSWORD_LENGTH} characters.",
-                status_code=422,
-            )
+        _validate_new_password(password)
         moment_now = _moment(now)
         salt_hex, hash_hex = _hash_password(password, iterations=PBKDF2_ITERATIONS)
         code = _new_otp()
@@ -563,26 +616,22 @@ class CloudAuthStore:
             if row is None:
                 rejection = CloudAuthError("AUTH-108", "Invalid or expired verification code.", status_code=401)
             else:
-                expires = _parse(row["expires_at"])
-                if expires is None or moment_now >= expires or int(row["attempts"]) >= OTP_MAX_ATTEMPTS:
-                    conn.execute("DELETE FROM pending_registrations WHERE email=?", (clean_email,))
-                    rejection = CloudAuthError(
-                        "AUTH-108", "Verification code expired. Request a new code.", status_code=401
-                    )
-                elif not hmac.compare_digest(_sha256(clean_code), row["code_hash"]):
-                    new_attempts = int(row["attempts"]) + 1
-                    if new_attempts >= OTP_MAX_ATTEMPTS:
-                        conn.execute("DELETE FROM pending_registrations WHERE email=?", (clean_email,))
-                    else:
-                        conn.execute(
-                            "UPDATE pending_registrations SET attempts=? WHERE email=?",
-                            (new_attempts, clean_email),
-                        )
-                    rejection = CloudAuthError("AUTH-108", "Invalid or expired verification code.", status_code=401)
-                elif conn.execute("SELECT 1 FROM users WHERE email=?", (clean_email,)).fetchone():
+                rejection = _verify_otp_row(
+                    conn,
+                    table="pending_registrations",
+                    key_col="email",
+                    key_val=clean_email,
+                    row=row,
+                    clean_code=clean_code,
+                    moment_now=moment_now,
+                    delete_on_done=True,
+                    expired_message="Verification code expired. Request a new code.",
+                    invalid_message="Invalid or expired verification code.",
+                )
+                if rejection is None and conn.execute("SELECT 1 FROM users WHERE email=?", (clean_email,)).fetchone():
                     conn.execute("DELETE FROM pending_registrations WHERE email=?", (clean_email,))
                     rejection = CloudAuthError("AUTH-103", "Account already exists.", status_code=409)
-                else:
+                elif rejection is None:
                     uid = secrets.token_hex(16)
                     stamp_now = _stamp(moment_now)
                     conn.execute(
@@ -630,15 +679,7 @@ class CloudAuthStore:
                         source=client_ip,
                         now=moment_now,
                     )
-                    result = {
-                        "user": {"id": uid, "email": clean_email},
-                        "sessionToken": session["sessionToken"],
-                        "sessionId": session["sessionId"],
-                        "sessionExpiresAt": session["expiresAt"],
-                        "machineToken": paired["token"],
-                        "machineExpiresAt": paired["expiresAt"],
-                        "machine": paired["machine"],
-                    }
+                    result = _auth_result(uid, clean_email, session, paired)
         if rejection is not None:
             raise rejection
         assert result is not None
@@ -717,15 +758,7 @@ class CloudAuthStore:
                         source=client_ip,
                         now=moment_now,
                     )
-                    result = {
-                        "user": {"id": uid, "email": clean_email},
-                        "sessionToken": session["sessionToken"],
-                        "sessionId": session["sessionId"],
-                        "sessionExpiresAt": session["expiresAt"],
-                        "machineToken": paired["token"],
-                        "machineExpiresAt": paired["expiresAt"],
-                        "machine": paired["machine"],
-                    }
+                    result = _auth_result(uid, clean_email, session, paired)
         if rejection is not None:
             raise rejection
         assert result is not None
@@ -849,15 +882,7 @@ class CloudAuthStore:
                             source=client_ip,
                             now=moment_now,
                         )
-                        result = {
-                            "user": {"id": uid, "email": user["email"]},
-                            "sessionToken": session["sessionToken"],
-                            "sessionId": session["sessionId"],
-                            "sessionExpiresAt": session["expiresAt"],
-                            "machineToken": paired["token"],
-                            "machineExpiresAt": paired["expiresAt"],
-                            "machine": paired["machine"],
-                        }
+                        result = _auth_result(uid, user["email"], session, paired)
         if rejection is not None:
             raise rejection
         assert result is not None
@@ -1306,18 +1331,7 @@ class CloudAuthStore:
         clean_code = str(code or "").strip()
         if clean_email is None or not re.fullmatch(r"\d{6}", clean_code):
             raise CloudAuthError("AUTH-108", "Invalid or expired reset code.", status_code=401)
-        if not isinstance(new_password, str) or len(new_password) < MIN_PASSWORD_LENGTH:
-            raise CloudAuthError(
-                "AUTH-105",
-                f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
-                status_code=422,
-            )
-        if len(new_password) > MAX_PASSWORD_LENGTH:
-            raise CloudAuthError(
-                "AUTH-105",
-                f"Password must be at most {MAX_PASSWORD_LENGTH} characters.",
-                status_code=422,
-            )
+        _validate_new_password(new_password)
         moment_now = _moment(now)
         stamp_now = _stamp(moment_now)
         rejection: CloudAuthError | None = None
@@ -1338,23 +1352,19 @@ class CloudAuthStore:
                 if otp is None:
                     rejection = CloudAuthError("AUTH-108", "Invalid or expired reset code.", status_code=401)
                 else:
-                    expires = _parse(otp["expires_at"])
-                    if expires is None or moment_now >= expires or int(otp["attempts"]) >= OTP_MAX_ATTEMPTS:
-                        conn.execute("UPDATE email_otps SET consumed_at=? WHERE id=?", (stamp_now, otp["id"]))
-                        rejection = CloudAuthError(
-                            "AUTH-108", "Reset code expired. Request a new code.", status_code=401
-                        )
-                    elif not hmac.compare_digest(_sha256(clean_code), otp["code_hash"]):
-                        new_attempts = int(otp["attempts"]) + 1
-                        if new_attempts >= OTP_MAX_ATTEMPTS:
-                            conn.execute(
-                                "UPDATE email_otps SET attempts=?, consumed_at=? WHERE id=?",
-                                (new_attempts, stamp_now, otp["id"]),
-                            )
-                        else:
-                            conn.execute("UPDATE email_otps SET attempts=? WHERE id=?", (new_attempts, otp["id"]))
-                        rejection = CloudAuthError("AUTH-108", "Invalid or expired reset code.", status_code=401)
-                    else:
+                    rejection = _verify_otp_row(
+                        conn,
+                        table="email_otps",
+                        key_col="id",
+                        key_val=otp["id"],
+                        row=otp,
+                        clean_code=clean_code,
+                        moment_now=moment_now,
+                        delete_on_done=False,
+                        expired_message="Reset code expired. Request a new code.",
+                        invalid_message="Invalid or expired reset code.",
+                    )
+                    if rejection is None:
                         salt_hex, hash_hex = _hash_password(new_password, iterations=PBKDF2_ITERATIONS)
                         conn.execute(
                             "UPDATE users SET password_hash=?, salt=?, iterations=?, password_changed_at=? WHERE id=?",
@@ -1413,18 +1423,7 @@ class CloudAuthStore:
         client_ip: str | None = None,
         now: datetime | None = None,
     ) -> dict:
-        if not isinstance(new_password, str) or len(new_password) < MIN_PASSWORD_LENGTH:
-            raise CloudAuthError(
-                "AUTH-105",
-                f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
-                status_code=422,
-            )
-        if len(new_password) > MAX_PASSWORD_LENGTH:
-            raise CloudAuthError(
-                "AUTH-105",
-                f"Password must be at most {MAX_PASSWORD_LENGTH} characters.",
-                status_code=422,
-            )
+        _validate_new_password(new_password)
         if not isinstance(current_password, str) or not current_password or len(current_password) > MAX_PASSWORD_LENGTH:
             raise CloudAuthError("AUTH-101", "Current password is incorrect.", status_code=401)
         moment_now = _moment(now)
@@ -1569,23 +1568,19 @@ class CloudAuthStore:
                 if otp is None:
                     rejection = CloudAuthError("AUTH-108", "Invalid or expired verification code.", status_code=401)
                 else:
-                    expires = _parse(otp["expires_at"])
-                    if expires is None or moment_now >= expires or int(otp["attempts"]) >= OTP_MAX_ATTEMPTS:
-                        conn.execute("UPDATE email_otps SET consumed_at=? WHERE id=?", (stamp_now, otp["id"]))
-                        rejection = CloudAuthError("AUTH-108", "Verification code expired.", status_code=401)
-                    elif not hmac.compare_digest(_sha256(clean_code), otp["code_hash"]):
-                        new_attempts = int(otp["attempts"]) + 1
-                        if new_attempts >= OTP_MAX_ATTEMPTS:
-                            conn.execute(
-                                "UPDATE email_otps SET attempts=?, consumed_at=? WHERE id=?",
-                                (new_attempts, stamp_now, otp["id"]),
-                            )
-                        else:
-                            conn.execute("UPDATE email_otps SET attempts=? WHERE id=?", (new_attempts, otp["id"]))
-                        rejection = CloudAuthError(
-                            "AUTH-108", "Invalid or expired verification code.", status_code=401
-                        )
-                    else:
+                    rejection = _verify_otp_row(
+                        conn,
+                        table="email_otps",
+                        key_col="id",
+                        key_val=otp["id"],
+                        row=otp,
+                        clean_code=clean_code,
+                        moment_now=moment_now,
+                        delete_on_done=False,
+                        expired_message="Verification code expired.",
+                        invalid_message="Invalid or expired verification code.",
+                    )
+                    if rejection is None:
                         old_email = user["email"]
                         new_email = otp["target_email"]
                         if conn.execute(

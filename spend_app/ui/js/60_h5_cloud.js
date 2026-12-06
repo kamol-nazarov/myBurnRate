@@ -761,11 +761,6 @@ window.h5UpdateDraft = function(field, value) {
   }
 };
 
-window.toggleAccountForm = function() {
-  state.accountFormOpen = !state.accountFormOpen;
-  h5RenderAccountSurfaces();
-};
-
 window.setAccountAuthMode = function(mode) {
   if (state.accountBusy || state.cloudResetBusy) return;
   const next = (mode === "register" || mode === "pair") ? mode : "login";
@@ -1215,7 +1210,6 @@ window.submitHubAccount = async function(context = "settings") {
       state.accountBusy = false;
     }
     if (!threw && res && res.ok) {
-      state.accountFormOpen = false;
       state.forceReauthSignIn = false;
       state.accountError = null;
       h5ApplySignedInResult(res, { isCloud: true, computerName });
@@ -1253,7 +1247,6 @@ window.submitHubAccount = async function(context = "settings") {
     }
     if (!threw && res && res.ok) {
       state.cloudOtpPending = false;
-      state.accountFormOpen = false;
       state.forceReauthSignIn = false;
       state.accountError = null;
       state.accountDraft.password = "";
@@ -1344,7 +1337,6 @@ window.submitHubAccount = async function(context = "settings") {
     state.accountBusy = false;
   }
   if (!threw && res && res.ok) {
-    state.accountFormOpen = false;
     state.forceReauthSignIn = false;
     state.accountError = null;
     state.accountDraft.password = "";

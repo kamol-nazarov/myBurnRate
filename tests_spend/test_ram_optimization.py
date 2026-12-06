@@ -32,6 +32,11 @@ from pathlib import Path
 os.environ["SPEND_DATABASE_PATH"] = {str(tmp_path / "spend.db")!r}
 os.environ["BURNRATE_DATA_ROOT"] = {str(tmp_path)!r}
 os.environ["HOME"] = {str(tmp_path)!r}
+os.environ["USERPROFILE"] = {str(tmp_path)!r}
+os.environ["APPDATA"] = {str(tmp_path / "AppData" / "Roaming")!r}
+os.environ["LOCALAPPDATA"] = {str(tmp_path / "AppData" / "Local")!r}
+for _override in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME"):
+    os.environ.pop(_override, None)
 from spend_app.config import load_settings
 from spend_app.pricing import PricingEngine
 from spend_app import collector

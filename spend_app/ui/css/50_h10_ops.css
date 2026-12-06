@@ -10,7 +10,6 @@
 }
 /* H10 ops/hud */
 .scroll-body[hidden],
-html.is-diagnostics #glanceBar,
 html.is-diagnostics #opsBar,
 html.is-diagnostics #scrollBody { display: none !important; }
 .ops-pill {
