@@ -496,6 +496,34 @@ def test_vault_cleanup_journal_retries_only_owned_orphans(service):
     assert service.vault.values[current] == "second"
 
 
+def test_saved_organization_key_is_collected_with_its_renewed_reference(service, monkeypatch):
+    from datetime import UTC, datetime
+
+    monkeypatch.setattr(c, "Service", lambda settings: service)
+    spec = REGISTRY.get("openai_admin")
+    window = {"start": datetime(2026, 11, 14, tzinfo=UTC), "end": datetime(2026, 11, 15, tzinfo=UTC)}
+
+    def job(settings=service.settings):
+        return c.managed_job(settings, object(), spec, window)[2]
+
+    service.mutate(body("openai_admin", location="", mode="api", secret="first-key"))
+    first = job()
+    assert first["admin_key"] == "first-key"
+    assert first["credential_ref"] == service.store.read()["bindings"]["openai_admin"]["credentialRef"]
+    # Saving a key, even the same one, renews the reference the collector is given.
+    for revision, secret in ((1, "first-key"), (2, "second-key")):
+        service.mutate(body("openai_admin", revision=revision, location="", mode="api", secret=secret))
+        renewed = job()
+        assert renewed["admin_key"] == secret
+        assert renewed["credential_ref"] not in (None, first["credential_ref"])
+        first = renewed
+    # A key from the environment has no saved reference to name.
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "external-key")
+    external = job(SimpleNamespace(**{**vars(service.settings), "openai_admin_key": "external-key"}))
+    assert external["admin_key"] == "external-key"
+    assert "credential_ref" not in external
+
+
 def test_authentication_is_required_for_discovery_and_status():
     from spend_app.connection_api import access_allowed
     for path in ("/api/connections", "/api/connections/discover", "/api/connections/verify"):

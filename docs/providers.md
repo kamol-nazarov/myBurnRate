@@ -96,7 +96,7 @@ OpenRouter and DeepSeek cards show remaining prepaid USD (never a fake quota per
 | **Grok calls vs. completed turns** | Calls in `unified.jsonl` fold into a completed `updates.jsonl` turn only when recorded timing places them inside the turn and token components reconcile; incomplete turns keep their call rows. |
 | **OpenCode vs. ZCode quota** | Both harnesses share one Z.AI Coding Plan card (`provider_key=opencode`). |
 | **Reasoning tokens** | Shown as detail without double-counting when the harness includes reasoning inside output; added to output only when reported separately (OpenCode Go, DeepSeek API). |
-| **Organization admin streams** | Combined across computers only when the reported organization ID matches; kept separate from personal tool sessions so overlapping API keys do not double-count. |
+| **Organization admin streams** | Combined across computers only when the reported organization ID matches; kept separate from personal tool sessions so overlapping API keys do not double-count. When a provider does not confirm the organization on a pass, the buckets are filed under the organization last confirmed for the same key, or the pass is retried; a bucket is never stored a second time. |
 
 ## Optional Claude status-line snapshot
 

@@ -4,7 +4,16 @@ import time
 from datetime import timedelta
 
 from spend_app.adapters.common import failed_result, persist_rows, public_error
+from spend_app.db import connect, initialize
 from spend_app.organization import scoped_raw_id
+from spend_app.organization_store import (
+    UNCONFIRMED_SCOPE_REASON,
+    confirm_for_run,
+    confirmed_this_run,
+    remember_scope,
+    remove_unscoped_twins,
+    unconfirmed_scope,
+)
 
 
 def nonneg_int(value: object) -> int:
@@ -27,6 +36,16 @@ def bucket_results(bucket: dict) -> list[dict]:
     return []
 
 
+def _confirmed_scope(source: str, scope: str, credential_ref: str | None):
+    def finalize(connection) -> None:
+        # Commits with the rows. The first scope stored for a source, or a
+        # changed one, also replaces copies stored before it was known.
+        if remember_scope(connection, source, scope, credential_ref):
+            remove_unscoped_twins(connection, source=source, local_only=True)
+
+    return finalize
+
+
 def collect_and_persist_admin(
     *,
     database_path,
@@ -36,8 +55,15 @@ def collect_and_persist_admin(
     make_client,
     admin_key: str,
     run_collect,
+    credential_ref: str | None = None,
 ) -> dict:
-    """Run an admin reporting pass, tag rows with org scope, and persist atomically."""
+    """Run an admin reporting pass, tag rows with org scope, and persist atomically.
+
+    ``credential_ref`` is the saved-credential reference the key was read
+    from, when there is one. Across restarts it is how a replaced key is told
+    apart from the key an organization was confirmed for, without keeping
+    the key or anything made from it.
+    """
     try:
         if client is not None:
             usage_rows, cost_rows, scope = run_collect(client)
@@ -50,7 +76,27 @@ def collect_and_persist_admin(
             source=source,
             reason=public_error(exc),
         )
+    finalize = None
     if scope:
+        confirm_for_run(database_path, source, admin_key, scope)
+    else:
+        # The provider did not confirm the organization on this pass. A bucket
+        # already stored under its scope must not gain an unscoped copy, so
+        # the pass is filed under the scope this same key was confirmed for:
+        # earlier in this run, or in an earlier run for the same saved key.
+        scope = confirmed_this_run(database_path, source, admin_key)
+        if not scope:
+            initialize(database_path)
+            with connect(database_path) as connection:
+                scope, store = unconfirmed_scope(connection, source, credential_ref)
+            if not store:
+                return failed_result(
+                    database_path=database_path,
+                    source=source,
+                    reason=UNCONFIRMED_SCOPE_REASON,
+                )
+    if scope:
+        finalize = _confirmed_scope(source, scope, credential_ref)
         usage_rows = [
             replace(row, raw_id=scoped_raw_id(row.raw_id, scope), organization_scope=scope)
             for row in usage_rows
@@ -65,6 +111,7 @@ def collect_and_persist_admin(
         source=source,
         usage_rows=usage_rows,
         cost_rows=cost_rows,
+        finalize=finalize,
     )
 
 
