@@ -579,6 +579,13 @@ def create_app(
                 "totals": {**report["totals"], "reportedChargesUsd": None, "trackedValue": None},
                 "projected": {**report["projected"], "value": None},
             }
+            if report.get("today"):
+                today = report["today"]
+                report["today"] = {
+                    **today,
+                    "series": [],
+                    "totals": {**today["totals"], "trackedValue": None},
+                }
         return {**report, **scope}
 
 

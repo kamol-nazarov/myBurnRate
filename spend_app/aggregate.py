@@ -1686,6 +1686,90 @@ def _cache_target_savings(
     return max(Decimal(0), savings)
 
 
+def _cache_opportunities(
+    events, pricing: PricingEngine, threshold: float
+) -> list[tuple[str, Decimal]]:
+    """What reaching the cache target would save, per model and tool.
+
+    Events group the way the model table does: by reporting model and tool. A
+    group holding an event with no value is left out, as is one already at
+    the target.
+    """
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for event in events:
+        key = (reporting_model_key(event["model_key"]), event["tool_key"])
+        groups.setdefault(key, []).append(event)
+    found: list[tuple[str, Decimal]] = []
+    for (model_key, _tool_key), rows in groups.items():
+        if any(row["spend"] is None for row in rows):
+            continue
+        saving = _cache_target_savings(rows, pricing, threshold)
+        if saving is not None and saving > 0:
+            found.append((display_model(model_key), saving))
+    return found
+
+
+def _since_midnight(
+    events: list[dict], pricing: PricingEngine, start: datetime, end: datetime, zone: ZoneInfo
+) -> dict:
+    """One tool's usage since local midnight, for the Today headline.
+
+    The ``1d`` window is the last 24 hours, so its totals hold yesterday
+    evening too. The unfiltered Today headline comes from the usage report,
+    which starts at local midnight; this gives a tool-filtered summary that
+    same span. Like the usage report's Today timeline, it has one bar per
+    started hour and at least four.
+    """
+    parts = _tracked_from_loaded(
+        enriched=events, subscriptions=Decimal(0), pricing=pricing, enriched_unpriced=[]
+    )
+    count = min(24, max(4, int((end - start).total_seconds() // 3600) + 1))
+    step = (end - start) / count
+    starts = [start + step * index for index in range(count)]
+    tokens = [0] * count
+    usd = [Decimal(0)] * count
+    has_value = [False] * count
+    complete = [True] * count
+    mix = TokenMix()
+    for event in events:
+        index = max(0, min(count - 1, bisect_right(starts, event["when"]) - 1))
+        tokens[index] += _measured(event)
+        if event["spend"] is None:
+            complete[index] = False
+        else:
+            usd[index] += event["spend"]
+            has_value[index] = True
+        mix.add_event(event)
+    return {
+        "window": {
+            "key": "today",
+            "label": "Today",
+            "from": _iso(start),
+            "to": _iso(end),
+            "buckets": count,
+        },
+        "totals": {
+            "trackedValue": _money(parts.known if parts.complete else None),
+            "knownValue": _money(parts.known) if parts.records else None,
+            "tokens": parts.tokens,
+            "records": parts.records,
+            "cacheReusePct": _cache_reuse(mix),
+        },
+        "series": [
+            {
+                "bucketStart": _iso(starts[index]),
+                "label": _bucket_label(starts[index], "hour", zone),
+                "total": float(tokens[index]),
+                "bucketUsd": (
+                    float(usd[index]) if complete[index] or has_value[index] else None
+                ),
+                "bucketUsdComplete": complete[index],
+            }
+            for index in range(count)
+        ],
+    }
+
+
 def _finalize_series(series: list[dict]) -> None:
     for bucket in series:
         bucket["total"] = float(sum(Decimal(str(value)) for value in bucket["byTool"].values()))
@@ -2799,7 +2883,6 @@ def aggregate_summary(
                     "runs": set(),
                     "complete": True,
                     "telemetry": True,
-                    "events": [],
                     "exactEvents": 0,
                     "derivedEvents": 0,
                 }
@@ -2828,7 +2911,6 @@ def aggregate_summary(
 
         for event in (*enriched, *enriched_unpriced):
             model = ensure_model(event["model_key"], event["tool_key"])
-            model["events"].append(event)
             tool_stat = ensure_tool(event["tool_key"])
             measured = _measured(event)
             computed = event["computed_total"]
@@ -2881,6 +2963,20 @@ def aggregate_summary(
         month_parts, month_usage, month_usage_complete = _month_usage(
             connection, pricing, month_start, now, tool, machine
         )
+        account_events: tuple[dict, ...] = (*enriched, *enriched_unpriced)
+        if tool != "all":
+            # Waste and the capacity cards describe the account. The plans and
+            # accrual they compare against cover every tool, so their usage
+            # does too: a tool the filter hides is not a tool with no usage.
+            # month_parts stays filtered for the selected tool's own plan
+            # comparison.
+            _all_parts, month_usage, month_usage_complete = _month_usage(
+                connection, pricing, month_start, now, "all", machine
+            )
+            all_events, all_unpriced = _load_usage_events(
+                connection, window.start, window.end, "all", machine
+            )
+            account_events = (*_enrich(all_events, pricing), *_enrich(all_unpriced, pricing))
         # OpenCode and ZCode use different plan keys but the provider returns
         # identical quota counters: they consume one shared Z.AI subscription.
         # Attribute both harnesses' published-rate value to that single plan.
@@ -2965,6 +3061,18 @@ def aggregate_summary(
                 cap_date=local_now.date(),
                 machine=machine,
             )
+        selected_today = None
+        if tool != "all" and window.key == "1d":
+            if window.start <= today_start:
+                today_events = [
+                    e for e in (*enriched, *enriched_unpriced) if e["when"] >= today_start
+                ]
+            else:
+                # Local midnight is outside the last 24 hours only in the final
+                # hour of a 25-hour day.
+                loaded, staged = _load_usage_events(connection, today_start, now, tool, machine)
+                today_events = [*_enrich(loaded, pricing), *_enrich(staged, pricing)]
+            selected_today = _since_midnight(today_events, pricing, today_start, now, zone)
         burn, tokens_per_day = _seven_day_pace(connection, pricing, now, timezone, machine)
         day_coverage = _day_coverage(connection, timezone, now)
         heat_start, heat_end, heat_fallback = _heatmap_window(window, now, timezone)
@@ -3003,7 +3111,6 @@ def aggregate_summary(
             else None
         )
         models = []
-        cache_opportunities = []
         for stat in model_stats.values():
             cache_pct = _cache_hit_pct(
                 stat["cached"], stat["fresh"], stat["writes"], complete=stat["telemetry"]
@@ -3022,10 +3129,7 @@ def aggregate_summary(
                 "valueMarker": _value_marker(exact, value),
             }
             models.append(public)
-            if stat["complete"]:
-                saving = _cache_target_savings(stat["events"], pricing, cache_threshold)
-                if saving is not None and saving > 0:
-                    cache_opportunities.append((stat["name"], saving))
+        cache_opportunities = _cache_opportunities(account_events, pricing, cache_threshold)
         models.sort(key=lambda row: (row["value"] is None, -(row["value"] or 0), -row["tokens"]))
         tools = []
         for stat in tool_stats.values():
@@ -3188,6 +3292,8 @@ def aggregate_summary(
             "projected": projected,
             "mix": _mix_payload(mix),
             "series": series,
+            # Only on a tool-filtered 1d summary: that tool since local midnight.
+            **({"today": selected_today} if selected_today else {}),
             "tools": tools,
             "models": models,
             "subscriptions": subscription_rows,

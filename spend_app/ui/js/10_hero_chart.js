@@ -95,11 +95,20 @@ function h9ScopeKey(tool = state.tool) {
   return JSON.stringify([state.analyticsWindow, state.machine, tool || "all"]);
 }
 
+/* The summary behind the headline while a tool or a More range is selected.
+   Today's headline starts at local midnight, but its summary is the 1d range,
+   the last 24 hours. A tool-filtered 1d summary therefore carries that tool's
+   figures since midnight in `today`, and the headline reads those. A hub that
+   does not send them yet leaves the 24-hour figures, which the title names. */
 function filteredHeroSummary() {
   const wantsSummary = state.tool !== "all" || isMoreWindowActive();
-  return wantsSummary && state.h9SummaryScope === h9ScopeKey()
+  const summary = wantsSummary && state.h9SummaryScope === h9ScopeKey()
     ? state.h9Summary
     : null;
+  if (summary?.today && state.analyticsWindow === "1d") {
+    return { ...summary.today, displayTimezone: summary.displayTimezone };
+  }
+  return summary;
 }
 
 function filteredHeroSeries(summary) {
