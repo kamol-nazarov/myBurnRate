@@ -136,6 +136,7 @@ def ingest(
     start: datetime,
     end: datetime,
     client: httpx.Client | None = None,
+    credential_ref: str | None = None,
 ) -> dict:
     if not admin_key:
         return skipped_result(
@@ -196,4 +197,5 @@ def ingest(
         make_client=make_client,
         admin_key=admin_key,
         run_collect=run_collect,
+        credential_ref=credential_ref,
     )

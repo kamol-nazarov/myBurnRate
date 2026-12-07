@@ -29,6 +29,7 @@ from spend_app.connection_paths import (
     slug_from_name,
 )
 from spend_app.db import connect
+from spend_app.organization import ORGANIZATION_SOURCES
 from spend_app.providers import (
     REGISTRY,
     default_grok_root,
@@ -1536,6 +1537,10 @@ def managed_job(settings, pricing, spec, window=None, profile="default"):
         if profile != "default" or not external(spec, settings) or meta.location_env:
             if meta.shape == "api":
                 kwargs[meta.argument] = service.vault.get(binding["credentialRef"])
+                if spec.key in ORGANIZATION_SOURCES:
+                    # Renewed on every save, so the collector can tell a replaced
+                    # key from the one its organization was confirmed for.
+                    kwargs["credential_ref"] = binding["credentialRef"]
             else:
                 path = service.inspector.normalize(binding["location"], meta)
                 if profile == "default" and location_conflict(spec, path):

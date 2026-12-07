@@ -173,6 +173,17 @@ def apply_provider_costs(connection, machine_id: str, batch: tuple[dict, list], 
     changed = False
     for item, starting, ending, observed in observations:
         imported_id = f"m:{machine_id}:{item['raw_id']}"
+        scope = clean_scope(item["source"], item["organization_scope"])
+        if scope and imported_id.endswith(f":org:{scope}"):
+            # The same computer may have reported this bucket before it knew
+            # the organization, and the charge journal carries no deletions.
+            # Its scoped observation replaces that copy; it never adds to it.
+            unscoped = connection.execute(
+                "DELETE FROM provider_cost_buckets "
+                "WHERE raw_id=? AND source=? AND organization_scope IS NULL",
+                (imported_id.removesuffix(f":org:{scope}"), item["source"]),
+            )
+            changed |= unscoped.rowcount > 0
         existing = connection.execute(
             "SELECT ingested_at FROM provider_cost_buckets WHERE raw_id=?",
             (imported_id,),

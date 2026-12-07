@@ -142,7 +142,7 @@ def make_client(admin_key: str) -> httpx.Client:
 
 
 def _fetch_organization_scope(client: httpx.Client) -> str | None:
-    """Optional identity lookup. Reporting remains available when identity is unknown."""
+    """Identity lookup. None when it fails; the caller decides how that pass is filed."""
     try:
         response = client.get(f"{BASE_URL}/v1/organizations/me", timeout=5)
         response.raise_for_status()
@@ -162,6 +162,7 @@ def ingest(
     start: datetime,
     end: datetime,
     client: httpx.Client | None = None,
+    credential_ref: str | None = None,
 ) -> dict:
     if not admin_key:
         return skipped_result(
@@ -213,4 +214,5 @@ def ingest(
         make_client=make_client,
         admin_key=admin_key,
         run_collect=run_collect,
+        credential_ref=credential_ref,
     )

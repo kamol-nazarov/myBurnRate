@@ -521,6 +521,7 @@ _AUTOMATIC_BACKUP_PREFIXES = (
     "pre-cursor-removal-",
     "pre-grok-dedupe-",
     "pre-muse-rollup-cleanup-",
+    "pre-organization-twin-repair-",
     "pre-wheel-update-",
     "native-window.pre-wheel-update-",
     "before-machine-data-delete-",
@@ -1916,6 +1917,7 @@ _INITIALIZE_ONCE_MARKERS = (
     "retired_usage.cursor.v1",
     "repair.grok_call_dedupe.v1",
     "repair.muse_rollup_cleanup.v1",
+    "repair.organization_unscoped_twins.v1",
     "repair.ingest_error_redaction.v1",
     "repair.spoke_sync_error_redaction.v1",
     "sync.activity_tool_labels.v1",
@@ -1962,6 +1964,8 @@ def _initialize_steps(path: Path) -> None:
         dedupe_grok_calls(path)
     if "repair.muse_rollup_cleanup.v1" not in done:
         retire_muse_rollup_events(path)
+    if "repair.organization_unscoped_twins.v1" not in done:
+        remove_unscoped_organization_twins(path)
     if (
         "repair.ingest_error_redaction.v1" not in done
         or "repair.spoke_sync_error_redaction.v1" not in done
@@ -2456,6 +2460,45 @@ def retire_muse_rollup_events(path: Path) -> int:
         ),
         backup_prefix="pre-muse-rollup-cleanup",
         backup_error="Backup before removing Muse rollup events failed; nothing was removed",
+        apply_repair=_apply,
+    )
+
+
+# An organization bucket used to be stored twice when the provider confirmed
+# the organization on one pass and not on another: once as ``<raw_id>`` and
+# once as ``<raw_id>:org:<scope>``. The repair keeps the scoped row, on every
+# database including a hub.
+ORGANIZATION_TWIN_REPAIR_KEY = "repair.organization_unscoped_twins.v1"
+_ORGANIZATION_TWIN_CHECKED: set[str] = set()
+_ORGANIZATION_TWIN_LOCK = threading.Lock()
+
+
+def remove_unscoped_organization_twins(path: Path) -> int:
+    """Remove unscoped organization rows whose scoped twin is stored, once per database.
+
+    Takes a verified backup first when there is anything to remove, and
+    records a marker so later calls are a single lookup. Local removals are
+    journaled like any other usage correction, so a hub receives them.
+    """
+    from spend_app.organization_store import (
+        UNSCOPED_TWIN_PROBE_SQL,
+        note_stored_scopes,
+        remove_unscoped_twins,
+    )
+
+    def _apply(connection: sqlite3.Connection, recorded: bool) -> int:
+        removed = remove_unscoped_twins(connection) if recorded else 0
+        note_stored_scopes(connection)
+        return removed
+
+    return _run_one_time_repair(
+        path,
+        lock=_ORGANIZATION_TWIN_LOCK,
+        checked=_ORGANIZATION_TWIN_CHECKED,
+        meta_key=ORGANIZATION_TWIN_REPAIR_KEY,
+        probe_sql=UNSCOPED_TWIN_PROBE_SQL,
+        backup_prefix="pre-organization-twin-repair",
+        backup_error="Backup before removing duplicate organization usage failed; nothing was removed",
         apply_repair=_apply,
     )
 
