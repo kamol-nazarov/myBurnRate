@@ -206,6 +206,9 @@ def test_d02_wipe_all_credentials_and_cli_wipe_command(tmp_path, monkeypatch, ca
     import tempfile
 
     monkeypatch.setenv("SPEND_DATABASE_PATH", str(db_path))
+    # The wipe empties the data root, so that is this test's folder, never the real one.
+    monkeypatch.setenv("BURNRATE_DATA_ROOT", str(data_dir))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "lad"))
     monkeypatch.setenv("TEMP", str(fake_temp))
     monkeypatch.setenv("TMP", str(fake_temp))
     monkeypatch.setattr(tempfile, "tempdir", str(fake_temp))

@@ -26,7 +26,7 @@ burnrate subscription add --tool-key codex --name "Codex" --amount-usd 20 --cade
 burnrate subscription apply --json '<payload>'
 burnrate pricing-refresh | pricing-audit
 burnrate backfill <source>                           # Advanced historical import (CLI-only)
-burnrate wipe --credentials --data --yes             # Erase local credentials, DB, logs & WebView cache
+burnrate wipe --credentials --data --yes             # Erase credentials, DB, data-folder files & WebView cache (stop BURNRATE first)
 ```
 
 ## Environment variables

@@ -127,8 +127,13 @@ Local `agent_runs.name` session titles pass through `redact()` before storage, n
 
 ## How to wipe
 
-1. Stop BURNRATE (`burnrate` process, or `scripts/stop-burnrate.ps1` / `scripts/uninstall-burnrate.ps1`).
-2. Run `burnrate wipe --credentials --data --yes` to delete BURNRATE-owned OS Credential Manager / Keychain secrets, the local database, `.burnrate-auth\access.key`, logs, backups, and `%TEMP%\burnrate-wv2-sessions`.
+1. Stop BURNRATE (`burnrate` process, or `scripts/stop-burnrate.ps1` / `scripts/uninstall-burnrate.ps1`). `burnrate wipe --data` removes nothing while it finds the service running, and tells you to stop it first.
+2. Run `burnrate wipe --credentials --data --yes`. `--credentials` deletes BURNRATE-owned OS Credential Manager / Keychain secrets. `--data` deletes:
+   - the local database with its `-wal` and `-shm` files;
+   - from the BURNRATE data folder (`%LOCALAPPDATA%\BURNRATE`, or `BURNRATE_DATA_ROOT`): `.env`, `native-window.json`, `.burnrate-auth\access.key`, and the `logs`, `run`, `backups`, `snapshots` and `updates` folders;
+   - `%TEMP%\burnrate-wv2-sessions`.
+
+   If `SPEND_DATABASE_PATH` puts the database in another folder, that folder is not BURNRATE's. Only the database files, `.burnrate-auth`, and a `logs` or `run` folder carrying BURNRATE's `.burnrate-owned` marker (written when the service creates the folder) are removed from it. Anything else beside the database stays in place and is listed under `left` for you to delete, including a `backups` folder, which may hold copies of the database. Every file the command could not remove is listed under `notRemoved`; it then prints `ok: false` and exits non-zero.
 3. On Windows, ticking **Also delete my myBurnRate data** in the GUI uninstaller or running `scripts/uninstall-burnrate.ps1 -PurgeData` clears OS Credential Manager entries, `%LOCALAPPDATA%\BURNRATE` (including `.burnrate-auth`), and `%TEMP%\burnrate-wv2-sessions`. Uninstall without those options keeps your data.
 4. On a hub, `burnrate machines delete-data --id <id> --confirm <id>` (or `POST /api/machines/{id}/data/delete`) deletes a revoked computer's usage, sessions, quotas, and gaps with `PRAGMA secure_delete = ON` + `VACUUM` (pass `--keep-backup` / `keep_backup=true` only if you want a pre-delete backup; a minimal revocation tombstone stays in `machines.v1`). To remove the hub owner account and sessions locally, run `burnrate hub delete-owner <email> --yes`.
 5. In optional **myBurnRate Cloud** mode (disabled by default until you sign in via Settings), each verified user's usage metadata is stored in an isolated per-user SQLite database (`users/<user_id>/spend.db`). Signup, password resets, and email changes use 6-digit codes sent via Resend; additional computers can be linked with one-time 8-character pairing codes (`br_cs_*` / `br_cm_*` tokens stored in your OS keychain). Deleting your cloud account from Settings (`POST /api/cloud/account/delete`) permanently removes your account rows, sessions, machine tokens, and isolated cloud SQLite database immediately while leaving local usage on your own computers untouched.

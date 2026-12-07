@@ -237,6 +237,23 @@ def _ignore_user_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _wipe_stays_in_pytests_temp_tree(monkeypatch, tmp_path_factory):
+    """``burnrate wipe --data`` empties the data root: a test may only aim it at pytest's temp folders."""
+    from spend_app import wipe
+
+    real_wipe = wipe.wipe_data
+
+    def guarded(database_path, *, data_root, temp_dir, **kwargs):
+        base = tmp_path_factory.getbasetemp().resolve()
+        for target in (Path(database_path).parent, Path(data_root), Path(temp_dir)):
+            if base not in target.resolve().parents:
+                raise RuntimeError(f"blocked a wipe outside pytest's temp tree: {target}")
+        return real_wipe(database_path, data_root=data_root, temp_dir=temp_dir, **kwargs)
+
+    monkeypatch.setattr(wipe, "wipe_data", guarded)
+
+
+@pytest.fixture(autouse=True)
 def _no_desktop_notifications(monkeypatch):
     """Only the desktop service sends Windows toasts; a test never does."""
     monkeypatch.delenv("BURNRATE_DESKTOP_NOTIFICATIONS", raising=False)
