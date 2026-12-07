@@ -218,6 +218,16 @@ and never let an experimental outage look like zero usage.
 `python -m pytest` from the repository root collects only this project's suite. Tests marked
 `real_db` and `browser` are excluded from the cross-platform CI job and run through their own gates.
 
+CI runs once for each pull request commit. Pushing a branch that has no pull request does not start
+it, except on `prod` and `release/*`: open a draft pull request, or run the **CI** workflow by hand
+from the Actions tab.
+
+The Windows suite runs as four jobs side by side, and `pytest (windows-latest)` reports their
+combined result. `.github/scripts/shard_tests.py` puts every test file in exactly one of them, so a
+new test file needs no registration. The split is balanced by the timings in
+`.github/scripts/shard_weights.json`. To refresh them, download the `pytest-windows-shard-*` reports
+from a CI run and pass them to `python .github/scripts/shard_tests.py --weights-from <reports>`.
+
 ## Adding a provider
 
 Keep ingest, pricing, capacity and tests local. Do not validate against a live provider.

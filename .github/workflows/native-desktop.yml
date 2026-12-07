@@ -1,9 +1,11 @@
 name: Native desktop
 
+# Same triggers as ci.yml: one run for a pull request commit, and prod and release branches on push.
 "on":
   push:
-    branches: ["**"]
+    branches: [prod, "release/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
