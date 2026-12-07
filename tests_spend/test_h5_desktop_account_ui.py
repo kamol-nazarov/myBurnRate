@@ -1568,6 +1568,68 @@ def test_h5_ui_change_password_validation_error_success_and_sign_out(tmp_path: P
 
 @needs_chrome
 @browser
+def test_h5_ui_sign_out_says_when_the_hub_was_not_reached(tmp_path: Path):
+    """NET-001 from sign_out means this computer is signed out but the hub was never told."""
+    settings = _h5_settings_fixture(signed_in=True, email="owner@example.com")
+    # The bridge clears this computer first, so Settings already reads signed out when it answers.
+    hub_not_reached_js = """
+    api.sign_out = async function () {
+      window.__calls.push(["sign_out"]);
+      window.__h5Settings = Object.assign({}, window.__h5Settings, {
+        hasOwnerSession: false,
+        accountEmail: "",
+        machines: [],
+        syncState: { status: "idle", code: null, message: null },
+        setup: Object.assign({}, window.__h5Settings.setup || {}, {
+          account: {},
+          spokeConfig: { enabled: false, hubConfigured: false, hasOwnerSession: false }
+        })
+      });
+      return { ok: false, code: "NET-001", message: "Can't reach your hub. Check that this computer is on your network." };
+    };
+    """
+    probe_js = """
+    await until(() => document.querySelector('.provider-row'));
+    await openSettings('computers');
+    await until(() => document.getElementById('h5SignOutBtn'));
+
+    const out = {};
+    document.getElementById('h5SignOutBtn').click();
+    await until(() => document.getElementById('hubAccountUser'));
+    await wait(40);
+    const card = document.getElementById('h5AccountCard');
+    const banner = card.querySelector('.h5-err');
+    out.signOutCalls = window.__calls.filter(c => c[0] === 'sign_out').length;
+    out.signedOutHeader = card.querySelector('.state-badge').textContent.trim();
+    out.bannerIsAlert = !!banner && banner.getAttribute('role') === 'alert';
+    out.banner = banner ? banner.textContent.replace(/\\s+/g, ' ').trim() : '';
+    out.toast = (document.getElementById('toast') || {}).textContent || '';
+    report(out);
+    """
+    html = build_page(
+        pref="light",
+        report=demo_report(),
+        init={"demo": False},
+        settings=settings,
+        api_js=_h5_api_js(settings=settings, extra_js=hub_not_reached_js),
+        probe=probe_js,
+        extra_css=FAST,
+    )
+    r = probe(html, 380, tmp_path, height=860)
+    assert r["signOutCalls"] == 1
+    assert r["signedOutHeader"] == "Not signed in"
+    assert r["bannerIsAlert"] is True
+    assert "Signed out on this computer, but your hub couldn't be reached." in r["banner"]
+    assert "Your hub still trusts this computer." in r["banner"]
+    assert "Error NET-001" in r["banner"]
+    # The generic NET-001 wording would read as if nothing had happened on this computer.
+    assert "Can't reach your hub." not in r["banner"]
+    assert "Check your connection and try again." not in r["banner"]
+    assert "Signed out" not in r["toast"]
+
+
+@needs_chrome
+@browser
 def test_h5_ui_shared_onboarding_hub_account_form(tmp_path: Path):
     settings = _h5_settings_fixture(signed_in=False, computer_name="New-Laptop")
     onboarding = _h5_onboarding_fixture(signed_in=False, computer_name="New-Laptop")

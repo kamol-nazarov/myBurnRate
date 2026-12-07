@@ -347,7 +347,20 @@ class _AccountBridgeMixin:
             self._owner_session_expires_at = None
             self._owner_session_gen = None
 
-    def _resolve_hub_origin(self) -> tuple[str | None, dict | None]:
+    def _resolve_hub_origin(self, *, credential_origin_fallback: bool = True) -> tuple[str | None, dict | None]:
+        hub, err, _configured = self._locate_hub_origin(credential_origin_fallback=credential_origin_fallback)
+        return hub, err
+
+    def _locate_hub_origin(
+        self, *, credential_origin_fallback: bool = True
+    ) -> tuple[str | None, dict | None, bool]:
+        """Resolve the hub origin, and whether BURNRATE_HUB_URL or the build names it.
+
+        A hub address typed into the app is stored as ``hubUrl``. While this computer is still
+        paired, the origin that issued its credentials (``credentialOrigin``) stands in for a
+        missing ``hubUrl``, which is also what sync binds to. It does not after a sign-out, so
+        the sign-in form asks for an address again.
+        """
         from spend_app.config import resolve_hub_url
         from spend_app.db import connect
         from spend_app.hub_origin import hub_origin
@@ -358,7 +371,8 @@ class _AccountBridgeMixin:
             raw_hub_url = resolve_hub_url()
         except ValueError as exc:
             code = "NET-003" if "HTTPS" in str(exc) else "NET-001"
-            return None, {"ok": False, "code": code, "error": format_error(code)}
+            return None, {"ok": False, "code": code, "error": format_error(code)}, False
+        configured = bool(raw_hub_url)
 
         if not raw_hub_url:
             db_path = self._db_path()
@@ -366,18 +380,26 @@ class _AccountBridgeMixin:
                 try:
                     with connect(db_path) as conn:
                         state = read_setup_state(conn)
-                    raw_hub_url = str((state.get("spokeConfig") or {}).get("hubUrl") or "").strip()
+                    spoke = state.get("spokeConfig") or {}
+                    raw_hub_url = str(spoke.get("hubUrl") or "").strip()
+                    if (
+                        not raw_hub_url
+                        and credential_origin_fallback
+                        and not spoke.get("signedOut")
+                        and not spoke.get("requiresHubSignIn")
+                    ):
+                        raw_hub_url = str(spoke.get("credentialOrigin") or "").strip()
                 except Exception:
                     raw_hub_url = ""
 
         if not raw_hub_url:
-            return None, {"ok": False, "code": "NET-001", "error": format_error("NET-001")}
+            return None, {"ok": False, "code": "NET-001", "error": format_error("NET-001")}, False
 
         try:
-            return hub_origin(raw_hub_url), None
+            return hub_origin(raw_hub_url), None, configured
         except ValueError as exc:
             code = "NET-003" if "HTTPS" in str(exc) else "NET-001"
-            return None, {"ok": False, "code": code, "error": format_error(code)}
+            return None, {"ok": False, "code": code, "error": format_error(code)}, False
 
     def _call_hub(
         self,
@@ -960,6 +982,7 @@ class _AccountBridgeMixin:
             if not password:
                 return self._h5_err("AUTH-101")
 
+        hub_is_configured = False
         if str(hub_url_override or "").strip():
             from spend_app.hub_origin import hub_origin
 
@@ -969,7 +992,7 @@ class _AccountBridgeMixin:
                 code = "NET-003" if "HTTPS" in str(exc) else "NET-001"
                 return self._h5_err(code)
         else:
-            hub_url, err = self._resolve_hub_origin()
+            hub_url, err, hub_is_configured = self._locate_hub_origin()
         if err is not None:
             return self._h5_err(str(err.get("code") or "NET-001"))
 
@@ -1075,11 +1098,15 @@ class _AccountBridgeMixin:
         }
 
         def _configure_self_hosted_spoke(spoke: dict) -> None:
-            if str(hub_url_override or "").strip():
-                spoke["hubUrl"] = hub_url
-                spoke["hubMode"] = "self_hosted"
-            else:
+            if hub_is_configured:
+                # No address was given and BURNRATE_HUB_URL or the build names the hub,
+                # so no typed copy is kept beside it.
                 spoke.pop("hubUrl", None)
+                return
+            # A typed address is stored only here. The page sends none once a hub is known,
+            # so a blank sign-in keeps the stored one (or writes it back if 0.6.20 dropped it).
+            spoke["hubUrl"] = hub_url
+            spoke["hubMode"] = "self_hosted"
 
         pending_history, commit_err = self._commit_issued_credentials(
             hub_url=hub_url,
@@ -1205,11 +1232,14 @@ class _AccountBridgeMixin:
         if not queued_tasks and not existing_pending:
             return {"ok": True}
 
-        hub_url, err = self._resolve_hub_origin()
-        if err is not None:
-            return self._h5_err(str(err.get("code") or "NET-001"))
+        # Clearing local state removed the stored hub address, so the hub is not looked up
+        # again here. The revoke calls go to the origin recorded on the entries queued above,
+        # which is the hub that issued these credentials and was worked out before the clear.
+        hub_url = self._queued_revoke_origin(queued_tasks)
+        if queued_tasks and hub_url is None:
+            return self._h5_err(str((pre_err or {}).get("code") or "NET-001"))
 
-        test_client = _HUB_TEST_CLIENTS.get(hub_url)
+        test_client = _HUB_TEST_CLIENTS.get(hub_url) if hub_url else None
         acked_ids: list[str] = []
         first_err: dict | None = None
 
@@ -1220,7 +1250,7 @@ class _AccountBridgeMixin:
 
         machine_revoked = False
         machine_err: dict | None = None
-        if local_mid and owner_tokens:
+        if hub_url and local_mid and owner_tokens:
             for tok in owner_tokens:
                 _, rev_res, rev_err = self._call_hub(
                     hub_url,
@@ -1342,7 +1372,9 @@ class _AccountBridgeMixin:
             except ValueError as exc:
                 code = "NET-003" if "HTTPS" in str(exc) else "NET-001"
                 return None, self._h5_err(code)
-        hub, err = self._resolve_hub_origin()
+        # Only an address that is configured or stored steers a Cloud call; the origin of the
+        # stored credentials alone does not, exactly as before that fallback existed.
+        hub, err = self._resolve_hub_origin(credential_origin_fallback=False)
         if hub and err is None:
             return hub, None
         try:
@@ -1394,6 +1426,20 @@ class _AccountBridgeMixin:
         spoke.pop("passwordAuthenticated", None)
         spoke["enabled"] = False
         state["spokeConfig"] = spoke
+
+    @staticmethod
+    def _queued_revoke_origin(queued_tasks: list[dict]) -> str | None:
+        """The hub origin recorded on the revokes a sign-out just queued, when it is usable."""
+        from spend_app.hub_origin import hub_origin
+
+        for task in queued_tasks:
+            raw = str(task.get("hubUrl") or "").strip()
+            if raw:
+                try:
+                    return hub_origin(raw)
+                except ValueError:
+                    return None
+        return None
 
     def _clear_in_memory_session_locked(self, db_path) -> None:
         from spend_app.sync import clear_hub_proxy_cache

@@ -68,4 +68,6 @@ All optional keys are empty by default (copy `.env.example` to `.env` if needed;
 
 myBurnRate resolves a hub URL from `BURNRATE_HUB_URL` (environment or `%LOCALAPPDATA%\BURNRATE\.env`, skipped under `pytest`) first, then build-time `spend_app._build_config.BUILTIN_HUB_URL` (absent in public builds and source checkouts). Resolved hub URLs are redacted from logs, API responses, error messages, and diagnostics.
 
+When neither is set, the desktop app uses the hub address typed into its self-hosted sign-in form. That address is stored with the pairing, kept across later sign-ins (the form stops asking for it once a hub is known), and cleared on sign-out. Sign-out ends the session on the hub that issued it; if that hub cannot be reached, the app says so and delivers the sign-out the next time you sign in, only ever to that hub.
+
 For Docker/systemd self-hosting, Tailscale Serve, and hub auth migration/rollback procedures, see [self-hosting.md](self-hosting.md#auth-model-upgrade-and-rollback) and [Tailscale Serve](self-hosting.md#with-tailscale-serve-instead-of-caddy).

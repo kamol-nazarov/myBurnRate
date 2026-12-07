@@ -964,7 +964,12 @@ def flush_pending_revokes(
     clock=None,
     ignore_backoff: bool = False,
 ) -> bool:
-    """Retry up to ``MAX_FLUSH_BATCH`` due pending revokes against the hub.
+    """Retry up to ``MAX_FLUSH_BATCH`` due pending revokes, each against the hub that issued it.
+
+    An entry is only ever sent to the origin recorded on it (``hubUrl``). ``hub_url`` is the
+    origin the caller is talking to and only says which origin ``client`` belongs to; it is
+    never a destination for an entry recorded for another origin, or for none. An entry with
+    no recorded origin cannot be delivered safely anywhere, so it is dropped with a log line.
 
     Snapshot and final reconciliation run under ``db_secret_lock`` + SQLite
     ``BEGIN IMMEDIATE`` while all HTTP calls execute strictly outside locks.
@@ -1021,8 +1026,24 @@ def flush_pending_revokes(
     if not pending:
         return True
 
+    done_ids: set[str] = set()
+    # Older versions could queue a sign-out without recording which hub issued the token.
+    # Offering such a token to whichever server is being signed in to would hand it to a
+    # stranger, and a 401 from that stranger would count as delivered. Nothing says where it
+    # belongs, so the stored copy is dropped instead of being kept or guessed at.
+    no_origin_ids = {str(item["id"]) for item in pending if not str(item.get("hubUrl") or "").strip()}
+    if no_origin_ids:
+        done_ids |= no_origin_ids
+        LOGGER.warning(
+            "Dropped %d pending credential revocation(s) with no recorded hub: "
+            "nothing says which hub issued them, so they were not sent anywhere",
+            len(no_origin_ids),
+        )
+
     due: list[dict] = []
     for item in pending:
+        if str(item["id"]) in no_origin_ids:
+            continue
         if ignore_backoff:
             due.append(item)
             continue
@@ -1031,17 +1052,16 @@ def flush_pending_revokes(
             due.append(item)
     due.sort(key=lambda e: (int(e.get("attempts") or 0), str(e.get("createdAt") or "")))
     batch = due[:MAX_FLUSH_BATCH]
-    if not batch:
+    if not batch and not done_ids:
         return False
 
-    fallback_origin = None
+    caller_origin = None
     if hub_url:
         try:
-            fallback_origin = hub_origin(hub_url)
+            caller_origin = hub_origin(hub_url)
         except ValueError:
-            fallback_origin = None
+            caller_origin = None
 
-    done_ids: set[str] = set()
     converted_to_owner_logout: set[str] = set()
     retry_updates: dict[str, tuple[str, int | None, datetime]] = {}
     any_failed = False
@@ -1086,12 +1106,7 @@ def flush_pending_revokes(
         item_id = str(item["id"])
         kind = str(item.get("kind") or "owner_logout")
         tok = str(item.get("token") or "").strip()
-        raw_item_hub = str(item.get("hubUrl") or "").strip()
-        target_raw = raw_item_hub or fallback_origin or ""
-        if not target_raw:
-            retry_updates[item_id] = ("NET-001", None, _now_utc())
-            any_failed = True
-            continue
+        target_raw = str(item.get("hubUrl") or "").strip()
         try:
             target_origin = hub_origin(target_raw)
         except ValueError:
@@ -1099,7 +1114,7 @@ def flush_pending_revokes(
             retry_updates[item_id] = (err_c, None, _now_utc())
             any_failed = True
             continue
-        use_client = client if (client is not None and fallback_origin == target_origin) else None
+        use_client = client if (client is not None and caller_origin == target_origin) else None
         headers = {
             "Authorization": f"Bearer {tok}",
             "Content-Type": "application/json",
@@ -1170,7 +1185,7 @@ def flush_pending_revokes(
         return updated
 
     global _REVOKE_RETENTION_WARNING
-    done_keys = {_pending_dedupe_key(item) for item in batch if str(item["id"]) in done_ids}
+    done_keys = {_pending_dedupe_key(item) for item in pending if str(item["id"]) in done_ids}
     reconcile_moment = _now_utc()
     with _IN_MEMORY_REVOKES_LOCK:
         mem_filtered = [
@@ -1492,6 +1507,29 @@ def publish_spoke_credentials(
             raise
 
 
+def _issuing_origin_for_revokes(spoke: dict, hub_url: str | None) -> str | None:
+    """The origin to record on revokes queued for the credentials stored in ``spoke``.
+
+    The origin recorded when the credentials were issued (``credentialOrigin``) comes first, so
+    a hub address that was lost or changed afterwards cannot redirect them. The caller's hub
+    address and the stored one cover pairings made before that record existed.
+    """
+    from spend_app.hub_origin import hub_origin
+
+    candidates = [
+        str(value or "").strip()
+        for value in (spoke.get("credentialOrigin"), hub_url, spoke.get("hubUrl"))
+    ]
+    for raw in candidates:
+        if raw:
+            try:
+                return hub_origin(raw)
+            except ValueError:
+                continue
+    # Nothing valid: keep whatever was configured, as before. Flush only sends to a valid origin.
+    return next((raw for raw in candidates if raw), None)
+
+
 def _build_clear_revoke_tasks(
     queue_revokes_mode: str | None,
     owner_tokens: list[str],
@@ -1555,6 +1593,10 @@ def clear_spoke_credentials(
     If capacity (``MAX_PENDING_REVOKES``) is exceeded or the vault write fails,
     aborts with ``CodedError("APP-903", status_code=503)`` leaving local
     credentials intact.
+
+    Every queued task records the origin that issued the credentials (see
+    ``_issuing_origin_for_revokes``); ``hub_url`` is only used when the stored
+    state has no such record.
     """
     from spend_app.error_codes import CodedError
 
@@ -1652,7 +1694,7 @@ def clear_spoke_credentials(
                     orig_account = dict(state.get("account") or {})
                     machine_id = str(orig_account.get("machineId") or "").strip() or None
                     stored_hub_url = str(orig_spoke.get("hubUrl") or "").strip() or None
-                    effective_hub = str(hub_url or stored_hub_url or "").strip() or None
+                    effective_hub = _issuing_origin_for_revokes(orig_spoke, hub_url)
 
                     if not _clear_vault_and_queue(
                         db_file,
@@ -1713,9 +1755,10 @@ def clear_spoke_credentials(
         return result
     if allow_flush_on_overflow and overflow_hub:
         try:
+            # ``client`` belongs to the caller's ``hub_url``; queued entries go to their own origin.
             flush_pending_revokes(
                 db_file,
-                overflow_hub,
+                hub_url,
                 vault=used_vault,
                 client=client,
                 ignore_backoff=True,
