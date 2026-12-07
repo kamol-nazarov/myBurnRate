@@ -210,7 +210,10 @@ These are invariants, not aspirations. A change that breaks one is a security bu
   sessions (`br_cs_*`) and machine tokens (`br_cm_*`) follow the same SHA-256 hash storage, expiry,
   and machine read-isolation invariants as self-hosted hubs; devices added via 8-character pairing
   codes receive device-bound sessions (`password_authenticated=0`) that cannot change password, change
-  email, or delete the account.
+  email, delete the account, revoke another computer, or delete a computer's synced data. A paired
+  device can still disconnect itself. Deleting a revoked computer's synced data also requires
+  `confirm` set to that computer's id, and `keep_backup=true` first saves a copy in that account's
+  own storage.
 - **Continuous checks.** CI runs a hermetic test suite on Windows, macOS and Linux, Python and
   npm dependency audits, and a secret scan on every push.
 
