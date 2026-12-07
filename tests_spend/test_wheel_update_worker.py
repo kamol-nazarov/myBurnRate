@@ -102,10 +102,15 @@ PROBE = (
     "print(json.dumps([spend_app.__version__, importlib.util.find_spec('pip') is not None]))"
 )
 
-# Stops every program whose file is inside one folder.
+# Where the worker keeps the runtime it replaced, and the one it gave up on, in the job folder.
+RUNTIME_COPIES = ("previous-runtime", "failed-runtime")
+
+# Stops the programs named in STRAY_PROGRAMS (full paths joined by "|") and nothing else.
+# A missing or empty list names no program.
 STOP_STRAYS = (
-    "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and "
-    "$_.ExecutablePath.StartsWith($env:INSTALL_ROOT, 'OrdinalIgnoreCase') } | "
+    "$named = @($env:STRAY_PROGRAMS -split '\\|' | Where-Object { $_ }); "
+    "Get-CimInstance Win32_Process | "
+    "Where-Object { $_.ExecutablePath -and $named -contains $_.ExecutablePath } | "
     "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 )
 
@@ -411,7 +416,13 @@ class ManagedInstall:
                 process.wait(timeout=30)
         if not _wait_until(self._removed, 5):
             # A desktop the worker started is still running from this install, as the real
-            # one would be. Only programs whose file is inside this folder are stopped.
+            # one would be. Only this install's own interpreters are stopped, by full path.
+            runtimes = (self.runtime, *(self.job / name for name in RUNTIME_COPIES))
+            programs = [
+                str(runtime / "Scripts" / name)
+                for runtime in runtimes
+                for name in ("python.exe", "pythonw.exe")
+            ]
             subprocess.run(
                 [
                     str(_powershell()),
@@ -423,7 +434,7 @@ class ManagedInstall:
                 check=False,
                 capture_output=True,
                 timeout=120,
-                env={**self.environment(), "INSTALL_ROOT": str(self.local) + os.sep},
+                env={**self.environment(), "STRAY_PROGRAMS": "|".join(programs)},
                 creationflags=NO_WINDOW,
             )
             _wait_until(self._removed, 10)
