@@ -67,8 +67,10 @@ from spend_app.sync_continuity import (
     clear_legacy_conflicts,
     commit_usage_window,
     count_legacy_conflicts,
+    holds_position,
     journal_mark,
     received_revision,
+    refused_position,
     retain_legacy_conflict,
     verified_reply,
 )
@@ -1583,6 +1585,21 @@ def pending_sync_summary(
 _ANY_GENERATION = object()
 
 
+def _require_cursor(connection, hub_url: str, expected_generation, expected_usage: dict | None) -> None:
+    """Refuse a cursor write that would overwrite a newer connection or position."""
+    if expected_generation is _ANY_GENERATION and expected_usage is None:
+        return
+    row = connection.execute("SELECT value FROM app_meta WHERE key=?", (_cursor_key(hub_url),)).fetchone()
+    current = json.loads(row[0]) if row else {}
+    if expected_generation is not _ANY_GENERATION and current.get("generation") != expected_generation:
+        raise RuntimeError("Hub connection changed; retry sync with the current configuration.")
+    if expected_usage is not None and any(
+        current.get(key) != expected_usage.get(key)
+        for key in ("change_seq", "usage_stream", "usage_rebase")
+    ):
+        raise RuntimeError("Usage cursor changed; retry sync from the current checkpoint.")
+
+
 def write_sync_cursor(
     database_path: Path,
     hub_url: str,
@@ -1594,16 +1611,7 @@ def write_sync_cursor(
 ) -> None:
     with connect(database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
-        if expected_generation is not _ANY_GENERATION or expected_usage is not None:
-            row = connection.execute("SELECT value FROM app_meta WHERE key=?", (_cursor_key(hub_url),)).fetchone()
-            current = json.loads(row[0]) if row else {}
-            if expected_generation is not _ANY_GENERATION and current.get("generation") != expected_generation:
-                raise RuntimeError("Hub connection changed; retry sync with the current configuration.")
-            if expected_usage is not None and any(
-                current.get(key) != expected_usage.get(key)
-                for key in ("change_seq", "usage_stream", "usage_rebase")
-            ):
-                raise RuntimeError("Usage cursor changed; retry sync from the current checkpoint.")
+        _require_cursor(connection, hub_url, expected_generation, expected_usage)
         if confirmed_usage is not None:
             head, offered = confirmed_usage
             if not verified_reply(connection, head, offered, int(expected_usage.get("change_seq") or 0)):
@@ -1617,13 +1625,77 @@ def write_sync_cursor(
             prune_usage_changes(connection)
 
 
-def prepare_spoke_sync_tx(connection, hub_url: str, token: str) -> str:
-    """Seed a fresh receiver inside an open BEGIN IMMEDIATE transaction."""
+def _journal_local_usage(connection, *, queued_after: int | None = None) -> None:
+    """Give local events a new journal position, so the next sync sends them.
+
+    With ``queued_after``, an event that already has a checkpoint past that
+    position is left alone, because a sync from there sends it anyway. Asking
+    again then adds nothing, so a hub cannot make the journal grow by
+    reporting one older position after another. A checkpoint imported from
+    the first journal format does not count: a hub may compare such a change
+    with what it stored instead of applying it.
+    """
+    queued = "" if queued_after is None else (
+        "AND NOT EXISTS (SELECT 1 FROM usage_change_marks AS mark "
+        "WHERE mark.raw_id=event.raw_id AND mark.seq>? AND mark.legacy=0) "
+    )
     for table in ("usage_events", "unpriced_usage_events"):
         connection.execute(
-            f"INSERT INTO usage_changes(raw_id) SELECT raw_id FROM {table} "
-            "WHERE raw_id NOT LIKE 'm:%' ORDER BY id"
+            f"INSERT INTO usage_changes(raw_id) SELECT event.raw_id FROM {table} AS event "
+            f"WHERE event.raw_id NOT LIKE 'm:%' {queued}ORDER BY event.id",
+            () if queued_after is None else (queued_after,),
         )
+
+
+def _rewind_to_hub_position(
+    database_path: Path, hub_url: str, cursor: dict, head: dict, stream: str, *, expected_generation,
+) -> dict:
+    """Move this hub's cursor back to the older position the hub reported.
+
+    A hub restored from a backup is behind the position it once acknowledged.
+    When this journal still holds the hub's position, only the changes after
+    it are sent again, on the same stream. Otherwise that position cannot be
+    placed in this journal, so every local event is queued again, as pairing
+    does, and sent on a new stream that replaces the head the hub reported.
+    Either way the hub applies each event by its identity, so sending one
+    twice changes nothing.
+    """
+    # The position of provider-reported charges is left out on purpose: the
+    # hub keeps none to compare with, so all of them are sent again.
+    rewound = {
+        key: cursor[key]
+        for key in ("usage_id", "unpriced_id", "generation", "credential_hash")
+        if key in cursor
+    }
+    position = rewound["change_seq"] = refused_position(head)
+    with connect(database_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _require_cursor(connection, hub_url, expected_generation, cursor)
+        if holds_position(connection, head, stream):
+            rewound["usage_stream"] = stream
+        else:
+            # A hub still checking history from before checkpoints compares
+            # changes up to that point with its storage instead of applying them.
+            checking = head.get("legacyVerificationThrough")
+            _journal_local_usage(
+                connection, queued_after=max(position, checking if type(checking) is int else 0),
+            )
+            if head.get("stream") is None:
+                # The hub holds only a number, and continues from exactly there.
+                rewound["usage_stream"] = stream
+            else:
+                rewound.update(usage_stream=secrets.token_hex(16), usage_rebase=head)
+        connection.execute(
+            "INSERT INTO app_meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_cursor_key(hub_url), json.dumps(rewound)),
+        )
+    return rewound
+
+
+def prepare_spoke_sync_tx(connection, hub_url: str, token: str) -> str:
+    """Seed a fresh receiver inside an open BEGIN IMMEDIATE transaction."""
+    _journal_local_usage(connection)
     cursor = {"generation": secrets.token_hex(16), "credential_hash": _token_hash(token)}
     connection.execute(
         "INSERT INTO app_meta(key,value) VALUES(?,?) "
@@ -1764,7 +1836,12 @@ def sync_once(
     def _run_batches(post_fn) -> None:
         nonlocal cursor, total_written, total_skipped, last_result
         legacy_after = None
-        for batch_idx in range(15):
+        # Limit readings and the live-run list travel once per cycle. A hub
+        # that refuses a request applies nothing from it, so they stay in
+        # each request until the hub has applied one.
+        extras_applied = False
+        rewound = False
+        for _ in range(15):
             wire_cursor = cursor if legacy_after is None else {**cursor, "change_seq": legacy_after}
             batch, next_cursor = export_sync_batch(
                 settings.database_path, cursor=wire_cursor, limit=batch_limit, pricing=pricing
@@ -1774,7 +1851,7 @@ def sync_once(
                     next_cursor[key] = cursor[key]
             if machine_name:
                 batch["machine"]["name"] = machine_name
-            if batch_idx > 0:
+            if extras_applied:
                 batch["agentRuns"] = []
                 batch["quotas"] = []
                 batch["replaceAgentRuns"] = False
@@ -1789,6 +1866,7 @@ def sync_once(
                     retry_after=parsed_retry_after,
                 )
             last_result = response.json()
+            extras_applied = extras_applied or not last_result.get("usageRetry")
             cost_batch = batch.get("providerCosts")
             costs_pending = cost_batch is not None and last_result.get("providerCostsAck") != cost_acknowledgement(cost_batch)
             if costs_pending:
@@ -1815,6 +1893,7 @@ def sync_once(
                 and type(acknowledged) is int
                 and acknowledged > after
             )
+            hub_position = refused_position(head)
             if proved and (head["through"] >= next_cursor["change_seq"] or last_result.get("usageRetry")):
                 if last_result.get("usageRetry"):
                     # This request did not apply. Move only the position
@@ -1842,6 +1921,20 @@ def sync_once(
                     expected_generation=generation, expected_usage=cursor,
                 )
                 cursor = recovering
+                continue
+            elif (
+                last_result.get("usageRetry") and not rewound
+                and hub_position is not None and hub_position < after
+            ):
+                # The hub is behind the position it once acknowledged, so its
+                # data was restored from an older copy. Go back to where it
+                # is and send what it lost. Once per cycle is enough: after
+                # this the cursor is at the hub's own position.
+                cursor = _rewind_to_hub_position(
+                    settings.database_path, hub_url, cursor, head, offered["stream"],
+                    expected_generation=generation,
+                )
+                rewound = True
                 continue
             else:
                 last_result = {
@@ -1894,15 +1987,20 @@ def sync_once(
                 and (cost_batch is None or costs_pending or not cost_batch["hasMore"])
             ):
                 break
-        if last_result.get("usageRetry") and not last_result.get("usageChangesPending"):
-            last_result = {
-                **last_result, "usageChangesPending": True,
-                "warning": "Usage synchronization is waiting for a compatible checkpoint.",
-            }
         if last_result.get("usageLegacyConflicts"):
             last_result = {
                 **last_result, "usageChangesPending": True,
                 "warning": "The hub preserved newer usage and retained conflicting legacy changes for recovery.",
+            }
+        if last_result.get("usageRetry"):
+            # The hub applied nothing from the last request and no position
+            # it would accept was found. This cycle did not deliver, so it
+            # must not be recorded as a successful sync.
+            last_result = {
+                **{key: value for key, value in last_result.items() if key != "providerCostsWarning"},
+                "ok": False, "error": "sync_failed", "usageRefused": True, "usageChangesPending": True,
+                "warning": "The hub did not accept this computer's usage position. "
+                           "Undelivered changes stay queued on this computer.",
             }
 
     if client is not None:

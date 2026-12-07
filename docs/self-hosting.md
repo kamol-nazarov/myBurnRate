@@ -151,6 +151,16 @@ A failed copy may leave a `spend.db.partial` file. Use only a completed
 `spend.db`. For an offline backup, stop the hub and any other writers, then
 snapshot the entire data volume together with the hub configuration.
 
+A restored hub is missing whatever its computers sent after the backup was
+taken. Computers on 0.6.21 or later notice this on their next sync and send it
+again without any action: the usage since the backup, their current limit
+readings and their live-run list. Each computer remembers its last 20,000
+synced usage changes. When the backup is older than that, the computer sends
+its whole usage history again, which takes longer and cannot remove usage that
+was deleted on the computer after the backup. A computer on 0.6.20 or earlier
+does not catch up by itself: sign out of the hub on that computer and sign in
+again.
+
 ### With Tailscale Serve instead of Caddy
 
 Tailscale is never installed, started, or configured by myBurnRate. Leave out the `caddy` service, publish nothing, and point **Tailscale Serve** at `127.0.0.1:17331`:

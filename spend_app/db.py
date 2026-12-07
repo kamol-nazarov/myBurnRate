@@ -1611,6 +1611,12 @@ def prune_retention_tables(
     return counts
 
 
+# Acknowledged usage checkpoints kept behind the oldest hub position. Each is
+# one small row; together they let a computer resend exactly what a hub lost
+# when it was restored from a backup, instead of its whole history.
+USAGE_MARKS_RETAINED = 20_000
+
+
 def prune_usage_changes(
     connection: sqlite3.Connection,
     *,
@@ -1652,10 +1658,14 @@ def prune_usage_changes(
         removed += int(cur.rowcount or 0)
         # Keep the acknowledged checkpoint itself. Superseded unacknowledged
         # mutations remain provable even after the lightweight journal folds them.
+        # Keep a bounded run of older checkpoints too: a hub restored from a
+        # backup is behind this position and needs the changes after its own.
         if connection.execute(
             "SELECT 1 FROM sqlite_master WHERE name='usage_change_marks'"
         ).fetchone():
-            connection.execute("DELETE FROM usage_change_marks WHERE seq < ?", (safe_seq,))
+            connection.execute(
+                "DELETE FROM usage_change_marks WHERE seq < ?", (safe_seq - USAGE_MARKS_RETAINED,)
+            )
     cur_dedup = connection.execute(
         """
         DELETE FROM usage_changes

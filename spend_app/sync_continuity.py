@@ -212,3 +212,28 @@ def verified_reply(connection, head: object, offered: dict, after: int) -> bool:
 
 def can_rebase(head: object, after: int) -> bool:
     return _valid_head(head) and head["mark"] is not None and head["through"] >= after
+
+
+def refused_position(head: object) -> int | None:
+    """Position a hub reported when it refused a window, or None if the reply has no usable head."""
+    if _valid_head(head):
+        return head["through"]
+    # A hub that holds only a number for this computer reports it without a stream.
+    if (
+        isinstance(head, dict) and head.get("stream") is None and head.get("mark") is None
+        and type(head.get("through")) is int and head["through"] >= 0
+    ):
+        return head["through"]
+    return None
+
+
+def holds_position(connection, head: object, stream: object) -> bool:
+    """Whether this journal still contains the hub's position on the stream being sent.
+
+    Checkpoints are random and pruned only from the oldest end, so a match
+    also means every later change is still here to be sent again.
+    """
+    return (
+        _valid_head(head) and head["stream"] == stream and head["mark"] is not None
+        and head["mark"] == journal_mark(connection, head["through"])
+    )
