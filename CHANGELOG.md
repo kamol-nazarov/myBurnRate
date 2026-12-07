@@ -9,6 +9,10 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`burnrate wipe --data` deleted folders that were not BURNRATE's, and reported success when files were left (audit T6b-2, T6b-3).** The wipe treated the database's folder as BURNRATE's data folder, so with `SPEND_DATABASE_PATH` in a shared folder it removed that folder's `logs`, `run`, `backups`, `snapshots`, `updates`, `.env` and `native-window.json`, and left BURNRATE's own under the data root. It now empties the data root (`default_app_dir()`) and, beside a database elsewhere, removes only the database files, `.burnrate-auth`, and a `logs` or `run` folder carrying the `.burnrate-owned` marker that `spend_app/service.py` now leaves when it creates one; everything else is left and listed under `left`. Every failed delete is listed under `notRemoved` with `ok: false` and exit code 1 (it was always `ok: true` and 0), and nothing is removed while the service holds its single-instance lock: the command says to stop BURNRATE first. `wipe --credentials` is unchanged. The logic moved to the new `spend_app/wipe.py`, with regression tests in `tests_spend/test_audit_0620_wipe_command.py`; `docs/privacy.md`, `docs/configuration.md` and the `--data` help now say what is removed.
+
 ## [0.6.20] - 2026-12-06
 
 ### Changed

@@ -70,8 +70,12 @@ def port_file() -> Path:
 
 
 def ensure_directories() -> None:
-    run_dir().mkdir(parents=True, exist_ok=True)
-    log_dir().mkdir(parents=True, exist_ok=True)
+    # The desktop points this data root at the database's folder, which may be shared:
+    # `burnrate wipe` removes these two there only when the marker proves BURNRATE made them.
+    from spend_app.wipe import create_owned_dir
+
+    create_owned_dir(run_dir())
+    create_owned_dir(log_dir())
     try:
         from spend_app.local_access import protect_data_tree
 
@@ -109,9 +113,9 @@ def _normalize_data_root_key(path: Path) -> str:
     return os.path.normcase(str(resolved))
 
 
-def mutex_name() -> str:
-    """The default data root's mutex; another root (BURNRATE_DATA_ROOT) gets its own."""
-    override = os.environ.get("BURNRATE_DATA_ROOT", "").strip()
+def mutex_name(root: Path | None = None) -> str:
+    """The default data root's mutex; another root (BURNRATE_DATA_ROOT, or ``root``) gets its own."""
+    override = str(root) if root is not None else os.environ.get("BURNRATE_DATA_ROOT", "").strip()
     if not override:
         return MUTEX_NAME
     from spend_app.config import APP_DIR_NAME, local_app_data
@@ -127,11 +131,15 @@ def mutex_name() -> str:
     return f"{MUTEX_NAME}-{digest}"
 
 
+def _lock_file(name: str, folder: Path) -> Path:
+    return folder / ("service-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:12] + ".lock")
+
+
 def _acquire_lock_file(name: str):
     """The macOS/Linux stand-in for the Windows mutex: an exclusive lock on a run file."""
     import fcntl
 
-    path = run_dir() / ("service-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:12] + ".lock")
+    path = _lock_file(name, run_dir())
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+", encoding="utf-8")
     try:
@@ -174,6 +182,44 @@ def acquire_mutex(name: str = MUTEX_NAME):
         kernel32.CloseHandle(handle)
         return False
     return handle
+
+
+def is_running(root: Path | None = None) -> bool:
+    """True while a service holds the single-instance lock for ``root`` (default: this data root).
+
+    False when it cannot tell. Nothing is created: Windows opens the mutex only if it exists, and
+    elsewhere the lock file is locked and released only if a service left one.
+    """
+    name = mutex_name(root)
+    if sys.platform == "win32":
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        ctypes.set_last_error(0)
+        handle = kernel32.OpenMutexW(0x00100000, False, name)  # SYNCHRONIZE
+        if not handle:
+            # ERROR_ACCESS_DENIED: the mutex exists, held by a process this one may not open.
+            return ctypes.get_last_error() == 5
+        kernel32.CloseHandle(handle)
+        return True
+    import fcntl
+
+    folder = Path(root) / "run" if root is not None else run_dir()
+    try:
+        handle = open(_lock_file(name, folder), "r+", encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        handle.close()
+    return False
 
 
 def _is_link_or_surrogate(path: Path) -> bool:

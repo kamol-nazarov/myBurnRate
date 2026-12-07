@@ -417,7 +417,16 @@ def _main() -> int:
         help="Remove BURNRATE OS credential-store secrets and/or local data",
     )
     wipe_parser.add_argument("--credentials", action="store_true", help="Delete BURNRATE-owned OS keychain entries")
-    wipe_parser.add_argument("--data", action="store_true", help="Delete local BURNRATE database, auth key, logs, and temp WebView2 cache")
+    wipe_parser.add_argument(
+        "--data",
+        action="store_true",
+        help=(
+            "Delete the BURNRATE database, what BURNRATE keeps in its data folder (settings, auth key, "
+            "logs, run files, backups, snapshots, updates) and the temp WebView2 cache. Stop BURNRATE "
+            "first. Beside a database outside the data folder, only the database files and folders "
+            "BURNRATE created are removed; the rest is listed"
+        ),
+    )
     wipe_parser.add_argument("--yes", action="store_true", help="Confirm destructive wipe")
     desktop_parser = subparsers.add_parser(
         "desktop",
@@ -629,7 +638,6 @@ def _main() -> int:
         from spend_app.hub_update import delete_hub_owner
         return delete_hub_owner(settings.database_path, args.email, confirm=bool(args.yes))
     if args.command == "wipe":
-        import shutil
         import tempfile
         from spend_app.connection_secrets import wipe_all_credentials
 
@@ -643,40 +651,19 @@ def _main() -> int:
         if args.credentials:
             outcome["credentials"] = wipe_all_credentials(settings.database_path)
         if args.data:
-            db_path = Path(settings.database_path)
-            data_dir = db_path.parent
-            removed_paths: list[str] = []
-            for target_file in (
-                db_path,
-                Path(str(db_path) + "-wal"),
-                Path(str(db_path) + "-shm"),
-                data_dir / ".env",
-                data_dir / "native-window.json",
-            ):
-                try:
-                    if target_file.exists() and not target_file.is_symlink():
-                        target_file.unlink()
-                        removed_paths.append(target_file.name)
-                except OSError:
-                    pass
-            for sub in (".burnrate-auth", "logs", "run", "backups", "snapshots", "updates"):
-                folder = data_dir / sub
-                try:
-                    if folder.exists() and not folder.is_symlink():
-                        shutil.rmtree(folder)
-                        removed_paths.append(sub)
-                except OSError:
-                    pass
-            wv2 = Path(tempfile.gettempdir()) / "burnrate-wv2-sessions"
-            try:
-                if wv2.exists() and not wv2.is_symlink():
-                    shutil.rmtree(wv2)
-                    removed_paths.append("burnrate-wv2-sessions")
-            except OSError:
-                pass
-            outcome["data"] = {"removed": removed_paths}
+            from spend_app import service, wipe
+            from spend_app.config import default_app_dir
+
+            report = wipe.wipe_data(
+                Path(settings.database_path),
+                data_root=default_app_dir(),
+                temp_dir=Path(tempfile.gettempdir()),
+                is_running=service.is_running,
+            )
+            outcome["ok"] = report.ok
+            outcome["data"] = report.as_json(_display_path)
         print(json.dumps(outcome, indent=2))
-        return 0
+        return 0 if outcome["ok"] else 1
     if args.command == "machines":
         from spend_app.sync import list_machines, revoke_machine
 
