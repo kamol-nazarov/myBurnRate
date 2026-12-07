@@ -837,9 +837,15 @@ def _store_pending_revokes(
     3. the index is written, one entry, and that single write is what adds and removes;
     4. only then are the slots of removed entries, and the pre-0.6.21 entry, deleted.
 
-    Dying before step 3 leaves the queue holding the entries it held before, and a failed write
-    does the same and raises ``CodedError("APP-903")``. Dying after it leaves at most an
-    unlisted slot, which nothing reads and the next new entry overwrites.
+    Dying before step 3 leaves the queue holding the entries it held before, and a write
+    refused before step 3 does the same and raises ``CodedError("APP-903")``. Dying after it
+    leaves at most an unlisted slot, which nothing reads and the next new entry overwrites.
+
+    A slot is deleted only when the stored index is known not to list it. If the index write
+    itself fails, it may still have landed (the store took it and then failed to read it back),
+    so the index is read again and only slots it does not list are deleted; if it cannot be
+    read, the slots stay. A leftover slot is harmless. A listed slot that is gone would hold
+    its place in the queue for good.
 
     When there are not enough unlisted slots for the new entries, the entries being removed
     leave first, in an index write of their own, and the steps above follow. A new entry is
@@ -856,23 +862,36 @@ def _store_pending_revokes(
     removed.extend(store.discard)
     listed = list(store.slots)
     index_raw = store.index_raw
+    index_known = True  # False from the moment an index write may or may not have landed
     written: list[int] = []
 
     def _write_index(slots: list[int]) -> str | None:
+        nonlocal index_known
         if slots:
             raw = _dump_pending_json({"slots": slots, "v": 2})
             if raw != index_raw:
+                index_known = False
                 verified_vault_put(use_vault, raw, PENDING_REVOKE_VAULT_REF)
+                index_known = True
             return raw
         if index_raw is not None:
+            index_known = False
             try:
                 use_vault.delete(PENDING_REVOKE_VAULT_REF)
             except Exception:
                 if read_vault_secret(database_path, PENDING_REVOKE_VAULT_REF, vault=use_vault) is not None:
                     raise
+                return None  # gone, or still there and not answering: not known
+            index_known = True
         return None
 
     def _delete_slots(slots: list[int]) -> None:
+        if not index_known:
+            stored = read_vault_secret(database_path, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+            if stored is None:
+                return
+            still_listed = _parse_pending_index(stored)
+            slots = [slot for slot in slots if slot not in still_listed]
         for slot in slots:
             with suppress(Exception):
                 use_vault.delete(pending_revoke_slot_ref(slot))
@@ -882,6 +901,8 @@ def _store_pending_revokes(
         if removed and wanted > MAX_PENDING_REVOKES - len(listed):
             listed = [slot for slot in listed if slot not in removed]
             index_raw = _write_index(listed)
+            if not index_known:
+                raise LocationError("The pending-revoke index could not be confirmed.")
             _delete_slots(removed)
             removed = []
         free = (slot for slot in range(MAX_PENDING_REVOKES) if slot not in listed)

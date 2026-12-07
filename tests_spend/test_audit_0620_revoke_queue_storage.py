@@ -87,7 +87,11 @@ class _ProcessDied(BaseException):
 
 
 class _Vault(_InMemoryTestVault):
-    """The suite's size-limited vault, with a log of writes and switches to refuse or die at one."""
+    """The suite's size-limited vault, with a log of writes and switches to refuse or die at one.
+
+    ``read_back_fails_once`` names entries whose next write lands and whose first read after it
+    gets no answer: what a store does that took the write and then failed to confirm it.
+    """
 
     def __init__(self, store: dict[str, str] | None = None) -> None:
         super().__init__({} if store is None else store, "BURNRATE/test/d3")
@@ -95,6 +99,8 @@ class _Vault(_InMemoryTestVault):
         self.die_at: int | None = None
         self.refused: set[str] = set()
         self.unreadable: set[str] = set()
+        self.read_back_fails_once: set[str] = set()
+        self._unanswered: set[str] = set()
 
     @property
     def store(self) -> dict[str, str]:
@@ -109,9 +115,16 @@ class _Vault(_InMemoryTestVault):
         self._write("put", str(ref))
         if ref in self.refused:
             raise LocationError("The credential store refused the write.")
-        return super().put(secret, ref)
+        stored = super().put(secret, ref)
+        if ref in self.read_back_fails_once:
+            self.read_back_fails_once.discard(ref)
+            self._unanswered.add(ref)
+        return stored
 
     def get(self, ref: str) -> str:
+        if ref in self._unanswered:
+            self._unanswered.discard(ref)
+            raise LocationError("The credential store did not answer.")
         if ref in self.unreadable:
             raise LocationError("The credential store did not answer.")
         return super().get(ref)
@@ -192,6 +205,13 @@ def _unlisted_slots(vault: _Vault) -> list[str]:
     index = json.loads(vault.store.get(PENDING_REVOKE_VAULT_REF) or '{"slots": []}')
     listed = {pending_revoke_slot_ref(slot) for slot in index["slots"]}
     return [ref for ref in _slots_in_store(vault) if ref not in listed]
+
+
+def _listed_but_missing(vault: _Vault) -> list[str]:
+    """Slots the index lists that are not stored. Each would hold a place in the queue for good."""
+    index = json.loads(vault.store.get(PENDING_REVOKE_VAULT_REF) or '{"slots": []}')
+    listed = [pending_revoke_slot_ref(slot) for slot in index["slots"]]
+    return [ref for ref in listed if ref not in vault.store]
 
 
 def _iso(moment: datetime) -> str:
@@ -682,6 +702,81 @@ def test_an_old_queue_written_beside_the_new_one_is_merged_without_loss_or_repea
     assert len(_slots_in_store(vault)) == 3 and _unlisted_slots(vault) == []
 
 
+@pytest.mark.parametrize("held", [3, 40])
+def test_moving_an_old_queue_survives_an_index_write_that_cannot_be_read_back(
+    held: int,
+) -> None:
+    """3 is the most Windows could hold; 40 is more than half the queue, as other systems could."""
+    vault = _Vault()
+    old = [_stored_by_0620(n, machine=bool(n % 2)) for n in range(held)]
+    vault.store[LEGACY_PENDING_REVOKE_VAULT_REF] = _blob(old)
+    vault.read_back_fails_once.add(PENDING_REVOKE_VAULT_REF)
+
+    # The first use after an upgrade is the retry pass. It carries on when the move reports a
+    # failure, and the hub is unreachable here, so every entry has to still be there afterwards.
+    assert (
+        flush_pending_revokes(None, HUB, vault=vault, client=_Hub({}), now=T0) is False
+    )
+
+    assert _listed_but_missing(vault) == []
+    assert _queued(None, vault) == _fps(old)
+    after = _restart(vault)
+    later = T0 + timedelta(hours=1)
+    assert (
+        flush_pending_revokes(None, HUB, vault=after, client=_Hub({}), now=later)
+        is False
+    )
+    assert _queued(None, after) == _fps(old)
+    assert LEGACY_PENDING_REVOKE_VAULT_REF not in _refs(after)
+    assert len(_slots_in_store(after)) == held
+    assert _listed_but_missing(after) == [] and _unlisted_slots(after) == []
+
+    # Every other place in the queue can still be used.
+    rest = [_owner_entry(1000 + n) for n in range(MAX_PENDING_REVOKES - held)]
+    for entry in rest:
+        enqueue_pending_revokes(
+            None, [entry], vault=after, allow_flush_on_overflow=False
+        )
+    assert _queued(None, after) == sorted(_fps(old) + _fps(rest))
+
+
+@pytest.mark.parametrize("refused", ["a slot", "the index"])
+def test_a_refused_write_while_moving_an_old_queue_leaves_every_entry_readable(
+    tmp_path: Path, refused: str
+) -> None:
+    db_path = tmp_path / "refused_move.db"
+    initialize(db_path)
+    vault = _Vault()
+    old = [
+        _stored_by_0620(1, machine=True),
+        _stored_by_0620(2),
+        _stored_by_0620(3, retried=True),
+    ]
+    vault.put(_blob(old), LEGACY_PENDING_REVOKE_VAULT_REF)
+    vault.refused.add(
+        pending_revoke_slot_ref(1) if refused == "a slot" else PENDING_REVOKE_VAULT_REF
+    )
+
+    _convert(db_path, vault)  # the move is refused; the change that asked for it is not
+
+    assert [_public(entry) for entry in read_pending_revokes(db_path, vault=vault)] == [
+        _public(e) for e in old
+    ]
+    assert LEGACY_PENDING_REVOKE_VAULT_REF in _refs(vault)
+    assert PENDING_REVOKE_VAULT_REF not in _refs(vault)
+    assert _listed_but_missing(vault) == []
+
+    vault.refused.clear()
+    _convert(db_path, vault)
+
+    assert [_public(entry) for entry in read_pending_revokes(db_path, vault=vault)] == [
+        _public(e) for e in old
+    ]
+    assert LEGACY_PENDING_REVOKE_VAULT_REF not in _refs(vault)
+    assert len(_slots_in_store(vault)) == len(old)
+    assert _listed_but_missing(vault) == [] and _unlisted_slots(vault) == []
+
+
 def test_an_old_queue_that_does_not_fit_yet_waits_untouched(tmp_path: Path) -> None:
     db_path = tmp_path / "wait.db"
     initialize(db_path)
@@ -1114,6 +1209,65 @@ def test_an_entry_the_store_fails_to_return_once_is_not_dropped(tmp_path: Path) 
     assert len(_slots_in_store(vault)) == 3 and _unlisted_slots(vault) == []
 
 
+def test_an_index_write_that_lands_but_cannot_be_read_back_costs_no_place_in_the_queue() -> (
+    None
+):
+    vault = _Vault()
+    older = [_machine_entry(1), _owner_entry(1)]
+    enqueue_pending_revokes(None, older, vault=vault, allow_flush_on_overflow=False)
+    new = [_machine_entry(2), _owner_entry(2)]
+    vault.read_back_fails_once.add(PENDING_REVOKE_VAULT_REF)
+
+    with pytest.raises(CodedError) as failure:
+        enqueue_pending_revokes(None, new, vault=vault, allow_flush_on_overflow=False)
+
+    assert failure.value.code == "APP-903"
+    # The index did land, so the slots it lists were left alone: nothing listed is missing.
+    assert _listed_but_missing(vault) == []
+    assert _queued(None, vault) == _fps(older + new)
+
+    rest = [
+        _owner_entry(100 + n) for n in range(MAX_PENDING_REVOKES - len(older + new))
+    ]
+    for entry in rest:
+        enqueue_pending_revokes(
+            None, [entry], vault=vault, allow_flush_on_overflow=False
+        )
+    assert pending_revoke_count(None, vault=vault) == MAX_PENDING_REVOKES
+    assert _queued(None, vault) == _fps(older + new + rest)
+    assert _listed_but_missing(vault) == [] and _unlisted_slots(vault) == []
+
+
+def test_a_listed_slot_that_holds_no_entry_or_repeats_one_is_cleared_on_the_next_change() -> (
+    None
+):
+    vault = _Vault()
+    kept = _owner_entry(1)
+    enqueue_pending_revokes(
+        None,
+        [kept, _owner_entry(2), _owner_entry(3), _owner_entry(4)],
+        vault=vault,
+        allow_flush_on_overflow=False,
+    )
+    vault.store[pending_revoke_slot_ref(1)] = "not a queue entry"
+    vault.store[pending_revoke_slot_ref(2)] = json.dumps(
+        {"kind": "owner_logout", "hubUrl": HUB}
+    )
+    vault.store[pending_revoke_slot_ref(3)] = vault.store[pending_revoke_slot_ref(0)]
+
+    assert _queued(None, vault) == _fps([kept])
+    enqueue_pending_revokes(
+        None, [_owner_entry(5)], vault=vault, allow_flush_on_overflow=False
+    )
+
+    assert _queued(None, vault) == _fps([kept, _owner_entry(5)])
+    assert _slots_in_store(vault) == [
+        pending_revoke_slot_ref(0),
+        pending_revoke_slot_ref(4),
+    ]
+    assert _listed_but_missing(vault) == [] and _unlisted_slots(vault) == []
+
+
 # -- expired entries -----------------------------------------------------------------------------
 
 
@@ -1252,6 +1406,40 @@ def test_an_entry_with_no_readable_queue_time_is_never_treated_as_expired(
         is False
     )
     assert _queued(None, vault) == _fps([undated])
+
+
+def test_queuing_a_new_entry_drops_an_expired_one_and_keeps_a_younger_one(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vault = _Vault()
+    today = datetime.now(UTC)
+    expired = _owner_entry(
+        1, createdAt=_iso(today - PENDING_REVOKE_MAX_AGE - timedelta(days=1))
+    )
+    younger = _owner_entry(
+        2, createdAt=_iso(today - PENDING_REVOKE_MAX_AGE + timedelta(days=1))
+    )
+    enqueue_pending_revokes(
+        None, [expired, younger], vault=vault, allow_flush_on_overflow=False
+    )
+    assert _queued(None, vault) == _fps([expired, younger])
+
+    caplog.set_level(logging.WARNING, logger="spend_app.connection_secrets")
+    enqueue_pending_revokes(
+        None, [_owner_entry(3)], vault=vault, allow_flush_on_overflow=False
+    )
+
+    assert _queued(None, vault) == _fps([younger, _owner_entry(3)])
+    assert len(_slots_in_store(vault)) == 2
+    assert _listed_but_missing(vault) == [] and _unlisted_slots(vault) == []
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "expired" in record.getMessage()
+    ]
+    assert lines == [
+        "Dropped 1 pending credential revocation(s) queued more than 210 days ago: their tokens have expired"
+    ]
 
 
 # -- clearing --------------------------------------------------------------------------------------
