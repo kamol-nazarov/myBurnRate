@@ -501,13 +501,24 @@ def _confined_child(path, base):
     return resolved
 
 
-def source_file_entries(root, suffix, budget=100000, *, skip_dirs=frozenset()):
+def source_file_entries(root, suffix, budget=100000, *, skip_dirs=frozenset(), unreadable=None, newest_first=False):
     """Yield ``(path, stat_result_or_none)`` inside ``root`` without re-resolving every file.
 
     ``confined(base, root)`` verifies the approved root and its ancestors once;
     ``_entry_kind`` rejects every symlink and Windows reparse point/junction at
     every directory and file step (fail-closed); opening any file still runs
     full ``confined`` verification.
+
+    A sub-folder deleted after its parent was listed is skipped. A sub-folder that
+    cannot be listed for any other reason is skipped only for a caller that passes
+    a list as ``unreadable``: the kind of problem (``permission_denied`` or
+    ``unavailable``, never the path) is appended to it, so the caller can report a
+    partial pass. Without the list that error is raised, as it always is for the
+    root itself.
+
+    ``newest_first`` visits the sub-folders of each folder in descending name
+    order, which is newest first for dated folders, so a reader that only wants
+    recent files can keep what it has when ``budget`` runs out.
     """
     base = confined(Path(root), root)
     if base.is_file():
@@ -526,7 +537,17 @@ def source_file_entries(root, suffix, budget=100000, *, skip_dirs=frozenset()):
         except OSError as exc:
             if _long_path_error(exc, directory):
                 continue
-            raise
+            if directory is base:
+                raise
+            if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                # Deleted since its parent was listed: nothing is left there to read.
+                # Windows reports this as a path error and already skipped it above.
+                continue
+            if unreadable is None:
+                raise
+            unreadable.append("permission_denied" if isinstance(exc, PermissionError) else "unavailable")
+            continue
+        first_child = len(stack)
         with scan as entries:
             for entry in entries:
                 visited += 1
@@ -554,10 +575,13 @@ def source_file_entries(root, suffix, budget=100000, *, skip_dirs=frozenset()):
                         except OSError:
                             info = None
                         yield entry_path, info
+        if newest_first:
+            # The stack is popped from its end, so the highest name goes last.
+            stack[first_child:] = sorted(stack[first_child:], key=lambda path: path.name)
 
 
-def source_files(root, suffix, budget=100000):
-    for path, _info in source_file_entries(root, suffix, budget=budget):
+def source_files(root, suffix, budget=100000, *, unreadable=None):
+    for path, _info in source_file_entries(root, suffix, budget=budget, unreadable=unreadable):
         yield path
 
 
@@ -672,7 +696,8 @@ def _walk_pattern_files(pattern: str, *, skip_dirs=frozenset()) -> list[str] | N
     return found
 
 
-def adapter_files(pattern, *, skip_dirs=frozenset()):
+def adapter_files(pattern, *, skip_dirs=frozenset(), unreadable=None):
+    """Files matching ``pattern``. ``unreadable`` goes to the scan of an approved root (``source_file_entries``)."""
     root = APPROVED_ROOT.get()
     if not root:
         if skip_dirs:
@@ -687,7 +712,7 @@ def adapter_files(pattern, *, skip_dirs=frozenset()):
         if relative is None:
             return []
         patterns = relative
-    return [str(p) for p, _info in source_file_entries(root, patterns, skip_dirs=skip_dirs)]
+    return [str(p) for p, _info in source_file_entries(root, patterns, skip_dirs=skip_dirs, unreadable=unreadable)]
 
 
 def transcript_patterns(source, root, fallback="**/*.jsonl"):
@@ -739,11 +764,14 @@ class Inspector:
                 patterns = ["cli/db/db.sqlite", "projects/**/*.jsonl"] if Path(path).name == ".zcode" else ["**/*.jsonl"]
             found = 0
             usable = False
+            # These collectors report a folder they could not list as a partial pass,
+            # so the check before each pass must not fail on one either.
+            unreadable = [] if source in {"claude_local", "codex_local", "muse_local"} else None
             if source == "grok_local":
                 from spend_app.adapters.grok_native import files
                 candidates = files(path, budget=256)
             else:
-                candidates = source_files(path, patterns, budget=256)
+                candidates = source_files(path, patterns, budget=256, unreadable=unreadable)
             for file in candidates:
                 if found >= 3:
                     break
@@ -810,6 +838,9 @@ class Inspector:
                         raise LocationError("The sample is not a supported usage log.")
                 if found >= 3:
                     break
+            if not found and unreadable:
+                # Nothing could be sampled and a folder was skipped: that is not "readable".
+                raise PermissionError() if "permission_denied" in unreadable else OSError()
             return {"state": "readable", "usableSample": bool(usable), "patterns": patterns, "detail": ("Verified readable." if usable else "Verified readable; no usable history in the bounded sample. You can connect and wait for activity.") + (" Approved subroots: " + ", ".join(p.split("/")[0] for p in patterns) if len(patterns) > 1 else "")}
         except SampleLimit:
             return {"state": "readable", "usableSample": None, "sampleLimited": True, "detail": "The bounded sample was exhausted. History and full source shape remain unverified; collection will report its own result."}

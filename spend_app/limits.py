@@ -547,6 +547,8 @@ def _codex_limits(root: Path | None = None, key: str = "codex") -> dict:
     name = _codex_profile_name(key)
     missing = {"key": key, "name": name, "status": "unavailable", "windows": [],
                "detail": "No verified main Codex weekly snapshot in the bounded local sample. Alternate and unidentified pools are excluded."}
+    unavailable = {**missing, "detail": "Codex quota source is unavailable, outside its approved scope, or contains conflicting observations. Check the configured location."}
+    unreadable: list[str] = []
     try:
         resolved_root = raw_root.resolve(strict=True)
         if custom_root:
@@ -568,9 +570,17 @@ def _codex_limits(root: Path | None = None, key: str = "codex") -> dict:
         now_ts = now.timestamp()
         if _cp.source_files is _DEFAULT_CP_SOURCE_FILES:
             entries = []
-            for path, info in _cp.source_file_entries(resolved_root, "**/*.jsonl", budget=5000):
-                st = info if info is not None else stat_path(path)
-                entries.append((path, st.st_size, st.st_mtime_ns))
+            try:
+                # Newest dated folders first, passing over a folder that cannot be listed.
+                # A tree with more entries than the budget is read up to it and no further,
+                # so what a poll leaves out is the oldest folders, never the newest.
+                for path, info in _cp.source_file_entries(
+                    resolved_root, "**/*.jsonl", budget=5000, unreadable=unreadable, newest_first=True
+                ):
+                    st = info if info is not None else stat_path(path)
+                    entries.append((path, st.st_size, st.st_mtime_ns))
+            except _cp.SampleLimit:
+                pass
             entries.sort(key=lambda item: item[2], reverse=True)
             for path, size, mtime_ns in entries[:40]:
                 cache_key = os.path.normcase(os.fspath(path))
@@ -598,9 +608,10 @@ def _codex_limits(root: Path | None = None, key: str = "codex") -> dict:
                 row = _tail_rate_limit(confined(path, resolved_root), now=now)
                 latest = newest(latest, row)
     except (OSError, LocationError, ValueError):
-        return {**missing, "detail": "Codex quota source is unavailable, outside its approved scope, exceeds the bounded inspection budget, or contains conflicting observations. Check the configured location."}
+        return unavailable
     if latest is None:
-        return missing
+        # No reading, and part of the tree could not be listed: say the source is unavailable.
+        return unavailable if unreadable else missing
     observed, limits = latest
     if limits.get("ambiguous"):
         return {**missing, "detail": "Conflicting main-pool observations at the newest timestamp; wait for a fresh snapshot."}
