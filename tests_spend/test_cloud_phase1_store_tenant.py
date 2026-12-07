@@ -47,7 +47,7 @@ def test_registration_otp_lifecycle_and_duplicate_silence(tmp_path: Path) -> Non
             store.verify_registration("alice@example.com", bad, now=t0 + timedelta(minutes=1))
         assert bad_exc.value.status_code == 401
 
-    # Even the real code is now dead because the pending row was purged on attempt 5
+    # Even the real code is now dead because attempt 5 used up the code's guesses
     with pytest.raises(CloudAuthError):
         store.verify_registration("alice@example.com", code, now=t0 + timedelta(minutes=1))
 

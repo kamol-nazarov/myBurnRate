@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
 import secrets
 import sqlite3
@@ -29,6 +30,11 @@ SESSION_ABSOLUTE_DAYS = 90
 MACHINE_DAYS = 90
 OTP_TTL_MINUTES = 15
 OTP_MAX_ATTEMPTS = 5
+# Password-reset limits for one account over a rolling hour and day, whatever address asks.
+RESET_CODES_PER_HOUR = 5
+RESET_CODES_PER_DAY = 10
+RESET_FAILURES_PER_HOUR = 10
+RESET_FAILURES_PER_DAY = 20
 PENDING_PURGE_HOURS = 24
 PAIRING_TTL_SECONDS = 300
 PAIRING_MAX_ACTIVE = 3
@@ -39,11 +45,19 @@ _MACHINE_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 
 
 class CloudAuthError(Exception):
-    def __init__(self, code: str, message: str, *, status_code: int = 400) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int = 400,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,11 @@ def _parse(value: str | None) -> datetime | None:
         return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def _is_live(expires_at: str | None, moment_now: datetime) -> bool:
+    expires = _parse(expires_at)
+    return expires is not None and moment_now < expires
 
 
 def _sha256(value: str) -> str:
@@ -163,28 +182,32 @@ def _verify_otp_row(
     row: sqlite3.Row,
     clean_code: str,
     moment_now: datetime,
-    delete_on_done: bool,
+    delete_when_expired: bool,
     expired_message: str,
     invalid_message: str,
 ) -> CloudAuthError | None:
+    """Check a 6-digit code against its row and count a wrong guess.
+
+    Without ``delete_when_expired`` (``email_otps``) a row is marked consumed once it expires or
+    runs out of guesses. With it (pending registrations) an expired row is deleted, but one that
+    only ran out of guesses is kept: the row is what reserves the email for the password that
+    staged it, and wrong guesses from anyone must not free the email for a different password.
+    """
     stamp_now = _stamp(moment_now)
-    expires = _parse(row["expires_at"])
-    if expires is None or moment_now >= expires or int(row["attempts"]) >= OTP_MAX_ATTEMPTS:
-        if delete_on_done:
-            conn.execute(f"DELETE FROM {table} WHERE {key_col}=?", (key_val,))
-        else:
+    expired = not _is_live(row["expires_at"], moment_now)
+    if expired or int(row["attempts"]) >= OTP_MAX_ATTEMPTS:
+        if not delete_when_expired:
             conn.execute(f"UPDATE {table} SET consumed_at=? WHERE {key_col}=?", (stamp_now, key_val))
+        elif expired:
+            conn.execute(f"DELETE FROM {table} WHERE {key_col}=?", (key_val,))
         return CloudAuthError("AUTH-108", expired_message, status_code=401)
     if not hmac.compare_digest(_sha256(clean_code), row["code_hash"]):
         new_attempts = int(row["attempts"]) + 1
-        if new_attempts >= OTP_MAX_ATTEMPTS:
-            if delete_on_done:
-                conn.execute(f"DELETE FROM {table} WHERE {key_col}=?", (key_val,))
-            else:
-                conn.execute(
-                    f"UPDATE {table} SET attempts=?, consumed_at=? WHERE {key_col}=?",
-                    (new_attempts, stamp_now, key_val),
-                )
+        if new_attempts >= OTP_MAX_ATTEMPTS and not delete_when_expired:
+            conn.execute(
+                f"UPDATE {table} SET attempts=?, consumed_at=? WHERE {key_col}=?",
+                (new_attempts, stamp_now, key_val),
+            )
         else:
             conn.execute(f"UPDATE {table} SET attempts=? WHERE {key_col}=?", (new_attempts, key_val))
         return CloudAuthError("AUTH-108", invalid_message, status_code=401)
@@ -532,14 +555,34 @@ class CloudAuthStore:
         client_ip: str | None = None,
         now: datetime | None = None,
     ) -> tuple[str, str | None]:
-        """Stage a pending registration and return ``('pending', otp)`` or ``('existing', None)``."""
+        """Stage a pending registration and return ``('pending', otp)`` or ``('existing', None)``.
+
+        An unexpired pending registration reserves its email for the password that staged it.
+        Asking again with that password issues a fresh code; any other password is refused with
+        AUTH-102 until the pending registration expires, so a second request can never choose
+        the password of an account that the first requester goes on to verify.
+        """
         clean_email = normalize_email(email)
         if clean_email is None:
             raise CloudAuthError("AUTH-106", "Enter a valid email address.", status_code=422)
         _validate_new_password(password)
         moment_now = _moment(now)
-        salt_hex, hash_hex = _hash_password(password, iterations=PBKDF2_ITERATIONS)
+        # Hash with the pending row's salt when there is one. The single KDF run, still outside
+        # the write transaction, then also tells a repeat of the same sign-up from another password.
+        with self._connect(write=False) as conn:
+            pending = conn.execute(
+                "SELECT salt, iterations, expires_at FROM pending_registrations WHERE email=?", (clean_email,)
+            ).fetchone()
+        pending_salt = None
+        if (
+            pending is not None
+            and _is_live(pending["expires_at"], moment_now)
+            and int(pending["iterations"]) == PBKDF2_ITERATIONS
+        ):
+            pending_salt = pending["salt"]
+        salt_hex, hash_hex = _hash_password(password, pending_salt, PBKDF2_ITERATIONS)
         code = _new_otp()
+        rejection: CloudAuthError | None = None
 
         with self._connect(write=True) as conn:
             # Opportunistically purge stale unverified rows
@@ -560,35 +603,66 @@ class CloudAuthStore:
                     now=moment_now,
                 )
                 return "existing", None
-            conn.execute(
-                "INSERT INTO pending_registrations(email,password_hash,salt,iterations,code_hash,"
-                "attempts,expires_at,purge_at,created_ip,created_at) VALUES(?,?,?,?,?,0,?,?,?,?) "
-                "ON CONFLICT(email) DO UPDATE SET password_hash=excluded.password_hash, salt=excluded.salt, "
-                "iterations=excluded.iterations, code_hash=excluded.code_hash, attempts=0, "
-                "expires_at=excluded.expires_at, purge_at=excluded.purge_at, "
-                "created_ip=excluded.created_ip, created_at=excluded.created_at",
-                (
-                    clean_email,
-                    hash_hex,
-                    salt_hex,
-                    PBKDF2_ITERATIONS,
-                    _sha256(code),
-                    _stamp(moment_now + timedelta(minutes=OTP_TTL_MINUTES)),
-                    _stamp(moment_now + timedelta(hours=PENDING_PURGE_HOURS)),
-                    client_ip,
-                    _stamp(moment_now),
-                ),
-            )
-            self._audit(
-                conn,
-                user_id=None,
-                actor_type="unauthenticated",
-                actor_id=None,
-                action="account.register_start",
-                target=_sha256(clean_email)[:16],
-                source=client_ip,
-                now=moment_now,
-            )
+            held = conn.execute(
+                "SELECT password_hash, salt, expires_at FROM pending_registrations WHERE email=?", (clean_email,)
+            ).fetchone()
+            held_until = _parse(held["expires_at"]) if held is not None else None
+            if (
+                held is not None
+                and held_until is not None
+                and moment_now < held_until
+                and not (held["salt"] == salt_hex and hmac.compare_digest(held["password_hash"], hash_hex))
+            ):
+                self._audit(
+                    conn,
+                    user_id=None,
+                    actor_type="unauthenticated",
+                    actor_id=None,
+                    action="account.register_conflict",
+                    target=_sha256(clean_email)[:16],
+                    outcome="ignored",
+                    source=client_ip,
+                    now=moment_now,
+                )
+                rejection = CloudAuthError(
+                    "AUTH-102",
+                    "A sign-up for this email is already waiting to be verified. Try again once it has expired.",
+                    status_code=429,
+                    retry_after=max(1, math.ceil((held_until - moment_now).total_seconds())),
+                )
+            else:
+                # A new sign-up, a replacement for an expired one, or the same password asking again.
+                conn.execute(
+                    "INSERT INTO pending_registrations(email,password_hash,salt,iterations,code_hash,"
+                    "attempts,expires_at,purge_at,created_ip,created_at) VALUES(?,?,?,?,?,0,?,?,?,?) "
+                    "ON CONFLICT(email) DO UPDATE SET password_hash=excluded.password_hash, salt=excluded.salt, "
+                    "iterations=excluded.iterations, code_hash=excluded.code_hash, attempts=0, "
+                    "expires_at=excluded.expires_at, purge_at=excluded.purge_at, "
+                    "created_ip=excluded.created_ip, created_at=excluded.created_at",
+                    (
+                        clean_email,
+                        hash_hex,
+                        salt_hex,
+                        PBKDF2_ITERATIONS,
+                        _sha256(code),
+                        _stamp(moment_now + timedelta(minutes=OTP_TTL_MINUTES)),
+                        _stamp(moment_now + timedelta(hours=PENDING_PURGE_HOURS)),
+                        client_ip,
+                        _stamp(moment_now),
+                    ),
+                )
+                self._audit(
+                    conn,
+                    user_id=None,
+                    actor_type="unauthenticated",
+                    actor_id=None,
+                    action="account.register_start",
+                    target=_sha256(clean_email)[:16],
+                    source=client_ip,
+                    now=moment_now,
+                )
+        if rejection is not None:
+            raise rejection
         return "pending", code
 
     def verify_registration(
@@ -624,7 +698,7 @@ class CloudAuthStore:
                     row=row,
                     clean_code=clean_code,
                     moment_now=moment_now,
-                    delete_on_done=True,
+                    delete_when_expired=True,
                     expired_message="Verification code expired. Request a new code.",
                     invalid_message="Invalid or expired verification code.",
                 )
@@ -703,18 +777,38 @@ class CloudAuthStore:
             _verify_password("invalid", "00" * 16, "00" * 32, PBKDF2_ITERATIONS)
             raise CloudAuthError("AUTH-101", "Invalid email or password.", status_code=401)
         moment_now = _moment(now)
+        # Check the password before taking the write lock. The KDF is slow on purpose, and holding
+        # the lock across it would queue every other account write behind each sign-in attempt.
+        with self._connect(write=False) as conn:
+            known = conn.execute(
+                "SELECT id, password_hash, salt, iterations FROM users WHERE email=? AND status='active'",
+                (clean_email,),
+            ).fetchone()
+        if known is None:
+            ok = False
+            _verify_password(password, "00" * 16, "00" * 32, PBKDF2_ITERATIONS)
+        else:
+            ok = _verify_password(password, known["salt"], known["password_hash"], int(known["iterations"]))
         rejection: CloudAuthError | None = None
         result: dict | None = None
+        # The write transaction only records the outcome. An unknown email opens it as well, so
+        # both kinds of failed sign-in still wait on the same lock.
         with self._connect(write=True) as conn:
-            row = conn.execute(
-                "SELECT * FROM users WHERE email=? AND status='active'", (clean_email,)
-            ).fetchone()
-            if row is None:
-                _verify_password(password, "00" * 16, "00" * 32, PBKDF2_ITERATIONS)
+            row = None
+            if known is not None:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE id=? AND email=? AND status='active'", (known["id"], clean_email)
+                ).fetchone()
+            if known is None or row is None:
                 rejection = CloudAuthError("AUTH-101", "Invalid email or password.", status_code=401)
             else:
-                ok = _verify_password(password, row["salt"], row["password_hash"], int(row["iterations"]))
-                if not ok:
+                # A match against a hash that was replaced while the KDF ran no longer counts.
+                unchanged = (row["password_hash"], row["salt"], int(row["iterations"])) == (
+                    known["password_hash"],
+                    known["salt"],
+                    int(known["iterations"]),
+                )
+                if not (ok and unchanged):
                     self._audit(
                         conn,
                         user_id=row["id"],
@@ -1267,6 +1361,40 @@ class CloudAuthStore:
 
     # -- Password Reset, Password Change, Email Change, Account Deletion --------
 
+    def _password_reset_caps(
+        self, conn: sqlite3.Connection, user_id: str, moment_now: datetime
+    ) -> tuple[bool, bool]:
+        """Return ``(codes_capped, failures_capped)`` for an account's rolling hour and day.
+
+        The counts come from the account's own ``email_otps`` rows, so they do not depend on who
+        asks or from where, they survive a restart, and a new code does not clear them. A wrong
+        guess is dated by the code it was made against, which is at most ``OTP_TTL_MINUTES`` old.
+        """
+        hour_ago = moment_now - timedelta(hours=1)
+        day_ago = moment_now - timedelta(days=1)
+        # Stamps drop a zero microsecond part, so as text they only sort to the whole second:
+        # read one second wide and apply the exact cut-off below.
+        rows = conn.execute(
+            "SELECT created_at, attempts FROM email_otps "
+            "WHERE user_id=? AND purpose='password_reset' AND created_at >= ?",
+            (user_id, _stamp(day_ago - timedelta(seconds=1))),
+        ).fetchall()
+        codes_hour = codes_day = failures_hour = failures_day = 0
+        for row in rows:
+            created = _parse(row["created_at"])
+            if created is None or created <= day_ago:
+                continue
+            attempts = int(row["attempts"])
+            codes_day += 1
+            failures_day += attempts
+            if created > hour_ago:
+                codes_hour += 1
+                failures_hour += attempts
+        return (
+            codes_hour >= RESET_CODES_PER_HOUR or codes_day >= RESET_CODES_PER_DAY,
+            failures_hour >= RESET_FAILURES_PER_HOUR or failures_day >= RESET_FAILURES_PER_DAY,
+        )
+
     def request_password_reset(
         self,
         email: str,
@@ -1285,6 +1413,21 @@ class CloudAuthStore:
             if user is None:
                 return None, None
             uid = user["id"]
+            # At either cap the caller gets the answer an unknown email gets, so the limit does
+            # not reveal the account. No code is issued while confirmations are locked either.
+            if any(self._password_reset_caps(conn, uid, moment_now)):
+                self._audit(
+                    conn,
+                    user_id=uid,
+                    actor_type="unauthenticated",
+                    actor_id=None,
+                    action="account.password_reset_request",
+                    target=uid,
+                    outcome="throttled",
+                    source=client_ip,
+                    now=moment_now,
+                )
+                return None, None
             # Invalidate prior unconsumed password_reset codes for this user
             conn.execute(
                 "UPDATE email_otps SET consumed_at=? WHERE user_id=? AND purpose='password_reset' AND consumed_at IS NULL",
@@ -1344,12 +1487,15 @@ class CloudAuthStore:
                 rejection = CloudAuthError("AUTH-108", "Invalid or expired reset code.", status_code=401)
             else:
                 uid = user["id"]
+                # Past the account's failure cap no code is checked at all, right or wrong, and
+                # the answer is the one a wrong code gets.
+                _, failures_capped = self._password_reset_caps(conn, uid, moment_now)
                 otp = conn.execute(
                     "SELECT * FROM email_otps WHERE user_id=? AND purpose='password_reset' AND consumed_at IS NULL "
                     "ORDER BY created_at DESC LIMIT 1",
                     (uid,),
                 ).fetchone()
-                if otp is None:
+                if otp is None or failures_capped:
                     rejection = CloudAuthError("AUTH-108", "Invalid or expired reset code.", status_code=401)
                 else:
                     rejection = _verify_otp_row(
@@ -1360,7 +1506,7 @@ class CloudAuthStore:
                         row=otp,
                         clean_code=clean_code,
                         moment_now=moment_now,
-                        delete_on_done=False,
+                        delete_when_expired=False,
                         expired_message="Reset code expired. Request a new code.",
                         invalid_message="Invalid or expired reset code.",
                     )
@@ -1576,7 +1722,7 @@ class CloudAuthStore:
                         row=otp,
                         clean_code=clean_code,
                         moment_now=moment_now,
-                        delete_on_done=False,
+                        delete_when_expired=False,
                         expired_message="Verification code expired.",
                         invalid_message="Invalid or expired verification code.",
                     )

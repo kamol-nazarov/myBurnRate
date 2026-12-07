@@ -1,6 +1,7 @@
 """Cloud authentication, registration OTP, pairing, password reset, email change, and account deletion routes."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 from datetime import UTC, datetime
@@ -13,7 +14,15 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from spend_app.auth_throttle import Throttle
-from spend_app.cloud.auth_store import CloudAuthError, CloudAuthStore, CloudPrincipal
+from spend_app.cloud.auth_store import (
+    RESET_CODES_PER_DAY,
+    RESET_CODES_PER_HOUR,
+    RESET_FAILURES_PER_DAY,
+    RESET_FAILURES_PER_HOUR,
+    CloudAuthError,
+    CloudAuthStore,
+    CloudPrincipal,
+)
 from spend_app.cloud.email_sender import (
     EmailDeliveryError,
     EmailSender,
@@ -36,6 +45,35 @@ from spend_app.sync import _read_state, _write_state
 
 LOGGER = logging.getLogger("burnrate.cloud")
 _MAX_AUTH_BODY_BYTES = 65536
+LOGIN_ATTEMPTS_PER_ADDRESS = 30  # per 15 minutes, whatever email each attempt names
+
+
+class _HourDayCap:
+    """Counts events for a key against an hourly and a daily cap, in memory like ``Throttle``."""
+
+    def __init__(self, *, per_hour: int, per_day: int) -> None:
+        self._throttles = (
+            Throttle(window=60 * 60, max_failures=per_hour, lockout=60 * 60),
+            Throttle(window=24 * 60 * 60, max_failures=per_day, lockout=24 * 60 * 60),
+        )
+
+    def retry_after(self, key: str) -> int:
+        return max(throttle.retry_after(key) for throttle in self._throttles)
+
+    def hit(self, key: str) -> int:
+        """Count one event and return the retry-after seconds (0 while under both caps)."""
+        return max(throttle.fail(key) for throttle in self._throttles)
+
+
+def _address_bucket(ip: str) -> str:
+    """One bucket per IPv4 address or IPv6 /64, since one IPv6 client can use its whole /64."""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(address, ipaddress.IPv6Address):
+        return str(ipaddress.IPv6Network((int(address) >> 64 << 64, 64)))
+    return str(address)
 
 
 def _mirror_machine_to_tenant_db(
@@ -126,9 +164,12 @@ async def _parse_cloud_json(request: Request, *, max_bytes: int = _MAX_AUTH_BODY
 
 
 def _cloud_error_response(exc: CloudAuthError) -> JSONResponse:
-    payload = error_payload(exc.code, include_message=True)
+    payload = error_payload(exc.code, retry_after=exc.retry_after, include_message=True)
     payload["error"]["detail"] = exc.message
-    return JSONResponse(payload, status_code=exc.status_code, headers={"Cache-Control": "no-store"})
+    headers = {"Cache-Control": "no-store"}
+    if exc.retry_after:
+        headers["Retry-After"] = str(exc.retry_after)
+    return JSONResponse(payload, status_code=exc.status_code, headers=headers)
 
 
 def cloud_auth_router(
@@ -144,8 +185,17 @@ def cloud_auth_router(
     register_email_throttle = Throttle(window=15 * 60, max_failures=5, lockout=15 * 60)
     otp_throttle = Throttle(window=15 * 60, max_failures=10, lockout=15 * 60)
     login_throttle = Throttle(window=15 * 60, max_failures=5, lockout=15 * 60)
+    # Every sign-in attempt costs a password hash, so each address gets a budget of them that
+    # does not depend on which email it names or on whether the attempt succeeds.
+    login_address_throttle = Throttle(window=15 * 60, max_failures=LOGIN_ATTEMPTS_PER_ADDRESS, lockout=15 * 60)
     pair_throttle = Throttle(window=15 * 60, max_failures=10, lockout=15 * 60)
     reset_throttle = Throttle(window=15 * 60, max_failures=5, lockout=15 * 60)
+    # Password-reset limits per email address, whatever the client address. They count the same
+    # way for an address with no account, so a 429 here says nothing about whether one exists.
+    # CloudAuthStore enforces the same caps per account from auth.db, where a restart cannot
+    # clear them, and answers there like an unknown email.
+    reset_request_caps = _HourDayCap(per_hour=RESET_CODES_PER_HOUR, per_day=RESET_CODES_PER_DAY)
+    reset_failure_caps = _HourDayCap(per_hour=RESET_FAILURES_PER_HOUR, per_day=RESET_FAILURES_PER_DAY)
 
     def _require_owner(request: Request, *, sensitive: bool = False) -> CloudPrincipal:
         principal: CloudPrincipal = request.state.principal
@@ -254,6 +304,9 @@ def cloud_auth_router(
     @router.post("/api/cloud/login")
     async def cloud_login(request: Request):
         ip = resolve_client_ip(request)
+        address = _address_bucket(ip)
+        if wait := login_address_throttle.retry_after(address):
+            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
         try:
             body = await _parse_cloud_json(request)
         except CloudAuthError as exc:
@@ -264,6 +317,7 @@ def cloud_auth_router(
         tkey = f"{ip}|{clean_email}"
         if wait := login_throttle.retry_after(tkey):
             return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+        login_address_throttle.fail(address)
 
         password = str(body.get("password") or "")
         computer_name = str(body.get("computerName") or "Connected Computer")
@@ -394,10 +448,17 @@ def cloud_auth_router(
             return _cloud_error_response(exc)
 
         raw_email = str(body.get("email") or "")
-        clean_email = normalize_email(raw_email) or raw_email.strip().lower()
+        email_key = normalize_email(raw_email)
+        clean_email = email_key or raw_email.strip().lower()
         tkey = f"{ip}|{clean_email}"
         if wait := reset_throttle.retry_after(tkey):
             return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+        if email_key is not None:
+            # No new code while confirmations for this email are locked: it could not be used.
+            wait = max(reset_request_caps.retry_after(email_key), reset_failure_caps.retry_after(email_key))
+            if wait:
+                return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            reset_request_caps.hit(email_key)
         reset_throttle.fail(tkey)
 
         uid, code = await run_in_threadpool(
@@ -431,9 +492,12 @@ def cloud_auth_router(
             return _cloud_error_response(exc)
 
         raw_email = str(body.get("email") or "")
-        clean_email = normalize_email(raw_email) or raw_email.strip().lower()
+        email_key = normalize_email(raw_email)
+        clean_email = email_key or raw_email.strip().lower()
         tkey = f"{ip}|{clean_email}"
         if wait := otp_throttle.retry_after(tkey):
+            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+        if email_key is not None and (wait := reset_failure_caps.retry_after(email_key)):
             return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
 
         code = str(body.get("code") or "")
@@ -453,6 +517,9 @@ def cloud_auth_router(
         except CloudAuthError as exc:
             if exc.status_code == 401:
                 wait = otp_throttle.fail(tkey)
+                if email_key is not None:
+                    # Counted per email and never cleared by a new code or a later success.
+                    wait = max(wait, reset_failure_caps.hit(email_key))
                 if wait:
                     return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
             return _cloud_error_response(exc)
