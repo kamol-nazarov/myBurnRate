@@ -1,5 +1,6 @@
 """Window-manager behavior and signed multi-monitor edge coordinates."""
 
+import gc
 import sys
 import time
 
@@ -70,8 +71,27 @@ def test_native_move_and_maximize_wait_for_the_tcl_callback_to_return():
     assert queued[1] == (17, 0x112, 0xF030, 0)
 
 
+@pytest.fixture
+def tk_freed_on_this_thread():
+    """Free a test's Tk objects on the thread that created them.
+
+    Tcl aborts the whole process ("Tcl_AsyncDelete: async handler deleted by the wrong
+    thread") when a Tk interpreter is freed on any other thread. A window and its variables
+    sit in reference cycles, so after the test returns they wait for the cyclic collector,
+    which runs on whichever thread happens to allocate next: often a TestClient's event-loop
+    thread in a later test of the same worker. That worker then dies with Windows fatal
+    exception 0x80000003 and the run can hang. Collecting here, once the test's locals are
+    gone, frees them on the creating thread instead.
+    """
+    yield
+    gc.collect()
+    import tkinter
+
+    assert not [obj for obj in gc.get_objects() if isinstance(obj, tkinter.Tk)]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 window-manager integration")
-def test_managed_frameless_window_minimizes_restores_and_closes():
+def test_managed_frameless_window_minimizes_restores_and_closes(tk_freed_on_this_thread):
     import ctypes as c
     import tkinter as tk
     from ctypes import wintypes as w
