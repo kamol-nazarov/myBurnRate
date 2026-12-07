@@ -33,6 +33,13 @@ GZIP_MINIMUM_SIZE = 1024
 HUD_HUB_STALE_SECONDS = 300
 # The usage aggregate on the Hub can take much longer than a live meter read.
 HUD_USAGE_HUB_READ_TIMEOUT = 60.0
+# One heavy read runs at a time. A paired computer asks its hub for the HUD
+# limits and the HUD usage back to back, so the second arrives while the first
+# is still running: it waits its turn instead of being refused at once. Both
+# the number waiting and the wait are bounded, and the wait stays well under
+# the shortest timeout a computer uses for these reads (8 seconds).
+BOUNDED_READ_QUEUE = 8
+BOUNDED_READ_WAIT_SECONDS = 3.0
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; base-uri 'none'; form-action 'none'; "
     "object-src 'none'; frame-ancestors 'none'"
@@ -211,7 +218,9 @@ def create_app(
     for warning in deprecated_account_env_warnings():
         logging.getLogger("burnrate.setup").warning(warning)
     pricing = PricingEngine.load(settings.pricing_path)
-    bounded_reads = BoundedReadExecutor(max_workers=1)
+    bounded_reads = BoundedReadExecutor(
+        max_workers=1, max_queued=BOUNDED_READ_QUEUE, max_wait=BOUNDED_READ_WAIT_SECONDS
+    )
 
     async def _run_bounded_read(function, *args):
         try:
