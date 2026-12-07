@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager, closing
 from contextvars import ContextVar
@@ -526,6 +527,91 @@ _AUTOMATIC_BACKUP_PREFIXES = (
     "native-window.pre-wheel-update-",
     "before-machine-data-delete-",
 )
+# The folder an owner asks for with ``--keep-backup`` when deleting a computer's data.
+PRE_DELETE_COPY_PREFIX = "before-machine-data-delete-"
+# Every entry BURNRATE itself puts in ``backups/`` that is a copy of the usage database.
+# ``native-window.*`` holds window preferences only; ``pre-subscription-terms-*`` is a
+# one-off migration copy that retention does not count.
+_DATABASE_BACKUP_PREFIXES = (
+    *(prefix for prefix in _AUTOMATIC_BACKUP_PREFIXES if not prefix.startswith("native-window.")),
+    "pre-subscription-terms-",
+)
+_SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_BACKUP_REMOVAL_ATTEMPTS = 3
+# Rewritten in the same transaction as every delete of a computer's data. A backup reads
+# it before and after copying, so a copy that was already being read when the delete
+# committed is discarded instead of landing after the delete has cleared the folder.
+DATA_DELETE_MARKER_KEY = "machine_data.delete_marker.v1"
+
+
+def mark_data_delete(connection: sqlite3.Connection) -> None:
+    """Record, inside the caller's transaction, that stored usage is being deleted."""
+    connection.execute(
+        "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (DATA_DELETE_MARKER_KEY, uuid.uuid4().hex),
+    )
+
+
+def _data_delete_marker(db_path: Path) -> str | None:
+    try:
+        with connect_readonly(db_path, busy_timeout_ms=5000) as connection:
+            row = connection.execute(
+                "SELECT value FROM app_meta WHERE key=?", (DATA_DELETE_MARKER_KEY,)
+            ).fetchone()
+    except (sqlite3.DatabaseError, OSError):
+        return None
+    return None if row is None else str(row[0])
+
+
+def _remove_backup_entry(entry: Path) -> bool:
+    """Delete one file or folder in ``backups/``, retrying briefly while something has it open."""
+    for attempt in range(1, _BACKUP_REMOVAL_ATTEMPTS + 1):
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink(missing_ok=True)
+            return True
+        except OSError:
+            if attempt < _BACKUP_REMOVAL_ATTEMPTS:
+                time.sleep(0.05 * attempt)
+    return False
+
+
+def remove_database_backups(
+    backups_dir: Path, *, keep_pre_delete_copies: bool = False
+) -> tuple[int, list[str]]:
+    """Remove every copy of the database that BURNRATE itself put in ``backups_dir``.
+
+    Each of them still holds the rows a data delete has just taken out of the live
+    database. ``keep_pre_delete_copies`` spares the ``before-machine-data-delete-*``
+    folders, which exist only because an owner asked for one. Entries BURNRATE did
+    not create and ``corrupt-*`` quarantine folders are never touched.
+
+    Returns how many copies were removed and the names of the entries that could not be.
+    """
+    folder = Path(backups_dir)
+    if not folder.is_dir():
+        return 0, []
+    try:
+        entries = sorted(folder.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return 0, [folder.name]
+    removed = 0
+    failed: list[str] = []
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(_DATABASE_BACKUP_PREFIXES):
+            continue
+        if keep_pre_delete_copies and name.startswith(PRE_DELETE_COPY_PREFIX):
+            continue
+        if _is_symlink_or_surrogate(entry):
+            continue
+        if not _remove_backup_entry(entry):
+            failed.append(name)
+        elif not name.endswith(_SQLITE_SIDECAR_SUFFIXES):
+            removed += 1
+    return removed, failed
 
 
 def prune_automatic_backups(backups_dir: Path, *, keep: int | None = None) -> int:
@@ -630,6 +716,7 @@ def maybe_create_verified_backup(
         return None
     stamp = current_dt.strftime("%Y%m%dT%H%M%SZ")
     target = backups_dir / f"auto-verified-{stamp}-{uuid.uuid4().hex[:8]}.db"
+    delete_marker = _data_delete_marker(db_path)
     backup_database(db_path, target)
     verified = False
     try:
@@ -639,6 +726,10 @@ def maybe_create_verified_backup(
     except (sqlite3.DatabaseError, OSError):
         verified = False
     if not verified:
+        target.unlink(missing_ok=True)
+        return None
+    if _data_delete_marker(db_path) != delete_marker:
+        # A computer's data was deleted while this copy was being read, so it may hold it.
         target.unlink(missing_ok=True)
         return None
     if now is not None:

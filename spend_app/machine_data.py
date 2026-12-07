@@ -3,13 +3,56 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import tempfile
 from contextlib import closing
 from pathlib import Path
 
 from spend_app.auth_model import Principal, audit
-from spend_app.db import backup_database, connect, initialize, prune_automatic_backups, utc_now
+from spend_app.db import (
+    PRE_DELETE_COPY_PREFIX,
+    _find_verified_backup_candidate,
+    backup_database,
+    connect,
+    initialize,
+    mark_data_delete,
+    maybe_create_verified_backup,
+    prune_automatic_backups,
+    remove_database_backups,
+    utc_now,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _replace_backups(database_path: Path, *, keep_pre_delete_copies: bool) -> dict:
+    """Drop the copies BURNRATE made before a delete, then take one that reflects it."""
+    backups_dir = database_path.parent / "backups"
+    removed, not_removed = remove_database_backups(
+        backups_dir, keep_pre_delete_copies=keep_pre_delete_copies
+    )
+    if not_removed:
+        logger.warning(
+            "Could not remove %d backup(s) made before a computer's data was deleted: %s",
+            len(not_removed),
+            ", ".join(not_removed),
+        )
+    fresh: str | None = None
+    # Recovery restores the newest verified .db in this folder whatever its name, so a
+    # copy the owner made, or one that could not be removed, has to be outranked as well.
+    if removed or not_removed or _find_verified_backup_candidate(backups_dir) is not None:
+        try:
+            created = maybe_create_verified_backup(database_path, interval_seconds=0)
+        except (OSError, sqlite3.Error):
+            logger.warning("Could not take a fresh backup after deleting a computer's data", exc_info=True)
+            created = None
+        if created is not None and created.is_file():
+            fresh = created.name
+    # Retention is applied last, so a kept pre-delete copy is not counted against
+    # backups that were about to be removed anyway.
+    prune_automatic_backups(backups_dir)
+    return {"backupsRemoved": removed, "backupsNotRemoved": not_removed, "freshBackup": fresh}
 
 
 def _scrub_pricing_gaps(connection: sqlite3.Connection, machine_id: str) -> int:
@@ -80,7 +123,7 @@ def delete_machine_data(
             parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if parent.resolve(strict=True) != parent.absolute():
                 raise ValueError("The backup directory is redirected.")
-            backup_dir = Path(tempfile.mkdtemp(prefix="before-machine-data-delete-", dir=parent))
+            backup_dir = Path(tempfile.mkdtemp(prefix=PRE_DELETE_COPY_PREFIX, dir=parent))
             backup_path = backup_dir / "spend.db"
             backup_database(database_path, backup_path)
             with closing(sqlite3.connect(backup_path.resolve().as_uri() + "?mode=ro", uri=True)) as backup:
@@ -90,7 +133,6 @@ def delete_machine_data(
                 protect_directory_tree(backup_dir)
             except OSError:
                 pass
-            prune_automatic_backups(parent)
             backup_name = backup_dir.name
 
         names = (
@@ -142,10 +184,15 @@ def delete_machine_data(
             "UPDATE app_meta SET value=? WHERE key='machines.v1'",
             (json.dumps(state, separators=(",", ":")),),
         )
+        # A backup that is being copied while this commits must not outlive the clean-up below.
+        mark_data_delete(connection)
         audit(connection, actor, "machine.data.delete", machine_id, source=source)
 
     # Zero freed pages and compact freelist so deleted usage rows are not recoverable.
     with closing(sqlite3.connect(database_path, timeout=30, isolation_level=None)) as compact:
         compact.execute("PRAGMA secure_delete = ON")
         compact.execute("VACUUM")
-    return {"ok": True, "machineId": machine_id, "recordsRemoved": removed, "backup": backup_name}
+    # Every copy taken before this point still holds the rows, and recovery would restore
+    # the newest of them. Only the pre-delete copies an owner asked for are left in place.
+    backups = _replace_backups(database_path, keep_pre_delete_copies=create_backup)
+    return {"ok": True, "machineId": machine_id, "recordsRemoved": removed, "backup": backup_name, **backups}

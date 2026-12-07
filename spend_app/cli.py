@@ -700,6 +700,12 @@ def _main() -> int:
                 print("Computer data removal failed: " + redact(str(error)), file=sys.stderr)
                 return 1
             print(json.dumps(result, indent=2))
+            if result.get("backupsNotRemoved"):
+                print(
+                    "These older backups could not be removed and may still hold this computer's data; "
+                    "delete them from the backups folder by hand: " + ", ".join(result["backupsNotRemoved"]),
+                    file=sys.stderr,
+                )
             return 0
         initialize(settings.database_path)
         if args.machines_command == "revoke":
