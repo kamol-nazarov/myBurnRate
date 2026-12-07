@@ -9,6 +9,10 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Claude Code workflow sub-agent usage not counted since 0.6.20.** The folder skip list added to `spend_app/adapters/claude_local.py` in 0.6.20 matched every folder named `workflows`, so the transcripts Claude Code writes under `<session>/subagents/workflows/<run>/agent-*.jsonl` were never read while each pass still reported success, understating Claude spend, tokens and burn rate for anyone running workflows. Removed `workflows` from the list (a run's `journal.jsonl` is not a transcript and is skipped by path instead), and `session_id_for_path` in `spend_app/claude_session_lanes.py` now attributes a workflow sub-agent to its parent session, so its usage lands on the same account lane. Usage missed since the upgrade is still on disk and is stored by the next pass. Added regression coverage in `tests_spend/test_claude_workflow_usage.py` and `tests_spend/test_claude_session_lanes.py`.
+
 ## [0.6.20] - 2026-12-06
 
 ### Changed

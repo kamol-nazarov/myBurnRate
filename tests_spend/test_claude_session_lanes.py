@@ -174,6 +174,57 @@ def test_top_level_and_subagent_transcripts_move_to_the_work_lane(world: World) 
     assert sessions[SID_PERSONAL] == "claude-code"
 
 
+def test_workflow_subagent_transcript_belongs_to_its_parent_session() -> None:
+    # <project>/<session>/subagents/workflows/<run>/agent-*.jsonl
+    run = Path(f"p/app/{SID_TOP.upper()}/subagents/workflows/wf_demo-001")
+    assert claude_session_lanes.session_id_for_path(run / "agent-b1.jsonl") == SID_TOP
+    # Only that shape names a parent: a `workflows` folder elsewhere does not.
+    assert claude_session_lanes.session_id_for_path(Path(f"p/app/{SID_TOP}/workflows/scripts/notes.jsonl")) == "notes"
+    assert claude_session_lanes.session_id_for_path(Path("workflows/wf_demo-001/agent-b1.jsonl")) == "agent-b1"
+
+
+def test_workflow_subagent_transcripts_move_to_the_work_lane(world: World) -> None:
+    _session_env(world.harness, SID_TOP)
+    _session_env(world.home / ".claude", SID_PERSONAL)
+    work_run = world.projects / "app" / SID_TOP / "subagents" / "workflows" / "wf_demo-001"
+    personal_run = world.projects / "app" / SID_PERSONAL / "subagents" / "workflows" / "wf_demo-002"
+    _transcript(world.projects / "app" / f"{SID_TOP}.jsonl", SID_TOP, "top")
+    _transcript(work_run / "agent-b1.jsonl", SID_TOP, "workflow-1")
+    _transcript(work_run / "agent-b2.jsonl", SID_TOP, "workflow-2")
+    _transcript(personal_run / "agent-c1.jsonl", SID_PERSONAL, "mine")
+
+    assert world.ingest()["status"] == "success"
+
+    # The session and both of its workflow sub-agents are on the work lane; a personal
+    # session's workflow sub-agent stays on the default lane.
+    assert sorted(world.rows().values()) == ["claude-code", LANE, LANE, LANE]
+    assert world.by_session() == {SID_TOP: LANE, SID_PERSONAL: "claude-code"}
+    assert world.sessions() == {SID_TOP: LANE, SID_PERSONAL: "claude-code"}
+    with connect(world.database) as connection:
+        assert claude_session_lanes.read_remembered(connection) == {SID_TOP: LANE}
+
+
+def test_workflow_rows_stored_on_the_default_lane_move_to_the_parent_lane_in_place(world: World, monkeypatch) -> None:
+    _session_env(world.harness, SID_TOP)
+    run = world.projects / "app" / SID_TOP / "subagents" / "workflows" / "wf_demo-001"
+    _transcript(world.projects / "app" / f"{SID_TOP}.jsonl", SID_TOP, "top")
+    _transcript(run / "agent-b1.jsonl", SID_TOP, "workflow-1")
+
+    # Up to 0.6.19 a workflow sub-agent's file named no parent session, so its rows went to the default lane.
+    with monkeypatch.context() as earlier:
+        earlier.setattr(claude_session_lanes, "session_id_for_path", lambda path: Path(path).stem.lower())
+        world.ingest()
+    before = world.rows()
+    assert sorted(before.values()) == ["claude-code", LANE]
+
+    assert world.fresh_pass()["status"] == "success"
+
+    after = world.rows()
+    assert set(after) == set(before)  # the same rows, updated in place
+    assert set(after.values()) == {LANE}
+    assert world.sessions() == {SID_TOP: LANE}
+
+
 def test_session_in_the_dot_claude_work_folder_counts_too(world: World) -> None:
     _session_env(world.home / ".claude-work", SID_TOP)
     _transcript(world.projects / "app" / f"{SID_TOP}.jsonl", SID_TOP, "top")

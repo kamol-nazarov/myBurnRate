@@ -41,6 +41,10 @@ def session_id_for_path(path: Path) -> str:
     path = Path(path)
     if path.parent.name == "subagents" and path.parent.parent.name:
         return path.parent.parent.name.lower()
+    # A workflow run's sub-agents: <session>/subagents/workflows/<run>/agent-*.jsonl
+    workflows = path.parent.parent
+    if workflows.name == "workflows" and workflows.parent.name == "subagents" and workflows.parent.parent.name:
+        return workflows.parent.parent.name.lower()
     return path.stem.lower()
 
 
