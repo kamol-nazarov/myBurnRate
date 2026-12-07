@@ -744,6 +744,16 @@ def create_cloud_app(
             item["eventsPushed"] = counts.get(item["id"], 0)
         return [item for item in machines if not item.get("revoked")]
 
+    def _password_session_required() -> JSONResponse:
+        """The refusal ``_require_owner(sensitive=True)`` gives a session that never entered the password."""
+        return _cloud_error_response(
+            CloudAuthError(
+                "AUTH-107",
+                "Sign in with your account password to perform this sensitive account action.",
+                status_code=403,
+            )
+        )
+
     @app.get("/api/machines")
     async def get_machines(request: Request):
         principal: CloudPrincipal = request.state.principal
@@ -808,6 +818,15 @@ def create_cloud_app(
 
             if action == "revoke":
                 mid = str(body.get("machineId") or body.get("id") or "")
+                # A paired device's session never entered the password. It may disconnect the
+                # computer it is bound to, but revoking any other computer also signs that
+                # computer's sessions out, so that needs a password session.
+                if (
+                    principal.kind == "owner"
+                    and not principal.permits("account.sensitive")
+                    and mid != principal.machine_id
+                ):
+                    return _password_session_required()
                 changed = await run_in_threadpool(
                     store.revoke_machine,
                     uid,
@@ -852,10 +871,22 @@ def create_cloud_app(
         return JSONResponse({"ok": True, "revoked": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/machines/{machine_id}/data/delete")
-    async def cloud_delete_machine_data(request: Request, machine_id: str):
+    async def cloud_delete_machine_data(
+        request: Request,
+        machine_id: str,
+        confirm: str = Query(default=""),
+        keep_backup: bool = Query(default=False),
+    ):
         principal: CloudPrincipal = request.state.principal
         if principal.kind != "owner" or not principal.user_id:
             return error_response("AUTH-107", status_code=403, include_message=True)
+        # Deleting synced history is permanent, so a paired device's session is not enough.
+        if not principal.permits("account.sensitive"):
+            return _password_session_required()
+        if confirm != machine_id:
+            return JSONResponse(
+                {"error": "Set confirm to this computer's id to remove its data."}, status_code=422
+            )
         ip = resolve_client_ip(request)
         uid = principal.user_id
 
@@ -874,7 +905,7 @@ def create_cloud_app(
                     db_path,
                     machine_id,
                     actor=principal,
-                    create_backup=False,
+                    create_backup=keep_backup,
                     source=ip,
                 )
                 evict_database_memo(db_path)

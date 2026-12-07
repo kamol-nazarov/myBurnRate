@@ -573,7 +573,9 @@ def test_cloud_delete_replaces_the_copies_beside_a_tenant_database(tmp_path):
     backup_database(tenant_db, repair_copy)
 
     response = client.post(
-        f"/api/machines/{laptop_id}/data/delete", headers=owner_headers
+        f"/api/machines/{laptop_id}/data/delete",
+        params={"confirm": laptop_id},
+        headers=owner_headers,
     )
 
     assert response.status_code == 200, response.text
@@ -594,7 +596,9 @@ def test_cloud_delete_adds_no_backup_to_a_tenant_that_has_none(tmp_path):
     assert not (tenant_db.parent / "backups").exists()
 
     response = client.post(
-        f"/api/machines/{laptop_id}/data/delete", headers=owner_headers
+        f"/api/machines/{laptop_id}/data/delete",
+        params={"confirm": laptop_id},
+        headers=owner_headers,
     )
 
     assert response.status_code == 200, response.text
