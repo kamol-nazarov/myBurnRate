@@ -329,13 +329,18 @@ def _sync_state(
         sync["pendingEvents"] = pending_events
 
     issues = []
+    # The hub answered the last cycle but took nothing from it. That is
+    # reported below as a failed sync, not as a hub that needs an update.
+    refused = bool(spoke.get("usageRefused")) and error
+    if refused:
+        sync["usageRefused"] = True
     conflicts = spoke.get("usageLegacyConflicts")
     if type(conflicts) is int and conflicts > 0:
         sync["usageLegacyConflicts"] = conflicts
         issues.append({"kind": "sync", "key": "hub-recovery", "name": "Usage recovery", "short": "Usage recovery",
                        "state": "stale", "severity": "warn", "ageSeconds": age,
                        "detail": "The hub kept its accepted usage and retained conflicting legacy changes for recovery."})
-    elif sync["usageChangesPending"]:
+    elif sync["usageChangesPending"] and not refused:
         issues.append({"kind": "sync", "key": "hub-upgrade", "name": "Hub update", "short": "Hub update",
                        "state": "stale", "severity": "warn", "ageSeconds": age,
                        "detail": "Update the hub to receive usage corrections and deletions. They remain queued on this computer."})
@@ -344,6 +349,10 @@ def _sync_state(
     if error or (settled and (age is None or age > SYNC_STALE_AFTER_SECONDS)):
         if last_error == "hub_rejected":
             detail = "This computer's sync session was rejected by its hub. Sign in again to reconnect."
+        elif refused:
+            detail = ("The hub did not accept this computer's usage: its record of this computer is out of step, "
+                      "for example after the hub was restored from a backup. Figures from here are not reaching "
+                      "the dashboard. If this stays, sign out of the hub on this computer, then sign back in.")
         elif error:
             detail = "This computer could not reach its hub; figures from here are not reaching the dashboard."
         else:

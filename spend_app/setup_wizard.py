@@ -889,14 +889,22 @@ def maybe_run_configured_spoke_sync(
             # A push does not make the last Hub copy wrong. Dropping it forces the
             # next HUD poll to wait on the Hub and then fall back to this computer.
             expire_hub_proxy_cache()
+            # The hub answered but accepted nothing: sync_once could not find a
+            # usage position it would take. That is a failed cycle, not a sync.
+            refused = result.get("ok") is False
             should_rotate = False
             with connect(settings.database_path) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 latest = read_setup_state(connection)
                 if not _fence_matches(latest):
                     return {"ok": False, "error": "Hub connection changed; retry sync with the current configuration."}
-                latest["spokeConfig"]["lastSyncAt"] = utc_now()
-                latest["spokeConfig"]["lastSyncError"] = None
+                if refused:
+                    latest["spokeConfig"]["lastSyncError"] = "sync_failed"
+                    latest["spokeConfig"]["usageRefused"] = True
+                else:
+                    latest["spokeConfig"]["lastSyncAt"] = utc_now()
+                    latest["spokeConfig"]["lastSyncError"] = None
+                    latest["spokeConfig"].pop("usageRefused", None)
                 if isinstance(result.get("machineId"), str) and result["machineId"]:
                     latest["account"] = {**latest.get("account", {}), "machineId": result["machineId"]}
                 if result.get("tokenExpiresAt"):
@@ -911,7 +919,10 @@ def maybe_run_configured_spoke_sync(
                     latest["spokeConfig"].get("eventsPushed") or 0
                 ) + int(result.get("eventsWritten") or 0)
                 write_setup_state(connection, latest)
-                record_spoke_sync_success(settings.database_path, hub_url, token_fp)
+                if refused:
+                    record_spoke_sync_failure(settings.database_path, hub_url, token_fp, "sync_failed")
+                else:
+                    record_spoke_sync_success(settings.database_path, hub_url, token_fp)
                 should_rotate = _should_auto_rotate_token(
                     latest["spokeConfig"].get("tokenExpiresAt"),
                     bool(latest["spokeConfig"].get("rotationRequired")),
@@ -959,6 +970,7 @@ def maybe_run_configured_spoke_sync(
                 if not _fence_matches(latest):
                     return {"ok": False, "error": "Hub connection changed; retry sync with the current configuration."}
                 latest["spokeConfig"]["lastSyncError"] = code
+                latest["spokeConfig"].pop("usageRefused", None)
                 write_setup_state(connection, latest)
                 record_spoke_sync_failure(
                     settings.database_path,

@@ -277,7 +277,8 @@ if prefs.is_file():
     Stop-AllVerifiedCollectors
     $installStarted = $true
     $pipLog = Join-Path $job 'pip.log'
-    $hasPipRc = Invoke-NativeLogged $python @('-I', '-c', 'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec("pip") else 1)') (Join-Path $job 'ensurepip.log')
+    # Windows PowerShell 5.1 drops double quotes from a native argument, so the code has none.
+    $hasPipRc = Invoke-NativeLogged $python @('-I', '-c', 'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(''pip'') else 1)') (Join-Path $job 'ensurepip.log')
     if ($hasPipRc -ne 0) {
         $ensureRc = Invoke-NativeLogged $python @('-I', '-m', 'ensurepip', '--upgrade') (Join-Path $job 'ensurepip.log') -Append
         if ($ensureRc -ne 0) { throw 'Could not prepare pip in the managed runtime.' }

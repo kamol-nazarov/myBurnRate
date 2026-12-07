@@ -766,7 +766,8 @@ def _main() -> int:
                 )
                 print(json.dumps(out), flush=True)
                 if args.once:
-                    return 0
+                    # A cycle the hub refused is reported in the result, not raised.
+                    return 2 if out.get("ok") is False else 0
             except Exception as exc:
                 print(json.dumps({"ok": False, "error": redact(exc)}), file=sys.stderr, flush=True)
                 if args.once:
