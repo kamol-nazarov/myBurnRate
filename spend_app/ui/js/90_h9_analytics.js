@@ -7,6 +7,9 @@ const H9_WINDOWS = [
 ];
 const H9_WINDOW_KEYS = new Set(H9_WINDOWS.map(w => w.key));
 const H9_SHORT_WINDOWS = new Set(["15m", "30m", "1h", "3h", "6h", "12h", "1d"]);
+/* Ranges that start at a calendar boundary, so they can be minutes old. Every
+   other range has a fixed length. */
+const H9_CALENDAR_WINDOWS = new Set(["mtd", "ytd", "all"]);
 const H9_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const H9_TOOL_VARS = {
   codex: "var(--h9-t-codex)",
@@ -172,9 +175,16 @@ function h9SyncHeroFromFilter(redrawChart = true) {
       const win = summary.window || {};
       const fromMs = Date.parse(win.from || "");
       const toMs = Date.parse(win.to || "");
-      const spanHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
-        ? Math.max(1, (toMs - fromMs) / 3600000)
+      const windowHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
+        ? (toMs - fromMs) / 3600000
         : null;
+      /* A fixed-length range is as long as the server made it: 15m is a quarter
+         of an hour. The one-hour floor guards a range that has only just begun
+         (the server applies it to an early-morning Today), so it stays on the
+         calendar ranges alone. */
+      const spanHours = windowHours != null && H9_CALENDAR_WINDOWS.has(state.analyticsWindow)
+        ? Math.max(1, windowHours)
+        : windowHours;
       const hourly = H9_SHORT_WINDOWS.has(state.analyticsWindow);
       const rateEl = document.getElementById("metricRate");
       const rateNoteEl = document.getElementById("metricRateNote");

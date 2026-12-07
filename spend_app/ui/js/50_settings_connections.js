@@ -390,6 +390,11 @@ function planSettingsHtml() {
   if (!data) return `${status}<div><button class="btn-secondary" id="reloadPlansBtn" type="button">Reload plans</button></div>`;
   const rows = [];
   const endedRows = [];
+  const termMonthly = term => planMonthlyEquiv({ amountUsd: Number(term.amount_usd) || null, cadence: term.cadence });
+  const activeMonthlyTotal = data.plans.reduce((sum, plan) => {
+    const active = plan.terms.find(term => term.status === "active");
+    return sum + (active ? termMonthly(active) || 0 : 0);
+  }, 0);
   for (const plan of data.plans) {
     const current = plan.terms.find(term => term.status === "active");
     const term = current || plan.terms.find(item => item.status === "scheduled") || plan.terms.at(-1);
@@ -401,10 +406,10 @@ function planSettingsHtml() {
     const provList = state.report ? getNormalizedProviders(state.report).filter(p => !p.organization) : [];
     const roiChip = current && state.machine === "all"
       ? (() => {
-          const mo = planMonthlyEquiv({ amountUsd: Number(term.amount_usd) || null, cadence: term.cadence });
-          const pCost = mo ? mo * planPeriodFactor() : 0;
+          const pCost = planAccruedCost(termMonthly(term), activeMonthlyTotal, state.report && state.report.plans);
           const val = matchProvidersValue(term.tool_key, provList);
-          if (pCost <= 0) return "";
+          if (pCost === null) return "";
+          if (val <= 0 && matchProvidersUnpriced(term.tool_key, provList)) return '<span class="plan-roi-badge">—</span>';
           const mult = val / pCost;
           const cls = mult >= 1 ? "is-good" : "is-warn";
           return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)}` : "0×")}</span>`;
