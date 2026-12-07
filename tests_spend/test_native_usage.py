@@ -513,6 +513,13 @@ def test_spoke_fallback_uses_own_id_and_excludes_stale_hub_rows(
             )
             assert summary["totals"]["tokens"] == entity["tokens"] == week["tokens"] == expected_tokens
             assert hud_usage["navigation"]["todayTokens"] == expected_tokens
+            # The since-midnight block of a tool-filtered 1d summary follows the same scope.
+            today = spoke_client.get(
+                "/api/spend/summary", params={**query, "window": "1d", "tool": "codex"}
+            ).json()["today"]
+            assert today["totals"]["tokens"] == expected_tokens
+            assert (today["totals"]["trackedValue"] is None) == (not own_history)
+            assert bool(today["series"]) == own_history
             if not own_history:
                 assert hud["capacity"] == summary["capacity"] == entity["providerLimits"] == []
                 assert summary["navigation"]["dayCoverage"] == []

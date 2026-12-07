@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
@@ -110,7 +110,13 @@ class Vault:
 
 OWNER_SESSION_VAULT_REF = "burnrate-owner-session"
 MACHINE_TOKEN_VAULT_REF = "burnrate-machine-token"
-PENDING_REVOKE_VAULT_REF = "burnrate-pending-revoke"
+# The queue of undelivered revocations. One operating-system credential entry is small (Windows
+# Credential Manager refuses more than 2,560 bytes, which is 1,280 characters as stored), so each
+# queued revocation has an entry of its own, a "slot", and this entry lists the slots in use.
+PENDING_REVOKE_VAULT_REF = "burnrate-pending-revoke-index"
+# Up to 0.6.20 the whole queue was one JSON list in this entry. It is only read now, to move its
+# entries into slots. The new names are ones an older build never reads, writes or deletes.
+LEGACY_PENDING_REVOKE_VAULT_REF = "burnrate-pending-revoke"
 
 _IN_MEMORY_REVOKES_LOCK = threading.Lock()
 _IN_MEMORY_PENDING_REVOKES: list[dict] = []
@@ -293,6 +299,14 @@ def wipe_all_credentials(database_path: Path | None, *, vault=None) -> dict:
                 removed += 1
         except Exception:
             pass
+    # Every entry the queue of undelivered revocations can occupy, listed or not: the stores
+    # other than Windows cannot be enumerated, and a slot can outlive the index that listed it.
+    for ref in pending_revoke_vault_refs():
+        existed = read_vault_secret(database_path, ref, vault=use_vault) is not None
+        with suppress(Exception):
+            use_vault.delete(ref)
+            if existed:
+                removed += 1
     return {"ok": True, "removed": removed}
 
 
@@ -435,10 +449,15 @@ def _compensate_publish_failure(
         pass
 
 
-MAX_PENDING_REVOKES = 64
+MAX_PENDING_REVOKES = 64  # also the number of slots: lowering it would hide the slots above it
 MAX_FLUSH_BATCH = 8
 PENDING_REVOKE_CALL_TIMEOUT = 3.0
 PENDING_REVOKE_BASE_BACKOFF_SECONDS = 5
+# A queued revocation is dropped once its token cannot still be valid. No hub keeps a token
+# longer than 180 days from the day it was issued (a computer token carried over from an old
+# pairing; current computer tokens last 90 days and sign-in sessions 30), and an entry is always
+# queued after its token was issued. The extra 30 days allow for clocks that were wrong.
+PENDING_REVOKE_MAX_AGE = timedelta(days=180 + 30)
 
 
 def _token_sha256(token: str) -> str:
@@ -655,35 +674,295 @@ def _merge_pending_revokes(existing: list[dict], new_entries: list[dict]) -> lis
     return merged
 
 
-def _write_pending_revokes(use_vault, entries: list[dict], *, database_path: Path | str | None = None) -> None:
+def pending_revoke_slot_ref(slot: int) -> str:
+    """The entry that holds one queued revocation. There are ``MAX_PENDING_REVOKES`` of them."""
+    return f"{LEGACY_PENDING_REVOKE_VAULT_REF}-{slot:02d}"
+
+
+def pending_revoke_vault_refs() -> list[str]:
+    """Every credential-store entry the queue of undelivered revocations can occupy, used or not."""
+    return [
+        PENDING_REVOKE_VAULT_REF,
+        LEGACY_PENDING_REVOKE_VAULT_REF,
+        *(pending_revoke_slot_ref(slot) for slot in range(MAX_PENDING_REVOKES)),
+    ]
+
+
+def _pending_revoke_expired(entry: dict, moment: datetime) -> bool:
+    """True once the entry has waited longer than any hub keeps a token valid.
+
+    The wait is counted from when the entry was queued, on this computer's clock. An entry
+    with no readable queue time is never treated as expired.
+    """
+    queued_at = _parse_pending_iso(entry.get("createdAt"))
+    return queued_at is not None and moment - queued_at >= PENDING_REVOKE_MAX_AGE
+
+
+def _unexpired_pending_revokes(entries: list[dict]) -> list[dict]:
+    moment = datetime.now(UTC)
+    return [entry for entry in entries if not _pending_revoke_expired(entry, moment)]
+
+
+def _log_expired_revokes(count: int) -> None:
+    if count > 0:
+        LOGGER.warning(
+            "Dropped %d pending credential revocation(s) queued more than %d days ago: "
+            "their tokens have expired",
+            count,
+            PENDING_REVOKE_MAX_AGE.days,
+        )
+
+
+def _dump_pending_json(value) -> str:
     import json
+
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def _parse_pending_index(raw: str | None) -> list[int]:
+    import json
+
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    listed = parsed.get("slots") if isinstance(parsed, dict) else None
+    if not isinstance(listed, list):
+        return []
+    slots: list[int] = []
+    for slot in listed:
+        if type(slot) is int and 0 <= slot < MAX_PENDING_REVOKES and slot not in slots:
+            slots.append(slot)
+    return slots
+
+
+class _PendingRevokeStore:
+    """What the credential store holds for the queue, as read in one pass.
+
+    ``entries`` is the queue. ``slots`` is every slot the index lists, ``unread`` the listed
+    slots that returned nothing and ``discard`` the listed slots holding something that is not
+    a queue entry or repeats one. ``legacy`` is what a pre-0.6.21 single entry still holds that
+    no slot has; those are part of ``entries`` only when there is room to move all of them.
+    """
+
+    def __init__(self) -> None:
+        self.index_raw: str | None = None
+        self.slots: list[int] = []
+        self.slot_entries: list[dict] = []
+        self.slot_of: dict[str, int] = {}
+        self.raw_of: dict[int, str] = {}
+        self.unread: list[int] = []
+        self.discard: list[int] = []
+        self.legacy_present = False
+        self.legacy: list[dict] = []
+
+    @property
+    def legacy_fits(self) -> bool:
+        return len(self.slots) + len(self.legacy) <= MAX_PENDING_REVOKES
+
+    @property
+    def entries(self) -> list[dict]:
+        return self.slot_entries + (self.legacy if self.legacy_fits else [])
+
+
+def _load_pending_store(database_path: Path | str | None, use_vault) -> _PendingRevokeStore:
+    """Read the queue: the index, then each slot it lists, then the pre-0.6.21 entry. Writes nothing."""
+    import json
+
+    store = _PendingRevokeStore()
+    if use_vault is None:
+        return store
+    now_iso = _format_pending_iso(datetime.now(UTC))
+    seen_keys: set[tuple[str, str, str, str]] = set()
+    used_ids: set[str] = set()
+    store.index_raw = read_vault_secret(database_path, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+    store.slots = _parse_pending_index(store.index_raw)
+    for slot in store.slots:
+        raw = read_vault_secret(database_path, pending_revoke_slot_ref(slot), vault=use_vault)
+        if raw is None:
+            # Unreadable right now or gone: it stays listed, so an entry is never dropped
+            # from the queue just because the credential store did not answer once.
+            store.unread.append(slot)
+            continue
+        try:
+            entry = _normalize_pending_entry(json.loads(raw), now_iso=now_iso, generate_id=False)
+        except ValueError:
+            entry = None
+        if entry is None or not _claim_pending_entry(entry, seen_keys, used_ids):
+            store.discard.append(slot)
+            continue
+        store.slot_of[entry["id"]] = slot
+        store.raw_of[slot] = raw
+        store.slot_entries.append(entry)
+    legacy_raw = read_vault_secret(database_path, LEGACY_PENDING_REVOKE_VAULT_REF, vault=use_vault)
+    store.legacy_present = legacy_raw is not None
+    store.legacy = [
+        entry
+        for entry in _parse_pending_revokes(legacy_raw)
+        if _claim_pending_entry(entry, seen_keys, used_ids)
+    ]
+    return store
+
+
+def _claim_pending_entry(entry: dict, seen_keys: set, used_ids: set) -> bool:
+    """False for a repeat of an entry already read. Also keeps ids apart: an id names an entry's slot."""
+    key = _pending_dedupe_key(entry)
+    if key in seen_keys:
+        return False
+    if entry["id"] in used_ids:
+        entry["id"] = _deterministic_pending_id(*key)
+        if entry["id"] in used_ids:
+            return False
+    seen_keys.add(key)
+    used_ids.add(entry["id"])
+    return True
+
+
+def _store_pending_revokes(
+    use_vault,
+    store: _PendingRevokeStore,
+    entries: list[dict],
+    *,
+    database_path: Path | str | None = None,
+) -> None:
+    """Make ``entries`` the stored queue, starting from what ``store`` read.
+
+    The order of writes is what keeps the queue whole if the process dies or the credential
+    store refuses a write part-way:
+
+    1. each new entry goes into a slot the index does not list, so nothing reads it yet;
+    2. entries whose retry bookkeeping changed are rewritten in their own slot;
+    3. the index is written, one entry, and that single write is what adds and removes;
+    4. only then are the slots of removed entries, and the pre-0.6.21 entry, deleted.
+
+    Dying before step 3 leaves the queue holding the entries it held before, and a write
+    refused before step 3 does the same and raises ``CodedError("APP-903")``. Dying after it
+    leaves at most an unlisted slot, which nothing reads and the next new entry overwrites.
+
+    A slot is deleted only when the stored index is known not to list it. If the index write
+    itself fails, it may still have landed (the store took it and then failed to read it back),
+    so the index is read again and only slots it does not list are deleted; if it cannot be
+    read, the slots stay. A leftover slot is harmless. A listed slot that is gone would hold
+    its place in the queue for good.
+
+    When there are not enough unlisted slots for the new entries, the entries being removed
+    leave first, in an index write of their own, and the steps above follow. A new entry is
+    never written into a slot the index still lists.
+    """
     from spend_app.error_codes import CodedError
 
-    if entries:
-        if use_vault is None:
+    if use_vault is None:
+        if entries:
             raise CodedError("APP-903", status_code=503)
+        return
+    kept_ids = {str(entry["id"]) for entry in entries}
+    removed = [slot for entry_id, slot in store.slot_of.items() if entry_id not in kept_ids]
+    removed.extend(store.discard)
+    listed = list(store.slots)
+    index_raw = store.index_raw
+    index_known = True  # False from the moment an index write may or may not have landed
+    written: list[int] = []
+
+    def _write_index(slots: list[int]) -> str | None:
+        nonlocal index_known
+        if slots:
+            raw = _dump_pending_json({"slots": slots, "v": 2})
+            if raw != index_raw:
+                index_known = False
+                verified_vault_put(use_vault, raw, PENDING_REVOKE_VAULT_REF)
+                index_known = True
+            return raw
+        if index_raw is not None:
+            index_known = False
+            try:
+                use_vault.delete(PENDING_REVOKE_VAULT_REF)
+            except Exception:
+                if read_vault_secret(database_path, PENDING_REVOKE_VAULT_REF, vault=use_vault) is not None:
+                    raise
+                return None  # gone, or still there and not answering: not known
+            index_known = True
+        return None
+
+    def _delete_slots(slots: list[int]) -> None:
+        if not index_known:
+            stored = read_vault_secret(database_path, PENDING_REVOKE_VAULT_REF, vault=use_vault)
+            if stored is None:
+                return
+            still_listed = _parse_pending_index(stored)
+            slots = [slot for slot in slots if slot not in still_listed]
+        for slot in slots:
+            with suppress(Exception):
+                use_vault.delete(pending_revoke_slot_ref(slot))
+
+    try:
+        wanted = sum(1 for entry in entries if str(entry["id"]) not in store.slot_of)
+        if removed and wanted > MAX_PENDING_REVOKES - len(listed):
+            listed = [slot for slot in listed if slot not in removed]
+            index_raw = _write_index(listed)
+            if not index_known:
+                raise LocationError("The pending-revoke index could not be confirmed.")
+            _delete_slots(removed)
+            removed = []
+        free = (slot for slot in range(MAX_PENDING_REVOKES) if slot not in listed)
+        new_slots: list[int] = []
+        adds: list[tuple[int, str]] = []
+        updates: list[tuple[int, str]] = []
+        for entry in entries:
+            payload = _dump_pending_json(entry)
+            slot = store.slot_of.get(str(entry["id"]))
+            if slot is None:
+                slot = next(free, None)
+                if slot is None:
+                    raise LocationError("The pending-revoke queue has no free slot.")
+                adds.append((slot, payload))
+            elif store.raw_of.get(slot) != payload:
+                updates.append((slot, payload))
+            new_slots.append(slot)
+        for slot, payload in adds:
+            written.append(slot)
+            verified_vault_put(use_vault, payload, pending_revoke_slot_ref(slot))
+        for slot, payload in updates:
+            verified_vault_put(use_vault, payload, pending_revoke_slot_ref(slot))
+        _write_index(new_slots + store.unread)
+    except Exception as exc:
+        _delete_slots(written)
+        raise CodedError("APP-903", status_code=503) from exc
+
+    _delete_slots(removed)
+    if store.legacy_present and store.legacy_fits:
+        # Everything it held is in a slot now, or was removed on purpose just above.
+        with suppress(Exception):
+            use_vault.delete(LEGACY_PENDING_REVOKE_VAULT_REF)
+        if read_vault_secret(database_path, LEGACY_PENDING_REVOKE_VAULT_REF, vault=use_vault) is not None:
+            # It would not go. Emptied, it can no longer bring back an entry that is delivered later.
+            with suppress(Exception):
+                use_vault.put("[]", LEGACY_PENDING_REVOKE_VAULT_REF)
+
+
+def _load_pending_for_update(database_path: Path | str | None, use_vault) -> _PendingRevokeStore:
+    """Read the queue for a change, first moving a pre-0.6.21 single entry into slots.
+
+    Call it only where the caller holds the queue's lock. If the move cannot be written now
+    the entries are still returned from where they are, and the next call tries again.
+    """
+    from spend_app.error_codes import CodedError
+
+    store = _load_pending_store(database_path, use_vault)
+    if store.legacy_present and store.legacy_fits:
         try:
-            verified_vault_put(
-                use_vault,
-                json.dumps(entries, separators=(",", ":"), sort_keys=True),
-                PENDING_REVOKE_VAULT_REF,
-            )
-        except Exception as exc:
-            raise CodedError("APP-903", status_code=503) from exc
-    else:
-        if use_vault is None:
-            return
-        try:
-            use_vault.delete(PENDING_REVOKE_VAULT_REF)
-        except Exception as exc:
-            if read_vault_secret(database_path, PENDING_REVOKE_VAULT_REF, vault=use_vault) is not None:
-                raise CodedError("APP-903", status_code=503) from exc
+            _store_pending_revokes(use_vault, store, store.entries, database_path=database_path)
+        except CodedError:
+            return store
+        store = _load_pending_store(database_path, use_vault)
+    return store
 
 
 def read_pending_revokes(database_path: Path | str | None, *, vault=None) -> list[dict]:
     """Read pending revoke entries from the vault only (never SQLite)."""
-    raw = read_vault_secret(database_path, PENDING_REVOKE_VAULT_REF, vault=vault)
-    return _parse_pending_revokes(raw)
+    db_file = Path(database_path) if database_path is not None else None
+    return _load_pending_store(db_file, _resolve_vault_for_pending(db_file, vault)).entries
 
 
 def clear_in_memory_pending_revokes() -> None:
@@ -756,12 +1035,14 @@ def enqueue_pending_revokes(
     client=None,
     allow_flush_on_overflow: bool = True,
 ) -> None:
-    """Atomically persist unrevoked tokens in vault-only ``burnrate-pending-revoke``.
+    """Atomically persist unrevoked tokens in the vault-only pending-revoke queue.
 
     Uses both ``db_secret_lock`` and SQLite ``BEGIN IMMEDIATE`` (when ``database_path``
     is provided) so concurrent desktop and background processes never lose entries.
     Raises ``CodedError("APP-903", status_code=503)`` if the vault write fails or
     capacity (``MAX_PENDING_REVOKES``) remains exceeded after coalescing/flushing.
+    Entries already queued never make a new one too large to store: each has its own
+    credential entry (see ``_store_pending_revokes``).
     """
     from spend_app.error_codes import CodedError
 
@@ -779,15 +1060,15 @@ def enqueue_pending_revokes(
             if use_vault is None:
                 raise CodedError("APP-903", status_code=503)
             with _pending_revoke_tx(db_file, init=True) as conn:
-                existing = _parse_pending_revokes(
-                    read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                )
+                store = _load_pending_for_update(db_file, use_vault)
+                existing = _unexpired_pending_revokes(store.entries)
                 merged = _merge_pending_revokes(existing, clean_entries)
                 if len(merged) > MAX_PENDING_REVOKES:
                     if conn is not None:
                         conn.rollback()
                     return False, use_vault
-                _write_pending_revokes(use_vault, merged, database_path=db_file)
+                _store_pending_revokes(use_vault, store, merged, database_path=db_file)
+                _log_expired_revokes(len(store.entries) - len(existing))
                 return True, use_vault
         finally:
             if lock_cm is not None:
@@ -834,12 +1115,11 @@ def ack_pending_revokes(
         if use_vault is None:
             raise CodedError("APP-903", status_code=503)
         with _pending_revoke_tx(db_file, init=True):
-            latest = _parse_pending_revokes(
-                read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-            )
+            store = _load_pending_for_update(db_file, use_vault)
+            latest = store.entries
             remaining = [item for item in latest if str(item.get("id") or "") not in clean_ids]
             if len(remaining) != len(latest):
-                _write_pending_revokes(use_vault, remaining, database_path=db_file)
+                _store_pending_revokes(use_vault, store, remaining, database_path=db_file)
     finally:
         if lock_cm is not None:
             lock_cm.release()
@@ -1013,9 +1293,7 @@ def flush_pending_revokes(
         if use_vault is not None:
             try:
                 with _pending_revoke_tx(db_file, init=True):
-                    vault_pending = _parse_pending_revokes(
-                        read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                    )
+                    vault_pending = _load_pending_for_update(db_file, use_vault).entries
             except Exception:
                 vault_pending = []
     finally:
@@ -1040,9 +1318,20 @@ def flush_pending_revokes(
             len(no_origin_ids),
         )
 
+    # A token that can no longer be valid needs no revoking, and its entry would otherwise
+    # hold a place in the queue for good when its hub is gone or keeps refusing it.
+    expired_ids = {
+        str(item["id"])
+        for item in pending
+        if str(item["id"]) not in done_ids and _pending_revoke_expired(item, moment)
+    }
+    if expired_ids:
+        done_ids |= expired_ids
+        _log_expired_revokes(len(expired_ids))
+
     due: list[dict] = []
     for item in pending:
-        if str(item["id"]) in no_origin_ids:
+        if str(item["id"]) in done_ids:
             continue
         if ignore_backoff:
             due.append(item)
@@ -1204,14 +1493,15 @@ def flush_pending_revokes(
         if lock_cm is not None:
             lock_cm.acquire()
         try:
-            def _reconcile_vault(latest: list[dict], db_arg: Path | None) -> list[dict]:
+            def _reconcile_vault(store: _PendingRevokeStore, db_arg: Path | None) -> list[dict]:
                 global _REVOKE_RETENTION_WARNING
+                latest = store.entries
                 rec = _reconcile(latest, _now_utc())
                 if mem_snapshot:
                     promoted = _merge_pending_revokes(rec, mem_snapshot)
                     if len(promoted) <= MAX_PENDING_REVOKES:
                         try:
-                            _write_pending_revokes(use_vault, promoted, database_path=db_arg)
+                            _store_pending_revokes(use_vault, store, promoted, database_path=db_arg)
                             promoted_ids = {str(e.get("id") or "") for e in mem_snapshot}
                             promoted_keys = {_pending_dedupe_key(e) for e in mem_snapshot}
                             with _IN_MEMORY_REVOKES_LOCK:
@@ -1227,14 +1517,11 @@ def flush_pending_revokes(
                         except Exception:
                             pass
                 if rec != latest:
-                    _write_pending_revokes(use_vault, rec, database_path=db_arg)
+                    _store_pending_revokes(use_vault, store, rec, database_path=db_arg)
                 return rec
 
             with _pending_revoke_tx(db_file, init=False):
-                latest = _parse_pending_revokes(
-                    read_vault_secret(db_file, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                )
-                updated_vault = _reconcile_vault(latest, db_file)
+                updated_vault = _reconcile_vault(_load_pending_for_update(db_file, use_vault), db_file)
         finally:
             if lock_cm is not None:
                 lock_cm.release()
@@ -1588,7 +1875,7 @@ def clear_spoke_credentials(
 
     When ``queue_revokes_mode`` (``"owner_only"`` or ``"full_sign_out"``) is set,
     computes exact revocation tasks inside the same ``BEGIN IMMEDIATE`` transaction,
-    merges & writes them to the verified pending-revoke vault entry FIRST, and
+    merges & writes them to the verified pending-revoke queue in the vault FIRST, and
     only deletes local credential refs / commits after durable persistence succeeds.
     If capacity (``MAX_PENDING_REVOKES``) is exceeded or the vault write fails,
     aborts with ``CodedError("APP-903", status_code=503)`` leaving local
@@ -1657,15 +1944,15 @@ def clear_spoke_credentials(
                         if conn is not None:
                             conn.rollback()
                         raise CodedError("APP-903", status_code=503)
-                    existing = _parse_pending_revokes(
-                        read_vault_secret(db_arg, PENDING_REVOKE_VAULT_REF, vault=use_vault)
-                    )
+                    store = _load_pending_for_update(db_arg, use_vault)
+                    existing = _unexpired_pending_revokes(store.entries)
                     merged, queued_tasks = _merge_pending_revokes_with_ids(existing, tasks_to_queue)
                     if len(merged) > MAX_PENDING_REVOKES:
                         if conn is not None:
                             conn.rollback()
                         return False
-                    _write_pending_revokes(use_vault, merged, database_path=db_arg)
+                    _store_pending_revokes(use_vault, store, merged, database_path=db_arg)
+                    _log_expired_revokes(len(store.entries) - len(existing))
                 if use_vault is not None:
                     for do_clear, ref, tokens in (
                         (clear_owner_session, OWNER_SESSION_VAULT_REF, removed_owner),

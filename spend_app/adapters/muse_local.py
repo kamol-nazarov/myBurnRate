@@ -84,7 +84,11 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     usage_rows: list[UsageRow] = []
     session_rows: list[dict] = []
     pending_signatures: list[tuple[str, tuple[int, int], int, bool]] = []
-    for file_name in sorted(adapter_files(session_glob)):
+    unreadable: list[str] = []
+    file_names = sorted(adapter_files(session_glob, unreadable=unreadable))
+    # A folder the scan had to skip makes the pass partial.
+    issues.extend(f"muse_folder_{kind}" for kind in unreadable)
+    for file_name in file_names:
         path = Path(file_name)
         try:
             from spend_app.connection_paths import stat_path

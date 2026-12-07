@@ -260,6 +260,13 @@ def _no_real_claude_accounts(monkeypatch):
     monkeypatch.setattr("spend_app.claude_accounts.extra_accounts", lambda: ())
 
 
+# Windows Credential Manager refuses a credential larger than this (CRED_MAX_CREDENTIAL_BLOB_SIZE,
+# 5*512 bytes, in the Windows SDK's wincred.h), and the keyring library stores the text as UTF-16,
+# so one entry holds at most 1,280 characters. The test vault refuses the same sizes on every
+# system, so the suite notices anything that would not fit the smallest real store.
+VAULT_ENTRY_MAX_BYTES = 5 * 512
+
+
 class _InMemoryTestVault:
     def __init__(self, store: dict[str, str], service: str) -> None:
         self._store = store
@@ -273,6 +280,8 @@ class _InMemoryTestVault:
 
         if not isinstance(secret, str) or not secret:
             raise LocationError("Invalid secret.")
+        if len(secret.encode("utf-16-le")) > VAULT_ENTRY_MAX_BYTES:
+            raise LocationError("Secure credential storage failed; the existing connection was preserved.")
         use_ref = ref or ("burnrate-" + os.urandom(16).hex())
         self._store[use_ref] = secret
         return use_ref

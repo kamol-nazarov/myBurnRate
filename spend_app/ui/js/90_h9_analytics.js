@@ -6,10 +6,12 @@ const H9_WINDOWS = [
   { key: "mtd", label: "MTD" }, { key: "ytd", label: "YTD" }, { key: "all", label: "All" }
 ];
 const H9_WINDOW_KEYS = new Set(H9_WINDOWS.map(w => w.key));
-const H9_SHORT_WINDOWS = new Set(["15m", "30m", "1h", "3h", "6h", "12h", "1d"]);
+/* "today" is not a range to pick: it is the since-midnight block a tool-filtered
+   1d summary carries for the Today headline (see filteredHeroSummary). */
+const H9_SHORT_WINDOWS = new Set(["15m", "30m", "1h", "3h", "6h", "12h", "1d", "today"]);
 /* Ranges that start at a calendar boundary, so they can be minutes old. Every
    other range has a fixed length. */
-const H9_CALENDAR_WINDOWS = new Set(["mtd", "ytd", "all"]);
+const H9_CALENDAR_WINDOWS = new Set(["mtd", "ytd", "all", "today"]);
 const H9_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const H9_TOOL_VARS = {
   codex: "var(--h9-t-codex)",
@@ -137,9 +139,14 @@ function h9SyncHeroFromFilter(redrawChart = true) {
     paintSummary(report);
   } else {
     const summary = filteredHeroSummary();
+    /* Without the since-midnight figures (a hub that does not send them yet) a
+       filtered Today holds the last 24 hours, so it is not titled Today. */
+    const lastDay = !moreActive && state.period === "today" && summary?.window?.key === "1d";
     document.getElementById("heroTitle").textContent = moreActive
       ? (H9_WINDOW_TITLES[state.analyticsWindow] || "Spend")
-      : (({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend");
+      : lastDay
+        ? "Last 24 hours"
+        : (({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend");
     if (!summary && moreActive) {
       if (redrawChart) renderChart(false);
       return;
@@ -171,55 +178,57 @@ function h9SyncHeroFromFilter(redrawChart = true) {
     document.getElementById("metricCache").textContent = totals?.cacheReusePct == null
       ? "—"
       : `${Math.round(Number(totals.cacheReusePct))}%`;
-    if (moreActive && summary) {
-      const win = summary.window || {};
-      const fromMs = Date.parse(win.from || "");
-      const toMs = Date.parse(win.to || "");
-      const windowHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
-        ? (toMs - fromMs) / 3600000
-        : null;
-      /* A fixed-length range is as long as the server made it: 15m is a quarter
-         of an hour. The one-hour floor guards a range that has only just begun
-         (the server applies it to an early-morning Today), so it stays on the
-         calendar ranges alone. */
-      const spanHours = windowHours != null && H9_CALENDAR_WINDOWS.has(state.analyticsWindow)
-        ? Math.max(1, windowHours)
-        : windowHours;
-      const hourly = H9_SHORT_WINDOWS.has(state.analyticsWindow);
-      const rateEl = document.getElementById("metricRate");
-      const rateNoteEl = document.getElementById("metricRateNote");
-      if (rateNoteEl) rateNoteEl.textContent = hourly ? "per hour" : "per day";
-      if (rateEl) {
-        if (records === 0 && totals?.trackedValue === 0) {
-          rateEl.textContent = "$0.00";
-        } else if (val != null && spanHours != null) {
-          const perVal = hourly ? (val / spanHours) : (val / spanHours) * 24;
-          rateEl.textContent = fmtMoney(perVal, true, true) + (totals?.trackedValue == null ? "+" : "");
-        } else {
-          rateEl.textContent = "—";
-        }
+    /* The rate and plan cells describe the headline, so they take its tool and
+       its span on every range. With a tool selected on Today, 7 days, Month or
+       All they used to keep the all-tools figures paintSummary had left. */
+    const win = summary?.window || {};
+    const fromMs = Date.parse(win.from || "");
+    const toMs = Date.parse(win.to || "");
+    const windowHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
+      ? (toMs - fromMs) / 3600000
+      : null;
+    const heroWindow = win.key === "today" ? "today" : state.analyticsWindow;
+    /* A fixed-length range is as long as the server made it: 15m is a quarter
+       of an hour. The one-hour floor guards a range that has only just begun
+       (the server applies it to an early-morning Today), so it stays on the
+       calendar ranges alone. */
+    const spanHours = windowHours != null && H9_CALENDAR_WINDOWS.has(heroWindow)
+      ? Math.max(1, windowHours)
+      : windowHours;
+    const hourly = H9_SHORT_WINDOWS.has(heroWindow);
+    const rateEl = document.getElementById("metricRate");
+    const rateNoteEl = document.getElementById("metricRateNote");
+    if (rateNoteEl) rateNoteEl.textContent = hourly ? "per hour" : "per day";
+    if (rateEl) {
+      if (records === 0 && totals?.trackedValue === 0) {
+        rateEl.textContent = "$0.00";
+      } else if (val != null && spanHours != null) {
+        const perVal = hourly ? (val / spanHours) : (val / spanHours) * 24;
+        rateEl.textContent = fmtMoney(perVal, true, true) + (totals?.trackedValue == null ? "+" : "");
+      } else {
+        rateEl.textContent = "—";
       }
-      const plansEl = document.getElementById("metricPlans");
-      const plansNoteEl = document.getElementById("metricPlansNote");
-      if (plansEl && plansNoteEl) {
-        if (state.machine !== "all") {
-          plansEl.textContent = "—";
-          plansNoteEl.textContent = "all computers";
-        } else if (activeTool) {
-          plansEl.textContent = "—";
-          plansNoteEl.textContent = "all tools";
+    }
+    const plansEl = document.getElementById("metricPlans");
+    const plansNoteEl = document.getElementById("metricPlansNote");
+    if (plansEl && plansNoteEl) {
+      if (state.machine !== "all") {
+        plansEl.textContent = "—";
+        plansNoteEl.textContent = "all computers";
+      } else if (activeTool) {
+        plansEl.textContent = "—";
+        plansNoteEl.textContent = "all tools";
+      } else {
+        const subs = Array.isArray(summary?.subscriptions) ? summary.subscriptions : [];
+        const monthlyTotal = subs.reduce((acc, s) => acc + (planMonthlyEquiv(s) || 0), 0);
+        const spanDays = spanHours != null ? (spanHours / 24) : null;
+        const accrued = monthlyTotal > 0 && spanDays != null ? monthlyTotal * (spanDays / 30) : 0;
+        if (accrued > 0 && val != null && records > 0) {
+          plansEl.textContent = fmtMultiple(val / accrued) + (totals?.trackedValue == null ? "+" : "");
+          plansNoteEl.textContent = "of plan cost";
         } else {
-          const subs = Array.isArray(summary.subscriptions) ? summary.subscriptions : [];
-          const monthlyTotal = subs.reduce((acc, s) => acc + (planMonthlyEquiv(s) || 0), 0);
-          const spanDays = spanHours != null ? (spanHours / 24) : null;
-          const accrued = monthlyTotal > 0 && spanDays != null ? monthlyTotal * (spanDays / 30) : 0;
-          if (accrued > 0 && val != null && records > 0) {
-            plansEl.textContent = fmtMultiple(val / accrued) + (totals?.trackedValue == null ? "+" : "");
-            plansNoteEl.textContent = "of plan cost";
-          } else {
-            plansEl.textContent = "—";
-            plansNoteEl.textContent = monthlyTotal === 0 ? "no plans set" : "no plan data";
-          }
+          plansEl.textContent = "—";
+          plansNoteEl.textContent = monthlyTotal === 0 ? "no plans set" : "no plan data";
         }
       }
     }

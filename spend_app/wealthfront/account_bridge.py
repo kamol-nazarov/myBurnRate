@@ -36,7 +36,7 @@ class _AccountBridgeMixin:
 
     OWNER_SESSION_VAULT_REF = "burnrate-owner-session"
     MACHINE_TOKEN_VAULT_REF = "burnrate-machine-token"
-    PENDING_REVOKE_VAULT_REF = "burnrate-pending-revoke"
+    PENDING_REVOKE_VAULT_REF = "burnrate-pending-revoke-index"
 
     def connect_hub_account(
         self,

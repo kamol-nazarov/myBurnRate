@@ -106,11 +106,13 @@ def test_expired_and_touched_source(monkeypatch):
     assert result['windows']==[] and 'six hours' in result['detail']
 
 
-def test_scan_budget_failure(monkeypatch):
-    from spend_app.connection_paths import SampleLimit
+def test_scan_failure(monkeypatch):
+    # A tree past the scan budget is no longer a failure (test_audit_0620_folder_scans.py).
+    from spend_app.connection_paths import LocationError
     class Files:
-        def __iter__(self):raise SampleLimit('budget')
-    assert 'budget' in collector(monkeypatch,Files())['detail']
+        def __iter__(self):raise LocationError('outside the approved location')
+    result=collector(monkeypatch,Files())
+    assert result['status']=='unavailable' and 'Check the configured location' in result['detail']
 
 
 def test_permission_failure():

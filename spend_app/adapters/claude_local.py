@@ -454,7 +454,11 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     resolved_parents: dict[Path, Path] = {}
     from spend_app.connection_paths import _resolve
 
-    for file_name in sorted(adapter_files(session_glob, skip_dirs=_CLAUDE_SKIP_DIRS)):
+    unreadable: list[str] = []
+    file_names = sorted(adapter_files(session_glob, skip_dirs=_CLAUDE_SKIP_DIRS, unreadable=unreadable))
+    # A folder the scan had to skip makes the pass partial, in every batch it saves.
+    issues.extend(f"claude_folder_{kind}" for kind in unreadable)
+    for file_name in file_names:
         path = Path(file_name)
         if _is_workflow_journal(path):
             continue
