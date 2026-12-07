@@ -43,6 +43,16 @@ function h5NormalizeErr(res, fallbackMsg) {
   return { code, message: msg };
 }
 
+// sign_out clears this computer before it contacts the hub, so NET-001 from it means the
+// computer is signed out but the hub was never told. Say that, not the generic NET-001 text.
+function h5SignOutHubNotToldErr() {
+  return {
+    code: "NET-001",
+    message: "Signed out on this computer, but your hub couldn't be reached.",
+    guidance: "Your hub still trusts this computer. It will be told when you next sign in here, or you can remove this computer from another one.",
+  };
+}
+
 function h5RenderErrBanner(errObj, opts = {}) {
   if (!errObj || (!errObj.message && !errObj.code)) return "";
   const allowSyncActions = !!(opts && opts.allowSyncActions);
@@ -50,7 +60,7 @@ function h5RenderErrBanner(errObj, opts = {}) {
   const code = String(errObj.code || "").trim();
   const msg = String(errObj.message || "").trim();
   const rawError = String(errObj.rawError || "").trim();
-  const guide = h5ErrorGuidance(code);
+  const guide = typeof errObj.guidance === "string" ? errObj.guidance : h5ErrorGuidance(code);
   const tail = code ? `${guide ? guide + " " : ""}Error ${code}` : guide;
   let actionHtml = "";
   if (code === "APP-901" && allowRestart && !/\bType DELETE\b/i.test(msg)) {
@@ -1394,7 +1404,7 @@ window.h5SignOut = async function() {
     state.cloudPairCodeIssued = null;
     state.cloudPairCopied = false;
     state.removeConfirmId = null;
-    state.accountError = res.ok ? null : h5NormalizeErr(res, "Could not sign out.");
+    state.accountError = res.ok ? null : h5SignOutHubNotToldErr();
     state.accountDraft.password = "";
     if (state.settingsData) {
       state.settingsData.hasOwnerSession = false;
