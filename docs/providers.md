@@ -75,7 +75,7 @@ Run a second Claude Code account with its own `CLAUDE_CONFIG_DIR` (for example `
 
 - Profiles signed in to the same account as the default lane are deduplicated automatically; account email addresses are never shown.
 - If the same account also has a Traycer-managed profile under `~/.traycer/host/harness-accounts/claude-code` (or any root in `BURNRATE_CLAUDE_HARNESS_DIRS`), myBurnRate picks the newest valid cached reading across all matching folders so an idle folder never freezes the meter.
-- Transcripts written into shared `~/.claude/projects` are attributed to the matching account lane via that profile's `session-env/<sessionId>` markers (created when a Claude `SessionStart` hook is configured).
+- Transcripts written into shared `~/.claude/projects` are attributed to the matching account lane via that profile's `session-env/<sessionId>` markers (created when a Claude `SessionStart` hook is configured). Sub-agent transcripts, including those of a workflow run, follow the session that started them.
 
 ### Multiple OpenCode profiles & provider rows
 

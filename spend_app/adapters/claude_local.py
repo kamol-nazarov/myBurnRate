@@ -59,11 +59,18 @@ _TAIL_MIN_BYTES = 256 * 1024
 _TAIL_MAX_ENTRIES = 12
 _TAIL_MAX_OBS_PER_FILE = 512
 _TAIL_STATE: OrderedDict[tuple, dict] = OrderedDict()
+# Folders the scan never enters. A name is matched bare, at any depth, so it may
+# only be listed if it can appear nowhere on the path of a transcript:
+#   <project>/<session>.jsonl
+#   <project>/<session>/subagents/agent-*.jsonl
+#   <project>/<session>/subagents/workflows/<run>/agent-*.jsonl
+# ``workflows`` was listed in 0.6.20 and hid every workflow sub-agent's usage.
 _CLAUDE_SKIP_DIRS = frozenset(
     {
+        # Inside the projects tree: saved tool output, and a project's memory notes.
         "tool-results",
         "memory",
-        "workflows",
+        # Siblings of ``projects`` in the Claude folder, for a scan that starts there.
         "session-env",
         "todos",
         "file-history",
@@ -73,6 +80,12 @@ _CLAUDE_SKIP_DIRS = frozenset(
         "cache",
     }
 )
+
+
+def _is_workflow_journal(path: Path) -> bool:
+    """``<session>/subagents/workflows/<run>/journal.jsonl``: the run's own log, not a transcript."""
+    run = path.parent
+    return path.name == "journal.jsonl" and run.parent.name == "workflows" and run.parent.parent.name == "subagents"
 
 
 def clear_cache(db_path: Path | str | None = None) -> None:
@@ -443,6 +456,8 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
 
     for file_name in sorted(adapter_files(session_glob, skip_dirs=_CLAUDE_SKIP_DIRS)):
         path = Path(file_name)
+        if _is_workflow_journal(path):
+            continue
         try:
             stat = stat_path(path)
         except OSError:
