@@ -6771,6 +6771,13 @@ function animateHeroNumber(targetVal, hasEvents, unavailable) {
     el.textContent = "Unavailable";
     return;
   }
+  /* Usage with no priced value is unknown, not a measured $0.00: print what the
+     non-animated branch of paintHeroText prints, and do not count toward zero. */
+  if (hasEvents && (targetVal === null || targetVal === undefined)) {
+    state.displayedUsd = 0;
+    el.textContent = fmtMoney(targetVal, true, true);
+    return;
+  }
   const end = hasEvents && Number.isFinite(Number(targetVal)) ? Math.max(0, Number(targetVal)) : 0;
   const start = Number.isFinite(state.displayedUsd) ? state.displayedUsd : end;
   if (prefersReducedMotion() || Math.abs(end - start) < 0.01) {
@@ -7738,38 +7745,50 @@ function planMonthlyEquiv(sub) {
   return amt;
 }
 
-function matchProvidersValue(toolKey, providers) {
+function matchProviders(toolKey, providers) {
   const tk = String(toolKey || "").toLowerCase();
-  if (!tk || !Array.isArray(providers)) return 0;
-  let sum = 0;
-  for (const p of providers) {
+  if (!tk || !Array.isArray(providers)) return [];
+  return providers.filter(p => {
     const pk = String(p.key || "").toLowerCase();
-    const match = pk === tk || pk.startsWith(tk + "-") || (tk === "opencode" && pk === "zcode");
-    if (match) sum += Math.max(0, Number(p.valueUsd || 0));
-  }
-  return sum;
+    return pk === tk || pk.startsWith(tk + "-") || (tk === "opencode" && pk === "zcode");
+  });
 }
 
-function planPeriodFactor() {
-  if (state.period === "today") return 1 / 30;
-  if (state.period === "week") return 7 / 30;
-  return 1;
+function matchProvidersValue(toolKey, providers) {
+  return matchProviders(toolKey, providers).reduce((sum, p) => sum + Math.max(0, Number(p.valueUsd || 0)), 0);
 }
 
-function planRoiHtml(toolKey, monthlyEquiv, providers, maxVal) {
+/* True when a plan's providers have usage this period that carries no price. With
+   no priced value beside it, the plan's value is unknown, never a measured zero. */
+function matchProvidersUnpriced(toolKey, providers) {
+  return matchProviders(toolKey, providers).some(p => p.complete === false
+    || ((p.valueUsd === null || p.valueUsd === undefined) && Number(p.tokens || 0) > 0));
+}
+
+/* One plan's part of the plan cost the server accrued over the selected span
+   (plans.accruedUsd, the denominator of "of plan cost"), split between the plans
+   by monthly price. Null when the server sent no accrual to compare against. */
+function planAccruedCost(monthlyEquiv, monthlyTotal, plans) {
+  const accrued = plans ? finiteOrNull(plans.accruedUsd) : null;
+  if (accrued === null || accrued <= 0) return null;
+  if (!(monthlyEquiv > 0) || !(monthlyTotal > 0)) return null;
+  return accrued * (monthlyEquiv / monthlyTotal);
+}
+
+function planRoiHtml(toolKey, periodCost, providers, maxVal) {
   const val = matchProvidersValue(toolKey, providers);
-  if (monthlyEquiv !== null && monthlyEquiv > 0 && state.machine === "all") {
-    const periodCost = monthlyEquiv * planPeriodFactor();
-    if (periodCost > 0) {
-      const mult = val / periodCost;
-      const pct = Math.max(val > 0 ? 6 : 0, Math.min(100, mult * 100));
-      const good = mult >= 1;
-      const cls = good ? "is-good" : "is-warn";
-      const label = val > 0
-        ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)} value`
-        : "0× · unused";
-      return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
+  if (periodCost !== null && periodCost > 0 && state.machine === "all") {
+    if (val <= 0 && matchProvidersUnpriced(toolKey, providers)) {
+      return `<div class="plan-roi"><div class="plan-roi-track"></div><span class="plan-roi-badge">—</span></div>`;
     }
+    const mult = val / periodCost;
+    const pct = Math.max(val > 0 ? 6 : 0, Math.min(100, mult * 100));
+    const good = mult >= 1;
+    const cls = good ? "is-good" : "is-warn";
+    const label = val > 0
+      ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)} value`
+      : "0× · unused";
+    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
   }
   if (val > 0 && maxVal > 0) {
     const pct = Math.max(8, Math.min(100, (val / maxVal) * 100));
@@ -7788,12 +7807,14 @@ function renderPlans(data, providers) {
     ? state.h9Summary.subscriptions.filter(s => s && s.name) : [];
   const rows = [];
   const maxVal = providers.reduce((m, p) => Math.max(m, Number(p.valueUsd || 0)), 0);
+  const plans = data && data.plans || null;
   if (subs.length) {
+    const monthlyTotal = subs.reduce((sum, s) => sum + (planMonthlyEquiv(s) || 0), 0);
     for (const s of subs) {
       rows.push({
         label: String(s.name),
         price: planPrice(s),
-        roi: planRoiHtml(s.toolKey, planMonthlyEquiv(s), providers, maxVal),
+        roi: planRoiHtml(s.toolKey, planAccruedCost(planMonthlyEquiv(s), monthlyTotal, plans), providers, maxVal),
       });
     }
   } else if (!canManage) {
@@ -7812,7 +7833,6 @@ function renderPlans(data, providers) {
     }
   }
   listEl.innerHTML = rows.map(r => `<li><span>${esc(r.label)}</span><b>${esc(r.price)}</b>${r.roi}</li>`).join("");
-  const plans = data && data.plans || null;
   const accrued = plans && plans.accruedUsd !== null && plans.accruedUsd !== undefined ? Number(plans.accruedUsd) : NaN;
   const hasAccrued = Number.isFinite(accrued) && accrued > 0;
   document.getElementById("plansSub").textContent = hasAccrued
@@ -9746,6 +9766,11 @@ function planSettingsHtml() {
   if (!data) return `${status}<div><button class="btn-secondary" id="reloadPlansBtn" type="button">Reload plans</button></div>`;
   const rows = [];
   const endedRows = [];
+  const termMonthly = term => planMonthlyEquiv({ amountUsd: Number(term.amount_usd) || null, cadence: term.cadence });
+  const activeMonthlyTotal = data.plans.reduce((sum, plan) => {
+    const active = plan.terms.find(term => term.status === "active");
+    return sum + (active ? termMonthly(active) || 0 : 0);
+  }, 0);
   for (const plan of data.plans) {
     const current = plan.terms.find(term => term.status === "active");
     const term = current || plan.terms.find(item => item.status === "scheduled") || plan.terms.at(-1);
@@ -9757,10 +9782,10 @@ function planSettingsHtml() {
     const provList = state.report ? getNormalizedProviders(state.report).filter(p => !p.organization) : [];
     const roiChip = current && state.machine === "all"
       ? (() => {
-          const mo = planMonthlyEquiv({ amountUsd: Number(term.amount_usd) || null, cadence: term.cadence });
-          const pCost = mo ? mo * planPeriodFactor() : 0;
+          const pCost = planAccruedCost(termMonthly(term), activeMonthlyTotal, state.report && state.report.plans);
           const val = matchProvidersValue(term.tool_key, provList);
-          if (pCost <= 0) return "";
+          if (pCost === null) return "";
+          if (val <= 0 && matchProvidersUnpriced(term.tool_key, provList)) return '<span class="plan-roi-badge">—</span>';
           const mult = val / pCost;
           const cls = mult >= 1 ? "is-good" : "is-warn";
           return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)}` : "0×")}</span>`;
@@ -13879,6 +13904,9 @@ const H9_WINDOWS = [
 ];
 const H9_WINDOW_KEYS = new Set(H9_WINDOWS.map(w => w.key));
 const H9_SHORT_WINDOWS = new Set(["15m", "30m", "1h", "3h", "6h", "12h", "1d"]);
+/* Ranges that start at a calendar boundary, so they can be minutes old. Every
+   other range has a fixed length. */
+const H9_CALENDAR_WINDOWS = new Set(["mtd", "ytd", "all"]);
 const H9_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const H9_TOOL_VARS = {
   codex: "var(--h9-t-codex)",
@@ -14044,9 +14072,16 @@ function h9SyncHeroFromFilter(redrawChart = true) {
       const win = summary.window || {};
       const fromMs = Date.parse(win.from || "");
       const toMs = Date.parse(win.to || "");
-      const spanHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
-        ? Math.max(1, (toMs - fromMs) / 3600000)
+      const windowHours = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
+        ? (toMs - fromMs) / 3600000
         : null;
+      /* A fixed-length range is as long as the server made it: 15m is a quarter
+         of an hour. The one-hour floor guards a range that has only just begun
+         (the server applies it to an early-morning Today), so it stays on the
+         calendar ranges alone. */
+      const spanHours = windowHours != null && H9_CALENDAR_WINDOWS.has(state.analyticsWindow)
+        ? Math.max(1, windowHours)
+        : windowHours;
       const hourly = H9_SHORT_WINDOWS.has(state.analyticsWindow);
       const rateEl = document.getElementById("metricRate");
       const rateNoteEl = document.getElementById("metricRateNote");

@@ -507,38 +507,50 @@ function planMonthlyEquiv(sub) {
   return amt;
 }
 
-function matchProvidersValue(toolKey, providers) {
+function matchProviders(toolKey, providers) {
   const tk = String(toolKey || "").toLowerCase();
-  if (!tk || !Array.isArray(providers)) return 0;
-  let sum = 0;
-  for (const p of providers) {
+  if (!tk || !Array.isArray(providers)) return [];
+  return providers.filter(p => {
     const pk = String(p.key || "").toLowerCase();
-    const match = pk === tk || pk.startsWith(tk + "-") || (tk === "opencode" && pk === "zcode");
-    if (match) sum += Math.max(0, Number(p.valueUsd || 0));
-  }
-  return sum;
+    return pk === tk || pk.startsWith(tk + "-") || (tk === "opencode" && pk === "zcode");
+  });
 }
 
-function planPeriodFactor() {
-  if (state.period === "today") return 1 / 30;
-  if (state.period === "week") return 7 / 30;
-  return 1;
+function matchProvidersValue(toolKey, providers) {
+  return matchProviders(toolKey, providers).reduce((sum, p) => sum + Math.max(0, Number(p.valueUsd || 0)), 0);
 }
 
-function planRoiHtml(toolKey, monthlyEquiv, providers, maxVal) {
+/* True when a plan's providers have usage this period that carries no price. With
+   no priced value beside it, the plan's value is unknown, never a measured zero. */
+function matchProvidersUnpriced(toolKey, providers) {
+  return matchProviders(toolKey, providers).some(p => p.complete === false
+    || ((p.valueUsd === null || p.valueUsd === undefined) && Number(p.tokens || 0) > 0));
+}
+
+/* One plan's part of the plan cost the server accrued over the selected span
+   (plans.accruedUsd, the denominator of "of plan cost"), split between the plans
+   by monthly price. Null when the server sent no accrual to compare against. */
+function planAccruedCost(monthlyEquiv, monthlyTotal, plans) {
+  const accrued = plans ? finiteOrNull(plans.accruedUsd) : null;
+  if (accrued === null || accrued <= 0) return null;
+  if (!(monthlyEquiv > 0) || !(monthlyTotal > 0)) return null;
+  return accrued * (monthlyEquiv / monthlyTotal);
+}
+
+function planRoiHtml(toolKey, periodCost, providers, maxVal) {
   const val = matchProvidersValue(toolKey, providers);
-  if (monthlyEquiv !== null && monthlyEquiv > 0 && state.machine === "all") {
-    const periodCost = monthlyEquiv * planPeriodFactor();
-    if (periodCost > 0) {
-      const mult = val / periodCost;
-      const pct = Math.max(val > 0 ? 6 : 0, Math.min(100, mult * 100));
-      const good = mult >= 1;
-      const cls = good ? "is-good" : "is-warn";
-      const label = val > 0
-        ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)} value`
-        : "0× · unused";
-      return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
+  if (periodCost !== null && periodCost > 0 && state.machine === "all") {
+    if (val <= 0 && matchProvidersUnpriced(toolKey, providers)) {
+      return `<div class="plan-roi"><div class="plan-roi-track"></div><span class="plan-roi-badge">—</span></div>`;
     }
+    const mult = val / periodCost;
+    const pct = Math.max(val > 0 ? 6 : 0, Math.min(100, mult * 100));
+    const good = mult >= 1;
+    const cls = good ? "is-good" : "is-warn";
+    const label = val > 0
+      ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)} value`
+      : "0× · unused";
+    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
   }
   if (val > 0 && maxVal > 0) {
     const pct = Math.max(8, Math.min(100, (val / maxVal) * 100));
@@ -557,12 +569,14 @@ function renderPlans(data, providers) {
     ? state.h9Summary.subscriptions.filter(s => s && s.name) : [];
   const rows = [];
   const maxVal = providers.reduce((m, p) => Math.max(m, Number(p.valueUsd || 0)), 0);
+  const plans = data && data.plans || null;
   if (subs.length) {
+    const monthlyTotal = subs.reduce((sum, s) => sum + (planMonthlyEquiv(s) || 0), 0);
     for (const s of subs) {
       rows.push({
         label: String(s.name),
         price: planPrice(s),
-        roi: planRoiHtml(s.toolKey, planMonthlyEquiv(s), providers, maxVal),
+        roi: planRoiHtml(s.toolKey, planAccruedCost(planMonthlyEquiv(s), monthlyTotal, plans), providers, maxVal),
       });
     }
   } else if (!canManage) {
@@ -581,7 +595,6 @@ function renderPlans(data, providers) {
     }
   }
   listEl.innerHTML = rows.map(r => `<li><span>${esc(r.label)}</span><b>${esc(r.price)}</b>${r.roi}</li>`).join("");
-  const plans = data && data.plans || null;
   const accrued = plans && plans.accruedUsd !== null && plans.accruedUsd !== undefined ? Number(plans.accruedUsd) : NaN;
   const hasAccrued = Number.isFinite(accrued) && accrued > 0;
   document.getElementById("plansSub").textContent = hasAccrued

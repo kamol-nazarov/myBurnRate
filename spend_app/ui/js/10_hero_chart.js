@@ -7,6 +7,13 @@ function animateHeroNumber(targetVal, hasEvents, unavailable) {
     el.textContent = "Unavailable";
     return;
   }
+  /* Usage with no priced value is unknown, not a measured $0.00: print what the
+     non-animated branch of paintHeroText prints, and do not count toward zero. */
+  if (hasEvents && (targetVal === null || targetVal === undefined)) {
+    state.displayedUsd = 0;
+    el.textContent = fmtMoney(targetVal, true, true);
+    return;
+  }
   const end = hasEvents && Number.isFinite(Number(targetVal)) ? Math.max(0, Number(targetVal)) : 0;
   const start = Number.isFinite(state.displayedUsd) ? state.displayedUsd : end;
   if (prefersReducedMotion() || Math.abs(end - start) < 0.01) {
