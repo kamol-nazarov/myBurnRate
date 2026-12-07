@@ -128,10 +128,14 @@ release, native and container builds install the hash-locked exports:
 
 ```powershell
 uv lock
-uv export --frozen --no-dev --extra build --no-emit-project --format requirements.txt -o requirements-build.txt
-uv export --frozen --extra dev --no-emit-project --format requirements.txt -o requirements-dev.txt
-uv export --frozen --extra dev --extra build --no-emit-project --format requirements.txt -o requirements-ci.txt
+uv export --locked --no-dev --extra build --no-emit-project --format requirements.txt -o requirements-build.txt
+uv export --locked --extra dev --no-emit-project --format requirements.txt -o requirements-dev.txt
+uv export --locked --extra dev --extra build --no-emit-project --format requirements.txt -o requirements-ci.txt
 ```
+
+CI re-runs the exports and fails if a committed file differs. uv records the command in each
+file's header, so keep the flags exactly as written: `--locked` also makes the export refuse a
+`uv.lock` that no longer matches `pyproject.toml`.
 
 The development and build extras also lock Hatchling's `editables` helper: CI installs the project
 with `--no-build-isolation -e .`, so a clean runner must already have that build dependency.

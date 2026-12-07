@@ -21,7 +21,7 @@ maintainer's computer, so every download traces back to a tagged commit.
 
 1. If dependencies changed, refresh `uv.lock` and the three hash-locked
    exports (`requirements-build.txt`, `requirements-dev.txt`,
-   `requirements-ci.txt`) with `uv lock` and `uv export --frozen` (see
+   `requirements-ci.txt`) with `uv lock` and `uv export --locked` (see
    [contributing](../CONTRIBUTING.md#dependency-locks)). CI refuses a stale
    lock.
 2. Bump the version in these files:
