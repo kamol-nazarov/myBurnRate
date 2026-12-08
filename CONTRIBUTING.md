@@ -218,9 +218,12 @@ and never let an experimental outage look like zero usage.
 `python -m pytest` from the repository root collects only this project's suite. Tests marked
 `real_db` and `browser` are excluded from the cross-platform CI job and run through their own gates.
 
-CI runs once for each pull request commit. Pushing a branch that has no pull request does not start
-it, except on `prod` and `release/*`: open a draft pull request, or run the **CI** workflow by hand
-from the Actions tab.
+CI runs only when a pull request is ready to merge. Open it as a draft while you work: pushes to a
+draft start nothing that takes time. Marking it ready for review runs every check, and so does each
+push after that. Nothing runs on `prod` after a merge, because `prod` takes a pull request only when
+its branch is up to date and every required check has passed. To check a branch earlier, run the
+**CI** workflow by hand from the Actions tab. Dependabot does not rebase its pull requests by
+itself; comment `@dependabot rebase` on one when you want to merge it.
 
 The Windows suite runs as four jobs side by side, and `pytest (windows-latest)` reports their
 combined result. `.github/scripts/shard_tests.py` puts every test file in exactly one of them, so a

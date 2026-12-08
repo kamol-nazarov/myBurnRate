@@ -32,7 +32,9 @@ maintainer's computer, so every download traces back to a tagged commit.
    remove superseded `docs/releases/RELEASE-*.md` files from prior releases
    (full history lives in `CHANGELOG.md` and GitHub Releases), and move the
    changelog's `[Unreleased]` entries under `## [<version>] - Unreleased`.
-4. Commit on `release/<version>`, push it, and wait for CI to pass. Keep
+4. Commit on `release/<version>` and push it. CI runs on its pull request
+   to `prod` in step 6; to see a result earlier, run the **CI** workflow by
+   hand from the Actions tab on the release branch. Keep
    `deploy/hub/compose.yaml` on its tag-only `:<version>` pin while
    `CHANGELOG.md` still says `- Unreleased`, then manually dispatch
    [`.github/workflows/hub-image.yml`](../.github/workflows/hub-image.yml)

@@ -1,10 +1,9 @@
 name: Native desktop
 
-# Same triggers as ci.yml: one run for a pull request commit, and prod and release branches on push.
+# Same rule as ci.yml: runs only when a pull request is ready to merge, or by hand.
 "on":
-  push:
-    branches: [prod, "release/**"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -12,6 +11,7 @@ permissions:
 
 jobs:
   native-windows:
+    if: github.event.pull_request.draft != true
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
