@@ -39,6 +39,7 @@ import argparse
 import json
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,14 @@ SIGNERS_PATH = ".github/release-allowed-signers"
 ROLLOUT_SCRIPT = ROOT / "deploy" / "hub" / "rollout.sh"
 BUDGET_SECONDS = 300
 VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$")
+# A release pull request may not change these: the release machinery reaches prod through its own
+# reviewed pull request first, so a release cannot rewrite the checks that gate it.
+PROTECTED_PATHS = (".github/", "deploy/hub/rollout.sh", "scripts/release_deploy.py", "scripts/deploy-prod.ps1")
+# What may change between the commit the hub image was built from and the release: the pin, the
+# changelog's date and documentation. Anything else means the image no longer matches the release.
+AFTER_IMAGE_PATHS = ("deploy/hub/compose.yaml", "CHANGELOG.md", "docs/")
+# The hub runs the rollout script from a file, which lets the script run itself as a systemd unit.
+REMOTE_RUNNER = 'f=$(mktemp -t burnrate-rollout.XXXXXX) && cat >"$f" && exec bash "$f" "$@"'
 # Rollout exit codes, see deploy/hub/rollout.sh.
 HUB_DONE, HUB_REFUSED, HUB_ROLLED_BACK, HUB_NEEDS_A_PERSON = 0, 2, 3, 4
 SSH_TRANSPORT_FAILURE = 255
@@ -135,6 +144,15 @@ class Run:
     event: str
     status: str
     conclusion: str | None
+    attempt: int = 1
+
+
+RUN_FIELDS = "databaseId,headSha,event,status,conclusion,attempt"
+
+
+def run_from(row: dict) -> Run:
+    return Run(int(row["databaseId"]), row["headSha"], row["event"], row["status"], row.get("conclusion"),
+               int(row.get("attempt") or 1))
 
 
 def pull_request_from(data: dict) -> PullRequest:
@@ -157,19 +175,24 @@ def pull_request_from(data: dict) -> PullRequest:
     )
 
 
-def run_command(args: list[str], *, stdin: str | None = None, timeout: float = 180, cwd: Path = ROOT) -> str:
+def _under(path: str, prefixes: tuple[str, ...]) -> bool:
+    return any(path == prefix or (prefix.endswith("/") and path.startswith(prefix)) for prefix in prefixes)
+
+
+def run_command(args: list[str], *, stdin: str | bytes | None = None, timeout: float = 180, cwd: Path = ROOT) -> str:
+    # Bytes in both directions: in text mode Windows would turn every newline sent to the hub into
+    # CRLF, which bash on Linux refuses.
+    data = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
     try:
-        done = subprocess.run(
-            args, input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, cwd=cwd, check=False,
-        )
+        done = subprocess.run(args, input=data, capture_output=True, timeout=timeout, cwd=cwd, check=False)
     except subprocess.TimeoutExpired as exc:
         raise CommandFailed(args, -1, "", f"timed out after {timeout}s") from exc
     except OSError as exc:
         raise CommandFailed(args, -1, "", str(exc)) from exc
+    stdout = done.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
     if done.returncode != 0:
-        raise CommandFailed(args, done.returncode, done.stdout, done.stderr)
-    return done.stdout
+        raise CommandFailed(args, done.returncode, stdout, done.stderr.decode("utf-8", "replace"))
+    return stdout
 
 
 def retry(fn, *, clock: Clock, attempts: int = 3, delay: float = 2.0, what: str = "call"):
@@ -207,8 +230,9 @@ class Platform:
         chosen = (open_rows or merged or [None])[0]
         return pull_request_from(chosen) if chosen else None
 
-    def merge(self, number: int) -> None:
-        self.run(["gh", "pr", "merge", str(number), "--repo", self.repo, "--merge"])
+    def merge(self, number: int, head_sha: str) -> None:
+        # Only the exact commit whose checks passed: a push after the preflight makes this fail.
+        self.run(["gh", "pr", "merge", str(number), "--repo", self.repo, "--merge", "--match-head-commit", head_sha])
 
     # Git ---------------------------------------------------------------------------------------
     def fetch(self, *refspecs: str) -> None:
@@ -219,6 +243,18 @@ class Platform:
 
     def file_at(self, rev: str, path: str) -> str:
         return self.run(["git", "show", f"{rev}:{path}"])
+
+    def changed_files(self, base: str, head: str, *, since_fork: bool = False) -> list[str]:
+        """Files that differ between two commits, or (since_fork) that ``head`` changed since it left ``base``."""
+        spec = [f"{base}...{head}"] if since_fork else [base, head]
+        return [line for line in self.run(["git", "diff", "--name-only", *spec]).splitlines() if line.strip()]
+
+    def is_ancestor(self, older: str, newer: str) -> bool:
+        try:
+            self.run(["git", "merge-base", "--is-ancestor", older, newer])
+            return True
+        except CommandFailed:
+            return False
 
     def remote_tag_commit(self, tag: str) -> str | None:
         out = self.run(["git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"])
@@ -258,17 +294,15 @@ class Platform:
     def find_run(self, workflow: str, tag: str, commit: str) -> Run | None:
         rows = self.gh_json(
             "run", "list", "--repo", self.repo, "--workflow", workflow, "--branch", tag, "--event", "push",
-            "--limit", "5", "--json", "databaseId,headSha,event,status,conclusion",
+            "--limit", "5", "--json", RUN_FIELDS,
         ) or []
         for row in rows:
             if row["headSha"] == commit:
-                return Run(int(row["databaseId"]), row["headSha"], row["event"], row["status"], row.get("conclusion"))
+                return run_from(row)
         return None
 
     def run_state(self, run_id: int) -> Run:
-        row = self.gh_json("run", "view", str(run_id), "--repo", self.repo,
-                           "--json", "databaseId,headSha,event,status,conclusion")
-        return Run(int(row["databaseId"]), row["headSha"], row["event"], row["status"], row.get("conclusion"))
+        return run_from(self.gh_json("run", "view", str(run_id), "--repo", self.repo, "--json", RUN_FIELDS))
 
     def pending_approvals(self, run_id: int) -> list[int]:
         rows = self.gh_json("api", f"repos/{self.repo}/actions/runs/{run_id}/pending_deployments") or []
@@ -290,9 +324,8 @@ class Platform:
 
     def candidate_runs(self, branch: str) -> list[Run]:
         rows = self.gh_json("run", "list", "--repo", self.repo, "--workflow", "hub-image.yml", "--branch", branch,
-                            "--event", "workflow_dispatch", "--limit", "5",
-                            "--json", "databaseId,headSha,event,status,conclusion") or []
-        return [Run(int(r["databaseId"]), r["headSha"], r["event"], r["status"], r.get("conclusion")) for r in rows]
+                            "--event", "workflow_dispatch", "--limit", "5", "--json", RUN_FIELDS) or []
+        return [run_from(row) for row in rows]
 
     def run_log(self, run_id: int) -> str:
         return self.run(["gh", "run", "view", str(run_id), "--repo", self.repo, "--log"], timeout=300)
@@ -319,14 +352,24 @@ class Platform:
             return None
 
     # Hub ---------------------------------------------------------------------------------------
-    def verify_image(self, digest: str) -> None:
-        self.run(["gh", "attestation", "verify", f"oci://{IMAGE}@{digest}", "--repo", self.repo,
-                  "--signer-workflow", f"{self.repo}/.github/workflows/hub-image.yml"], timeout=120)
+    def verify_image(self, digest: str) -> set[str]:
+        """The commits the image was built from, by this repository's hub image workflow (verified)."""
+        out = self.run(["gh", "attestation", "verify", f"oci://{IMAGE}@{digest}", "--repo", self.repo,
+                        "--signer-workflow", f"{self.repo}/.github/workflows/hub-image.yml", "--format", "json"],
+                       timeout=120)
+        sources = set()
+        for row in json.loads(out or "[]"):
+            source = (((row.get("verificationResult") or {}).get("signature") or {}).get("certificate") or {}).get(
+                "sourceRepositoryDigest")
+            if isinstance(source, str) and re.fullmatch(r"[0-9a-f]{40}", source):
+                sources.add(source)
+        return sources
 
     def hub(self, *args: str, timeout: float = 240) -> dict:
-        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", self.hub_host,
-                   "sudo bash -s -- " + " ".join(args)]
-        script = ROLLOUT_SCRIPT.read_text(encoding="utf-8")
+        remote = "sudo bash -c " + shlex.quote(REMOTE_RUNNER) + " rollout.sh " + " ".join(shlex.quote(a) for a in args)
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+                   "-o", "ServerAliveCountMax=4", self.hub_host, remote]
+        script = ROLLOUT_SCRIPT.read_bytes().replace(b"\r\n", b"\n")
         try:
             return parse_rollout(self.run(command, stdin=script, timeout=timeout), 0)
         except CommandFailed as exc:
@@ -371,6 +414,8 @@ class Settings:
     run_appear_timeout: float = 120.0
     lane_timeout: float = 1200.0
     feed_timeout: float = 90.0
+    # Longer than the slowest rollout the hub can run (it stops itself after 900 s).
+    hub_timeout: float = 960.0
 
     @property
     def tag(self) -> str:
@@ -406,22 +451,29 @@ def _wait_run(platform: Platform, settings: Settings, clock: Clock, workflow: st
             clock.sleep(settings.poll)
     if run.head_sha != commit or run.event != "push":
         return {"status": "failed", "detail": f"{workflow} run {run.id} is not the push of {tag} at {commit}"}
-    reran = False
+    reran_attempt = 0  # the attempt that failed and was re-run; 0 while nothing was re-run
     deadline = clock.now() + settings.lane_timeout
     while True:
         pending = retry(lambda: platform.pending_approvals(run.id), clock=clock, what="reading pending approvals")
         if pending:
-            retry(lambda approvals=pending: platform.approve(run.id, approvals), clock=clock,
-                  what=f"approving {workflow}")
-            log(f"{workflow}: approved the {RELEASE_ENVIRONMENT} environment for run {run.id}")
+            try:
+                retry(lambda approvals=pending: platform.approve(run.id, approvals), clock=clock,
+                      what=f"approving {workflow}")
+                log(f"{workflow}: approved the {RELEASE_ENVIRONMENT} environment for run {run.id}")
+            except DeployError:
+                # GitHub refuses an approval it no longer waits for (approved meanwhile): only a run
+                # that still waits is a failure.
+                if retry(lambda: platform.pending_approvals(run.id), clock=clock, what="reading pending approvals"):
+                    raise
         state = retry(lambda: platform.run_state(run.id), clock=clock, what=f"reading {workflow} run {run.id}")
-        if state.status == "completed":
+        # Right after a re-run GitHub can still report the failed attempt; wait for the new one.
+        if state.status == "completed" and not (reran_attempt and state.attempt <= reran_attempt):
             if state.conclusion == "success":
-                return {"status": "ok", "run": run.id, "reran": reran}
-            if not reran:
+                return {"status": "ok", "run": run.id, "reran": bool(reran_attempt)}
+            if not reran_attempt:
                 log(f"{workflow}: run {run.id} ended {state.conclusion}; re-running its failed jobs once")
                 retry(lambda: platform.rerun_failed(run.id), clock=clock, what=f"re-running {workflow}")
-                reran = True
+                reran_attempt = state.attempt
             else:
                 return {"status": "failed", "run": run.id, "detail": f"{workflow} ended {state.conclusion} twice"}
         if clock.now() >= deadline:
@@ -443,17 +495,33 @@ def _desktop_lane(platform, settings, clock, commit, log) -> dict:
     return {**result, "draft": is_draft}
 
 
-def _hub_lane(platform, settings, clock, commit, digest, log) -> dict:
-    for attempt in (1, 2):
-        result = platform.hub("rollout", settings.tag, commit, digest)
-        if result["exit"] != SSH_TRANSPORT_FAILURE:
+def _hub_lane(platform, settings, clock, commit, digest, request, log) -> dict:
+    for attempt in (1, 2, 3):
+        result = platform.hub("rollout", settings.tag, commit, digest, request, timeout=settings.hub_timeout)
+        if result["exit"] != SSH_TRANSPORT_FAILURE and result.get("status") != "no_result":
             log(f"hub: {result.get('status')} ({result.get('detail', '')})")
             return result
-        # The connection dropped; the rollout itself is safe to start again (it holds a lock and
-        # treats "already running and healthy" as done).
-        log(f"hub: the connection failed (attempt {attempt}); trying again")
+        # The connection dropped. The rollout runs as its own unit on the hub and carries on; asking
+        # again with the same request id waits for it, or returns its stored result.
+        log(f"hub: the connection failed (attempt {attempt}); asking for the same rollout's result")
         clock.sleep(settings.poll)
     return result
+
+
+def _image_problem(platform: Platform, digest: str, head: str) -> str | None:
+    """None when hub-image.yml built the image from an ancestor of ``head`` and nothing that goes into
+    the image changed since; otherwise what is wrong. Raises CommandFailed when it is not attested."""
+    sources = platform.verify_image(digest)
+    problem = f"none of the commits it was built from ({', '.join(s[:12] for s in sorted(sources)) or 'none'}) " \
+              f"is an ancestor of {head[:12]}"
+    for source in sorted(sources):
+        if not platform.is_ancestor(source, head):
+            continue
+        later = [path for path in platform.changed_files(source, head) if not _under(path, AFTER_IMAGE_PATHS)]
+        if not later:
+            return None
+        problem = f"{', '.join(later[:5])} changed after it was built from {source[:12]}"
+    return problem
 
 
 def deploy(platform: Platform, settings: Settings, *, clock: Clock | None = None, log=print) -> dict:
@@ -493,12 +561,20 @@ def deploy(platform: Platform, settings: Settings, *, clock: Clock | None = None
         init = platform.file_at(pr.head_sha, "spend_app/__init__.py")
         if f'__version__ = "{version}"' not in init:
             raise Refused(f"the pull request does not set version {version}")
+        if pr.state == "OPEN":
+            touched = platform.changed_files(f"origin/{DEFAULT_BRANCH}", pr.head_sha, since_fork=True)
+            machinery = [path for path in touched if _under(path, PROTECTED_PATHS)]
+            if machinery:
+                raise Refused(f"pull request #{pr.number} changes the release machinery ({', '.join(machinery[:5])}); "
+                              "land that in its own reviewed pull request first")
         _candidate, digest = compose_pin(platform.file_at(pr.head_sha, "deploy/hub/compose.yaml"), version)
         report["hub"]["expected"] = digest
         try:
-            platform.verify_image(digest)
+            stale = _image_problem(platform, digest, pr.head_sha)
         except CommandFailed as exc:
             raise Refused(f"{IMAGE}@{digest} has no build attestation from hub-image.yml in {platform.repo}: {exc}") from exc
+        if stale:
+            raise Refused(f"the pinned hub image does not match the release: {stale}; run prepare again")
         hub_now = platform.hub("status", timeout=60)
         if hub_now.get("exit") != HUB_DONE:
             raise Refused(f"the hub did not answer its status check: {hub_now.get('detail')}")
@@ -524,7 +600,7 @@ def deploy(platform: Platform, settings: Settings, *, clock: Clock | None = None
         if pr.state == "OPEN":
             changed = True
             try:
-                platform.merge(pr.number)
+                platform.merge(pr.number, pr.head_sha)
             except CommandFailed:
                 pass  # it may have merged anyway; the state below decides
             pr = retry(lambda: platform.release_pr(version), clock=clock, what="reading the merged pull request")
@@ -538,16 +614,20 @@ def deploy(platform: Platform, settings: Settings, *, clock: Clock | None = None
         timeline.end("merge")
 
         timeline.begin("tag")
+        # The trusted keys are the ones prod had before this release merged (the merge commit's first
+        # parent), so the release cannot add the key its own tag is signed with.
+        signers_rev = f"{commit}^1"
         if remote_tag is not None:
             if remote_tag != commit:
                 raise DeployError(f"{tag} already exists on {remote_tag}, not on the merge commit {commit}")
             retry(lambda: platform.fetch_tag(tag), clock=clock, what="fetching the tag")
-            if not platform.tag_trusted(tag, commit, commit):
+            if not platform.tag_trusted(tag, commit, signers_rev):
                 raise DeployError(f"the existing {tag} is not signed by a trusted key")
         else:
             changed = True
+            platform.delete_local_tag(tag)  # left by an earlier run that stopped before the push
             platform.sign_tag(tag, commit, f"Release BURNRATE {tag}")
-            if not platform.tag_trusted(tag, commit, commit):
+            if not platform.tag_trusted(tag, commit, signers_rev):
                 platform.delete_local_tag(tag)
                 raise DeployError(f"{tag} did not verify against {SIGNERS_PATH}; it was not pushed")
             retry(lambda: platform.push_tag(tag), clock=clock, what="pushing the tag")
@@ -567,10 +647,11 @@ def deploy(platform: Platform, settings: Settings, *, clock: Clock | None = None
                 timeline.end(name)
 
         changed = True
+        request = secrets.token_hex(8)  # names this deploy's rollout on the hub, so a retry finds it
         with ThreadPoolExecutor(max_workers=3) as pool:
             desktop_f = pool.submit(lane, "desktop", lambda: _desktop_lane(platform, settings, clock, commit, log))
             promote_f = pool.submit(lane, "hub_image", lambda: _wait_run(platform, settings, clock, "hub-image.yml", commit, log))
-            hub_f = pool.submit(lane, "hub", lambda: _hub_lane(platform, settings, clock, commit, digest, log))
+            hub_f = pool.submit(lane, "hub", lambda: _hub_lane(platform, settings, clock, commit, digest, request, log))
             desktop, promotion, hub = desktop_f.result(), promote_f.result(), hub_f.result()
         report["desktop"], report["hub_image"] = desktop, promotion
         report["hub"].update({key: hub.get(key) for key in ("status", "running", "previous", "health", "detail")})
@@ -596,8 +677,9 @@ def deploy(platform: Platform, settings: Settings, *, clock: Clock | None = None
             reasons = [f"{name}: {part.get('detail') or part.get('status')}"
                        for name, part in (("desktop", desktop), ("hub image", promotion), ("hub", hub))
                        if (part is not hub and part["status"] != "ok") or (part is hub and not hub_ok)]
-            if hub.get("status") == "ok" and hub.get("previous") and hub.get("previous") != digest:
-                restore = platform.hub("restore", hub["previous"])
+            # "already" counts too: after a resume the hub reports the image this release replaced.
+            if hub.get("status") in ("ok", "already") and hub.get("previous") and hub.get("previous") != digest:
+                restore = platform.hub("restore", hub["previous"], secrets.token_hex(8), timeout=settings.hub_timeout)
                 report["hub"]["restored"] = restore.get("status")
                 report["hub"]["digest"] = restore.get("running")
                 report["hub"]["health"] = restore.get("health")
@@ -670,6 +752,14 @@ def prepare(platform: Platform, settings: Settings, *, clock: Clock | None = Non
             raise Refused(f"docs/releases/RELEASE-{version}.md is missing")
         compose_text = (root / "deploy" / "hub" / "compose.yaml").read_text(encoding="utf-8")
         pinned = re.search(rf"myburnrate-hub:({re.escape(version)}-rc\.\d+)@(sha256:[0-9a-f]{{64}})", compose_text)
+        if pinned:
+            try:
+                stale = _image_problem(platform, pinned.group(2), platform.head())
+            except CommandFailed as exc:
+                stale = f"it has no build attestation ({exc})"
+            if stale:
+                log(f"prepare: the pinned image {pinned.group(1)} is out of date ({stale}); building a new one")
+                pinned = None
 
         if not pinned:
             # Build the candidate from a release/* branch (the image workflow only builds those).
@@ -723,7 +813,11 @@ def prepare(platform: Platform, settings: Settings, *, clock: Clock | None = Non
                 raise DeployError("the release pull request's checks did not finish in time")
             clock.sleep(15)
         report["pull_request"] = pr.number
-        platform.verify_image(digest)
+        if pr.head_sha != platform.head():
+            raise DeployError(f"#{pr.number} is at {pr.head_sha[:12]}, not this commit; push it and prepare again")
+        stale = _image_problem(platform, digest, pr.head_sha)
+        if stale:
+            raise DeployError(f"the pinned image does not match the release: {stale}")
         pulled = platform.hub("prepare", digest)
         if pulled.get("exit") != HUB_DONE:
             raise DeployError(f"the hub could not pull the image ahead of time: {pulled.get('detail')}")

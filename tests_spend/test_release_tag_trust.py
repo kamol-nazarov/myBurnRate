@@ -53,6 +53,7 @@ class Origin:
                            ("gpg.format", "ssh"), ("core.autocrlf", "false")):
             self.git("config", key, value)
         self.write_signers("trusted")
+        self.commit("prod before the release")
         self.release = self.commit("release 9.9.9")
         self.git("remote", "add", "origin", self.origin.as_posix())
         self.git("push", "--quiet", "origin", "prod")
@@ -147,6 +148,44 @@ def test_a_tagged_commit_that_adds_its_own_key_is_refused(origin):
 
     assert code != 0
     assert "not on prod" in output
+
+
+def test_a_release_merged_to_prod_cannot_add_the_key_its_own_tag_is_signed_with(origin):
+    # The reviewed release itself trusts the stranger's key and reaches prod; the stranger signs its tag.
+    origin.write_signers("trusted", "stranger")
+    release = origin.commit("release 9.9.10 (also trusts a new key)")
+    origin.git("push", "--quiet", "origin", "prod")
+    origin.tag(release, key="stranger", name="v9.9.10")
+
+    code, output = origin.verify("v9.9.10", release)
+
+    assert code != 0
+    assert "not signed by a key" in output
+
+
+def test_a_key_added_by_an_earlier_release_is_trusted_from_the_next_one(origin):
+    origin.write_signers("trusted", "stranger")
+    origin.commit("trust a second release key")
+    release = origin.commit("release 9.9.10")
+    origin.git("push", "--quiet", "origin", "prod")
+    origin.tag(release, key="stranger", name="v9.9.10")
+
+    code, output = origin.verify("v9.9.10", release)
+
+    assert code == 0, output
+
+
+def test_a_shallow_workflow_checkout_reads_the_keys_from_the_parent(origin):
+    # actions/checkout fetches one commit; the script brings in the parent it reads the keys from.
+    origin.tag(origin.release)
+    shallow = origin.tmp / "shallow"
+    origin.git("clone", "--quiet", "--depth", "1", "--branch", "prod", f"file://{origin.origin.as_posix()}",
+               str(shallow), cwd=origin.tmp)
+    origin.ci = shallow
+
+    code, output = origin.verify("v9.9.9", origin.release)
+
+    assert code == 0, output
 
 
 def test_a_trusted_tag_on_a_commit_off_prod_is_refused(origin):

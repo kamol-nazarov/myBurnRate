@@ -31,6 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ROLLOUT = ROOT / "deploy" / "hub" / "rollout.sh"
 COMPOSE = ROOT / "deploy" / "hub" / "compose.loopback.yaml"
 REPO = "ghcr.io/kamol-nazarov/myburnrate-hub"
+# The command scripts/release_deploy.py runs on the hub (kept in step by test_the_runner_is_the_releases).
+REMOTE_RUNNER = 'f=$(mktemp -t burnrate-rollout.XXXXXX) && cat >"$f" && exec bash "$f" "$@"'
 OLD = ("0.6.20", "0.6.20-rc.55", "sha256:7c265becca43343df47aa95aa19140e14a2119af79fd21044742b3074d7e14fd")
 NEW = ("0.6.21", "0.6.21-rc.57", "sha256:68010cc26393593df329ffd04e89b76e895691530e468a50c739c5a1898d042b")
 
@@ -125,7 +127,9 @@ class Rehearsal:
         _run("git", "tag", "--sign", "--force", "-m", "release", f"v{NEW[0]}", self.commit, cwd=self.work)
         _run("git", "push", "--quiet", "--force", "origin", f"refs/tags/v{NEW[0]}", cwd=self.work)
 
-    def rollout(self, *args, timeout=240):
+    def rollout(self, *args, timeout=300):
+        """Run the script as the release does: sent on stdin to sudo, saved to a file and run from it,
+        so rollout and restore go through their own systemd unit on the runner."""
         env = {
             "BURNRATE_ROLLOUT_CONFIG": str(self.tmp / "no-host-config"),
             "HUB_IMAGE_REPO": REPO,
@@ -138,6 +142,7 @@ class Rehearsal:
             "HUB_DB": str(self.dir / "data" / "spend.db"),
             "HUB_BACKUP_DIR": str(self.backups),
             "HUB_LOCK": str(self.tmp / "rollout.lock"),
+            "HUB_STATE_DIR": str(self.tmp / "rollout-state"),
             "HUB_RETRY_DELAY": "1",
             # Root reads the runner's registry login and trusts the runner-owned test checkout.
             "DOCKER_CONFIG": str(Path.home() / ".docker"),
@@ -147,7 +152,8 @@ class Rehearsal:
         }
         started = time.monotonic()
         done = subprocess.run(
-            ["sudo", "-n", "env", *(f"{k}={v}" for k, v in env.items()), "bash", "-s", "--", *args],
+            ["sudo", "-n", "env", *(f"{k}={v}" for k, v in env.items()), "bash", "-c", REMOTE_RUNNER, "rollout.sh",
+             *args],
             input=ROLLOUT.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=timeout,
             check=False,
         )
@@ -191,9 +197,12 @@ class Rehearsal:
 
     def close(self):
         self.compose("down", "--volumes", "--remove-orphans", "--timeout", "5")
-        # Hand the hub's files back to the runner so pytest can clean up its temporary directory.
-        _run("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(self.dir), str(self.backups),
-             check=False)
+        # Hand the hub's and the rollout's files back to the runner so pytest can clean up after itself.
+        _run("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(self.tmp), check=False)
+
+    def ran_as_a_unit(self) -> bool:
+        """The rollout ran detached: its systemd unit left a result in the state folder."""
+        return _run("sudo", "-n", "test", "-s", str(self.tmp / "rollout-state" / "result"), check=False).returncode == 0
 
 
 @pytest.fixture
@@ -222,17 +231,23 @@ def test_a_rollout_switches_the_running_hub_keeps_its_data_and_can_be_undone(reh
     hub.sign_tag()
     assert hub.version_inside() == OLD[0]
 
-    done = hub.rollout("rollout", f"v{NEW[0]}", hub.commit, NEW[2])
+    done = hub.rollout("rollout", f"v{NEW[0]}", hub.commit, NEW[2], "0123abcd")
 
     assert done["exit"] == 0, done["log"]
     assert (done["status"], done["running"], done["previous"], done["health"]) == ("ok", NEW[2], OLD[2], "ok")
+    assert hub.ran_as_a_unit()
     assert hub.version_inside() == NEW[0]
     assert hub.marker_inside() == "kept"
     assert list(hub.backups.glob(f"pre-rollout-v{NEW[0]}-*.db"))
     assert done["wall"] < 60, f"switching took {done['wall']} s"
 
-    again = hub.rollout("rollout", f"v{NEW[0]}", hub.commit, NEW[2])
-    assert (again["exit"], again["status"], again["running"]) == (0, "already", NEW[2])
+    # The same request again (a retry after a dropped connection) gets the stored answer.
+    retried = hub.rollout("rollout", f"v{NEW[0]}", hub.commit, NEW[2], "0123abcd")
+    assert (retried["exit"], retried["status"], retried["seconds"]) == (0, "ok", done["seconds"])
+
+    # A new request on a hub already there: nothing to do, and it still names what it replaced.
+    again = hub.rollout("rollout", f"v{NEW[0]}", hub.commit, NEW[2], "4567cdef")
+    assert (again["exit"], again["status"], again["running"], again["previous"]) == (0, "already", NEW[2], OLD[2])
 
     # What the release does when the desktop half fails after the hub moved.
     restored = hub.rollout("restore", OLD[2])

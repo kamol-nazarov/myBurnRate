@@ -68,31 +68,46 @@ then one instruction.
 
 | If this happens | What deploy does |
 | --- | --- |
-| `gh`, `git` or the registry fails briefly | retries with a pause |
-| the ssh connection to the hub drops | runs the rollout again (it is idempotent and locked) |
+| `gh`, `git` or the registry fails briefly | retries with a pause; an image already on the hub is not pulled again |
+| the ssh connection to the hub drops | the rollout carries on as its own systemd unit on the hub; deploy asks again with the same request id and gets that rollout's result |
 | a desktop release job fails | re-runs the failed jobs once |
-| the hub is not healthy on the new image | the rollout puts the previous image back; nothing is published |
-| the desktop half fails after the hub moved | puts the hub's previous image back; nothing is published |
-| the run is interrupted | run `-Deploy` again. A merged pull request, a pushed tag, a finished run and a hub already on the digest all count as done. |
+| GitHub already had the approval, or still shows the failed attempt after a re-run | treated as approved, or waited out, not counted as a failure |
+| the hub is not healthy on the new image | the rollout puts the previous image back, and the pre-rollout database backup too if the new image raised the schema version; nothing is published |
+| the desktop half fails after the hub moved | puts the hub's previous image back (refused, and the healthy hub left alone, if the release raised the schema version); nothing is published |
+| the run is interrupted | run `-Deploy` again. A merged pull request, a pushed tag, a finished run and a hub already on the digest all count as done; the hub still remembers the image it replaced. A tag signed locally but never pushed is signed again. |
+
+The deploy also refuses a release pull request that changes the release machinery:
+`.github/`, `deploy/hub/rollout.sh`, `scripts/release_deploy.py` or `scripts/deploy-prod.ps1`.
+Those land through their own reviewed pull request first. It also refuses a pinned hub image built
+from a commit the release has since changed beyond the pin, the changelog or `docs/`; `prepare`
+builds a new candidate in that case. The merge names the exact commit whose checks passed.
 
 ### The release signing key
 
-Version tags are signed with the owner's SSH key. Every workflow that builds or promotes from a
-tag runs `.github/scripts/verify_release_tag.sh` first. Nothing is built unless the tag is
-annotated, points at the commit the workflow runs, is on `prod`, and is signed by a key listed in
-`.github/release-allowed-signers` as it is on `prod`. The list is read from `prod`, never from the
-tagged commit, so a tag cannot bring its own key. The hub checks the same signature against its own
-copy of the list (`/etc/burnrate/release-allowed-signers`) before it switches.
+Version tags are signed with an SSH release key. Every workflow that builds or promotes from a tag
+runs `.github/scripts/verify_release_tag.sh` first. Nothing is built unless the tag:
 
-To set the key up on the computer that deploys:
+- is annotated;
+- points at the commit the workflow runs;
+- is on `prod`;
+- is signed by a key listed in `.github/release-allowed-signers` as it was on `prod` *before* the
+  release merged (the tagged commit's first parent).
+
+So neither a tag nor the release it is on can add the key it is signed with. The deploy checks its
+own tag the same way before pushing it. The hub checks the signature again against its own copy of
+the list (`/etc/burnrate/release-allowed-signers`) before it switches.
+
+To set the key up on the computer that deploys (repository-local, so other repositories are not
+affected), point `user.signingkey` at the private key. A key with a passphrase needs an ssh-agent
+that already holds it, because the deploy signs without asking.
 
 ```sh
-git config --global gpg.format ssh
-git config --global user.signingkey ~/.ssh/<release key>.pub
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/<release key>
 ```
 
-To add or rotate a key, change `.github/release-allowed-signers` in a reviewed pull request to
-`prod`, and update the hub's copy in the same change window.
+To add or rotate a key, change `.github/release-allowed-signers` in its own reviewed pull request to
+`prod`, and add it to the hub's copy. A key added that way signs releases from the next one on.
 
 ## Steps
 

@@ -15,16 +15,22 @@ This project is licensed under Apache-2.0.
   - `prepare` runs ahead of time. It builds and pins the hub image candidate, opens the release pull request, waits until its checks pass, verifies the image's attestation, and pulls the image onto the hub host.
   - `deploy` is the owner's instruction. It refuses before changing anything unless the pull request is green and up to date, the image is attested, the hub answers, and this computer can sign with a trusted key. Then it merges the pull request and signs and pushes the version tag. The desktop build and the hub rollout run in parallel. The release is published as Latest only when the hub runs the pinned digest and is healthy; if not, the hub's previous image goes back. It prints one result: the update link, the hub's running digest and health, and the elapsed time against a 300-second budget. Running it again resumes.
 
-  `tests_spend/test_release_deploy.py` covers every refusal, the retries, a resume, and both rollback paths with a fake clock.
-- **Hub rollout by image digest with automatic rollback.** `deploy/hub/rollout.sh` runs as root on the hub host and has four commands: `prepare`, `rollout`, `restore` and `status`. A rollout first checks that the version tag is annotated, signed by a key in the host's trusted list, on the expected commit, and pins exactly the digest being deployed. It then backs up the database, switches the compose project's image, and waits until the hub is healthy on that digest. If the hub does not turn healthy, it puts the previous image back. The run is locked, pulls are retried, and the last line is JSON.
-  - `deploy/hub/compose.loopback.yaml` runs the container behind Tailscale Serve on `127.0.0.1:17331`, with the limits the systemd unit had.
-  - `docs/hub-container.md` is the one-time migration runbook.
-  - `tests_spend/test_hub_rollout.py` drives the script with stand-ins for Docker.
-  - `tests_spend/test_hub_rollout_docker.py`, run by the new `.github/workflows/hub-rollout.yml`, rehearses it on real Docker with the published 0.6.20 and 0.6.21 images.
+  The deploy also guards its own inputs. It refuses a release pull request that changes the release machinery, and a pinned image built from code the release has since changed; `prepare` rebuilds the image in that case. The merge names the exact commit whose checks passed, and a local tag left by an interrupted run no longer blocks the next. The script goes to the hub byte for byte; Windows text mode would have sent CRLF.
+
+  `tests_spend/test_release_deploy.py` covers every refusal, the retries (including a dropped connection, a late approval and a stale re-run read), a resume that can still undo the hub, and both rollback paths, with a fake clock.
+- **Hub rollout by image digest with automatic rollback.** `deploy/hub/rollout.sh` runs as root on the hub host and has four commands: `prepare`, `rollout`, `restore` and `status`.
+  - A rollout first checks that the version tag is annotated, signed by a key in the host's trusted list, on the expected commit, and pins exactly the digest being deployed. It then backs up the database (keeping the newest five copies), records what it replaces, switches the compose project's image, and waits until the hub is healthy on that digest.
+  - If the hub does not turn healthy, it puts the previous image back. If the new image had raised the database's schema version, it first puts the backup back too. A restore after a release that raised the schema version is refused, and the healthy hub is left alone.
+  - `rollout` and `restore` run as their own systemd unit, so a dropped ssh connection cannot stop a switch halfway; a retry with the same request id gets that rollout's result.
+  - Docker calls are time-limited, an image already on the host is not pulled again, and the last line is JSON.
+  - `deploy/hub/compose.loopback.yaml` runs the container behind Tailscale Serve on `127.0.0.1:17331`, with the limits of a hardened systemd unit. It can keep an existing hub's data folder, owner and paths in place.
+  - `docs/hub-container.md` is the migration runbook. The project's own hub was moved with it: about 6 seconds without the hub, and a switch now takes about 6 seconds on that host.
+  - `tests_spend/test_hub_rollout.py` drives the script with stand-ins for Docker and systemd.
+  - `tests_spend/test_hub_rollout_docker.py`, run by the new `.github/workflows/hub-rollout.yml`, rehearses it on real Docker with the published 0.6.20 and 0.6.21 images, including the detached unit.
 
 ### Security
 
-- **Version tags must be signed by a trusted key before anything is built or promoted from them.** `release.yml` and the tag path of `hub-image.yml` now start with `.github/scripts/verify_release_tag.sh`. It requires an annotated tag on the workflow's commit, on `prod`, and signed by a key in `.github/release-allowed-signers` as it is on `prod`. A tag cannot add its own key. `tests_spend/test_release_tag_trust.py` runs the check with real git and throwaway keys.
+- **Version tags must be signed by a trusted key before anything is built or promoted from them.** `release.yml` and the tag path of `hub-image.yml` now start with `.github/scripts/verify_release_tag.sh`. It requires an annotated tag on the workflow's commit and on `prod`. The tag must be signed by a key in `.github/release-allowed-signers` as the list stood before the release merged, read from the tagged commit's first parent, even in a shallow checkout. Neither a tag nor the release it is on can add the key it is signed with. `tests_spend/test_release_tag_trust.py` runs the check with real git and throwaway keys.
 - **The old `-DeployHub` path is gone.** It verified the tag without a trusted key list and edited the compose file with `sed`. `-NoPublish` is gone too: publishing is now gated on a healthy hub.
 
 ## [0.6.21] - 2026-12-07

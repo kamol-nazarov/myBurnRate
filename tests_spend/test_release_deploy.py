@@ -117,6 +117,17 @@ class FakePlatform(rd.Platform):
         self.run_commit = knobs.get("run_commit", None)
         self.find_failures = knobs.get("find_failures", 0)
         self.runs_done = knobs.get("runs_done", False)
+        self.pr_files = knobs.get("pr_files", ["spend_app/__init__.py", "pyproject.toml", "CHANGELOG.md",
+                                               "docs/releases/RELEASE-0.9.1.md", "deploy/hub/compose.yaml"])
+        self.image_changes = knobs.get("image_changes", ["deploy/hub/compose.yaml", "CHANGELOG.md"])
+        self.recorded_previous = knobs.get("recorded_previous", "")
+        self.stale_after_rerun = knobs.get("stale_after_rerun", False)
+        self.approve_conflict = knobs.get("approve_conflict", False)
+        if knobs.get("stale_local_tag"):
+            self.local_tags[TAG] = ("e" * 40, False)
+        self.signers_revs: list[str] = []
+        self.hub_requests: list[str] = []
+        self.merged_head: str | None = None
         self.published = False
         self.tag_pushed_at: float | None = 0.0 if self.remote_tags else None
         self.runs: dict[str, FakeRun] = {}
@@ -139,9 +150,10 @@ class FakePlatform(rd.Platform):
             pending=list(self.pending_checks), failing=list(self.failing_checks),
         )
 
-    def merge(self, number):
+    def merge(self, number, head_sha):
         self.clock.sleep(2)
         self.event("merge")
+        self.merged_head = head_sha
         self.pr_state = "MERGED"
         if self.merge_raises:
             raise rd.CommandFailed(["gh", "pr", "merge"], 1, "", "502 from the API, but it merged")
@@ -160,11 +172,19 @@ class FakePlatform(rd.Platform):
             return f"image: ${{BURNRATE_HUB_IMAGE:-{PIN}}}\nimage: ${{BURNRATE_HUB_IMAGE:-{PIN}}}\n"
         raise AssertionError(path)
 
+    def changed_files(self, base, head, *, since_fork=False):
+        return list(self.pr_files if since_fork else self.image_changes)
+
+    def is_ancestor(self, older, newer):
+        return True
+
     def remote_tag_commit(self, tag):
         return self.remote_tags.get(tag)
 
     def sign_tag(self, tag, commit, message):
         self.clock.sleep(0.5)
+        if tag in self.local_tags:
+            raise rd.CommandFailed(["git", "tag"], 128, "", f"fatal: tag '{tag}' already exists")
         self.event(f"sign {tag}")
         self.local_tags[tag] = (commit, self.key_trusted)
 
@@ -175,6 +195,7 @@ class FakePlatform(rd.Platform):
         self.local_tags[tag] = (self.remote_tags[tag], True)
 
     def tag_trusted(self, tag, commit, signers_rev):
+        self.signers_revs.append(signers_rev)
         target, trusted = self.local_tags.get(tag, (None, False))
         return trusted and target == commit
 
@@ -211,27 +232,37 @@ class FakePlatform(rd.Platform):
 
     def approve(self, run_id, environment_ids):
         run = next(r for r in self.runs.values() if r.run_id == run_id)
-        self.event(f"approve {run.workflow}")
         run.approve_at = self.clock.now()
         run.started_attempt_at = self.clock.now()
+        if self.approve_conflict:
+            # Approved meanwhile (by the owner in the browser): GitHub answers 422 to a late approval.
+            self.event(f"approval conflict {run.workflow}")
+            raise rd.CommandFailed(["gh", "api"], 1, "", "HTTP 422: no pending deployment")
+        self.event(f"approve {run.workflow}")
 
     def run_state(self, run_id):
         run = next(r for r in self.runs.values() if r.run_id == run_id)
         if run.approve_at is None:
-            return rd.Run(run_id, run.commit, "push", "waiting", None)
+            return rd.Run(run_id, run.commit, "push", "waiting", None, run.attempt + 1)
+        if getattr(run, "stale_reads", 0):
+            # GitHub still shows the attempt that failed, just after the re-run was asked for.
+            run.stale_reads -= 1
+            return rd.Run(run_id, run.commit, "push", "completed", run.conclusions[run.attempt - 1], run.attempt)
         started = run.started_attempt_at if run.started_attempt_at is not None else run.approve_at
         if self.runs_done or self.clock.now() >= started + run.duration:
             conclusion = run.conclusions[min(run.attempt, len(run.conclusions) - 1)]
             if not run.workflow.startswith("_done"):
                 self.event(f"{run.workflow} {conclusion} (attempt {run.attempt + 1})")
-            return rd.Run(run_id, run.commit, "push", "completed", conclusion)
-        return rd.Run(run_id, run.commit, "push", "in_progress", None)
+            return rd.Run(run_id, run.commit, "push", "completed", conclusion, run.attempt + 1)
+        return rd.Run(run_id, run.commit, "push", "in_progress", None, run.attempt + 1)
 
     def rerun_failed(self, run_id):
         run = next(r for r in self.runs.values() if r.run_id == run_id)
         self.event(f"rerun {run.workflow}")
         run.attempt += 1
         run.started_attempt_at = self.clock.now()
+        if self.stale_after_rerun:
+            run.stale_reads = 2
 
     def draft_feed_version(self, tag):
         assets = {f"burnrate-{VERSION}-py3-none-any.whl", f"myBurnRate_{VERSION}_x64-setup.exe",
@@ -251,6 +282,7 @@ class FakePlatform(rd.Platform):
         self.clock.sleep(3)
         if not self.attested:
             raise rd.CommandFailed(["gh", "attestation", "verify"], 1, "", "no matching attestation")
+        return {"c" * 40}
 
     def hub(self, *args, timeout=240):
         mode = args[0]
@@ -260,6 +292,7 @@ class FakePlatform(rd.Platform):
                 return {"status": "refused", "exit": 2, "detail": "no compose file"}
             return {"status": "status", "exit": 0, "running": self.hub_running, "health": "ok"}
         if mode == "rollout":
+            self.hub_requests.append(args[4])
             if self.hub_drops:
                 self.hub_drops -= 1
                 self.event("hub connection dropped")
@@ -268,7 +301,8 @@ class FakePlatform(rd.Platform):
             previous = self.hub_running
             if previous == DIGEST:
                 self.event("hub already")
-                return {"status": "already", "exit": 0, "running": DIGEST, "previous": DIGEST, "health": "ok"}
+                return {"status": "already", "exit": 0, "running": DIGEST, "previous": self.recorded_previous,
+                        "health": "ok"}
             if self.hub_outcome == "ok":
                 self.hub_running = DIGEST
                 self.event("hub ok")
@@ -347,9 +381,12 @@ def test_a_slow_release_is_reported_over_budget_but_still_finished():
         ({"key_trusted": False}, "not listed"),
         ({"attested": False}, "no build attestation"),
         ({"hub_answers": False}, "did not answer"),
+        ({"pr_files": ["CHANGELOG.md", ".github/workflows/release.yml"]}, "release machinery"),
+        ({"pr_files": ["deploy/hub/rollout.sh"]}, "release machinery"),
+        ({"image_changes": ["deploy/hub/compose.yaml", "spend_app/api.py"]}, "spend_app/api.py changed after"),
     ],
     ids=["behind-prod", "checks-running", "checks-failed", "draft", "untrusted-key", "unattested-image",
-         "hub-silent"],
+         "hub-silent", "release-changes-workflows", "release-changes-rollout", "stale-image"],
 )
 def test_a_deploy_that_cannot_finish_refuses_before_changing_anything(knobs, words):
     report, platform = run_deploy(**knobs)
@@ -393,11 +430,43 @@ def test_a_failed_release_job_is_rerun_once():
     assert platform.calls.count("rerun release.yml") == 1
 
 
-def test_a_dropped_hub_connection_starts_the_rollout_again():
-    report, platform = run_deploy(hub_drops=1)
+def test_a_dropped_hub_connection_asks_for_the_same_rollout_again():
+    report, platform = run_deploy(hub_drops=2)
 
     assert report["status"] == "ok", report["detail"]
-    assert platform.calls.count("hub connection dropped") == 1
+    assert platform.calls.count("hub connection dropped") == 2
+    # The same request id each time: the hub hands back that rollout instead of starting another.
+    assert len(platform.hub_requests) == 3 and len(set(platform.hub_requests)) == 1
+
+
+def test_github_still_showing_the_failed_attempt_after_a_rerun_is_not_a_second_failure():
+    report, platform = run_deploy(release_conclusions=["failure", "success"], stale_after_rerun=True)
+
+    assert report["status"] == "ok", report["detail"]
+    assert platform.calls.count("rerun release.yml") == 1
+
+
+def test_an_approval_github_no_longer_waits_for_is_not_a_failure():
+    report, _ = run_deploy(approve_conflict=True)
+
+    assert report["status"] == "ok", report["detail"]
+
+
+def test_a_tag_left_by_a_run_that_stopped_before_the_push_does_not_block_the_next():
+    report, platform = run_deploy(stale_local_tag=True)
+
+    assert report["status"] == "ok", report["detail"]
+    assert platform.remote_tags[TAG] == MERGE
+
+
+def test_the_merge_is_of_the_commit_whose_checks_passed_and_keys_come_from_before_it():
+    report, platform = run_deploy()
+
+    assert report["status"] == "ok", report["detail"]
+    assert platform.merged_head == HEAD
+    # The release's own commit cannot add the key its tag is signed with.
+    assert f"{MERGE}^1" in platform.signers_revs
+    assert MERGE not in platform.signers_revs
 
 
 # Failures after something changed --------------------------------------------------------------
@@ -447,6 +516,17 @@ def test_running_deploy_again_finishes_what_is_left():
     assert "hub already" in platform.calls
 
 
+def test_a_resumed_deploy_can_still_put_the_hub_back():
+    # The first run moved the hub and stopped; the hub remembers what it replaced.
+    report, platform = run_deploy(pr_state="MERGED", remote_tags={TAG: MERGE}, hub_running=DIGEST,
+                                  recorded_previous=PREVIOUS, release_conclusions=["failure", "failure"])
+
+    assert report["status"] == "failed"
+    assert not platform.published
+    assert f"hub restore {PREVIOUS[:13]}" in platform.calls
+    assert platform.hub_running == PREVIOUS
+
+
 # Pieces ----------------------------------------------------------------------------------------
 
 
@@ -478,6 +558,55 @@ def test_check_states_from_github_are_sorted_into_pending_and_failing():
         ],
     })
     assert (pr.pending, pr.failing) == (["b"], ["c"])
+
+
+def test_the_hub_gets_the_script_byte_for_byte_and_runs_it_from_a_file():
+    seen = {}
+
+    def runner(args, *, stdin=None, timeout=180, cwd=None):
+        seen.update(args=args, stdin=stdin, timeout=timeout)
+        return json.dumps({"status": "ok", "running": DIGEST, "health": "ok"}) + "\n"
+
+    platform = rd.Platform(repo="owner/repo", hub_host="hub", runner=runner)
+    result = platform.hub("rollout", TAG, MERGE, DIGEST, "0123abcd", timeout=960)
+
+    assert result["status"] == "ok"
+    # Bytes with LF only: Windows text mode would send CRLF, which bash on the hub refuses.
+    assert isinstance(seen["stdin"], bytes) and b"\r" not in seen["stdin"]
+    assert seen["stdin"] == rd.ROLLOUT_SCRIPT.read_bytes().replace(b"\r\n", b"\n")
+    assert "ServerAliveInterval=15" in seen["args"] and seen["timeout"] == 960
+    remote = seen["args"][-1]
+    assert remote.startswith("sudo bash -c ") and "mktemp" in remote
+    assert remote.endswith(f" rollout.sh rollout {TAG} {MERGE} {DIGEST} 0123abcd")
+
+
+def test_the_docker_rehearsal_runs_the_script_the_way_the_release_does():
+    rehearsal = (ROOT / "tests_spend" / "test_hub_rollout_docker.py").read_text(encoding="utf-8")
+
+    assert f"REMOTE_RUNNER = {rd.REMOTE_RUNNER!r}" in rehearsal
+
+
+def test_commands_get_their_input_byte_for_byte():
+    echo = [sys.executable, "-c", "import sys; sys.stdout.write(repr(sys.stdin.buffer.read()))"]
+
+    assert rd.run_command(echo, stdin=b"set -u\nexit 0\n") == repr(b"set -u\nexit 0\n")
+
+
+def test_the_merge_names_the_head_commit_and_image_sources_are_read_from_attestations():
+    calls = []
+    attestations = [{"verificationResult": {"signature": {"certificate": {"sourceRepositoryDigest": "c" * 40}}}},
+                    {"verificationResult": {"signature": {"certificate": {"sourceRepositoryDigest": "d" * 40}}}}]
+
+    def runner(args, **_kwargs):
+        calls.append(args)
+        return json.dumps(attestations) if args[:2] == ["gh", "attestation"] else ""
+
+    platform = rd.Platform(repo="owner/repo", hub_host="hub", runner=runner)
+    platform.merge(42, HEAD)
+    assert platform.verify_image(DIGEST) == {"c" * 40, "d" * 40}
+
+    assert calls[0][-2:] == ["--match-head-commit", HEAD]
+    assert calls[1][-2:] == ["--format", "json"]
 
 
 def test_the_command_line_exit_code_follows_the_result(monkeypatch, capsys):
