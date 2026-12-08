@@ -1528,16 +1528,17 @@ def _enriched_usage(connection, pricing: PricingEngine, start: datetime, end: da
 
     Everything is read in one SQLite read transaction, so the stamp and every slice come from one
     snapshot: a write committed elsewhere meanwhile is seen whole or not at all, never as a row
-    counted in two hours or in none. A caller's own open transaction is left as it is.
+    counted in two hours or in none. Inside a caller's own open transaction the range is read in one
+    piece and the kept hours are neither used nor filled: that transaction may hold writes that are
+    later rolled back, and must not reach other readers.
     """
-    own_snapshot = not connection.in_transaction
-    if own_snapshot:
-        connection.execute("BEGIN")
+    if connection.in_transaction:
+        return _load_enriched(connection, _snapshot_pricing(pricing), start, end, tool, machine)
+    connection.execute("BEGIN")
     try:
         return _enriched_usage_in_snapshot(connection, pricing, start, end, tool, machine)
     finally:
-        if own_snapshot:
-            connection.rollback()
+        connection.rollback()
 
 
 def _enriched_usage_in_snapshot(connection, pricing: PricingEngine, start: datetime, end: datetime,
