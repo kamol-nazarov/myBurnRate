@@ -1280,6 +1280,12 @@ def ensure_traycer_source_indexes(connection: sqlite3.Connection) -> None:
             f"CREATE INDEX IF NOT EXISTS {index} ON {table}(session_id, tool_key) "
             "WHERE source = 'traycer_local'"
         )
+    # The Traycer overlap checks look up native (non-Traycer) rows by session, which the partial
+    # indexes above cannot serve. usage_events has idx_usage_events_session for that; without the
+    # same index the unpriced table was scanned once per Traycer session on every collection pass.
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_unpriced_usage_session ON unpriced_usage_events(session_id)"
+    )
     tables = {
         row[0]
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -1350,6 +1356,7 @@ REQUIRED_SCHEMA_OBJECTS = frozenset(
         "idx_unpriced_usage_epoch",
         *LOCAL_USAGE_HISTORY_INDEXES,
         *TRAYCER_SOURCE_INDEXES,
+        "idx_unpriced_usage_session",
         "idx_quotas_polled_at",
         "idx_quotas_lane_polled",
         "idx_ingest_runs_source_status_finished",
