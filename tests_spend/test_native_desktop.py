@@ -836,10 +836,7 @@ def test_wealthfront_bridge_hub_account_sign_in_and_spoke_sync(tmp_path, monkeyp
     assert "submitHubAccount" in html
 
     demo_bridge = DesktopBridge(DemoClient(), demo=True)
-    assert (
-        demo_bridge.connect_hub_account("u", "password123")["ok"]
-        is False
-    )
+    assert demo_bridge.sign_in("u", "password123")["ok"] is False
 
     hub_settings = make_settings(tmp_path / "vps-hub.db")
     spoke_settings = make_settings(tmp_path / "new-pc.db")
@@ -904,9 +901,7 @@ def test_wealthfront_bridge_hub_account_sign_in_and_spoke_sync(tmp_path, monkeyp
     bridge._service_ready = True
 
     try:
-        missing = bridge.connect_hub_account(
-            "owner@example.com", ""
-        )
+        missing = bridge.sign_in("owner@example.com", "")
         assert missing["ok"] is False
 
         reg_res = hub_client.post(
@@ -922,31 +917,30 @@ def test_wealthfront_bridge_hub_account_sign_in_and_spoke_sync(tmp_path, monkeyp
         )
         assert reg_res.status_code == 200, reg_res.text
 
-        bad = bridge.connect_hub_account(
+        bad = bridge.sign_in(
             "owner@example.com",
             "wrong-password",
             "NewLaptop",
-            "login",
         )
         assert bad["ok"] is False
-        assert bad["code"] == "AUTH-101" and "Error AUTH-101" in bad["error"]
+        assert bad["code"] == "AUTH-101" and bad["message"]
 
-        good = bridge.connect_hub_account(
+        good = bridge.sign_in(
             "owner@example.com",
             "correct-horse-88",
             "NewLaptop",
-            "login",
         )
         assert good["ok"] is True, good
         assert good["account"]["username"] == "owner@example.com"
         assert "serverUrl" not in good["account"]
-        assert good["setup"]["spokeConfig"]["enabled"] is True
-        assert good["setup"]["spokeConfig"]["hubConfigured"] is True
-        assert "hubUrl" not in good["setup"]["spokeConfig"]
+        assert good["syncStarted"] is True
 
         settings_view = bridge.get_settings_data()
         assert settings_view["ok"] is True
         assert settings_view["setup"]["account"]["username"] == "owner@example.com"
+        assert settings_view["setup"]["spokeConfig"]["enabled"] is True
+        assert settings_view["setup"]["spokeConfig"]["hubConfigured"] is True
+        assert "hubUrl" not in settings_view["setup"]["spokeConfig"]
 
         usage_view = bridge.fetch_usage("all", "all")
         assert usage_view["ok"] is True
