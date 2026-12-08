@@ -479,28 +479,6 @@ def _entry_kind(entry):
         raise
 
 
-def _confined_child(path, base):
-    """``confined`` for a file found by a scan that already checked its root.
-
-    The scan verifies the approved root once; each file is still resolved and
-    must stay inside it. Opening a file runs the full ``confined`` check again.
-    """
-    resolved = _resolve(path, strict=True)
-    if resolved != base and not resolved.is_relative_to(base):
-        raise LocationError("A source link points outside the approved location.")
-    try:
-        base_stat = _lstat_existing(base)
-    except OSError:
-        base_stat = None
-    if base_stat is not None:
-        if len(resolved.parts) < len(base.parts):
-            raise LocationError("A source link points outside the approved location.")
-        prefix = Path(*resolved.parts[: len(base.parts)])
-        if not _same_physical(prefix, base):
-            raise LocationError("A source link points outside the approved location.")
-    return resolved
-
-
 def source_file_entries(root, suffix, budget=100000, *, skip_dirs=frozenset(), unreadable=None, newest_first=False):
     """Yield ``(path, stat_result_or_none)`` inside ``root`` without re-resolving every file.
 

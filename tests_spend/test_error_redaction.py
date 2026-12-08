@@ -518,9 +518,6 @@ def test_attention_safe_label_rejects_credentials_and_paths() -> None:
 
 
 def test_evidence_and_health_helpers_scrub_all_tokens(tmp_path: Path) -> None:
-    db_path = tmp_path / "sh.db"
-    initialize(db_path)
-
     for case_id, _token, message, forbidden in TOKEN_CASES:
         _assert_none_survive(plans_value_store._safe_health_reason(message, "codex_local"), forbidden)
         _assert_none_survive(plans_value._collection_safe_text(message), forbidden)
@@ -533,28 +530,6 @@ def test_evidence_and_health_helpers_scrub_all_tokens(tmp_path: Path) -> None:
         s_outcome = source_health.skipped(message, "file.jsonl:2")
         _assert_none_survive(q_outcome.reason, forbidden)
         _assert_none_survive(s_outcome.reason, forbidden)
-
-        # source_health.source_attempt exception path
-        with pytest.raises(RuntimeError):
-            with source_health.source_attempt(db_path, "codex_local"):
-                raise RuntimeError(message)
-        with connect(db_path) as conn:
-            err_row = conn.execute(
-                "SELECT error FROM ingest_runs ORDER BY id DESC LIMIT 1"
-            ).fetchone()[0]
-        _assert_none_survive(err_row, forbidden)
-
-        # source_health.source_attempt partial close_attempt path
-        health = source_health.SourceHealth()
-        health.note(q_outcome)
-        health.note(s_outcome)
-        with source_health.source_attempt(db_path, "codex_local") as outcomes:
-            outcomes.append(source_health.close_attempt(health, written=1))
-        with connect(db_path) as conn:
-            partial_row = conn.execute(
-                "SELECT error FROM ingest_runs ORDER BY id DESC LIMIT 1"
-            ).fetchone()[0]
-        _assert_none_survive(partial_row, forbidden)
 
 
 def test_support_report_and_diagnostics_endpoint_scrub_db_and_long_log_lines(

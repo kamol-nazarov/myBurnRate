@@ -22,14 +22,6 @@ LEGACY_ZAI_AMOUNT_TOLERANCE = 1e-6
 SUBSCRIPTION_SEEDS: tuple[dict, ...] = ()
 
 SUPPORTED_CADENCES = ("monthly", "quarterly", "annual")
-EDITABLE_SUBSCRIPTION_FIELDS = (
-    "tool_key",
-    "name",
-    "amount_usd",
-    "cadence",
-    "start_date",
-    "end_date",
-)
 
 
 def daily_cost(amount_usd: float, cadence: str, day: date) -> Decimal:
@@ -45,12 +37,6 @@ def daily_cost(amount_usd: float, cadence: str, day: date) -> Decimal:
     if cadence == "annual":
         return amount / Decimal(366 if calendar.isleap(day.year) else 365)
     raise ValueError(f"unsupported subscription cadence: {cadence}")
-
-
-def _require_cadence(cadence: str) -> str:
-    if cadence not in SUPPORTED_CADENCES:
-        raise ValueError(f"unsupported subscription cadence: {cadence}")
-    return cadence
 
 
 LEGACY_IDENTITY_PATTERNS = (
@@ -231,28 +217,3 @@ def add_subscription(
     from spend_app.plan_service import create_plan
     return create_plan(connection, dict(tool_key=tool_key, name=name, amount_usd=amount_usd,
                                       cadence=cadence, start_date=start_date, end_date=end_date))
-
-
-def update_subscription(connection, subscription_id: int, **fields) -> bool:
-    unknown = set(fields) - set(EDITABLE_SUBSCRIPTION_FIELDS)
-    if unknown:
-        raise TypeError(f"unsupported subscription fields: {sorted(unknown)}")
-    if "cadence" in fields:
-        _require_cadence(fields["cadence"])
-    present = connection.execute(
-        "SELECT 1 FROM subscriptions WHERE id=?", (subscription_id,)
-    ).fetchone()
-    if present is None:
-        return False
-    if not fields:
-        return True
-    assignments = ",".join(f"{column}=?" for column in fields)
-    connection.execute(
-        f"UPDATE subscriptions SET {assignments} WHERE id=?",
-        (*fields.values(), subscription_id),
-    )
-    return True
-
-
-def list_subscriptions(connection):
-    return connection.execute("SELECT * FROM subscriptions ORDER BY id").fetchall()

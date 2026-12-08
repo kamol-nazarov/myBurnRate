@@ -62,11 +62,6 @@ class ValueSummary:
         self.reported_charges += amount
         self.reported_charge_events += 1
 
-    def set_configured_cost(self, amount: Decimal) -> None:
-        if amount < 0:
-            raise ValueError("configured cost is nonnegative")
-        self.configured_cost = amount
-
     @property
     def usage_value(self) -> Decimal | None:
         """Known reference subtotal, or None when nothing could be priced.
