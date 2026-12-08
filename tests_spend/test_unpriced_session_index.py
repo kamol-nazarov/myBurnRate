@@ -9,6 +9,7 @@ and the duplicate removal that depends on the same lookup.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from spend_app.adapters.traycer_local import drop_native_duplicates
@@ -109,8 +110,12 @@ def test_overlap_check_searches_native_rows_by_session_index(tmp_path: Path) -> 
 
     plan_text = "\n".join(plan)
     assert "SCAN n" not in plan_text, plan_text
-    # SQLite prints "SEARCH n EXISTS USING INDEX <name> (session_id=?)" for the correlated lookup.
-    assert f"SEARCH n EXISTS USING INDEX {INDEX} (session_id=?)" in plan_text, plan_text
+    # The wording of the correlated lookup varies by SQLite version: "SEARCH n EXISTS USING INDEX ..."
+    # on Windows CPython's bundled SQLite, "SEARCH n USING INDEX ..." under a correlated scalar
+    # subquery on the Linux and macOS runners. Both mean the index serves the lookup.
+    assert re.search(
+        rf"SEARCH n (EXISTS )?USING (COVERING )?INDEX {INDEX} \(session_id=\?\)", plan_text
+    ), plan_text
 
 
 def test_drop_native_duplicates_removes_only_sessions_with_native_rows(tmp_path: Path) -> None:
