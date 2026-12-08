@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 CHROME = Path(
@@ -15,44 +16,89 @@ CHROME = Path(
 )
 
 
-def _chrome_dump(url: str, width: int, tmp: Path, budget_ms: int = 8000) -> str:
-    profile = tmp / f"chrome-{width}-{os.getpid()}"
-    profile.mkdir(parents=True, exist_ok=True)
-    dump = tmp / f"dump-{width}.html"
-    cmd = [
+def base_chrome_flags(
+    profile: Path, width: int, height: int, budget_ms: int
+) -> list[str]:
+    return [
         str(CHROME),
         "--headless=new",
         "--disable-gpu",
+        "--disable-gpu-sandbox",
+        "--no-sandbox",
         "--hide-scrollbars",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-extensions",
+        "--disable-component-update",
         "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-domain-reliability",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+        "--no-pings",
         "--disable-sync",
         "--mute-audio",
         "--disable-dev-shm-usage",
         f"--user-data-dir={profile}",
-        f"--window-size={width},1100",
+        f"--window-size={width},{height}",
         f"--virtual-time-budget={budget_ms}",
+    ]
+
+
+def run_chrome_command(
+    cmd: list[str], tmp: Path, *, timeout: int = 60
+) -> tuple[int, str, str]:
+    # Write stdout/stderr to files rather than OS pipes so Chrome helper
+    # processes (e.g. crashpad/GPU) cannot hold pipe write-ends open on Windows.
+    tmp.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="chrome-io-", dir=tmp))
+    out_path = run_dir / "stdout.txt"
+    err_path = run_dir / "stderr.txt"
+    with out_path.open("wb") as out_file, err_path.open("wb") as err_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=out_file,
+            stderr=err_file,
+        )
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            else:
+                proc.kill()
+            proc.wait(timeout=10)
+            raise
+    return (
+        proc.returncode,
+        out_path.read_text(encoding="utf-8", errors="replace"),
+        err_path.read_text(encoding="utf-8", errors="replace"),
+    )
+
+
+def _chrome_dump(url: str, width: int, tmp: Path, budget_ms: int = 8000) -> str:
+    tmp.mkdir(parents=True, exist_ok=True)
+    profile = Path(tempfile.mkdtemp(prefix=f"chrome-{width}-", dir=tmp))
+    dump = tmp / f"dump-{width}.html"
+    cmd = [
+        *base_chrome_flags(profile, width, 1100, budget_ms),
+        "--disable-features=ForcedColors,Translate,OptimizationHints,MediaRouter",
         "--dump-dom",
-        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
         url,
     ]
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=40,
-        check=False,
-    )
-    html = result.stdout or ""
+    returncode, html, stderr = run_chrome_command(cmd, tmp, timeout=60)
     dump.write_text(html, encoding="utf-8")
-    if "PROBE:" not in html and result.returncode != 0:
-        raise AssertionError(
-            f"chrome dump failed rc={result.returncode} stderr={result.stderr[-2000:]}"
-        )
+    if "PROBE:" not in html and returncode != 0:
+        raise AssertionError(f"chrome dump failed rc={returncode} stderr={stderr[-2000:]}")
     return html
 
 

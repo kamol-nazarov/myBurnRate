@@ -10,13 +10,19 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from spend_app.native_desktop import DemoClient, demo_hud, demo_hud_usage
 from spend_app.wealthfront_window import load_ui_html, merge_provider_entries
-from tests_spend.browser_runtime import CHROME, _probe
+from tests_spend.browser_runtime import (
+    CHROME,
+    _probe,
+    base_chrome_flags,
+    run_chrome_command,
+)
 
 THEME_ATTR = 'data-theme-pref="system"'
 REDUCE_MEDIA = "@media (prefers-reduced-motion: reduce)"
@@ -302,31 +308,20 @@ def run_chrome(
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    profile = tmp / f"p{os.getpid()}"
-    profile.mkdir(parents=True, exist_ok=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    profile = Path(tempfile.mkdtemp(prefix="p", dir=tmp))
     cmd = [
-        str(CHROME),
-        "--headless=new",
-        "--disable-gpu",
-        "--hide-scrollbars",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--mute-audio",
-        "--disable-dev-shm-usage",
-        f"--user-data-dir={profile}",
-        f"--window-size={max(width, 500)},{height}",
-        f"--virtual-time-budget={budget_ms}",
+        *base_chrome_flags(profile, max(width, 500), height, budget_ms),
         "--force-device-scale-factor=1",
         "--lang=en-US",
-        "--disable-features=ForcedColors",
+        "--disable-features=ForcedColors,Translate,OptimizationHints,MediaRouter",
         # BURNRATE_TEST_CHROME_FLAGS imitates an unfriendly host (for example
         # --force-prefers-reduced-motion); the pinned page must not care.
         *os.environ.get("BURNRATE_TEST_CHROME_FLAGS", "").split(),
@@ -338,22 +333,13 @@ def run_chrome(
         cmd.append("--dump-dom")
     cmd.append(f"http://127.0.0.1:{server.server_port}/")
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
+        returncode, out, stderr = run_chrome_command(cmd, tmp, timeout=60)
     finally:
         server.shutdown()
         server.server_close()
-    out = result.stdout or ""
-    if screenshot is None and "PROBE:" not in out and result.returncode != 0:
+    if screenshot is None and "PROBE:" not in out and returncode != 0:
         raise AssertionError(
-            f"chrome failed rc={result.returncode} stderr={result.stderr[-1500:]}"
+            f"chrome failed rc={returncode} stderr={stderr[-1500:]}"
         )
     return out
 
