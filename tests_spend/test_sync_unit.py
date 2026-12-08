@@ -577,8 +577,8 @@ def test_setup_wizard_account_and_complete(tmp_path: Path, monkeypatch) -> None:
     owner_headers = {**SETUP_HEADERS, "Origin": "https://testserver", "Authorization": f"Bearer {session}"}
     hub_client.cookies.clear()
 
-    from spend_app.sync import register_hub_test_client
-    register_hub_test_client("https://testserver", hub_client)
+    from spend_app.sync import _HUB_TEST_CLIENTS
+    _HUB_TEST_CLIENTS["https://testserver"] = hub_client
     monkeypatch.setenv("BURNRATE_HUB_URL", "https://testserver")
 
     # 4. Seed an event on the Spoke and connect Spoke via hub account login
@@ -655,7 +655,7 @@ def test_setup_wizard_account_and_complete(tmp_path: Path, monkeypatch) -> None:
     assert local_machine["name"] == "Main Workstation"
 
     # 6. Spoke read-through returns unified Hub machines and usage (both Hub + Spoke)
-    register_hub_test_client("https://testserver", hub_client)
+    _HUB_TEST_CLIENTS["https://testserver"] = hub_client
     spoke_machines = spoke_client.get("/api/machines").json()["machines"]
     spoke_machine_names = {m["name"] for m in spoke_machines}
     assert "Main Workstation" in spoke_machine_names
@@ -669,7 +669,6 @@ def test_central_server_account_login_subscriptions_and_multi_computer_sync(
 ) -> None:
     from spend_app.db import upsert_quota
     from spend_app.setup_wizard import maybe_run_configured_spoke_sync
-    from spend_app.sync import register_hub_test_client
     from spend_app import sync
 
     aggregate.reset_memo()
@@ -688,7 +687,7 @@ def test_central_server_account_login_subscriptions_and_multi_computer_sync(
     laptop_client = local_client(create_app(laptop_settings, enable_scheduler=False), laptop_settings.database_path)
 
     monkeypatch.setenv("BURNRATE_HUB_URL", central_url)
-    register_hub_test_client(central_url, central_client)
+    sync._HUB_TEST_CLIENTS[central_url] = central_client
 
     # Seed local usage and quota on MyDesktop
     with connect(desktop_settings.database_path) as conn:
