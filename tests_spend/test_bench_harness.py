@@ -29,6 +29,7 @@ from bench.fixtures import (
     _allocate_counts,
     build_history_db,
     build_isolated_env,
+    default_cache_dir,
     write_empty_sources,
     write_local_sources,
     write_new_batch,
@@ -44,9 +45,11 @@ from bench.run import (
     _aggregate_collection_reps,
     _aggregate_dashboard_reps,
     _descendants_of,
+    _git_info,
     _is_live_burnrate_cmdline,
     _project_10h_from_h,
     _read_collection_verification,
+    _sanitize_cmdline,
     build_mix_sequence,
     main,
     DEFAULT_AUTH_KEY_WAIT_SECONDS,
@@ -324,12 +327,30 @@ def test_read_collection_verification_ignores_history_runs_and_sums_chunks(tmp_p
     assert out["perCollector"]["claude_local"]["chunks"] == 2
 
 
-def test_load_guard_exclusions_and_retry_behavior():
+def _fake_manifest_dict() -> dict:
+    return {
+        "anchorUtc": "2026-12-08T00:00:00Z",
+        "daysSpan": 400,
+        "timeBands": {},
+        "history_100k": {"storedTotal": 100_000},
+        "history_1m": {"storedTotal": 1_000_000},
+        "batch": {"totalEvents": 5_000},
+    }
+
+
+def _patch_no_venv_and_no_cache(monkeypatch) -> None:
+    monkeypatch.setattr(bench_run, "_repo_python", lambda _repo: Path(sys.executable))
+    monkeypatch.setattr(bench_run, "ensure_cached_histories", lambda *a, **kw: _fake_manifest_dict())
+    monkeypatch.setattr(bench_run, "_traycer_explain_notes", lambda _db: {})
+
+
+def test_load_guard_exclusions_and_retry_behavior(monkeypatch):
+    _patch_no_venv_and_no_cache(monkeypatch)
     assert _is_live_burnrate_cmdline(
-        r'"C:\Users\kamol\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe" -I -m spend_app desktop'
+        r'"C:\Users\testuser\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe" -I -m spend_app desktop'
     )
     assert _is_live_burnrate_cmdline(
-        r'C:\Users\kamol\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe -m spend_app.service --port 17331'
+        r'C:\Users\testuser\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe -m spend_app.service --port 17331'
     )
     assert not _is_live_burnrate_cmdline("python -m pytest tests_spend -n 6")
     assert not _is_live_burnrate_cmdline(r"python bench\run.py --repo .")
@@ -409,7 +430,8 @@ def test_load_guard_exclusions_and_retry_behavior():
     assert receipt["loadGuard"]["samples"][0]["busyProcesses"][0]["pid"] == 123
 
 
-def test_load_guard_stops_as_contended_when_wait_exceeds_time_budget():
+def test_load_guard_stops_as_contended_when_wait_exceeds_time_budget(monkeypatch):
+    _patch_no_venv_and_no_cache(monkeypatch)
     clock = [0.0]
     busy_sample = {
         "systemCpuPct": 55.0,
@@ -447,6 +469,7 @@ def test_load_guard_stops_as_contended_when_wait_exceeds_time_budget():
 
 
 def test_run_single_time_budget_truncates_and_preserves_partial_results(monkeypatch):
+    monkeypatch.setattr(bench_run, "_repo_python", lambda _repo: Path(sys.executable))
     clock = [0.0]
     quiet = {"systemCpuPct": 8.0, "ownTreeCpuPct": 0.1, "liveBurnrateCpuPct": 0.5, "otherCpuPct": 7.4, "busyProcesses": []}
 
@@ -859,3 +882,99 @@ def test_run_collection_once_cleans_tmp_dir_on_setup_failure(monkeypatch, tmp_pa
             tmp_dir=tmp_root,
         )
     assert list(tmp_root.glob("mbr_bench_*")) == []
+
+
+def test_default_cache_dir_and_cli_cache_dir(monkeypatch, tmp_path):
+    monkeypatch.delenv("BURNRATE_BENCH_CACHE", raising=False)
+    default_dir = default_cache_dir()
+    assert default_dir.name == "burnrate-bench"
+    assert not any(part.lower() == "myburnrate-simplify" for part in default_dir.parts)
+
+    custom_cache = tmp_path / "env-cache"
+    monkeypatch.setenv("BURNRATE_BENCH_CACHE", str(custom_cache))
+    assert default_cache_dir() == custom_cache
+
+    cli_cache = tmp_path / "cli-cache"
+    captured: list[dict] = []
+
+    def fake_run_single(repo, **kwargs):
+        captured.append(kwargs)
+        return {"label": "cache-test", "status": "ok"}
+
+    monkeypatch.setattr(bench_run, "run_single", fake_run_single)
+    out = tmp_path / "out.json"
+    rc = main(["--repo", ".", "--cache-dir", str(cli_cache), "--output", str(out)])
+    assert rc == 0
+    assert captured[-1]["cache_dir"] == cli_cache
+
+
+def test_build_history_db_handles_noncanonical_temp_and_reports_failing_sources(monkeypatch, tmp_path):
+    import tempfile as _tempfile
+    from spend_app import collector as _collector
+
+    # Non-canonical temp root (directory junction on Windows / symlink on POSIX, or nested alias)
+    real_root = (tmp_path / "real_temp_root").resolve()
+    real_root.mkdir(parents=True, exist_ok=True)
+    alias_root = tmp_path / "alias_temp_link"
+    noncanonical_root = real_root
+    try:
+        os.symlink(real_root, alias_root, target_is_directory=True)
+        noncanonical_root = alias_root
+    except OSError:
+        pass
+
+    orig_mkdtemp = _tempfile.mkdtemp
+    monkeypatch.setattr(
+        _tempfile,
+        "mkdtemp",
+        lambda *a, **kw: orig_mkdtemp(*a, **{**kw, "dir": str(noncanonical_root)}),
+    )
+
+    target_db = tmp_path / "out" / "mini.db"
+    meta = build_history_db(target_db, 400, ag_stage_dir=noncanonical_root / "ag_stage")
+    assert target_db.is_file()
+    assert meta["storedTotal"] == 400
+
+    # When run_local_pass fails, RuntimeError surfaces the failing collector names & errors
+    def fake_failing_pass(settings, pricing):
+        from spend_app.db import connect
+
+        with connect(settings.database_path) as conn:
+            conn.execute(
+                "INSERT INTO ingest_runs (source, status, started_at, finished_at, events_written, error) "
+                "VALUES ('opencode_local', 'failed', '2026-12-08T00:00:00Z', '2026-12-08T00:00:01Z', 0, "
+                "'OpenCode source failed confined check')"
+            )
+            conn.commit()
+        return {"errors": ["2 ingest job(s) failed"], "results": {"zcode_local": {"status": "failed", "error": "zcode failed"}}}
+
+    monkeypatch.setattr(_collector, "run_local_pass", fake_failing_pass)
+    with pytest.raises(RuntimeError) as exc_info:
+        build_history_db(tmp_path / "out" / "fail.db", 400, ag_stage_dir=tmp_path / "ag_fail")
+    msg = str(exc_info.value)
+    assert "opencode_local" in msg
+    assert "OpenCode source failed confined check" in msg
+    assert "zcode_local" in msg
+    assert "zcode failed" in msg
+
+
+def test_sanitize_cmdline_and_git_info_strip_local_paths(tmp_path):
+    cmd = (
+        r'"C:\Users\alice\AppData\Local\node.exe" '
+        r'--import file:///C:/work/repo/preload.mjs '
+        r'/Users/bob/vault/wiki_mcp_server.py '
+        r'/home/carol/project/runner.py --flag'
+    )
+    sanitized = _sanitize_cmdline(cmd)
+    assert "Users" not in sanitized
+    assert "alice" not in sanitized
+    assert "bob" not in sanitized
+    assert "carol" not in sanitized
+    assert "C:" not in sanitized
+    assert "node.exe" in sanitized
+    assert "preload.mjs" in sanitized
+    assert "wiki_mcp_server.py" in sanitized
+    assert "runner.py --flag" in sanitized
+
+    info = _git_info(tmp_path)
+    assert info["repo"] == tmp_path.name

@@ -41,7 +41,15 @@ HISTORY_TIME_BANDS = (
     ("pre_2026_59d", 0.02),
 )
 
-CACHE_DIR = Path(r"C:\Dev\_work\artifacts\myburnrate-simplify\bench-data")
+def default_cache_dir() -> Path:
+    """Return the benchmark fixture cache directory (env BURNRATE_BENCH_CACHE or <tempdir>/burnrate-bench)."""
+    env_dir = (os.environ.get("BURNRATE_BENCH_CACHE") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path(tempfile.gettempdir()) / "burnrate-bench"
+
+
+CACHE_DIR = default_cache_dir()
 AG_STAGE_DIR = CACHE_DIR / "ag_stage"
 HISTORY_100K_PATH = CACHE_DIR / "history_100k.db"
 HISTORY_1M_PATH = CACHE_DIR / "history_1m.db"
@@ -807,7 +815,17 @@ def clear_dir(path: Path) -> None:
 def build_isolated_env(home_dir: Path, data_dir: Path) -> dict[str, str]:
     """Environment dict keeping all paths isolated from live BURNRATE."""
     env = os.environ.copy()
-    for drop in ("GROK_HOME", "BURNRATE_HUB_URL", "BURNRATE_CENTRAL_SERVER", "BURNRATE_CLOUD_SERVER", "BURNRATE_DEV"):
+    for drop in (
+        "GROK_HOME",
+        "OPENCODE_DB",
+        "XDG_CONFIG_HOME",
+        "BURNRATE_DEMO",
+        "SPEND_PRICING_PATH",
+        "BURNRATE_HUB_URL",
+        "BURNRATE_CENTRAL_SERVER",
+        "BURNRATE_CLOUD_SERVER",
+        "BURNRATE_DEV",
+    ):
         env.pop(drop, None)
     env.update(
         {
@@ -970,7 +988,7 @@ def _collect_db_distribution(database_path: Path) -> dict:
     }
 
 
-def build_history_db(target_db: Path, total_events: int, *, ag_stage_dir: Path = AG_STAGE_DIR) -> dict:
+def build_history_db(target_db: Path, total_events: int, *, ag_stage_dir: Path | None = None) -> dict:
     """Build a synthetic history DB using the app's own ingest & sync paths."""
     local_total = total_events // 2
     spoke1_total = total_events // 4
@@ -978,12 +996,20 @@ def build_history_db(target_db: Path, total_events: int, *, ag_stage_dir: Path =
     local_counts = _allocate_counts(local_total, LOCAL_PROVIDER_WEIGHTS)
     start_utc = ANCHOR_UTC - timedelta(days=DAYS_SPAN)
 
-    tmp = Path(tempfile.mkdtemp(prefix=f"mbr_hist_{total_events}_"))
-    home_dir = tmp / "home"
-    data_dir = tmp / "data"
+    # Resolve all working directories so 8.3 short paths (Windows CI) and symlinked
+    # temp roots (/var -> /private/var on macOS) match Path.resolve() inside confined().
+    tmp = Path(tempfile.mkdtemp(prefix=f"mbr_hist_{total_events}_")).resolve()
+    home_dir = (tmp / "home")
     home_dir.mkdir(parents=True, exist_ok=True)
+    home_dir = home_dir.resolve()
+    data_dir = (tmp / "data")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = data_dir.resolve()
+    ag_dir = Path(ag_stage_dir).expanduser() if ag_stage_dir is not None else (default_cache_dir() / "ag_stage")
+    ag_dir.mkdir(parents=True, exist_ok=True)
+    ag_dir = ag_dir.resolve()
     prepare_data_dir_markers(data_dir)
-    clear_dir(ag_stage_dir)
+    clear_dir(ag_dir)
 
     began = time.perf_counter()
     env = build_isolated_env(home_dir, data_dir)
@@ -1001,7 +1027,7 @@ def build_history_db(target_db: Path, total_events: int, *, ag_stage_dir: Path =
 
         local_meta = write_local_sources(
             home_dir,
-            ag_stage_dir,
+            ag_dir,
             local_counts,
             seed=SEED + total_events,
             start_utc=start_utc,
@@ -1013,14 +1039,29 @@ def build_history_db(target_db: Path, total_events: int, *, ag_stage_dir: Path =
             {
                 "source": "antigravity_local",
                 "operation": "connect",
-                "location": str(ag_stage_dir),
+                "location": str(ag_dir),
                 "revision": 0,
                 "requestId": str(uuid.uuid4()),
             }
         )
         local_res = run_local_pass(settings, pricing)
         if local_res["errors"]:
-            raise RuntimeError(f"Local ingest errors while building {total_events}: {local_res['errors']}")
+            with connect(settings.database_path) as conn:
+                failed_rows = conn.execute(
+                    "SELECT source, status, error FROM ingest_runs WHERE status = 'failed' ORDER BY id"
+                ).fetchall()
+            failed_details = [
+                f"{source}: {error or status}" for source, status, error in failed_rows
+            ]
+            for source, row in (local_res.get("results") or {}).items():
+                if isinstance(row, dict) and row.get("status") == "failed":
+                    msg = f"{source}: {row.get('error') or 'failed'}"
+                    if not any(d.startswith(f"{source}:") for d in failed_details):
+                        failed_details.append(msg)
+            raise RuntimeError(
+                f"Local ingest errors while building {total_events}: {local_res['errors']}; "
+                f"failed sources={failed_details}"
+            )
 
         spoke_meta = {}
         for idx, ((spoke_name, os_name), count) in enumerate(zip(SPOKES, (spoke1_total, spoke2_total)), start=1):
@@ -1043,7 +1084,7 @@ def build_history_db(target_db: Path, total_events: int, *, ag_stage_dir: Path =
 
     target_db.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(data_dir / "spend.db", target_db)
-    clear_dir(ag_stage_dir)
+    clear_dir(ag_dir)
     shutil.rmtree(tmp, ignore_errors=True)
 
     return {
@@ -1063,23 +1104,30 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def ensure_cached_histories(*, rebuild: bool = False) -> dict:
+def ensure_cached_histories(*, rebuild: bool = False, cache_dir: Path | None = None) -> dict:
     """Build (if missing) and return metadata for cached H and 10H databases."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    if not rebuild and HISTORY_100K_PATH.is_file() and HISTORY_1M_PATH.is_file() and MANIFEST_PATH.is_file():
-        return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    resolved_cache = (Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir())
+    resolved_cache.mkdir(parents=True, exist_ok=True)
+    resolved_cache = resolved_cache.resolve()
+    ag_stage_dir = resolved_cache / "ag_stage"
+    h100_path = resolved_cache / "history_100k.db"
+    h1m_path = resolved_cache / "history_1m.db"
+    manifest_path = resolved_cache / "manifest.json"
 
-    if not rebuild and HISTORY_100K_PATH.is_file():
-        existing = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("history_100k") if MANIFEST_PATH.is_file() else None
-        meta_100k = existing or {"totalRequested": HISTORY_EVENTS, **_collect_db_distribution(HISTORY_100K_PATH)}
-    else:
-        meta_100k = build_history_db(HISTORY_100K_PATH, HISTORY_EVENTS)
+    if not rebuild and h100_path.is_file() and h1m_path.is_file() and manifest_path.is_file():
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    if not rebuild and HISTORY_1M_PATH.is_file():
-        existing = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("history_1m") if MANIFEST_PATH.is_file() else None
-        meta_1m = existing or {"totalRequested": LARGE_HISTORY_EVENTS, **_collect_db_distribution(HISTORY_1M_PATH)}
+    if not rebuild and h100_path.is_file():
+        existing = json.loads(manifest_path.read_text(encoding="utf-8")).get("history_100k") if manifest_path.is_file() else None
+        meta_100k = existing or {"totalRequested": HISTORY_EVENTS, **_collect_db_distribution(h100_path)}
     else:
-        meta_1m = build_history_db(HISTORY_1M_PATH, LARGE_HISTORY_EVENTS)
+        meta_100k = build_history_db(h100_path, HISTORY_EVENTS, ag_stage_dir=ag_stage_dir)
+
+    if not rebuild and h1m_path.is_file():
+        existing = json.loads(manifest_path.read_text(encoding="utf-8")).get("history_1m") if manifest_path.is_file() else None
+        meta_1m = existing or {"totalRequested": LARGE_HISTORY_EVENTS, **_collect_db_distribution(h1m_path)}
+    else:
+        meta_1m = build_history_db(h1m_path, LARGE_HISTORY_EVENTS, ag_stage_dir=ag_stage_dir)
 
     with tempfile.TemporaryDirectory(prefix="mbr_batch_meta_") as tmp_s:
         tmp_p = Path(tmp_s)
@@ -1090,12 +1138,12 @@ def ensure_cached_histories(*, rebuild: bool = False) -> dict:
         "anchorUtc": _iso(ANCHOR_UTC),
         "daysSpan": DAYS_SPAN,
         "timeBands": [{"name": name, "weight": weight} for name, weight in HISTORY_TIME_BANDS],
-        "agStageDir": str(AG_STAGE_DIR),
-        "history_100k": {**meta_100k, "path": str(HISTORY_100K_PATH), "sha256": file_sha256(HISTORY_100K_PATH)},
-        "history_1m": {**meta_1m, "path": str(HISTORY_1M_PATH), "sha256": file_sha256(HISTORY_1M_PATH)},
+        "agStageDir": str(ag_stage_dir),
+        "history_100k": {**meta_100k, "path": str(h100_path), "sha256": file_sha256(h100_path)},
+        "history_1m": {**meta_1m, "path": str(h1m_path), "sha256": file_sha256(h1m_path)},
         "batch": batch_meta,
     }
-    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
 
