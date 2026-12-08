@@ -13,7 +13,7 @@ describing a reading costs the HUD no extra query.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from spend_app.provider_urgency import profile_family
@@ -84,13 +84,13 @@ def _polled(row: dict) -> datetime:
     return parse_utc(row.get("polled_at")) or _OLDEST
 
 
-def _last_highest(rows: Sequence[dict], order: Callable[[dict], object]) -> dict:
+def _last_highest(rows: Sequence[dict], ranks: Sequence) -> dict:
     """The row that ranks highest; of rows that rank the same, the later one, as the choice always was."""
-    best = rows[0]
-    for row in rows[1:]:
-        if order(row) >= order(best):
-            best = row
-    return best
+    best = 0
+    for index in range(1, len(rows)):
+        if ranks[index] >= ranks[best]:
+            best = index
+    return rows[best]
 
 
 def newest(rows: Sequence[dict], now: datetime | None = None) -> dict | None:
@@ -109,11 +109,18 @@ def newest(rows: Sequence[dict], now: datetime | None = None) -> dict | None:
     """
     if not rows:
         return None
+    # Each time is parsed once: this runs for every limit on every HUD read.
     readings = [row for row in rows if row.get("unit") != "unavailable"]
-    times = {id(row): observed_time(row, now) for row in readings}
-    if readings and all(time is not None for time in times.values()):
-        return _last_highest(readings, lambda row: (times[id(row)], _polled(row)))
-    return _last_highest(rows, _polled)
+    ranks = []
+    for row in readings:
+        observed = observed_time(row, now)
+        if observed is None:
+            break
+        ranks.append((observed, _polled(row)))
+    else:
+        if readings:
+            return _last_highest(readings, ranks)
+    return _last_highest(rows, [_polled(row) for row in rows])
 
 
 def received(
