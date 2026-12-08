@@ -88,7 +88,7 @@ HTTPS over your tailnet; do not put credentials in URLs or shell history.
 
 - **Update:** release metadata pins Caddy and the hub image by digest. Set
   `BURNRATE_HUB_IMAGE` to the new `tag@sha256:...` from the release
-  (`docker buildx imagetools inspect ghcr.io/kamol-nazarov/myburnrate-hub:0.6.20`
+  (`docker buildx imagetools inspect ghcr.io/kamol-nazarov/myburnrate-hub:0.6.21`
   prints it), then `docker compose pull && docker compose up -d`.
 - **Logs:** `docker compose logs -f hub`.
 
