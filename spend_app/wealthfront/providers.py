@@ -589,6 +589,8 @@ def merge_provider_entries(
                     "resetsAt": row.get("resetsAt"),
                     "unavailable": unavailable,
                     "stale": bool(row.get("stale")),
+                    # How old the reading is, for lanes that know (the Claude lanes); None elsewhere.
+                    "readingAge": row["readingAge"] if isinstance(row.get("readingAge"), dict) else None,
                     "windowTokens": win_tok,
                     "forecast": forecast_line,
                     "runway": runway_line,

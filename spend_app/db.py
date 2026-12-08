@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS quotas (
     source TEXT NOT NULL,
     is_payg BOOLEAN CHECK (is_payg IS NULL OR is_payg IN (0, 1)),
     polled_at TEXT NOT NULL,
+    observed_at TEXT,
     UNIQUE(provider_key, limit_key, polled_at, source)
 );
 """
@@ -2009,6 +2010,7 @@ def migrate_setup_hub_url(path: Path) -> bool:
 
 _INITIALIZE_ONCE_MARKERS = (
     "quotas.origin_uniqueness.v1",
+    "quotas.observed_at.v1",
     "usage_changes.initialized.v1",
     "usage_changes.checkpoints.v2",
     "provider_cost_changes.initialized.v1",
@@ -2048,6 +2050,8 @@ def _initialize_steps(path: Path) -> None:
     done = _present_init_markers(path)
     if "quotas.origin_uniqueness.v1" not in done:
         ensure_quota_origin_uniqueness(path)
+    if "quotas.observed_at.v1" not in done:
+        ensure_quota_observed_at(path)
     if "usage_changes.initialized.v1" not in done or "usage_changes.checkpoints.v2" not in done:
         ensure_usage_change_journal(path)
     if "provider_cost_changes.initialized.v1" not in done:
@@ -2185,6 +2189,28 @@ def ensure_quota_origin_uniqueness(path: Path) -> None:
             connection.execute("ALTER TABLE quotas_with_origin RENAME TO quotas")
             connection.execute("CREATE INDEX idx_quotas_provider ON quotas(provider_key, polled_at)")
             connection.execute("CREATE INDEX idx_quotas_lane_id ON quotas(provider_key, limit_key, id)")
+        connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (marker,))
+
+
+def ensure_quota_observed_at(path: Path) -> None:
+    """Give quota rows room for the time their reading was really taken.
+
+    ``polled_at`` is the last poll that confirmed a value. ``observed_at`` is
+    when the source says it took the reading, which for a cached reading can
+    be days earlier. Rows stored before the column existed keep NULL: their
+    age is unknown and is never assumed.
+
+    The column and the marker are written in one transaction, so an upgrade
+    stopped part-way leaves the table as it was and the next start runs this
+    again. A table that already has the column only gets the marker.
+    """
+    marker = "quotas.observed_at.v1"
+    with _once_meta_migration(path, marker) as connection:
+        if connection is None:
+            return
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(quotas)")}
+        if "observed_at" not in columns:
+            connection.execute("ALTER TABLE quotas ADD COLUMN observed_at TEXT")
         connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (marker,))
 
 
@@ -2889,7 +2915,9 @@ def upsert_quota(
     pct: float | None = None,
     resets_at: str | None = None,
     is_payg: bool | None = None,
+    observed_at: str | None = None,
 ) -> bool:
+    """Store one quota row. ``observed_at`` is when its reading was taken, when the source says."""
     existed = connection.execute(
         "SELECT 1 FROM quotas WHERE provider_key=? AND limit_key=? AND polled_at=? AND source=?",
         (provider_key, limit_key, polled_at, source),
@@ -2898,8 +2926,8 @@ def upsert_quota(
         """
         INSERT INTO quotas(
             provider_key, limit_key, label, used, allowance, unit, pct, resets_at,
-            source, is_payg, polled_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source, is_payg, polled_at, observed_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider_key, limit_key, polled_at, source) DO UPDATE SET
             label=excluded.label,
             used=excluded.used,
@@ -2907,7 +2935,8 @@ def upsert_quota(
             unit=excluded.unit,
             pct=excluded.pct,
             resets_at=excluded.resets_at,
-            is_payg=excluded.is_payg
+            is_payg=excluded.is_payg,
+            observed_at=excluded.observed_at
         """,
         (
             provider_key,
@@ -2921,6 +2950,7 @@ def upsert_quota(
             source,
             is_payg,
             polled_at,
+            observed_at,
         ),
     )
     return not existed

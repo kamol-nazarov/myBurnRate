@@ -82,8 +82,10 @@ OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 CLAUDE_DESKTOP_HISTORY_MAX_AGE_SECONDS = 45 * 60
 # Claude Code refreshes its cached plan usage while that profile is in use. An
-# older cache is still the latest reading (the card shows its age); a window
-# whose reset has passed reads as reset. A week-old cache is dropped.
+# older cache is still the latest reading: its fetch time is stored with it
+# (``quotas.observed_at``), so the card shows its age and flags it while the
+# tool is in use. A window whose reset has passed reads as reset. A week-old
+# cache is dropped.
 CLAUDE_CACHED_USAGE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 CLAUDE_NO_READING_DETAIL = ("Claude plan usage appears after Claude Code or Claude Desktop fetches it. "
                             "Use Claude Code once and the meter fills in.")
@@ -1330,10 +1332,26 @@ def _grok_from_traycer_result(data: dict, *, now: datetime | None = None) -> dic
     }
 
 
-def _claude_from_traycer_result(data: dict) -> dict:
+def _claude_from_traycer_result(data: dict, *, now: datetime | None = None) -> dict:
+    """Claude plan usage as the Traycer CLI reports it.
+
+    Traycer answers from its own cache and says when it captured the usage
+    (``usageUpdatedAt``). How old that answer can be is not documented, so it
+    gets the rule the Claude Code cache has, not Grok's 15-minute cut-off: the
+    reading is kept with its capture time, which the card shows and flags
+    while the tool is in use, and one more than a week old is dropped. An
+    answer that does not say when it was captured is kept with an unknown age,
+    which is shown as unknown and never outranks a reading whose age is known.
+    """
     rate_limits = data.get("rateLimits") if isinstance(data, dict) else None
     if not isinstance(rate_limits, dict) or not rate_limits.get("available"):
         raise RuntimeError("Experimental Traycer CLI profile-rate-limits did not expose a Claude provider quota")
+    observed_at = _iso_from_millis(data.get("usageUpdatedAt"))
+    if observed_at:
+        observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        if moment - observed > timedelta(seconds=CLAUDE_CACHED_USAGE_MAX_AGE_SECONDS):
+            raise RuntimeError("Experimental Traycer CLI profile-rate-limits returned a Claude reading over a week old")
     windows = []
     for key, label, source_key in (
         ("5h", "5-hour window", "fiveHour"),
@@ -1374,7 +1392,7 @@ def _claude_from_traycer_result(data: dict) -> dict:
         "name": "Claude Code",
         "plan": f"Claude {str(rate_limits.get('subscriptionType') or 'Max').title()}",
         "status": "exact",
-        "observedAt": _iso_from_millis(data.get("usageUpdatedAt")),
+        "observedAt": observed_at,
         "windows": windows,
         "extraUsage": {
             "enabled": bool(extra.get("isEnabled")),

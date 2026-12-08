@@ -26,6 +26,10 @@ LOG = logging.getLogger("burnrate.ingest")
 # lane has not confirmed recently (429 back-off, endpoint answering without
 # usage, collector failing). The slowest healthy idle cadence is 5 minutes.
 LANE_HELD_AFTER_SECONDS = 15 * 60
+# Said of a meter whose polls succeed but keep returning the same old reading
+# (see reading_age): the source itself has to take a new one.
+OLD_READING_DETAIL = ("Polls keep confirming this reading, but its source took it a while ago and has not "
+                      "refreshed it. It updates the next time the tool fetches its usage.")
 # Steady-pass runtime limit and the idle deadline at the default cadence.
 INGEST_STALLED_AFTER_SECONDS = 10 * 60
 # The first pass after a start re-reads every store (about 5 minutes on a busy
@@ -184,16 +188,19 @@ def _source_issues(connection, now: datetime) -> list[dict]:
 
 
 def _lane_issues(connection, now: datetime) -> list[dict]:
+    from spend_app import reading_age
+
     issues = []
     rows = connection.execute(
-        "SELECT q.provider_key, q.limit_key, q.label, q.unit, q.resets_at, q.polled_at FROM quotas q "
+        "SELECT q.provider_key, q.limit_key, q.label, q.unit, q.resets_at, q.polled_at, q.observed_at FROM quotas q "
         "JOIN (SELECT provider_key, limit_key, MAX(polled_at) AS polled FROM quotas "
         "      WHERE source NOT LIKE 'sync:%' GROUP BY provider_key, limit_key) latest "
         "ON latest.provider_key=q.provider_key AND latest.limit_key=q.limit_key AND latest.polled=q.polled_at "
         "WHERE q.source NOT LIKE 'sync:%'"
     ).fetchall()
     seen = set()
-    for provider, limit, label, unit, resets_at, polled_at in rows:
+    used_here: set[str] | None = None
+    for provider, limit, label, unit, resets_at, polled_at, observed_at in rows:
         # Cursor is no longer polled; an old reading is not a held lane.
         if (provider, limit) in seen or unit == "unavailable" or provider == "cursor":
             continue
@@ -203,16 +210,35 @@ def _lane_issues(connection, now: datetime) -> list[dict]:
         if polled is None or (reset is not None and reset <= now):
             continue  # a reset window is masked on the meter, not held
         age = int((now - polled).total_seconds())
+        old_reading = False
         if age <= LANE_HELD_AFTER_SECONDS:
-            continue
+            # Polls still confirm the value, but the value itself can be old: a
+            # cached reading is re-read unchanged for days. That is a held meter
+            # while the tool is in use on this computer. An idle tool's last
+            # reading is expected to age, and one of unknown age is not judged.
+            taken = reading_age.observed_time(
+                {"provider_key": provider, "unit": unit, "observed_at": observed_at, "polled_at": polled_at})
+            taken_age = None if taken is None else int((now - taken).total_seconds())
+            if taken_age is None or taken_age <= reading_age.OLD_AFTER_SECONDS:
+                continue
+            if used_here is None:
+                from spend_app.capacity_forecast import active_provider_keys
+
+                used_here = active_provider_keys(connection, now, local_only=True)
+            if provider not in used_here:
+                continue
+            age, old_reading = taken_age, True
         name = str(label or limit).split(" — ", 1)[0]
-        # The lane's newest unavailable sample says why polls stopped confirming it.
-        why = connection.execute(
-            "SELECT label FROM quotas WHERE provider_key=? AND unit='unavailable' AND polled_at>? "
-            "AND source NOT LIKE 'sync:%' ORDER BY polled_at DESC LIMIT 1",
-            (provider, polled_at),
-        ).fetchone()
-        reason = str(why[0]).split(" — ", 1)[1] if why and " — " in str(why[0]) else None
+        if old_reading:
+            reason = OLD_READING_DETAIL
+        else:
+            # The lane's newest unavailable sample says why polls stopped confirming it.
+            why = connection.execute(
+                "SELECT label FROM quotas WHERE provider_key=? AND unit='unavailable' AND polled_at>? "
+                "AND source NOT LIKE 'sync:%' ORDER BY polled_at DESC LIMIT 1",
+                (provider, polled_at),
+            ).fetchone()
+            reason = str(why[0]).split(" — ", 1)[1] if why and " — " in str(why[0]) else None
         from spend_app.aggregate import provider_meta
         from spend_app.limits import MUSE_IDLE_DETAIL
 

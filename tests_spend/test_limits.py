@@ -131,7 +131,9 @@ def test_traycer_claude_quota_includes_model_scoped_limits() -> None:
                 "extraUsage": {"isEnabled": False},
             },
             "usageUpdatedAt": 1788211411970,
-        }
+        },
+        # The capture time above is 2026-08-31 21:23 UTC; a reading over a week old is dropped.
+        now=datetime(2026, 8, 31, 21, 30, tzinfo=UTC),
     )
     assert result["status"] == "exact"
     assert [window["usedPct"] for window in result["windows"]] == [0, 41, 0]

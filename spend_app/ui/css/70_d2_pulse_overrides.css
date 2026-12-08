@@ -1370,3 +1370,12 @@ body:not(.dragging-active) #providerList > .provider-item .provider-row:hover .c
 #providerList > .provider-item .provider-speed {
   margin: -3px 0 0 37px;
 }
+/* An old reading on a tool in use: one warning line under the card's header, in words as well as colour. */
+.pc-age {
+  margin: -3px 0 0 37px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}

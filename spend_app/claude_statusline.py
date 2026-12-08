@@ -126,7 +126,13 @@ def collect_snapshot(snapshot, *, scope, now):
     valid = reduce_payload({"rate_limits": {key: {"used_percentage": row.get("pct"), "resets_at": row.get("reset")} for key, row in raw.items() if isinstance(row, dict)}}, scope=scope, now=now)
     windows = [{"key": "5h" if key == "five_hour" else "weekly", "usedPct": row["pct"],
                 "resetsAt": datetime.fromtimestamp(row["reset"], UTC).isoformat()} for key, row in valid["windows"].items()]
-    return {"status": "exact" if windows else "unavailable", "detail": "Provider-reported local-profile snapshot; account identity is not established.", "windows": windows}
+    try:
+        # The snapshot's own capture time, so its age is stored with the reading like any other Claude one.
+        observed_at = datetime.fromtimestamp(observed, UTC).isoformat().replace("+00:00", "Z")
+    except (OverflowError, OSError, ValueError):
+        observed_at = None
+    return {"status": "exact" if windows else "unavailable", "observedAt": observed_at,
+            "detail": "Provider-reported local-profile snapshot; account identity is not established.", "windows": windows}
 
 
 def read_snapshot(database):

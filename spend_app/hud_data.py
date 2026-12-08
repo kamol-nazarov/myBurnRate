@@ -209,13 +209,15 @@ def _ingest_staleness(last_ingest: str | None, now: datetime) -> tuple[int | Non
 def live_snapshot(settings, *, now: datetime, machine: str = "all") -> dict:
     with connect_readonly(settings.database_path) as connection:
         machines = list_machines(connection, now=now)
+        # Read once: it paces the forecasts and flags an old reading on a tool in use.
+        active = active_provider_keys(connection, now)
         capacity = aggregate._capacity_from_rows(
             aggregate._load_quota_rows(connection, now=now), now=now, month_to_date={},
-            in_use=aggregate.providers_in_use(connection, now),
+            in_use=aggregate.providers_in_use(connection, now), active=active,
         )
         usage_pace = lane_usage_pace(connection, capacity, now=now, machine=machine)
         apply_forecasts(capacity, load_pace_samples(connection, now), now=now,
-                        active=active_provider_keys(connection, now), usage_pace=usage_pace)
+                        active=active, usage_pace=usage_pace)
         apply_balance_runway(capacity, connection, now=now)
         last_ingest = _last_success_stamp(connection)
         activity = aggregate._activity_from_rows(

@@ -53,6 +53,7 @@ from spend_app.plan_service import effective_terms, monthly_equivalent as _month
 from spend_app.plans_value_groups import canonical_tool_key as _subscription_tool_key
 from spend_app.plans_value_periods import accrue_term_cost
 from spend_app.opencode_providers import provider_tool_color, provider_tool_name
+from spend_app import reading_age
 
 
 CENTS = Decimal("0.01")
@@ -1828,7 +1829,9 @@ def _eta_label(resets_at: str | None, now: datetime) -> str | None:
     return f"{max(1, int(round(hours / 24)))}d"
 
 
-def _quota_row(row: dict, now: datetime, *, month_to_date: Decimal | None = None) -> dict:
+def _quota_row(
+    row: dict, now: datetime, *, month_to_date: Decimal | None = None, tool_active: bool = False
+) -> dict:
     is_payg = bool(row.get("is_payg"))
     used = None if row["used"] is None else float(row["used"])
     allowance = None if row["allowance"] is None else float(row["allowance"])
@@ -1843,8 +1846,12 @@ def _quota_row(row: dict, now: datetime, *, month_to_date: Decimal | None = None
         if pct is None and used is not None and allowance not in (None, 0):
             pct = used / allowance * 100
         eta_label = _eta_label(row["resets_at"], now)
+    # A lane whose source says when a reading was taken tells the card how old it
+    # is. Other lanes send nothing here and their cards are unchanged.
+    shows_age = pct is not None and row["unit"] != "unavailable" and reading_age.tracked(row.get("provider_key"))
     return {
         **({"observedAt": row.get("observed_at")} if row.get("provider_key") == "codex" else {}),
+        **({"readingAge": reading_age.describe(row, now, in_use=tool_active)} if shows_age else {}),
         "polledAt": row.get("polled_at"),
         "limitKey": row["limit_key"],
         "label": row["label"],
@@ -2053,8 +2060,13 @@ def _capacity_from_rows(
     now: datetime,
     month_to_date: dict[str, Decimal],
     in_use: set[str] | None = None,
+    active: set[str] | None = None,
 ) -> list[dict]:
-    """Capacity cards from quota rows; ``in_use`` (providers_in_use) hides the rest."""
+    """Capacity cards from quota rows; ``in_use`` (providers_in_use) hides the rest.
+
+    ``active`` (active_provider_keys: tools with usage in the last five minutes)
+    marks an old reading as flagged; without it an old reading is only old.
+    """
     latest_by_origin: dict[tuple[str, str, str], dict] = {}
     oldest = datetime.min.replace(tzinfo=UTC)
     for row in rows:
@@ -2077,17 +2089,19 @@ def _capacity_from_rows(
         previous = latest.get(key)
         # An unavailable reading supersedes the earlier balance from its
         # own origin. It does not invalidate a different machine's balance.
-        rank = (limit_key == "balance" and row["unit"] != "unavailable", parse_utc(row["polled_at"]) or oldest)
+        # Between computers the reading observed last wins, not the one polled
+        # last: an idle computer keeps re-reading the same old cached value.
+        rank = (limit_key == "balance" and row["unit"] != "unavailable", *reading_age.rank(row))
         if previous is None or rank >= (
             limit_key == "balance" and previous["unit"] != "unavailable",
-            parse_utc(previous["polled_at"]) or oldest,
+            *reading_age.rank(previous),
         ):
             latest[key] = row
     grouped: dict[str, list[dict]] = defaultdict(list)
     payg: dict[str, bool] = {}
     for (provider_key, _limit_key), row in latest.items():
         mtd = month_to_date.get(provider_key)
-        public = _quota_row(row, now, month_to_date=mtd)
+        public = _quota_row(row, now, month_to_date=mtd, tool_active=provider_key in (active or ()))
         public["order"] = _capacity_limit_rank(provider_key, public["limitKey"])
         public["isPrimary"] = public["order"] == 0
         grouped[provider_key].append(public)
@@ -3025,14 +3039,15 @@ def aggregate_summary(
         machines_by_id = {m["id"]: m["name"] for m in machines_list}
         quota_rows = quotas if quotas is not None else _load_quota_rows(connection, now=now)
         activity_rows = activity if activity is not None else _load_activity_rows(connection, machine)
+        active_tools = active_provider_keys(connection, now)
         capacity = _capacity_from_rows(quota_rows, now=now, month_to_date=month_usage,
-                                       in_use=providers_in_use(connection, now))
+                                       in_use=providers_in_use(connection, now), active=active_tools)
         _attach_observed_grok_routes(capacity, connection)
         apply_forecasts(
             capacity,
             load_pace_samples(connection, now),
             now=now,
-            active=active_provider_keys(connection, now),
+            active=active_tools,
         )
         apply_balance_runway(capacity, connection, now=now)
         capacity_forecast = read_forecast_view(connection)

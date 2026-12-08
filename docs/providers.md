@@ -77,6 +77,14 @@ Run a second Claude Code account with its own `CLAUDE_CONFIG_DIR` (for example `
 - If the same account also has a Traycer-managed profile under `~/.traycer/host/harness-accounts/claude-code` (or any root in `BURNRATE_CLAUDE_HARNESS_DIRS`), myBurnRate picks the newest valid cached reading across all matching folders so an idle folder never freezes the meter.
 - Transcripts written into shared `~/.claude/projects` are attributed to the matching account lane via that profile's `session-env/<sessionId>` markers (created when a Claude `SessionStart` hook is configured). Sub-agent transcripts, including those of a workflow run, follow the session that started them.
 
+### How old a Claude limit reading is
+
+The Claude meter is whatever Claude Code, Claude Desktop or Traycer last fetched, so it can be older than the last time myBurnRate looked. myBurnRate keeps a cached reading for up to seven days and stores the time it was really taken with it.
+
+- The Claude card always says how old its reading is, for example `last reading 3m ago`, and each bar's tooltip says the same for that limit. When the age is not known (a reading stored before this was recorded, or one from a computer on an older version) it says `reading age unknown`.
+- A reading over 15 minutes old on a tool that is in use (usage recorded in the last five minutes) gets an `Old reading` warning on the card, and Diagnostics lists that meter as held. An idle tool's last reading simply ages.
+- With several computers on one hub, the hub shows the reading taken last, not the one polled last. A reading whose time is known is preferred to one whose time is not, so update every computer to get the newest reading from each.
+
 ### Multiple OpenCode profiles & provider rows
 
 - **Multiple OpenCode Go profiles:** Start OpenCode with a separate `XDG_DATA_HOME` (such as `%USERPROFILE%\.opencode-work` or directories in `BURNRATE_OPENCODE_PROFILE_DIRS`). Distinct Console accounts appear as their own Go lanes with separate quota polling (under `BURNRATE_ENABLE_OPENCODE_GO_QUOTA`) and session token tracking.
