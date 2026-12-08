@@ -21,9 +21,6 @@ LEGACY_ZAI_AMOUNT_TOLERANCE = 1e-6
 # migrate_legacy_* still rewrites already-populated identities; do not re-seed.
 SUBSCRIPTION_SEEDS: tuple[dict, ...] = ()
 
-SUPPORTED_CADENCES = ("monthly", "quarterly", "annual")
-
-
 def daily_cost(amount_usd: float, cadence: str, day: date) -> Decimal:
     amount = Decimal(str(amount_usd))
     if cadence == "monthly":
