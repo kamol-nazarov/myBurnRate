@@ -4,11 +4,8 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: start;
-  gap: 12px;
-  padding: 12px;
   max-width: 640px;
 }
-html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .section-stack > * { min-width: 0; }
 
 /* Cards read top to bottom in this order; the H9 analytics section dissolves into the stack so its cards can interleave */
@@ -33,12 +30,10 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .h9-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 14px;
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 9px;
-  box-shadow: var(--shadow-card);
   min-width: 0;
   max-width: 100%;
 }
@@ -104,17 +99,7 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   border-radius: 7px;
 }
 .logo-badge svg { width: 13px; height: 13px; }
-.provider-name {
-  font-size: 13px;
-  font-weight: 700;
-  /* "Claude Code · Primary" wraps on a narrow window instead of being cut off */
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  overflow-wrap: anywhere;
-}
 .provider-speed {
-  margin: 0 0 2px 32px;
   font-size: 10.5px;
   color: var(--ink-secondary);
 }
@@ -151,7 +136,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   gap: 8px;
 }
 .plan-roi-track {
-  height: 5px;
   border-radius: 999px;
   background: var(--track);
   overflow: hidden;
@@ -173,7 +157,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   background: var(--surface-subtle);
   color: var(--ink-secondary);
   white-space: nowrap;
-  font-variant-numeric: tabular-nums lining-nums;
 }
 .plan-roi-badge.is-good { background: var(--mint-bg); color: var(--mint); }
 .plan-roi-badge.is-warn { background: var(--warn-bg); color: var(--warn); }
@@ -193,22 +176,11 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 /* Section nav */
 .view-tabs {
   position: relative;
-  display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 2px;
-  padding: 2px;
-  border-radius: 7.5px;
-  background: var(--seg-bg);
-  border: 1px solid var(--border);
 }
 .view-tabs::before {
   content: "";
   position: absolute;
-  top: 2px;
-  bottom: 2px;
-  left: 2px;
-  width: calc((100% - 4px) / 3);
-  border-radius: 5.5px;
   background: var(--seg-thumb);
   border: 1px solid var(--seg-border);
   box-shadow: var(--seg-shadow);
@@ -225,32 +197,17 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   align-items: center;
   justify-content: center;
   gap: 4px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ink-secondary);
   font-family: var(--font);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 3.5px 4px;
-  border-radius: 5.5px;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 0.16s ease, transform 0.14s var(--spring);
 }
 .view-tab:hover { color: var(--ink); }
 .view-tab:active { transform: scale(0.97); }
 .view-tab.active {
-  color: var(--ink);
   font-weight: 700;
 }
 .view-tab-badge {
-  font-size: 10.5px;
-  font-weight: 750;
   line-height: 1;
-  padding: 1.5px 5px;
-  border-radius: 999px;
-  background: var(--danger-bg);
-  color: var(--danger-ink);
 }
 .view-tab-badge.is-warn {
   background: var(--warn-bg);
@@ -266,9 +223,7 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 /* Compact 2-column calm grid on default 440px+ width; urgent & open rows stay full-width */
 @media (min-width: 410px) {
   #providerList:not(.is-custom-order) {
-    display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 7px;
   }
   #providerList:not(.is-custom-order) > .limits-empty,
   #providerList:not(.is-custom-order) > .limits-skel,
@@ -280,11 +235,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   }
   #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) {
     background: var(--surface-subtle);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 7px 9px;
-    margin: 0;
-    transition: background 0.16s ease, border-color 0.18s ease, transform 0.2s var(--spring), box-shadow 0.2s var(--spring);
   }
   body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open):hover {
     background: var(--surface);
@@ -295,52 +245,20 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open):active {
     transform: scale(0.985);
   }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .provider-row {
-    padding: 0 0 4px;
-    gap: 6px;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .logo-badge {
-    width: 20px;
-    height: 20px;
-    border-radius: 6px;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .logo-badge svg {
-    width: 11px;
-    height: 11px;
-  }
-  #providerList:not(.is-custom-order) > .provider-item.is-calm:not(.open) .provider-name {
-    font-size: 11.8px;
-  }
 }
 
 /* Permanently docked utility bar at the bottom of the window */
 .foot {
   flex-shrink: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
   justify-content: center;
-  gap: 3.5px;
-  padding: 5px 6px;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
 }
 .foot .ops-pill {
-  min-height: 25px;
-  padding: 3px 6.5px;
-  gap: 3px;
-  font-size: 10.5px;
-  border-radius: 7px;
   transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.15s var(--spring);
 }
 .foot .ops-pill:active {
   transform: scale(0.95);
 }
-.foot .ops-pill svg {
-  width: 10.5px;
-  height: 10.5px;
-}
-.ops-pill .update-dot { position: static; flex-shrink: 0; }
+.ops-pill .update-dot { flex-shrink: 0; }
 .ops-pill.has-update .update-dot { display: inline-block; }
 
 /* Cost by model: a compact list with the real tool logos */
@@ -358,7 +276,7 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .h9-model-main { display: grid; gap: 1px; min-width: 0; }
 .h9-model-main strong { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .h9-model-main small { font-size: 10.5px; color: var(--ink-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.h9-model-val { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums lining-nums; }
+.h9-model-val { font-size: 12.5px; font-weight: 700; }
 
 /* Loading skeleton and the empty limits card */
 .limits-skel { display: flex; flex-direction: column; gap: 9px; padding: 6px 0 4px; }
@@ -411,7 +329,7 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   font-weight: 600;
 }
 .err-banner[hidden] { display: none; }
-.err-banner code { font-family: ui-monospace, "Cascadia Mono", monospace; font-size: 11px; font-weight: 700; }
+.err-banner code { font-size: 11px; font-weight: 700; }
 .err-banner small { flex-basis: 100%; font-size: 10.5px; font-weight: 500; }
 .is-stale .providers-section .provider-list,
 .is-stale .hero .hv,
@@ -456,22 +374,12 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   transition: border-color 0.2s ease, box-shadow 0.22s var(--spring);
 }
 
-.view-tabs {
-  padding: 2.5px;
-  border-radius: 9px;
-  box-shadow: var(--shadow-seg-inset);
-}
 .view-tabs::before {
   top: 2.5px;
   bottom: 2.5px;
   left: 2.5px;
   width: calc((100% - 5px) / 3);
   border-radius: 6.5px;
-}
-.view-tab {
-  padding: 4.5px 4px;
-  border-radius: 6.5px;
-  font-size: 11.2px;
 }
 
 .sheet-tabs {
@@ -509,22 +417,9 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   transform: scale(0.96);
 }
 
-.foot {
-  gap: 5px;
-  padding: 6px 10px;
-  background: var(--pop-bg);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border-top: 1px solid var(--border);
-  box-shadow: var(--inner-hi);
-}
 .foot .ops-pill {
-  min-height: 27px;
-  padding: 4px 9px;
-  gap: 4.5px;
   font-size: 11px;
   font-weight: 600;
-  border-radius: 8px;
 }
 .foot .ops-pill:hover {
   border-color: var(--accent-border);
@@ -533,7 +428,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 .scope-popover {
   background: var(--pop-bg);
   backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--border-input);
   border-radius: 13px;
   box-shadow: var(--shadow-pop), var(--inner-hi);
@@ -560,9 +454,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 }
 
 /* 100% Opaque Elevated FLIP Drag-and-Drop */
-.provider-item {
-  transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.22s var(--spring);
-}
 .provider-item.dragging {
   opacity: 1 !important;
   z-index: 60;
@@ -706,7 +597,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   border-radius: 13px;
   background: var(--pop-bg);
   backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--border-input);
   box-shadow: var(--shadow-pop), var(--inner-hi);
   z-index: 260;
@@ -907,11 +797,8 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
 
 /* Glowing Copilot Pulse Hero Card */
 .hero {
-  background-color: var(--surface);
-  background-image: var(--hero-grad);
   border: 1px solid var(--border);
   border-radius: 18px;
-  padding: 15px 16px 13px;
   box-shadow: var(--shadow-card), var(--inner-hi);
   position: relative;
   overflow: hidden;
@@ -943,17 +830,8 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   font-weight: 600;
   color: var(--ink-tertiary);
 }
-.balance-value {
-  font-size: 31px;
-  font-weight: 750;
-  letter-spacing: -0.045em;
-  line-height: 1.08;
-}
 .hero-mini-chart {
   margin-top: 2px;
-}
-.chart-wrap {
-  height: 48px;
 }
 .period-bar {
   border-radius: 11px;
@@ -972,10 +850,6 @@ html.is-comfortable .section-stack { gap: 16px; padding: 14px 16px 20px; }
   font-size: 10.8px;
   font-weight: 600;
   border-radius: 8px;
-}
-.summary-grid.hero-summary {
-  margin-top: 4px;
-  padding-top: 9px;
 }
 
 /* Transparent Quota Section + Individual Floating Copilot Pulse Provider Cards */
@@ -1089,7 +963,6 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
   border-radius: 999px;
   background: var(--dock-bg);
   backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--dock-bd);
   box-shadow: var(--shadow-dock), var(--inner-hi);
 }
@@ -1159,7 +1032,6 @@ body:not(.dragging-active) #providerList:not(.is-custom-order) > .provider-item.
   padding: 0;
   background: transparent;
   backdrop-filter: none;
-  -webkit-backdrop-filter: none;
   border: none;
   box-shadow: none;
 }

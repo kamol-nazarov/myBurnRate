@@ -181,8 +181,6 @@
   position: absolute;
   top: 0;
   left: 0;
-  width: 0;
-  height: 0;
   border-radius: 7px;
   background: var(--accent-soft);
   border: 1px solid var(--accent);
