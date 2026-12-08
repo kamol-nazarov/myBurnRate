@@ -21,6 +21,7 @@ from tests_spend.browser_runtime import (
     CHROME,
     _probe,
     base_chrome_flags,
+    cdp_dump_dom,
     run_chrome_command,
 )
 
@@ -310,29 +311,42 @@ def run_chrome(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
     tmp.mkdir(parents=True, exist_ok=True)
-    profile = Path(tempfile.mkdtemp(prefix="p", dir=tmp))
-    cmd = [
-        *base_chrome_flags(profile, max(width, 500), height, budget_ms),
-        "--force-device-scale-factor=1",
-        "--lang=en-US",
-        "--disable-features=ForcedColors,Translate,OptimizationHints,MediaRouter",
-        # BURNRATE_TEST_CHROME_FLAGS imitates an unfriendly host (for example
-        # --force-prefers-reduced-motion); the pinned page must not care.
-        *os.environ.get("BURNRATE_TEST_CHROME_FLAGS", "").split(),
-        *flags,
-    ]
-    if screenshot is not None:
-        cmd.append(f"--screenshot={screenshot}")
-    else:
-        cmd.append("--dump-dom")
-    cmd.append(f"http://127.0.0.1:{server.server_port}/")
+    extra_flags = os.environ.get("BURNRATE_TEST_CHROME_FLAGS", "").split()
     try:
+        if screenshot is None and not flags and not extra_flags:
+            return cdp_dump_dom(
+                f"http://127.0.0.1:{server.server_port}/",
+                max(width, 500),
+                height,
+                budget_ms,
+            )
+        profile = Path(tempfile.mkdtemp(prefix="p", dir=tmp))
+        cmd = [
+            *base_chrome_flags(profile, max(width, 500), height, budget_ms),
+            "--force-device-scale-factor=1",
+            "--lang=en-US",
+            "--disable-features=ForcedColors,Translate,OptimizationHints,MediaRouter",
+            # BURNRATE_TEST_CHROME_FLAGS imitates an unfriendly host (for example
+            # --force-prefers-reduced-motion); the pinned page must not care.
+            *extra_flags,
+            *flags,
+        ]
+        if screenshot is not None:
+            cmd.append(f"--screenshot={screenshot}")
+        else:
+            cmd.append("--dump-dom")
+        cmd.append(f"http://127.0.0.1:{server.server_port}/")
         returncode, out, stderr = run_chrome_command(cmd, tmp, timeout=60)
     finally:
         server.shutdown()
