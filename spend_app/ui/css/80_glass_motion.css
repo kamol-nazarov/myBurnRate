@@ -26,7 +26,6 @@ html[data-glass="on"] {
   --ink-tertiary: #51607a;
   --row-hover: rgb(255 255 255 / 0.6);
   --input-bg: rgb(255 255 255 / 0.55);
-  --tab-bg: rgba(15, 23, 42, 0.07);
   --seg-bg: rgba(15, 23, 42, 0.07);
   --seg-thumb: rgba(255, 255, 255, 0.9);
   --track: rgba(15, 23, 42, 0.11);
@@ -65,7 +64,6 @@ html[data-glass="on"][data-theme="dark"] {
   --ink-tertiary: rgba(236, 241, 250, 0.68);
   --row-hover: rgb(255 255 255 / 0.09);
   --input-bg: rgb(6 8 14 / 0.34);
-  --tab-bg: rgb(6 8 14 / 0.32);
   --seg-bg: rgb(6 8 14 / 0.32);
   --seg-thumb: rgba(255, 255, 255, 0.18);
   --track: rgba(255, 255, 255, 0.14);
@@ -137,7 +135,6 @@ html[data-glass="on"] .brand-mark {
 /* Overlays keep covering what is under them. */
 html[data-glass="on"] .settings-sheet {
   background: var(--glass-sheet-bg);
-  -webkit-backdrop-filter: blur(28px);
   backdrop-filter: blur(28px);
 }
 html[data-glass="on"] .provider-item.dragging {
@@ -146,7 +143,6 @@ html[data-glass="on"] .provider-item.dragging {
 
 /* Floating dock: tint plus an in-page blur, with a light edge. */
 html[data-glass="on"] .dock-capsule {
-  -webkit-backdrop-filter: blur(20px) saturate(165%);
   backdrop-filter: blur(20px) saturate(165%);
 }
 html[data-glass="on"] .dock-capsule .view-tab.active {

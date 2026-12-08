@@ -362,17 +362,15 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
       if (res && res.ok) {
         usageReportCache.set(cacheKey, { at: Date.now(), report: res.report });
         renderReport(res.report, !paintedFromCache && animateChart);
-        if (typeof checkSuggestedPlan === "function") checkSuggestedPlan();
-        if (state.diagnosticsOpen && typeof loadDiagnostics === "function") loadDiagnostics(true);
-        if (typeof loadH9Analytics === "function") {
-          if (state.h9View === "detail" && state.h9Entity) {
-            if (!state.diagnosticsOpen) loadH9Detail(restart);
-          } else {
-            loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
-          }
+        checkSuggestedPlan();
+        if (state.diagnosticsOpen) loadDiagnostics(true);
+        if (state.h9View === "detail" && state.h9Entity) {
+          if (!state.diagnosticsOpen) loadH9Detail(restart);
+        } else {
+          loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
         }
       } else {
-        const errParts = typeof loadErrorParts === "function" ? loadErrorParts(res, "Could not refresh usage") : { code: String((res && res.code) || "") };
+        const errParts = loadErrorParts(res, "Could not refresh usage");
         showToast((res && res.error) || "Could not refresh usage");
         showLoadError(res, "Could not refresh usage");
         document.getElementById("liveBadge").classList.remove("pending");
