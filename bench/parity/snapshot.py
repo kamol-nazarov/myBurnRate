@@ -27,6 +27,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
@@ -207,6 +208,49 @@ def _copy_data(source: Computer, target: Computer) -> None:
     shutil.copytree(source.data, target.data)
 
 
+def _add_work_lane(harness: Harness, alpha: Computer) -> dict:
+    """Register alpha's second Claude account the way Settings does: add a profile for its folder.
+
+    The serve process sees an empty home, so it collects nothing while the profile is being stored.
+    """
+    empty = harness.work / "empty-home"
+    empty.mkdir(exist_ok=True)
+    with alpha.serve(HOME=str(empty), USERPROFILE=str(empty)) as api:
+        reply = api.post("/api/connections", {"source": "claude_local", "operation": "add_profile",
+                                              "location": str(alpha.home / ".claude-work"), "name": "Work",
+                                              "requestId": "5c0ffee5-0000-4000-8000-0000000000a1"})
+    connection = reply.get("connection")
+    if not isinstance(connection, dict):
+        raise SystemExit(f"could not add the Work profile: {reply}")
+    return {name: connection.get(name) for name in ("key", "name", "origin", "revision", "enabled")}
+
+
+def _collect_in_service(spoke: Computer) -> None:
+    """Let the running app collect, as it does for a configured account: opening the usage view starts a pass.
+
+    A profile's own folder (alpha's Work account) is read there and not by `sync`. Waits until the pass has
+    recorded its runs and nothing more is arriving.
+    """
+    def runs() -> int:
+        connection = sqlite3.connect(f"file:{spoke.database.as_posix()}?mode=ro", uri=True)
+        try:
+            return connection.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0]
+        finally:
+            connection.close()
+
+    before = runs()
+    with spoke.serve() as api:
+        api.get("/api/spend/usage?period=all")
+        deadline, last, steady = time.monotonic() + 120, before, 0
+        while steady < 6 and time.monotonic() < deadline:
+            time.sleep(1)
+            now = runs()
+            steady = steady + 1 if now == last and now > before else 0
+            last = now
+        if steady < 6:
+            raise SystemExit("the app did not finish its collection pass")
+
+
 def _fresh(work: Path) -> None:
     """Empty a scratch folder left by an earlier run; refuse any folder this harness did not create."""
     marker = work / ".parity-work"
@@ -227,6 +271,7 @@ def execute(repo: Path, work: Path) -> dict:
     dead = f"http://127.0.0.1:{free_port()}"
     sync: dict[str, dict] = {}
     admin: dict[str, dict] = {}
+    lane_setup: dict = {}
     names: dict[str, str] = {}
     normaliser = Normaliser()
 
@@ -246,10 +291,14 @@ def execute(repo: Path, work: Path) -> dict:
             keys = {"OPENAI_ADMIN_KEY": "sk-parity-openai", "ANTHROPIC_ADMIN_KEY": "sk-parity-anthropic"}
             for source in ("openai-admin", "anthropic-admin"):
                 admin[source] = _backfill_result(spokes["alpha"].cli("backfill", source, "--start", ADMIN_RANGE[0], "--end", ADMIN_RANGE[1], **keys))
+        if "alpha" in spokes:
+            lane_setup = _add_work_lane(harness, spokes["alpha"])
         for name, spoke in spokes.items():
             # Collect every local source, pushing nowhere (nothing listens on the dead address).
             collect = spoke.cli("sync", "--once", "--token-file", str(spoke.token_file), "--name", name, BURNRATE_HUB_URL=dead)
             sync[f"{name} collect only"] = _sync_result(collect)
+        if "alpha" in spokes:
+            _collect_in_service(spokes["alpha"])
         alpha_copy = harness.computer("alpha-before-push", source="alpha")
         _copy_data(spokes["alpha"], alpha_copy)
         alpha_copy.token_file = spokes["alpha"].token_file
@@ -296,7 +345,7 @@ def execute(repo: Path, work: Path) -> dict:
     snapshot = {
         "meta": {"harness": 1, "seed": fixtures.SEED, "now": fixtures.NOW.isoformat(), "timezone": fixtures.TIMEZONE,
                  "computers": list(fixtures.COMPUTERS)},
-        "admin backfill": admin, "sync": sync, "hub": hub_snapshot, "computers": computers,
+        "admin backfill": admin, "claude work lane": lane_setup, "sync": sync, "hub": hub_snapshot, "computers": computers,
     }
     snapshot = normaliser.apply(snapshot)
     snapshot["meta"]["normalised"] = normaliser.report()
@@ -304,6 +353,9 @@ def execute(repo: Path, work: Path) -> dict:
 
 
 def main() -> int:
+    # A report must never crash on a character the console cannot encode.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--repo", required=True, type=Path, help="the checkout to replay the fixtures through")
     parser.add_argument("--out", type=Path, help="write the JSON here instead of standard output")

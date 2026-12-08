@@ -78,11 +78,11 @@ class Computer:
                               encoding="utf-8", timeout=600, cwd=self.harness.repo)
 
     @contextlib.contextmanager
-    def serve(self):
+    def serve(self, **env: str):
         """A `burnrate serve` process on loopback; yields an API client."""
         port = free_port()
         log = (self.root / "serve.log").open("w", encoding="utf-8")
-        process = subprocess.Popen(self.command("serve", "--host", "127.0.0.1", "--port", str(port)), env=self.env(),
+        process = subprocess.Popen(self.command("serve", "--host", "127.0.0.1", "--port", str(port)), env=self.env(**env),
                                    stdout=log, stderr=subprocess.STDOUT, cwd=self.harness.repo)
         client = Api(f"http://127.0.0.1:{port}", lambda: self.bearer)
         try:
@@ -120,7 +120,7 @@ class Api:
         self.base, self._bearer = base, bearer
 
     def request(self, method: str, path: str, body: dict | None = None, *, auth: bool = True) -> dict:
-        headers = {"X-BURNRATE-Request": "1", "Content-Type": "application/json"}
+        headers = {"X-BURNRATE-Request": "1", "Content-Type": "application/json", "Origin": self.base}
         token = self._bearer() if callable(self._bearer) else self._bearer
         if auth and token:
             headers["Authorization"] = f"Bearer {token}"

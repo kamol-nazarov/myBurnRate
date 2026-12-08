@@ -119,11 +119,13 @@ def _claude_usage(fresh, read, write, out, *, hour: bool = False):
 def _write_claude(home: Path, name: str, rng: random.Random) -> None:
     projects = PROJECTS[name]
     root = home / ".claude" / "projects"
+    default_sessions: list[str] = []
     for index, when in enumerate(MOMENTS):
         cwd = projects[index % len(projects)]
         # Claude Code names the folder after the working directory; shortened here so deep trees stay under Windows' path limit.
         folder = root / (re.sub(r"[^A-Za-z0-9]", "-", cwd)[-20:] + "-" + hashlib.sha1(cwd.encode()).hexdigest()[:6])
         sid = _uuid(rng)
+        default_sessions.append(sid)
         model = CLAUDE_MODELS[index % len(CLAUDE_MODELS)]
         records = []
         for turn in range(1 + index % 3):
@@ -158,10 +160,34 @@ def _write_claude(home: Path, name: str, rng: random.Random) -> None:
             _write(base / "agent-flow.jsonl", _jsonl(flow))
             _write(base / "agent-flow.meta.json", json.dumps({"agent": "flow"}))
             _write(base / "journal.jsonl", _jsonl([{"type": "journal", "timestamp": _iso(when)}]))
+    if name == "alpha":
+        _write_work_account(home, rng, default_sessions)
     # One transcript with a line that is not JSON and a record with no usable timestamp.
     _write(root / "parity-broken" / f"{_uuid(rng)}.jsonl",
            "{not json\n" + _jsonl([{"type": "assistant", "sessionId": "x", "message": {"id": "m", "model": "claude-opus-5",
                                     "usage": {"input_tokens": 5, "output_tokens": 5}}}]))
+
+
+def _write_work_account(home: Path, rng: random.Random, default_sessions: list[str]) -> None:
+    """A second signed-in Claude account ("Work", ~/.claude-work) beside the personal one.
+
+    Claude Code writes every transcript under ~/.claude/projects and records which account ran a session in
+    that account's session-env folder, so sessions 3 and 6 above (in the personal projects folder) belong to Work;
+    session 4 is personal. Work also has transcripts of its own.
+    """
+    _write(home / ".claude.json", json.dumps({"oauthAccount": {"accountUuid": "uuid-personal"}}))
+    work = home / ".claude-work"
+    _write(work / ".claude.json", json.dumps({"oauthAccount": {"accountUuid": "uuid-work"}}))
+    for sid in (default_sessions[3], default_sessions[6]):
+        _write(work / "session-env" / sid / ".keep", "")
+    _write(home / ".claude" / "session-env" / default_sessions[4] / ".keep", "")
+    cwd = PROJECTS["alpha"][1]
+    for index, moment in enumerate((MOMENTS[5], MOMENTS[9], MOMENTS[12])):
+        sid = _uuid(rng)
+        records = [_claude_record(rng, sid=sid, cwd=cwd, model="claude-opus-5", when=moment + timedelta(minutes=10, seconds=30 * turn),
+                                  request=f"req_work_{index}_{turn}", usage=_claude_usage(*_tokens(rng), hour=bool(turn % 2)))
+                   for turn in range(3)]
+        _write(work / "projects" / f"work-{index}" / f"{sid}.jsonl", _jsonl(records))
 
 
 # ---- Codex -----------------------------------------------------------------

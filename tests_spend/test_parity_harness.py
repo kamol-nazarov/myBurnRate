@@ -76,6 +76,10 @@ def test_fixtures_cover_every_collector_and_the_hard_cases(parity, tmp_path):
     }
     for label, matches in kinds.items():
         assert any(matches(name) for name in files), label
+    # A second Claude account: its own folder and transcripts, plus sessions of the personal folder it ran.
+    assert ".claude-work/.claude.json" in files and ".claude/session-env" not in files
+    assert any(name.startswith(".claude-work/session-env/") for name in files)
+    assert any(name.startswith(".claude-work/projects/") for name in files)
     transcripts = "".join(path.read_text(encoding="utf-8") for path in (home / ".claude").rglob("*.jsonl"))
     for needle in ("cache_creation_input_tokens", "ephemeral_1h_input_tokens", "claude-parity-unlisted-9", "<synthetic>"):
         assert needle in transcripts
@@ -155,3 +159,13 @@ def test_launcher_refuses_any_address_outside_loopback():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["blocked", "blocked"]
+
+
+def test_difference_report_survives_a_console_that_cannot_encode_it(tmp_path):
+    base, other = tmp_path / "base.json", tmp_path / "other.json"
+    base.write_text('{"label": "a \\u2248 b"}', encoding="ascii")
+    other.write_text('{"label": "a \\u2260 b"}', encoding="ascii")
+    result = subprocess.run([sys.executable, str(BENCH / "compare.py"), str(base), str(other), "--work", str(tmp_path / "w")],
+                            env={**os.environ, "PYTHONIOENCODING": "cp1252"}, capture_output=True, timeout=60)
+    assert result.returncode == 1, result.stderr
+    assert b"1 difference(s)" in result.stdout

@@ -73,6 +73,9 @@ def _start(target: str, work: Path, label: str):
 
 
 def main() -> int:
+    # A report must never crash on a character the console cannot encode.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("baseline", help="checkout folder or snapshot .json")
     parser.add_argument("candidate", help="checkout folder or snapshot .json")
