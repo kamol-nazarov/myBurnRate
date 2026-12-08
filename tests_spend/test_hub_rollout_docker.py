@@ -17,7 +17,6 @@ import json
 import os
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import time
@@ -76,16 +75,11 @@ class Rehearsal:
         self._write("hub.env", "BURNRATE_ALLOWED_HOSTS=hub.rehearsal.test\n"
                                "BURNRATE_ALLOWED_ORIGINS=https://hub.rehearsal.test\n"
                                "BURNRATE_TRUSTED_PROXIES=172.31.231.1\nSPEND_TIMEZONE=UTC\n")
+        # The hub creates its own database on first start (it refuses one it cannot identify); the
+        # marker the new image has to find goes in once the old one is up.
         data = self.dir / "data"
         data.mkdir()
         data.chmod(0o777)
-        # A marker the new image has to find after the switch.
-        connection = sqlite3.connect(data / "spend.db")
-        connection.execute("create table rehearsal_marker (value text)")
-        connection.execute("insert into rehearsal_marker values ('kept')")
-        connection.commit()
-        connection.close()
-        (data / "spend.db").chmod(0o666)
         self.backups = tmp / "backups"
         self.backups.mkdir()
 
@@ -182,6 +176,9 @@ class Rehearsal:
             state = self.rollout("status", timeout=60)
             if state.get("running") == OLD[2] and state.get("health") == "ok":
                 self.timings["first start"] = round(time.monotonic() - started, 1)
+                _run("docker", "exec", self.container(), "python", "-c",
+                     "import sqlite3; c = sqlite3.connect('/data/spend.db'); c.execute(\"insert or replace into "
+                     "app_meta(key, value) values ('rehearsal_marker', 'kept')\"); c.commit()")
                 return
             time.sleep(2)
         raise AssertionError(f"the {OLD[0]} hub did not become healthy:\n{self.compose('logs', 'hub').stdout[-3000:]}")
@@ -193,7 +190,7 @@ class Rehearsal:
     def marker_inside(self) -> str:
         return _run("docker", "exec", self.container(), "python", "-c",
                     "import sqlite3; print(sqlite3.connect('/data/spend.db')"
-                    ".execute('select value from rehearsal_marker').fetchone()[0])").stdout.strip()
+                    ".execute(\"select value from app_meta where key = 'rehearsal_marker'\").fetchone()[0])").stdout.strip()
 
     def close(self):
         self.compose("down", "--volumes", "--remove-orphans", "--timeout", "5")

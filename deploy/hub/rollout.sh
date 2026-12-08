@@ -98,15 +98,20 @@ result() {
 
 refuse() { log "$1"; result refused 2 "$1"; }
 
+# A time limit on each docker call, where the host has timeout(1) (every Linux host does).
+limited() {
+    if command -v timeout >/dev/null 2>&1; then timeout "$HUB_DOCKER_TIMEOUT" "$@"; else "$@"; fi
+}
+
 dk() {
     if [ -n "$HUB_DOCKER_USER" ]; then
         local uid home
         uid=$(id -u "$HUB_DOCKER_USER") || return 1
         home=$(getent passwd "$HUB_DOCKER_USER" | cut -d: -f6)
-        timeout "$HUB_DOCKER_TIMEOUT" runuser -u "$HUB_DOCKER_USER" -- env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+        limited runuser -u "$HUB_DOCKER_USER" -- env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
             ${HUB_DOCKER_HOST:+DOCKER_HOST="$HUB_DOCKER_HOST"} docker "$@" </dev/null
     else
-        timeout "$HUB_DOCKER_TIMEOUT" docker "$@" </dev/null
+        limited docker "$@" </dev/null
     fi
 }
 
@@ -286,7 +291,7 @@ verify_tag() {
         || { log "$TAG does not point at $COMMIT"; return 1; }
     pins=$(git -C "$HUB_CHECKOUT" show "refs/tags/$TAG:deploy/hub/compose.yaml" </dev/null \
         | grep -oE "$pattern" | sort -u)
-    [ -n "$pins" ] && [ "$(printf '%s\n' "$pins" | wc -l)" -eq 1 ] && [ "${pins##*@}" = "$DIGEST" ] \
+    [ -n "$pins" ] && [ "$(printf '%s\n' "$pins" | wc -l | tr -d ' ')" -eq 1 ] && [ "${pins##*@}" = "$DIGEST" ] \
         || { log "deploy/hub/compose.yaml at $TAG does not pin exactly $DIGEST"; return 1; }
 }
 
@@ -342,7 +347,7 @@ detach() {
             settings+=("--setenv=$name=${!name}")
         done < <(compgen -e | grep -E '^(HUB_|BURNRATE_ROLLOUT_CONFIG$|DOCKER_CONFIG$|GIT_CONFIG_|PATH$)' | grep -vx 'HUB_DETACHED')
         systemd-run --unit="$UNIT" --collect --quiet --property=RuntimeMaxSec="$HUB_RUNTIME_MAX" \
-            "${settings[@]}" --setenv=HUB_DETACHED=1 "$BASH" "$HUB_STATE_DIR/rollout.sh" "$@" </dev/null >&2 \
+            ${settings[@]+"${settings[@]}"} --setenv=HUB_DETACHED=1 "$BASH" "$HUB_STATE_DIR/rollout.sh" "$@" </dev/null >&2 \
             || refuse "could not start the $UNIT unit"
         log "running as $UNIT; it carries on if this connection drops"
     fi
