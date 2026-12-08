@@ -16,6 +16,7 @@ JavaScript under Node through the harness in ``test_page_math``.
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import random
 import sqlite3
@@ -471,52 +472,138 @@ def test_a_meter_that_polls_stopped_confirming_is_still_reported_as_before(tmp_p
 
 # ---- which computer's reading a hub shows ----
 
+A, B, C = "pc-a", "pc-b", "pc-c"
 CHOICES = {
-    "both report: the later observation wins over the later poll": (
-        row("pc-a", 95.0, polled=ago(seconds=60), observed=ago(seconds=60)),
-        row("pc-b", 40.0, polled=ago(seconds=5), observed=ago(days=5)),
-        "pc-a",
+    # Every computer says when its reading was taken: the reading observed last wins.
+    "all report: the reading observed last wins over the one polled last": (
+        row(A, 95.0, polled=ago(seconds=60), observed=ago(seconds=60)),
+        row(B, 40.0, polled=ago(seconds=5), observed=ago(days=5)),
+        A,
     ),
-    "only one reports: a known time beats an unknown one": (
-        row("pc-a", 95.0, polled=ago(minutes=10), observed=ago(days=3)),
-        row("pc-b", 40.0, polled=ago(seconds=5)),
-        "pc-a",
+    "all report: equal observation times, the later poll wins": (
+        row(A, 95.0, polled=ago(seconds=60), observed=ago(minutes=10)),
+        row(B, 40.0, polled=ago(seconds=5), observed=ago(minutes=10)),
+        B,
     ),
-    "neither reports: the later poll wins, as before": (
-        row("pc-a", 95.0, polled=ago(seconds=60)),
-        row("pc-b", 40.0, polled=ago(seconds=5)),
-        "pc-b",
+    "all report, three computers: the reading observed last wins": (
+        row(A, 95.0, polled=ago(seconds=60), observed=ago(seconds=60)),
+        row(B, 40.0, polled=ago(seconds=5), observed=ago(days=5)),
+        row(C, 70.0, polled=ago(seconds=1), observed=ago(hours=3)),
+        A,
     ),
-    "equal observation times: the later poll wins": (
-        row("pc-a", 95.0, polled=ago(seconds=60), observed=ago(minutes=10)),
-        row("pc-b", 40.0, polled=ago(seconds=5), observed=ago(minutes=10)),
-        "pc-b",
+    "all report: a computer with no reading does not hide them": (
+        row(A, 95.0, polled=ago(minutes=20), observed=ago(minutes=20)),
+        row(B, 40.0, polled=ago(minutes=1), observed=ago(days=5)),
+        no_reading(C, polled=ago(seconds=5)),
+        A,
     ),
-    "a time after its own poll is not believed": (
-        row("pc-a", 95.0, polled=ago(seconds=60), observed=ago(minutes=10)),
-        row("pc-b", 40.0, polled=ago(seconds=5), observed=NOW + timedelta(days=2)),
-        "pc-a",
+    "all report: four minutes after its poll is believed and counts as the poll": (
+        row(A, 95.0, polled=ago(seconds=5), observed=ago(minutes=20)),
+        row(B, 40.0, polled=ago(minutes=10), observed=ago(minutes=6)),
+        B,
     ),
-    "a time just after its poll counts as taken at the poll": (
-        row("pc-a", 95.0, polled=ago(seconds=60), observed=ago(seconds=90)),
-        row("pc-b", 40.0, polled=ago(seconds=30), observed=ago(seconds=10)),
-        "pc-b",
+    # Any reading without a known time: the row polled last, exactly as before this change.
+    "one 0.6.20 computer that polled last: the later poll, as before": (
+        row(A, 95.0, polled=ago(minutes=10), observed=ago(days=3)),
+        row(B, 40.0, polled=ago(seconds=5)),
+        B,
     ),
-    "a computer with no reading does not hide one whose time is known": (
-        row("pc-a", 95.0, polled=ago(minutes=20), observed=ago(minutes=20)),
-        no_reading("pc-b", polled=ago(seconds=5)),
-        "pc-a",
+    "one 0.6.20 computer, the updated one polled last with a half-hour-old cache: as before": (
+        row(A, 95.0, polled=ago(seconds=5), observed=ago(minutes=30)),
+        row(B, 40.0, polled=ago(seconds=60)),
+        A,
+    ),
+    "neither reports: the later poll, as before": (
+        row(A, 95.0, polled=ago(seconds=60)),
+        row(B, 40.0, polled=ago(seconds=5)),
+        B,
+    ),
+    "three computers, one on 0.6.20: the later poll, as before": (
+        row(A, 95.0, polled=ago(seconds=60), observed=ago(seconds=60)),
+        row(B, 40.0, polled=ago(seconds=30), observed=ago(days=5)),
+        row(C, 70.0, polled=ago(seconds=5)),
+        C,
+    ),
+    "a time six minutes after its own poll is not believed: the later poll decides": (
+        row(A, 95.0, polled=ago(seconds=5), observed=ago(minutes=20)),
+        row(B, 40.0, polled=ago(minutes=10), observed=ago(minutes=4)),
+        A,
+    ),
+    "a time two days ahead is not believed: the later poll decides": (
+        row(A, 95.0, polled=ago(seconds=60), observed=ago(minutes=10)),
+        row(B, 40.0, polled=ago(seconds=5), observed=NOW + timedelta(days=2)),
+        B,
+    ),
+    "a 0.6.20 computer's reading is still hidden by a computer with none that polled last": (
+        row(A, 95.0, polled=ago(seconds=60)),
+        no_reading(B, polled=ago(seconds=5)),
+        B,
     ),
 }
 
 
 @pytest.mark.parametrize("case", list(CHOICES), ids=list(CHOICES))
-@pytest.mark.parametrize("stored_first", ["a", "b"])
-def test_which_computers_reading_a_hub_shows(case, stored_first):
-    first, second, winner = CHOICES[case]
-    rows = [first, second] if stored_first == "a" else [second, first]
+def test_which_computers_reading_a_hub_shows(case):
+    *rows, winner = CHOICES[case]
 
-    assert shown(rows)["source"] == f"sync:{winner}:claude_code_cache"
+    # The same answer whatever order the rows are stored in.
+    for order in itertools.permutations(rows):
+        assert shown(list(order))["source"] == f"sync:{winner}:claude_code_cache"
+
+
+def claude_choice_before_this_change(rows: list[dict]) -> dict:
+    """What prod showed for a Claude limit: the row polled last, a later row winning a tie."""
+    picked = rows[0]
+    for candidate in rows[1:]:
+        if parse_utc(candidate["polled_at"]) >= parse_utc(picked["polled_at"]):
+            picked = candidate
+    return picked
+
+
+def test_with_any_reading_of_unknown_age_the_choice_is_exactly_what_it_was():
+    """Mixed versions are never worse than before: the old order applies until every reading has a time."""
+    polls = (
+        ago(seconds=5),
+        ago(seconds=5),
+        ago(seconds=60),
+        ago(minutes=10),
+        ago(days=1),
+    )
+    known = (ago(seconds=30), ago(minutes=30), ago(days=5))
+    unknown = (None, NOW + timedelta(days=2))
+    rng = random.Random(621)
+    mixed = all_known = 0
+    for _ in range(600):
+        rows = []
+        for machine in rng.sample((A, B, C, "pc-d"), rng.randint(2, 4)):
+            polled = rng.choice(polls)
+            if rng.random() < 0.2:
+                rows.append(no_reading(machine, polled=polled))
+                continue
+            taken = (
+                rng.choice(unknown)
+                if rng.random() < 0.35
+                else min(rng.choice(known), polled)
+            )
+            rows.append(
+                row(machine, rng.choice((10.0, 55.0)), polled=polled, observed=taken)
+            )
+        readings = [item for item in rows if item["unit"] != "unavailable"]
+        times = [reading_age.observed_time(item, NOW) for item in readings]
+        picked = shown(rows)
+        if not readings or None in times:
+            mixed += 1
+            expected = claude_choice_before_this_change(rows)
+        else:
+            all_known += 1
+            latest = max(times)
+            expected = [item for item, time in zip(readings, times) if time == latest]
+            expected = claude_choice_before_this_change(expected)
+        assert (picked["source"], picked["polledAt"]) == (
+            expected["source"],
+            expected["polled_at"],
+        ), rows
+    assert mixed > 100 and all_known > 100
 
 
 def test_the_card_row_says_how_old_its_reading_is():
@@ -548,6 +635,22 @@ def test_the_card_row_says_how_old_its_reading_is():
     # An age that is not known is never presented as one.
     assert age(None, active={"claude-code"}) == {"observedAt": None, "state": "unknown"}
     assert age(NOW + timedelta(days=2)) == {"observedAt": None, "state": "unknown"}
+
+
+def test_a_time_later_than_now_is_unknown_not_fresh():
+    def age(*, polled, observed):
+        return shown([row("pc-a", 50.0, polled=polled, observed=observed)])[
+            "readingAge"
+        ]
+
+    # A clock that ran two days fast stamped both times; it has since been put right.
+    ahead = NOW + timedelta(days=2)
+    stuck = age(polled=ahead, observed=ahead - timedelta(minutes=1))
+    assert stuck == {"observedAt": None, "state": "unknown"}
+    # Six minutes ahead of now is past what two clocks may differ by; four minutes is not.
+    late = NOW + timedelta(minutes=10)
+    assert age(polled=late, observed=NOW + timedelta(minutes=6))["state"] == "unknown"
+    assert age(polled=late, observed=NOW + timedelta(minutes=4))["state"] == "fresh"
 
 
 def test_other_providers_rows_carry_no_reading_age():
@@ -764,13 +867,21 @@ def test_a_computer_whose_clock_runs_ahead_cannot_keep_an_old_reading_on_top(
     poll(live, reading(95, ago(seconds=60)), ago(seconds=58))
     push(live, live_client, pricing)
 
-    # pc-b's clock is ten days fast. Its reading is five days old, which its own clock dates five days from now.
+    # pc-b's clock is ten days fast, all the time. Its reading is five days old, which its own clock
+    # dates five days from now. Everything pc-b does, exporting included, runs on that clock.
+    del fast_client
     ahead = timedelta(days=10)
     times = []
     for minute in range(3):
         real = NOW + timedelta(minutes=minute)
         poll(fast, reading(40, ago(days=5) + ahead), real + ahead)
-        push(fast, fast_client, pricing, at=real)
+        body = exported(fast, clock=real + ahead)
+        assert [
+            item["observed_at"]
+            for item in body["quotas"]
+            if item["limit_key"] == "weekly"
+        ] == [stamp(ago(days=5) + ahead)]
+        apply_sync_push(hub, pricing, machine_id="pc-b", body=body, now=real)
         (kept,) = stored(hub, "source LIKE 'sync:pc-b:%'")
         times.append(kept["observed_at"])
         assert parse_utc(kept["polled_at"]) == real + timedelta(minutes=5)
@@ -781,19 +892,71 @@ def test_a_computer_whose_clock_runs_ahead_cannot_keep_an_old_reading_on_top(
     assert set(times) == {stamp(NOW + timedelta(minutes=5) - timedelta(days=5))}
 
 
-def test_a_reading_dated_after_its_own_poll_has_an_unknown_age(tmp_path, pricing):
+def test_a_clock_that_ran_fast_and_was_put_right_never_makes_a_reading_look_fresh(
+    tmp_path, pricing
+):
+    hub = new_hub(tmp_path)
+    local = tmp_path / "pc-b.db"
+    ahead = timedelta(days=2)
+    # While the clock was two days fast, the tool cached a reading and it was polled.
+    poll(local, reading(40, NOW + ahead - timedelta(minutes=1)), NOW + ahead)
+
+    # The clock is right again. The stored times are now ahead of it: the age is unknown, here and on the hub.
+    assert shown(stored(local))["readingAge"] == {
+        "observedAt": None,
+        "state": "unknown",
+    }
+    poll(local, reading(40, NOW + ahead - timedelta(minutes=1)), NOW)
+    body = exported(local, clock=NOW)
+    assert all("observed_at" not in item for item in body["quotas"])
+    apply_sync_push(hub, pricing, machine_id="pc-b", body=body, now=NOW)
+    (kept,) = stored(hub, "source LIKE 'sync:pc-b:%'")
+    assert kept["observed_at"] is None
+    assert hub_weekly(hub)["readingAge"] == {"observedAt": None, "state": "unknown"}
+
+    # The tool fetches again, same numbers, now with a correct time. It replaces the one that could not be
+    # believed, although it is earlier.
+    later = NOW + timedelta(minutes=1)
+    poll(local, reading(40, NOW), later)
+    (row_now,) = stored(local)
+    assert row_now["observed_at"] == stamp(NOW)
+    cards = aggregate._capacity_from_rows(stored(local), now=later, month_to_date={})
+    claude = next(card for card in cards if card["providerKey"] == "claude-code")
+    weekly = next(item for item in claude["rows"] if item["limitKey"] == "weekly")
+    assert weekly["readingAge"] == {"observedAt": stamp(NOW), "state": "fresh"}
+    # Its poll time is still the fast clock's, so this computer does not vouch for an age to the hub yet.
+    assert all(
+        "observed_at" not in item for item in exported(local, clock=later)["quotas"]
+    )
+
+
+def test_a_reading_dated_after_its_own_poll_has_an_unknown_age_and_is_ranked_by_poll(
+    tmp_path, pricing
+):
     hub = new_hub(tmp_path)
     odd, odd_client = computer(tmp_path, hub, pricing, "pc-b")
     # The clock was set back after the tool cached this reading: it claims to be from two days ahead.
     poll(odd, reading(40, NOW + timedelta(days=2)), ago(seconds=5))
     assert shown(stored(odd))["readingAge"] == {"observedAt": None, "state": "unknown"}
     push(odd, odd_client, pricing)
+    assert all(
+        "observed_at" not in item
+        for body in odd_client.bodies
+        for item in body["quotas"]
+    )
     assert hub_weekly(hub)["readingAge"] == {"observedAt": None, "state": "unknown"}
 
+    # Beside it the choice is by poll time, as before this change: it polled last, so it is shown.
     live, live_client = computer(tmp_path, hub, pricing, "pc-a")
     poll(live, reading(95, ago(minutes=20)), ago(minutes=20))
     push(live, live_client, pricing)
-    assert hub_weekly(hub)["pct"] == 95.0
+    weekly = hub_weekly(hub)
+    assert (weekly["pct"], weekly["readingAge"]["state"]) == (40.0, "unknown")
+    # Once the other computer polls later, that one is.
+    poll(live, reading(95, ago(minutes=20)), NOW)
+    push(live, live_client, pricing)
+    weekly = hub_weekly(hub)
+    assert (weekly["pct"], weekly["readingAge"]["state"]) == (95.0, "fresh")
 
 
 def test_a_hub_flags_an_old_reading_while_any_computer_is_using_the_tool(
@@ -818,9 +981,9 @@ def test_a_hub_flags_an_old_reading_while_any_computer_is_using_the_tool(
     }
 
 
-def exported(local: Path) -> dict:
-    """What ``local`` would push now. Each computer reports its own name, as real ones do."""
-    body, _cursor = export_sync_batch(local, cursor=None, limit=1000)
+def exported(local: Path, *, clock: datetime = NOW) -> dict:
+    """What ``local`` would push when its clock says ``clock``. Each computer reports its own name."""
+    body, _cursor = export_sync_batch(local, cursor=None, limit=1000, now=clock)
     body["machine"]["name"] = local.stem
     return body
 
@@ -874,9 +1037,49 @@ def test_a_new_computer_adds_one_optional_field_to_claude_readings_only(tmp_path
     assert set(sent[("grok", "weekly")]) == QUOTA_ROW_0620
 
 
-def test_a_0620_computer_still_syncs_and_its_reading_has_an_unknown_age(
-    tmp_path, pricing
-):
+def test_a_computer_sends_no_time_it_cannot_vouch_for(tmp_path, pricing):
+    local = tmp_path / "local.db"
+    poll(local, reading(40, ago(minutes=7)), NOW)
+
+    def weekly_sent(stored_time: str, unit: str = "pct") -> dict:
+        with connect(local) as connection:
+            connection.execute(
+                "UPDATE quotas SET observed_at=?, unit=? WHERE provider_key='claude-code' AND limit_key='weekly'",
+                (stored_time, unit),
+            )
+        (item,) = [
+            item for item in exported(local)["quotas"] if item["limit_key"] == "weekly"
+        ]
+        return item
+
+    assert weekly_sent(stamp(ago(minutes=7)))["observed_at"] == stamp(ago(minutes=7))
+    # A time no hub accepts (before any release), one that is not a time, and a row that holds no reading.
+    for stored_time, unit in (
+        ("2014-12-31T00:00:00Z", "pct"),
+        ("yesterday", "pct"),
+        (stamp(ago(minutes=7)), "unavailable"),
+    ):
+        item = weekly_sent(stored_time, unit)
+        assert set(item) == QUOTA_ROW_0620, (stored_time, unit)
+    # A time dated after its own poll, by more than two clocks may differ.
+    assert "observed_at" not in weekly_sent(stamp(NOW + timedelta(minutes=6)))
+    assert weekly_sent(stamp(NOW + timedelta(minutes=4)))["observed_at"] == stamp(
+        NOW + timedelta(minutes=4)
+    )
+
+    # Whatever is stored, the push itself is accepted.
+    hub = new_hub(tmp_path)
+    weekly_sent("2014-12-31T00:00:00Z")
+    assert (
+        apply_sync_push(hub, pricing, machine_id="pc-a", body=exported(local), now=NOW)[
+            "ok"
+        ]
+        is True
+    )
+    assert stored(hub, "1=1")[0]["observed_at"] is None
+
+
+def test_a_0620_computer_still_syncs_and_is_ranked_by_poll_as_before(tmp_path, pricing):
     hub = new_hub(tmp_path)
     old = tmp_path / "old.db"
     poll(old, reading(40, ago(days=5)), ago(seconds=5))
@@ -894,13 +1097,22 @@ def test_a_0620_computer_still_syncs_and_its_reading_has_an_unknown_age(
         {"observedAt": None, "state": "unknown"},
     )
 
-    # Beside a computer that says when its reading was taken, that reading is the one shown,
-    # although the 0.6.20 computer polled later.
+    # Beside an updated computer the choice is what it was before this change: the row polled last.
+    # Here that is the 0.6.20 computer's, and its age is shown as unknown.
     new, new_client = computer(tmp_path, hub, pricing, "pc-new")
-    poll(new, reading(95, ago(minutes=20)), ago(minutes=20))
+    poll(new, reading(95, ago(minutes=30)), ago(minutes=2))
     push(new, new_client, pricing)
     weekly = hub_weekly(hub)
-    assert (weekly["pct"], weekly["readingAge"]["state"]) == (95.0, "fresh")
+    assert (weekly["pct"], weekly["readingAge"]["state"]) == (40.0, "unknown")
+    # An updated computer in use polls more often. When it polled last it is shown, although its
+    # cache is half an hour old and the idle 0.6.20 computer polled only seconds before.
+    poll(new, reading(95, ago(minutes=30)), NOW)
+    push(new, new_client, pricing)
+    weekly = hub_weekly(hub)
+    assert (weekly["pct"], weekly["readingAge"]) == (
+        95.0,
+        {"observedAt": stamp(ago(minutes=30)), "state": "fresh"},
+    )
 
 
 def test_two_0620_computers_are_still_ranked_by_their_polls(tmp_path, pricing):
@@ -923,12 +1135,12 @@ def test_two_0620_computers_are_still_ranked_by_their_polls(tmp_path, pricing):
     [
         "yesterday",
         1796644800,
-        "2014-12-31T00:00:00Z",
         "2026-12-07T12:00:00" + "0" * 60 + "Z",
+        ["2026-12-07T12:00:00Z"],
     ],
-    ids=["not a time", "not text", "before any release", "too long"],
+    ids=["not a time", "not text", "too long", "a list"],
 )
-def test_a_malformed_reading_time_is_refused_like_any_other_timestamp(
+def test_a_reading_time_that_is_not_a_time_is_ignored_and_the_push_still_lands(
     tmp_path, pricing, bad
 ):
     hub = new_hub(tmp_path)
@@ -938,10 +1150,15 @@ def test_a_malformed_reading_time_is_refused_like_any_other_timestamp(
     for item in body["quotas"]:
         item["observed_at"] = bad
 
-    with pytest.raises(ValueError):
-        apply_sync_push(hub, pricing, machine_id="pc-a", body=body, now=NOW)
+    # The time is advisory. A value that cannot be used must not stop usage and readings from arriving.
+    assert (
+        apply_sync_push(hub, pricing, machine_id="pc-a", body=body, now=NOW)["ok"]
+        is True
+    )
 
-    assert stored(hub, "1=1") == []
+    (kept,) = stored(hub, "1=1")
+    assert (kept["pct"], kept["observed_at"]) == (40.0, None)
+    assert hub_weekly(hub)["readingAge"] == {"observedAt": None, "state": "unknown"}
 
 
 def test_a_hub_keeps_what_a_computer_said_last(tmp_path, pricing):
@@ -1250,11 +1467,13 @@ def test_a_table_that_already_has_the_column_only_gets_the_marker(tmp_path):
 # ---- a paired computer's own readings beside its hub's ----
 
 
-def test_a_paired_computer_does_not_put_its_own_older_reading_over_its_hubs(tmp_path):
+def overlay_setup(tmp_path, *, local_polled_seconds_ago: int):
+    """A paired computer holding a five-day-old reading, and the card its hub sends for a live one."""
     real = datetime.now(UTC)  # the overlay reads the clock itself
     reset = real + timedelta(days=2)
     local = tmp_path / "local.db"
-    poll(local, reading(40, real - timedelta(days=5), reset=reset), real)
+    polled = real - timedelta(seconds=local_polled_seconds_ago)
+    poll(local, reading(40, real - timedelta(days=5), reset=reset), polled)
     from_hub = row(
         "pc-a",
         95.0,
@@ -1262,19 +1481,22 @@ def test_a_paired_computer_does_not_put_its_own_older_reading_over_its_hubs(tmp_
         observed=real - timedelta(seconds=60),
         resets_at=stamp(reset),
     )
-    cards = [
-        card
-        for card in aggregate._capacity_from_rows(
-            [from_hub], now=real, month_to_date={}
-        )
-        if card["providerKey"] == "claude-code"
-    ]
+    capacity = aggregate._capacity_from_rows([from_hub], now=real, month_to_date={})
+    cards = [card for card in capacity if card["providerKey"] == "claude-code"]
 
     def weekly(capacity):
         (card,) = sync._overlay_fresher_local_quotas(local, copy.deepcopy(capacity))
         return next(item for item in card["rows"] if item["limitKey"] == "weekly")
 
-    # This computer polled last, but the hub's reading was taken five days later.
+    return real, reset, local, cards, weekly
+
+
+def test_a_paired_computer_does_not_put_its_own_older_reading_over_its_hubs(tmp_path):
+    real, reset, local, cards, weekly = overlay_setup(
+        tmp_path, local_polled_seconds_ago=0
+    )
+
+    # This computer polled last, but both times are known and the hub's reading was taken five days later.
     kept = weekly(cards)
     assert (kept["pct"], kept["source"], kept["readingAge"]["state"]) == (
         95.0,
@@ -1282,25 +1504,58 @@ def test_a_paired_computer_does_not_put_its_own_older_reading_over_its_hubs(tmp_
         "fresh",
     )
 
-    # A hub that predates reading ages sends none. A local reading with a known time is then shown, with that time.
-    old_hub = copy.deepcopy(cards)
-    for item in old_hub[0]["rows"]:
+    # A local reading taken after the hub's replaces it at once, with its own age.
+    taken = real - timedelta(seconds=5)
+    poll(local, reading(55, taken, reset=reset), real + timedelta(seconds=1))
+    own = weekly(cards)
+    assert (own["pct"], own["source"]) == (55.0, "claude_code_cache")
+    assert own["readingAge"] == {"observedAt": stamp(taken), "state": "fresh"}
+
+
+def without_times(cards: list[dict]) -> list[dict]:
+    """The same cards as a hub that predates reading ages sends them."""
+    older = copy.deepcopy(cards)
+    for item in older[0]["rows"]:
         item.pop("readingAge", None)
-    own = weekly(old_hub)
+    return older
+
+
+def of_unknown_age(cards: list[dict]) -> list[dict]:
+    """The same cards from an updated hub whose chosen row came from a 0.6.20 computer."""
+    mixed = copy.deepcopy(cards)
+    for item in mixed[0]["rows"]:
+        if "readingAge" in item:
+            item["readingAge"] = {"observedAt": None, "state": "unknown"}
+    return mixed
+
+
+@pytest.mark.parametrize(
+    "hub_card",
+    [without_times, of_unknown_age],
+    ids=["older hub", "hub row from 0.6.20"],
+)
+def test_against_a_hub_row_without_a_time_the_overlay_compares_polls_as_before(
+    tmp_path, hub_card
+):
+    # The hub's row was polled a minute ago. This idle computer polled two minutes ago: the hub's
+    # live reading stays, although the local one has a known time and the hub's has none.
+    _real, _reset, _local, cards, weekly = overlay_setup(
+        tmp_path / "earlier", local_polled_seconds_ago=120
+    )
+    kept = weekly(hub_card(cards))
+    assert (kept["pct"], kept["source"]) == (95.0, "sync:pc-a:claude_code_cache")
+
+    # When this computer polled last, its own reading is shown, as it was before this change,
+    # and now with its real age.
+    real, _reset, _local, cards, weekly = overlay_setup(
+        tmp_path / "later", local_polled_seconds_ago=0
+    )
+    own = weekly(hub_card(cards))
     assert (own["pct"], own["source"]) == (40.0, "claude_code_cache")
     assert own["readingAge"] == {
         "observedAt": stamp(real - timedelta(days=5)),
         "state": "old",
     }
-
-    # A local reading taken after the hub's replaces it at once, as before.
-    poll(
-        local,
-        reading(55, real - timedelta(seconds=5), reset=reset),
-        real + timedelta(seconds=1),
-    )
-    newest = weekly(cards)
-    assert (newest["pct"], newest["readingAge"]["state"]) == (55.0, "fresh")
 
 
 @pytest.mark.parametrize("local_polled_seconds_ago, expected", [(5, 12.0), (120, 80.0)])
@@ -1431,7 +1686,7 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
     )
     providers = merge_provider_entries({"tools": []}, hud={"capacity": cards}, now=NOW)
     ages = {
-        (item["key"], window["limitKey"]): window["readingAge"]
+        (item["key"], window["limitKey"]): window.get("readingAge")
         for item in providers
         for window in item["windows"]
     }
@@ -1441,7 +1696,14 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
     }
     assert ages[("claude-code-home", "weekly")]["state"] == "fresh"
     assert ages[("claude-code-idle", "weekly")]["state"] == "old"
-    assert ages[("grok", "weekly")] is None
+    # Another provider's window is sent exactly as before, without the key.
+    grok_windows = [
+        window
+        for item in providers
+        if item["key"] == "grok"
+        for window in item["windows"]
+    ]
+    assert grok_windows and all("readingAge" not in window for window in grok_windows)
 
     page = {
         card["key"]: card
@@ -1478,8 +1740,8 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
     assert flagged["warning"] == "Old reading · taken 5d ago"
     assert flagged["spokenWarning"] is True and "reading" not in flagged["quiet"]
     assert flagged["warningTitle"] == (
-        "Claude Code is in use, but this reading was taken 5d ago and has not been refreshed since. "
-        "It updates the next time Claude Code fetches its plan usage."
+        "Claude Code is in use, but the reading shown here was taken 5d ago. "
+        "It is replaced as soon as a newer reading arrives."
     )
 
     # Every bar says how old its own reading is.
@@ -1503,9 +1765,93 @@ def test_reading_age_is_a_pure_function_of_the_stored_values():
         "polled_at": polled,
     }
 
-    assert reading_age.rank(known) == (1, ago(hours=1), NOW)
-    assert reading_age.rank({**known, "observed_at": None}) == (0, NOW, NOW)
-    assert reading_age.rank({**known, "unit": "unavailable"}) == (0, NOW, NOW)
-    assert reading_age.rank({**known, "provider_key": "codex"}) == (0, NOW, NOW)
+    assert reading_age.observed_time(known, NOW) == ago(hours=1)
+    assert reading_age.observed_time({**known, "observed_at": None}, NOW) is None
+    assert reading_age.observed_time({**known, "unit": "unavailable"}, NOW) is None
+    # Another provider's row is never read for a time here, whatever it carries.
+    assert reading_age.observed_time({**known, "provider_key": "codex"}, NOW) is None
     assert reading_age.canonical("2026-12-07T11:00:00+00:00") == taken
     assert reading_age.canonical("soon") is None and reading_age.canonical(None) is None
+    # Five minutes is what two clocks may differ by, against the poll and against now.
+    assert reading_age.CLOCK_TOLERANCE == timedelta(minutes=5)
+    assert reading_age.believable(stamp(NOW + timedelta(minutes=5)), polled) == NOW
+    assert (
+        reading_age.believable(stamp(NOW + timedelta(minutes=5, seconds=1)), polled)
+        is None
+    )
+    late = stamp(NOW + timedelta(hours=1))
+    assert reading_age.believable(late, late) == NOW + timedelta(hours=1)
+    assert reading_age.believable(late, late, NOW) is None
+    assert reading_age.newest([]) is None and reading_age.newest([known]) is known
+
+
+def test_the_limits_endpoint_chooses_the_same_reading_as_the_card(tmp_path, pricing):
+    hub = new_hub(tmp_path)
+    live, live_client = computer(tmp_path, hub, pricing, "pc-a")
+    idle, idle_client = computer(tmp_path, hub, pricing, "pc-b")
+    poll(live, reading(95, ago(seconds=60)), ago(seconds=58))
+    poll(idle, reading(40, ago(days=5)), ago(seconds=5))
+    push(live, live_client, pricing)
+    push(idle, idle_client, pricing)
+
+    def endpoint_weekly() -> float:
+        answer = limits.snapshot_limits(hub, now=NOW)
+        claude = next(
+            item for item in answer["providers"] if item["key"] == "claude-code"
+        )
+        return next(
+            window["usedPct"]
+            for window in claude["windows"]
+            if window["key"] == "weekly"
+        )
+
+    # Both computers say when their reading was taken: the one observed last, not the one polled last.
+    assert (endpoint_weekly(), hub_weekly(hub)["pct"]) == (95.0, 95.0)
+
+    # With a 0.6.20 computer among them both answers go by poll time, as they did before.
+    old = tmp_path / "old.db"
+    poll(old, reading(70, ago(minutes=1)), ago(seconds=1))
+    apply_sync_push(
+        hub, pricing, machine_id="pc-old", body=as_0620_sends(exported(old)), now=NOW
+    )
+    assert (endpoint_weekly(), hub_weekly(hub)["pct"]) == (70.0, 70.0)
+
+
+def test_the_limits_endpoint_is_unchanged_for_other_providers(tmp_path):
+    database = tmp_path / "hub.db"
+    initialize(database)
+    rng = random.Random(621)
+    polls = [stamp(ago(seconds=seconds)) for seconds in (5, 5, 60, 600, 86400)]
+    expected = {}
+    with connect(database) as connection:
+        for provider, label in (
+            ("grok", "Grok Build weekly"),
+            ("opencode-go", "OpenCode Go weekly window"),
+        ):
+            newest_row = None
+            for machine in ("pc-a", "pc-b", "pc-c", ""):
+                source = f"sync:{machine}:source" if machine else "local_source"
+                lane = {
+                    "provider_key": provider,
+                    "limit_key": "weekly",
+                    "label": label,
+                    "unit": "pct",
+                }
+                pct, polled = float(rng.randint(1, 99)), rng.choice(polls)
+                # Other providers' rows may carry a time one day; it must not count here.
+                upsert_quota(
+                    connection, **lane, pct=pct, source=source, polled_at=polled,
+                    resets_at=stamp(RESET), observed_at=stamp(ago(days=rng.randint(0, 6))),
+                )  # fmt: skip
+                row_id = connection.execute("SELECT MAX(id) FROM quotas").fetchone()[0]
+                # What this endpoint always returned: the row polled last, the newer row winning a tie.
+                if newest_row is None or (polled, row_id) >= newest_row[:2]:
+                    newest_row = (polled, row_id, pct)
+            expected[provider] = newest_row[2]
+
+    answer = limits.snapshot_limits(database, now=NOW)
+
+    shown_pct = {
+        item["key"]: item["windows"][0]["usedPct"] for item in answer["providers"]
+    }
+    assert shown_pct == expected

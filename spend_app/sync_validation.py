@@ -97,10 +97,8 @@ def validate_quota(item: object, now: datetime) -> None:
         if value is not None and not finite_amount(value, *_quota_range(unit, field)):
             raise ValueError("Invalid quota value.")
     # The poll timestamp is clamped on import. Weekly and monthly reset
-    # timestamps may legitimately be more than a day in the future. The time a
-    # reading was taken (observed_at) is optional: computers on an older
-    # version do not send it, and it is moved with the poll time on import.
-    for key in ("polled_at", "resets_at", "observed_at"):
+    # timestamps may legitimately be more than a day in the future.
+    for key in ("polled_at", "resets_at"):
         if row.get(key) is not None:
             read_timestamp(row[key], now, upper=None)
     if row.get("is_payg") is not None and row["is_payg"] not in (False, True):

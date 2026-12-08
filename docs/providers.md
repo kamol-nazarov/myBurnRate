@@ -83,7 +83,7 @@ The Claude meter is whatever Claude Code, Claude Desktop or Traycer last fetched
 
 - The Claude card always says how old its reading is, for example `last reading 3m ago`, and each bar's tooltip says the same for that limit. When the age is not known (a reading stored before this was recorded, or one from a computer on an older version) it says `reading age unknown`.
 - A reading more than 24 hours old on a tool that is in use (usage recorded in the last five minutes) gets an `Old reading` warning on the card, and Diagnostics lists that meter as held. The threshold is a day because Claude Code often goes half an hour or more without refreshing its cached usage while it is in use, so a younger reading is normal and only its age is shown. An idle tool's last reading simply ages.
-- With several computers on one hub, the hub shows the reading taken last, not the one polled last. A reading whose time is known is preferred to one whose time is not, so update every computer to get the newest reading from each.
+- With several computers on one hub, the hub shows the reading taken last, not the one polled last, once every computer that reads that limit is updated. While one of them is still on an older version its reading has no known time, and the hub then shows the row polled last, as it did before; the same holds for a computer paired to a hub that has not been updated.
 
 ### Multiple OpenCode profiles & provider rows
 

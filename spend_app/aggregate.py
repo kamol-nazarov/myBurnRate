@@ -2083,20 +2083,27 @@ def _capacity_from_rows(
         ):
             latest_by_origin[key] = row
 
-    latest: dict[tuple[str, str], dict] = {}
+    by_limit: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for (provider_key, limit_key, _source), row in latest_by_origin.items():
-        key = (provider_key, limit_key)
-        previous = latest.get(key)
-        # An unavailable reading supersedes the earlier balance from its
-        # own origin. It does not invalidate a different machine's balance.
-        # Between computers the reading observed last wins, not the one polled
-        # last: an idle computer keeps re-reading the same old cached value.
-        rank = (limit_key == "balance" and row["unit"] != "unavailable", *reading_age.rank(row))
-        if previous is None or rank >= (
-            limit_key == "balance" and previous["unit"] != "unavailable",
-            *reading_age.rank(previous),
-        ):
-            latest[key] = row
+        by_limit[(provider_key, limit_key)].append(row)
+    latest: dict[tuple[str, str], dict] = {}
+    for key, candidates in by_limit.items():
+        if key[1] != "balance":
+            # Between computers the reading observed last wins when every one of
+            # them says when its reading was taken; otherwise the row polled last,
+            # as before (reading_age.newest).
+            latest[key] = reading_age.newest(candidates, now)
+            continue
+        chosen = candidates[0]
+        for row in candidates[1:]:
+            # An unavailable reading supersedes the earlier balance from its
+            # own origin. It does not invalidate a different machine's balance.
+            if (row["unit"] != "unavailable", parse_utc(row["polled_at"]) or oldest) >= (
+                chosen["unit"] != "unavailable",
+                parse_utc(chosen["polled_at"]) or oldest,
+            ):
+                chosen = row
+        latest[key] = chosen
     grouped: dict[str, list[dict]] = defaultdict(list)
     payg: dict[str, bool] = {}
     for (provider_key, _limit_key), row in latest.items():

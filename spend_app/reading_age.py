@@ -13,6 +13,7 @@ describing a reading costs the HUD no extra query.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
 from spend_app.provider_urgency import profile_family
@@ -25,9 +26,9 @@ from spend_app.timeutil import parse_utc
 # meter most of the time and teach people to ignore the warning. The age itself
 # is always shown, whatever it is.
 OLD_AFTER_SECONDS = 24 * 60 * 60
-# How far an observation may sit after the poll that read it before the two
-# clocks are taken to disagree. A source can refresh while a poll is running,
-# and a hub already allows a pushed poll time this much.
+# How far an observation may sit after the poll that read it, or after now,
+# before the clocks are taken to disagree. A source can refresh while a poll is
+# running, and a hub already allows a pushed poll time this much.
 CLOCK_TOLERANCE = timedelta(minutes=5)
 
 _OLDEST = datetime.min.replace(tzinfo=UTC)
@@ -50,20 +51,24 @@ def tracked(provider_key: object) -> bool:
     return profile_family(provider_key) == "claude-code"
 
 
-def believable(observed_at: object, polled_at: object) -> datetime | None:
+def believable(
+    observed_at: object, polled_at: object, now: datetime | None = None
+) -> datetime | None:
     """The time a reading was taken, when the stored one can be trusted.
 
-    A reading cannot have been taken after the poll that read it. Past the
-    tolerance the clock was changed between the two (or the file came from
-    another computer), so the age is unknown, not zero.
+    A reading cannot have been taken after the poll that read it, or after
+    now. Past the tolerance a clock was changed in between (or the file came
+    from another computer), so the age is unknown, not zero.
     """
     observed, polled = parse_utc(observed_at), parse_utc(polled_at)
     if observed is None or polled is None or observed - polled > CLOCK_TOLERANCE:
         return None
+    if now is not None and observed - now > CLOCK_TOLERANCE:
+        return None
     return min(observed, polled)
 
 
-def observed_time(row: dict) -> datetime | None:
+def observed_time(row: dict, now: datetime | None = None) -> datetime | None:
     """When ``row``'s reading was taken, or None when it holds no reading or its age is unknown.
 
     Only tracked lanes answer. A Codex row can carry ``observed_at`` too, put
@@ -72,27 +77,49 @@ def observed_time(row: dict) -> datetime | None:
     """
     if row.get("unit") == "unavailable" or not tracked(row.get("provider_key")):
         return None
-    return believable(row.get("observed_at"), row.get("polled_at"))
+    return believable(row.get("observed_at"), row.get("polled_at"), now)
 
 
-def rank(row: dict) -> tuple[int, datetime, datetime]:
-    """Order for choosing one reading of a limit among several computers; the highest wins.
+def _polled(row: dict) -> datetime:
+    return parse_utc(row.get("polled_at")) or _OLDEST
 
-    A reading whose observation time is known beats one whose time is not, and
-    among those the one observed last wins. Rows without a known time (another
-    provider's, an older computer's, an unavailable one) keep the order they
-    always had among themselves: the latest poll wins. Equal observation times
-    fall back to the later poll.
+
+def _last_highest(rows: Sequence[dict], order: Callable[[dict], object]) -> dict:
+    """The row that ranks highest; of rows that rank the same, the later one, as the choice always was."""
+    best = rows[0]
+    for row in rows[1:]:
+        if order(row) >= order(best):
+            best = row
+    return best
+
+
+def newest(rows: Sequence[dict], now: datetime | None = None) -> dict | None:
+    """The row to show for one limit, given each computer's latest row for it.
+
+    When every reading has a known observation time, the reading observed last
+    wins (the later poll breaks a tie), and a computer that has no reading
+    does not hide it. An idle computer keeps re-reading the same old cached
+    value, so its poll time says nothing about how current that value is.
+
+    When any reading's time is unknown (an older computer's, an older hub's,
+    another provider's), the row polled last wins, exactly as it did before
+    observation times existed. Comparing a known observation time with
+    another row's poll time would rank a computer in use, whose cache may be
+    half an hour old, below an idle one that polled a minute ago.
     """
-    polled = parse_utc(row.get("polled_at")) or _OLDEST
-    observed = observed_time(row)
-    return (0, polled, polled) if observed is None else (1, observed, polled)
+    if not rows:
+        return None
+    readings = [row for row in rows if row.get("unit") != "unavailable"]
+    times = {id(row): observed_time(row, now) for row in readings}
+    if readings and all(time is not None for time in times.values()):
+        return _last_highest(readings, lambda row: (times[id(row)], _polled(row)))
+    return _last_highest(rows, _polled)
 
 
 def received(
     observed_at: object, pushed_poll: datetime, stored_poll: datetime
 ) -> str | None:
-    """A pushed observation time as a hub stores it, or None when the push states none.
+    """A pushed observation time as a hub stores it, or None when the push states no usable one.
 
     A hub clamps a pushed poll time (``pushed_poll``) to its own clock before
     storing it (``stored_poll``). The observation moves by the same amount, so
@@ -114,9 +141,10 @@ def describe(row: dict, now: datetime, *, in_use: bool) -> dict:
 
     ``state`` is ``fresh`` (no older than ``OLD_AFTER_SECONDS``, a day),
     ``old`` (older, tool idle), ``old_in_use`` (older while the tool is in
-    use: the one state that is flagged) or ``unknown``.
+    use: the one state that is flagged) or ``unknown``. A time later than now
+    is unknown too, never fresh.
     """
-    observed = observed_time(row)
+    observed = observed_time(row, now)
     if observed is None:
         return {"observedAt": None, "state": "unknown"}
     if (now - observed).total_seconds() <= OLD_AFTER_SECONDS:

@@ -7569,7 +7569,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
         </div>
       ` : ""}
       ${configuredSpeed ? `<div class="provider-speed" title="Saved Codex default. Individual chats or turns can select another speed.">${configuredSpeed} · configured on this PC</div>` : ""}
-      ${oldReading ? `<div class="pc-age" title="${esc(`${title} is in use, but this reading was taken ${age.span} and has not been refreshed since. It updates the next time ${title} fetches its plan usage.`)}">${esc(oldReading)}</div>` : ""}
+      ${oldReading ? `<div class="pc-age" title="${esc(`${title} is in use, but the reading shown here was taken ${age.span}. It is replaced as soon as a newer reading arrives.`)}">${esc(oldReading)}</div>` : ""}
       ${summary.bars.length ? `<div class="pc-bars" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${summary.bars.join("")}</div>` : ""}
       ${summary.note ? `<div class="pc-note">${esc(summary.note)}</div>` : ""}
       <div class="drawer-collapse">

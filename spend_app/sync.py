@@ -1093,9 +1093,11 @@ def apply_sync_push(
                     record_balance_sample(connection, provider_key=provider_key, source=sync_source,
                                           usd=used_val, sampled_at=polled_val)
                 # When the reading was taken, as its computer reported it. A computer on an
-                # older version sends none, and the reading's age is then unknown: the poll
-                # time is never used in its place. The hub keeps what was said last, so a
-                # reading sent again (after a hub restore, say) keeps its original time.
+                # older version sends none, and one that cannot vouch for its time sends
+                # none either; a value that is not a time is ignored, not refused, so it
+                # cannot stop the rest of a push. The reading's age is then unknown: the
+                # poll time is never shown in its place. The hub keeps what was said last,
+                # so a reading sent again (after a hub restore, say) keeps its original time.
                 observed_val = None
                 if (
                     reading_age.tracked(provider_key)
@@ -1239,14 +1241,23 @@ def _usage_row_timestamps_valid(row: dict, now: datetime) -> bool:
 def _pushed_observation(row: dict, now: datetime) -> dict:
     """``observed_at`` for a pushed reading of a lane that records it, else nothing.
 
-    The field is optional on the wire. A hub that predates it ignores it, a
-    row without it is pushed exactly as before, and a stored value a hub
-    would refuse is left out instead of failing the whole push.
+    The field is optional on the wire. A hub that predates it ignores it, and
+    a row without it is pushed exactly as before. It is left out whenever this
+    computer cannot vouch for it: the time is not believable here (dated after
+    its own poll, or after now), or the row's poll time is ahead of this
+    computer's clock, which happens when the clock was fast and was put right.
+    A hub measures a reading's age between those two times, so it is told
+    nothing rather than something wrong, and the reading's age is unknown there.
     """
     if not reading_age.tracked(row.get("provider_key")) or row.get("unit") == "unavailable":
         return {}
+    polled = _parse_iso(row.get("polled_at"))
+    if polled is None or polled - now > reading_age.CLOCK_TOLERANCE:
+        return {}
+    if reading_age.believable(row.get("observed_at"), row.get("polled_at"), now) is None:
+        return {}
     observed = reading_age.canonical(row.get("observed_at"))
-    if observed is None or not _row_timestamps_valid({"at": observed}, now, required=("at",), upper=None):
+    if not _row_timestamps_valid({"at": observed}, now, required=("at",), upper=None):
         return {}
     return {"observed_at": observed}
 
@@ -2741,8 +2752,10 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
     Only the newest local observation per limit counts. When that observation
     is "unavailable", or its window has already reset, an older reading is not
     resurrected in its place, and a local reading never replaces a newer Hub one.
-    "Newer" is the order a hub uses between computers (``reading_age.rank``):
-    the reading observed last where that time is known, else the later poll.
+    "Newer" is the choice a hub makes between computers (``reading_age.newest``):
+    the reading observed last when both times are known, else the later poll,
+    which is what this overlay always compared. Against a Hub that sends no
+    observation times it therefore behaves exactly as before.
     A lane the Hub has no card for yet (an older Hub, or one that has not
     received this computer's first sync) is shown from the local readings.
     """
@@ -2798,7 +2811,8 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
         age = hub_row.get("readingAge") if isinstance(hub_row.get("readingAge"), dict) else {}
         hub_side = {"provider_key": provider_key, "unit": hub_row.get("unit"),
                     "polled_at": hub_row.get("polledAt"), "observed_at": age.get("observedAt")}
-        return reading_age.rank(local_row) >= reading_age.rank(hub_side)
+        # The local row goes last: of two that rank the same, the later one is taken.
+        return reading_age.newest([hub_side, local_row], now_utc) is local_row
 
     def balance(limit_key: str, used, unit) -> bool:
         # An account balance is a dollar amount with no percentage.

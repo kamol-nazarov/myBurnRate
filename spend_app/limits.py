@@ -1342,7 +1342,7 @@ def _claude_from_traycer_result(data: dict, *, now: datetime | None = None) -> d
     flags it once it is over a day old while the tool is in use, and one more
     than a week old is dropped. An answer that does not say when it was
     captured is kept with an unknown age, which is shown as unknown and never
-    outranks a reading whose age is known.
+    as a time.
     """
     rate_limits = data.get("rateLimits") if isinstance(data, dict) else None
     if not isinstance(rate_limits, dict) or not rate_limits.get("available"):
@@ -2658,11 +2658,23 @@ def snapshot_limits(database_path: Path | None = None, *, now: datetime | None =
         from spend_app.codex_quota import read_rows
         rows = sorted(read_rows(connection, now=now), key=lambda row: (row["polled_at"], row["id"]))
     latest = {}
+    by_computer: dict[tuple[str, str], dict[str, dict]] = {}
     for row in rows:
         # Cursor is no longer tracked; older databases may still hold its rows.
         if row["provider_key"] == "cursor":
             continue
-        latest[(row["provider_key"], row["limit_key"])] = row
+        lane = (row["provider_key"], row["limit_key"])
+        latest[lane] = row
+        source = str(row.get("source") or "")
+        by_computer.setdefault(lane, {})[source if source.startswith("sync:") else ""] = row
+    # On a hub a limit has a row per computer. Choose between their latest rows the
+    # way the capacity card does (reading_age.newest), so both answers agree.
+    from spend_app import reading_age
+
+    for lane, computers in by_computer.items():
+        if len(computers) > 1:
+            candidates = sorted(computers.values(), key=lambda row: (row["polled_at"], row["id"]))
+            latest[lane] = reading_age.newest(candidates, now or datetime.now(UTC))
     for (key, limit), row in latest.items():
         item = providers.setdefault(key, {"key": key, "name": key, "status": "unavailable", "windows": [], "detail": row["label"]})
         if row["pct"] is not None or row["used"] is not None:

@@ -721,12 +721,24 @@ def _observation_to_store(sample: QuotaSample) -> str | None:
     return reading_age.canonical(sample.observed_at)
 
 
-def _taken_later(observed_at: str | None, stored: object) -> bool:
-    """True when ``observed_at`` is a time and the row has none yet, or an earlier one."""
+def _replaces_stored_time(observed_at: str | None, stored: object, polled_at: str) -> bool:
+    """True when a re-read row should take ``observed_at`` as the time its reading was taken.
+
+    That is when the row has none yet or an earlier one. It is also when the
+    stored one is dated after this poll, which a clock that ran fast and was
+    put right leaves behind, and the new one is not: a time that cannot be
+    believed must not block one that can.
+    """
+    from spend_app import reading_age
     from spend_app.timeutil import parse_utc
 
-    new, old = parse_utc(observed_at), parse_utc(stored)
-    return new is not None and (old is None or new > old)
+    new, old, poll = parse_utc(observed_at), parse_utc(stored), parse_utc(polled_at)
+    if new is None:
+        return False
+    if old is None or new > old:
+        return True
+    tolerance = reading_age.CLOCK_TOLERANCE
+    return poll is not None and old - poll > tolerance and new - poll <= tolerance
 
 
 def unavailable_samples(
@@ -1863,7 +1875,9 @@ def poll_quotas(
                             # The poll time moves on every confirmation. The time the
                             # reading was taken moves only when the source took it again,
                             # or when a row stored before it was recorded learns it.
-                            if observed_at is not None and _taken_later(observed_at, latest["observed_at"]):
+                            if observed_at is not None and _replaces_stored_time(
+                                observed_at, latest["observed_at"], polled_at
+                            ):
                                 connection.execute(
                                     "UPDATE quotas SET observed_at=? WHERE id=?",
                                     (observed_at, latest["id"]),

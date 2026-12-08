@@ -219,7 +219,7 @@ def _lane_issues(connection, now: datetime) -> list[dict]:
             # that is the cache's ordinary state, an idle tool's last reading is
             # expected to age, and a reading of unknown age is not judged.
             taken = reading_age.observed_time(
-                {"provider_key": provider, "unit": unit, "observed_at": observed_at, "polled_at": polled_at})
+                {"provider_key": provider, "unit": unit, "observed_at": observed_at, "polled_at": polled_at}, now)
             taken_age = None if taken is None else int((now - taken).total_seconds())
             if taken_age is None or taken_age <= reading_age.OLD_AFTER_SECONDS:
                 continue
