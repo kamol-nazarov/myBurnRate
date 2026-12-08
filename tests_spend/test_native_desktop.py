@@ -1,5 +1,6 @@
 """Headless checks for the native Tk client and its local HTTP boundary."""
 
+import time
 from typing import ClassVar
 
 import pytest
@@ -941,6 +942,14 @@ def test_wealthfront_bridge_hub_account_sign_in_and_spoke_sync(tmp_path, monkeyp
         assert settings_view["setup"]["spokeConfig"]["enabled"] is True
         assert settings_view["setup"]["spokeConfig"]["hubConfigured"] is True
         assert "hubUrl" not in settings_view["setup"]["spokeConfig"]
+
+        # Sign-in starts the first sync on a background thread; the hub only has this computer's
+        # event once it finishes. Wait for it, and show the sync error if it failed.
+        deadline = time.monotonic() + 30
+        while (sync_state := bridge.get_settings_data()["syncState"])["status"] == "syncing":
+            assert time.monotonic() < deadline, "the first sync did not finish within 30 s"
+            time.sleep(0.05)
+        assert sync_state["status"] == "ok", sync_state
 
         usage_view = bridge.fetch_usage("all", "all")
         assert usage_view["ok"] is True
