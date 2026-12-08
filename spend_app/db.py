@@ -2507,24 +2507,26 @@ def _scrub_synced_activity_titles(path: Path) -> None:
 
 # The one-time steps ``_initialize_steps`` runs after the schema upgrade, in
 # this order, each with the ``app_meta`` markers that record it. A step runs
-# again while any of its markers is missing.
+# again while any of its markers is missing. Steps are named, not referenced:
+# ``_initialize_steps`` looks each one up in this module when it runs, so a
+# patched ``db.<step>`` is used, as it was when the steps were listed inline.
 _INITIALIZE_ONCE_STEPS = (
-    (("quotas.origin_uniqueness.v1",), ensure_quota_origin_uniqueness),
-    (("quotas.observed_at.v1",), ensure_quota_observed_at),
-    (("usage_changes.initialized.v1", "usage_changes.checkpoints.v2"), ensure_usage_change_journal),
-    (("provider_cost_changes.initialized.v1",), _ensure_provider_cost_journal),
-    (("cache.usage-revisions.v1",), ensure_usage_cache_revisions),
-    (("sync.safe_storage.v1",), ensure_sync_storage),
-    (("usage_keys.migrated.v1",), migrate_usage_keys),
-    (("retired_usage.cursor.v1",), retire_cursor_usage),
-    (("repair.grok_call_dedupe.v1",), dedupe_grok_calls),
-    (("repair.muse_rollup_cleanup.v1",), retire_muse_rollup_events),
-    (("repair.organization_unscoped_twins.v1",), remove_unscoped_organization_twins),
+    (("quotas.origin_uniqueness.v1",), "ensure_quota_origin_uniqueness"),
+    (("quotas.observed_at.v1",), "ensure_quota_observed_at"),
+    (("usage_changes.initialized.v1", "usage_changes.checkpoints.v2"), "ensure_usage_change_journal"),
+    (("provider_cost_changes.initialized.v1",), "_ensure_provider_cost_journal"),
+    (("cache.usage-revisions.v1",), "ensure_usage_cache_revisions"),
+    (("sync.safe_storage.v1",), "ensure_sync_storage"),
+    (("usage_keys.migrated.v1",), "migrate_usage_keys"),
+    (("retired_usage.cursor.v1",), "retire_cursor_usage"),
+    (("repair.grok_call_dedupe.v1",), "dedupe_grok_calls"),
+    (("repair.muse_rollup_cleanup.v1",), "retire_muse_rollup_events"),
+    (("repair.organization_unscoped_twins.v1",), "remove_unscoped_organization_twins"),
     (
         ("repair.ingest_error_redaction.v1", "repair.spoke_sync_error_redaction.v1"),
-        redact_legacy_ingest_errors,
+        "redact_legacy_ingest_errors",
     ),
-    (("sync.activity_tool_labels.v1",), _scrub_synced_activity_titles),
+    (("sync.activity_tool_labels.v1",), "_scrub_synced_activity_titles"),
 )
 _INITIALIZE_ONCE_MARKERS = tuple(
     marker for markers, _step in _INITIALIZE_ONCE_STEPS for marker in markers
@@ -2554,7 +2556,7 @@ def _initialize_steps(path: Path) -> None:
     done = _present_init_markers(path)
     for markers, step in _INITIALIZE_ONCE_STEPS:
         if not done.issuperset(markers):
-            step(path)
+            globals()[step](path)
     migrate_setup_hub_url(path)
     from spend_app.auth_model import ensure_schema
     ensure_schema(path)

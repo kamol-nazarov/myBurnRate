@@ -694,6 +694,47 @@ def test_initialize_once_markers_match() -> None:
     assert len(new_db._INITIALIZE_ONCE_MARKERS) == 15
 
 
+def test_initialize_steps_looks_up_each_step_at_call_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A patched ``db.<step>`` redirects ``initialize()``, as it did when the steps were inline."""
+    _freeze_env(monkeypatch)
+    db_path = tmp_path / "spend.db"
+    new_db.initialize(db_path)
+    with new_db.connect(db_path) as conn:
+        conn.execute("DELETE FROM app_meta WHERE key='repair.grok_call_dedupe.v1'")
+    _checkpoint_and_close(db_path)
+
+    calls: list[Path] = []
+
+    def _record(path: Path) -> int:
+        calls.append(Path(path))
+        return 0
+
+    monkeypatch.setattr(new_db, "dedupe_grok_calls", _record)
+    new_db.initialize(db_path)
+    assert calls == [db_path]
+
+    # Every step is stored by name and looked up in the module when it runs.
+    for _markers, step in new_db._INITIALIZE_ONCE_STEPS:
+        assert isinstance(step, str)
+        assert callable(getattr(new_db, step))
+
+    # The two steps from modules that import ``connect`` import it inside the call.
+    for wrapper, module_name, target in (
+        ("_ensure_provider_cost_journal", "spend_app.provider_cost_sync", "ensure_provider_cost_journal"),
+        ("_scrub_synced_activity_titles", "spend_app.sync_privacy", "scrub_synced_activity_titles"),
+    ):
+        assert dict((m[0], s) for m, s in new_db._INITIALIZE_ONCE_STEPS if len(m) == 1)[
+            {"_ensure_provider_cost_journal": "provider_cost_changes.initialized.v1",
+             "_scrub_synced_activity_titles": "sync.activity_tool_labels.v1"}[wrapper]
+        ] == wrapper
+        monkeypatch.setattr(importlib.import_module(module_name), target, _record)
+        calls.clear()
+        getattr(new_db, wrapper)(db_path)
+        assert calls == [db_path]
+
+
 @pytest.mark.parametrize(
     "kind",
     [
