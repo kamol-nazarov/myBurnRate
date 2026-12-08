@@ -1,14 +1,16 @@
-"""Old (ba495fc) vs new (HEAD) equivalence tests for spend_app/db.py.
+"""Old (merged #69 + #70 base) vs new (this branch) equivalence tests for spend_app/db.py.
 
 Proves that the wave-3 simplification refactor in spend_app/db.py produces
 identical schemas (including unnormalised sqlite_master.sql), app_meta entries,
 table rows/rowids, return values, filesystem side effects (including -wal/-shm
 sidecars), failure/rollback semantics, and SQL statement sequences as the
-verbatim pre-refactor module from commit ba495fc.
+verbatim pre-refactor module: spend_app/db.py of the clean merge of #69
+(ba495fc) and #70 (5c5e79f), without this branch's commits.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -33,14 +35,19 @@ from tests_spend.test_db import (
     make_legacy_v8_database,
 )
 
-_FIXTURE_PATH = Path(__file__).with_name("_db_ba495fc_fixture.py")
+# The "old" module is spend_app/db.py of the clean merge of ba495fc
+# (simplify/collect-index, #69) and 5c5e79f (simplify/ci, #70): the base this
+# branch is measured against, without this branch's changes.
+# test_fixture_is_the_merged_base_db_module checks the file is that git blob.
+_FIXTURE_PATH = Path(__file__).with_name("_db_base_fixture.py")
+_FIXTURE_BLOB = "8202d1a137ade10a8c9eed4d85d25d8a0a13b73c"
 _FROZEN_DT = datetime(2026, 9, 15, 12, 34, 56, 789012, tzinfo=UTC)
 _FROZEN_ISO = "2026-09-15T12:34:56.789012Z"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _load_old_db_module():
-    name = "_db_ba495fc_fixture"
+    name = "_db_base_fixture"
     existing = sys.modules.get(name)
     if existing is not None:
         return existing
@@ -692,6 +699,25 @@ def _prepare_legacy_schema(seed_path: Path, kind: str) -> None:
 def test_initialize_once_markers_match() -> None:
     assert old_db._INITIALIZE_ONCE_MARKERS == new_db._INITIALIZE_ONCE_MARKERS
     assert len(new_db._INITIALIZE_ONCE_MARKERS) == 15
+
+
+def test_fixture_is_the_merged_base_db_module() -> None:
+    """The old module is the recorded git blob: db.py of #69 + #70 without this branch."""
+    data = _FIXTURE_PATH.read_bytes()
+    digest = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    assert digest == _FIXTURE_BLOB
+    assert Path(old_db.__file__) == _FIXTURE_PATH
+    # It carries #70's restructuring and #69's index, and none of this branch's helpers.
+    for name in (
+        "_initialize_fresh_steps_in_one_tx",
+        "_apply_sync_storage",
+        "_apply_usage_change_journal",
+        "_apply_usage_cache_revisions",
+    ):
+        assert callable(getattr(old_db, name))
+    assert "idx_unpriced_usage_session" in old_db.REQUIRED_SCHEMA_OBJECTS
+    for name in ("_table_exists", "_INITIALIZE_ONCE_STEPS", "_rebuild_transaction"):
+        assert not hasattr(old_db, name)
 
 
 def test_initialize_steps_looks_up_each_step_at_call_time(
