@@ -165,7 +165,8 @@ for (const part of job.parts) {
 sandbox.pywebview = { api: Object.fromEntries(job.api.map(name => [name, async () => ({ ok: false })])) };
 vm.runInContext("globalThis.fixture = " + JSON.stringify(job.fixture) + ";", context);
 const result = vm.runInContext("(function () {\n" + job.scenario + "\n})()", context, { filename: "scenario.js" });
-process.stdout.write(JSON.stringify(result === undefined ? null : result));
+// A scenario that drives an async page call returns a promise; its value is the result.
+Promise.resolve(result).then(value => process.stdout.write(JSON.stringify(value === undefined ? null : value)));
 """
 
 

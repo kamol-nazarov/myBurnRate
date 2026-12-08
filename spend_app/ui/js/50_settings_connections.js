@@ -445,14 +445,16 @@ function editPlan(operation, planId, termId) {
     nextDay.setUTCDate(nextDay.getUTCDate() + 1);
     effectiveDate = nextDay.toISOString().slice(0, 10);
   }
+  // "End plan" keeps the last active day on the plan and leaves the last term's own date empty.
+  const planEnd = operation === "correct" && term === plan.terms.at(-1) && plan.end_date >= term.start_date ? plan.end_date : "";
   const values = {
     name: term?.name || "", tool_key: term?.tool_key || settings.data.tools[0],
     amount_usd: term?.amount_usd || "", cadence: term?.cadence || "monthly",
     start_date: term?.start_date || today, effective_date: effectiveDate,
-    end_date: operation === "end" ? (term.start_date > today ? term.start_date : today) : (term?.end_date || ""),
+    end_date: operation === "end" ? (term.start_date > today ? term.start_date : today) : (term?.end_date || planEnd),
   };
   settings.error = "";
-  settings.editor = { operation, values, plan, term, name: term?.name, authority: settings.data.authority };
+  settings.editor = { operation, values, plan, term, name: term?.name, authority: settings.data.authority, endShown: values.end_date };
   renderOpenPlanSettings();
   document.getElementById("planEditor").querySelector("input")?.focus();
 }
@@ -495,7 +497,9 @@ async function submitPlanEdit(form) {
   try {
     const response = await window.pywebview.api.change_plan(authority, body);
     if (!response?.ok) throw new Error(response?.error || "Could not save the plan.");
-    if (body.preview) editor.preview = response.result;
+    // A date the form showed and the user emptied reopens the plan. A server that keeps an ended
+    // plan ended on an empty date offers that as its own preview; an older server reopens anyway.
+    if (body.preview) editor.preview = (editor.endShown && !end_date && response.result.reopen) || response.result;
     else { settings.editor = null; saved = true; }
   } catch (error) {
     settings.error = error.message || "Could not save the plan.";
