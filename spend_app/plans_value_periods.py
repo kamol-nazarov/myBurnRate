@@ -32,19 +32,6 @@ _CYCLE_DURATIONS = {
 }
 
 
-@dataclass(frozen=True)
-class PeriodBounds:
-    """Resolved half-open period with inclusive local display dates."""
-
-    start_utc: datetime
-    end_utc: datetime
-    local_start_date: date
-    local_end_date: date
-
-    def as_tuple(self) -> tuple[datetime, datetime, date, date]:
-        return self.start_utc, self.end_utc, self.local_start_date, self.local_end_date
-
-
 def _inclusive_local_end(start_utc: datetime, end_utc: datetime, zone: ZoneInfo) -> date:
     """Last local calendar date that intersects ``[start_utc, end_utc)``."""
     if end_utc <= start_utc:
@@ -133,11 +120,6 @@ def resolve_period_bounds(
     return start_utc, end_utc, local_start, local_end
 
 
-def period_bounds(period_key: str, as_of: datetime, zone: ZoneInfo) -> PeriodBounds:
-    start_utc, end_utc, local_start, local_end = resolve_period_bounds(period_key, as_of, zone)
-    return PeriodBounds(start_utc, end_utc, local_start, local_end)
-
-
 def term_effective_window(
     start_date: date, end_date: date | None, zone: ZoneInfo
 ) -> tuple[datetime, datetime | None]:
@@ -208,32 +190,3 @@ def _coerce_date(value: date | str | None) -> date | None:
     if isinstance(value, date) and not isinstance(value, datetime):
         return value
     return date.fromisoformat(str(value))
-
-
-def accrue_plans_cost(
-    terms: list[dict],
-    window_start: datetime,
-    window_end: datetime,
-    zone: ZoneInfo,
-) -> Decimal:
-    """Sum configured accrual for all terms that intersect the window.
-
-    Ended plans still accrue inside their effective overlap. Future-only terms
-    contribute nothing until their start date intersects the window.
-    """
-    total = ZERO
-    for term in terms:
-        start_date = _coerce_date(term["start_date"])
-        if start_date is None:
-            continue
-        end_date = _coerce_date(term.get("end_date"))
-        total += accrue_term_cost(
-            term["amount_usd"],
-            term["cadence"],
-            start_date,
-            end_date,
-            window_start,
-            window_end,
-            zone,
-        )
-    return total

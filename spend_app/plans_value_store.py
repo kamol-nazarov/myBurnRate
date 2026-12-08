@@ -164,26 +164,17 @@ def _normalize_event(row: dict) -> dict:
     return event
 
 
-def load_priced_usage_events(connection, start: datetime, end: datetime) -> list[dict]:
-    """Single bounded read of priced usage for ``[start, end)``, admin sources excluded."""
+def _load_usage_events(
+    connection,
+    table: str,
+    start: datetime,
+    end: datetime,
+    *,
+    default_telemetry_complete: bool = False,
+) -> list[dict]:
     rows = connection.execute(
         f"""
-        SELECT * FROM usage_events
-        WHERE occurred_epoch_us IS NOT NULL
-          AND occurred_epoch_us >= ? AND occurred_epoch_us < ?
-          AND source NOT IN {_ADMIN_SQL}
-        ORDER BY occurred_epoch_us
-        """,
-        (epoch_micros(start), epoch_micros(end)),
-    )
-    return [_normalize_event(dict(row)) for row in rows]
-
-
-def load_unpriced_usage_events(connection, start: datetime, end: datetime) -> list[dict]:
-    """Single bounded read of unpriced usage for ``[start, end)``, admin sources excluded."""
-    rows = connection.execute(
-        f"""
-        SELECT * FROM unpriced_usage_events
+        SELECT * FROM {table}
         WHERE occurred_epoch_us IS NOT NULL
           AND occurred_epoch_us >= ? AND occurred_epoch_us < ?
           AND source NOT IN {_ADMIN_SQL}
@@ -194,9 +185,22 @@ def load_unpriced_usage_events(connection, start: datetime, end: datetime) -> li
     events = []
     for row in rows:
         event = _normalize_event(dict(row))
-        event["telemetry_complete"] = bool(event.get("telemetry_complete", 1))
+        if default_telemetry_complete:
+            event["telemetry_complete"] = bool(event.get("telemetry_complete", 1))
         events.append(event)
     return events
+
+
+def load_priced_usage_events(connection, start: datetime, end: datetime) -> list[dict]:
+    """Single bounded read of priced usage for ``[start, end)``, admin sources excluded."""
+    return _load_usage_events(connection, "usage_events", start, end)
+
+
+def load_unpriced_usage_events(connection, start: datetime, end: datetime) -> list[dict]:
+    """Single bounded read of unpriced usage for ``[start, end)``, admin sources excluded."""
+    return _load_usage_events(
+        connection, "unpriced_usage_events", start, end, default_telemetry_complete=True
+    )
 
 
 _SUCCESS_STATUSES = frozenset({"success", "partial"})
@@ -686,15 +690,12 @@ def _annotate_cycle(row: dict, cycle) -> dict:
     return row
 
 
-def _assemble_cycle_report(
-    *,
+def _prepare_cycle_windows(
     connection,
-    pricing: Any,
     as_of_utc: datetime,
     zone: ZoneInfo,
     plans: list[dict],
-    sources_data: list[dict],
-) -> dict:
+) -> tuple[list, list, dict, datetime, datetime]:
     # Identity of current plans, not their calendar-month cost. Groups with
     # no future reset stay in the report and say the cycle is unavailable.
     identity = build_groups(
@@ -706,13 +707,12 @@ def _assemble_cycle_report(
     plans_by_tool: dict[str, list[dict]] = {}
     for plan in plans:
         tool_key = str(plan.get("tool_key") or "").strip().lower()
-        if not tool_key:
-            continue
-        plans_by_tool.setdefault(canonical_tool_key(tool_key), []).append(plan)
+        if tool_key:
+            plans_by_tool.setdefault(canonical_tool_key(tool_key), []).append(plan)
     stored = _stored_resets_by_provider(connection)
-    real_groups = []
+    active_groups = []
     cycles = {}
-    groups_data = []
+    group_slots = []
     for shell in identity:
         canonical = shell.group_id.removeprefix("tool:")
         cycle = cycle_window_for_limits(_resets_for_canonical(stored, canonical), as_of_utc)
@@ -722,68 +722,18 @@ def _assemble_cycle_report(
             else []
         )
         if cycle is None or not built:
-            groups_data.append(_unavailable_cycle_row(shell))
+            group_slots.append(_unavailable_cycle_row(shell))
             continue
         group = built[0]
-        real_groups.append(group)
+        active_groups.append(group)
         cycles[group.group_id] = cycle
-        groups_data.append(group)
-
+        group_slots.append(group)
     if cycles:
         start_utc = min(cycle.start_utc for cycle in cycles.values())
         end_utc = max(cycle.end_utc for cycle in cycles.values())
-        priced = load_priced_usage_events(connection, start_utc, end_utc)
-        unpriced = load_unpriced_usage_events(connection, start_utc, end_utc)
     else:
         start_utc = end_utc = as_of_utc
-        priced = []
-        unpriced = []
-    group_priced, unassigned_priced = assign_events_to_groups(priced, real_groups)
-    group_unpriced, unassigned_unpriced = assign_events_to_groups(unpriced, real_groups)
-    covered = {tool for group in real_groups for tool in group.tool_keys}
-    for row in groups_data:
-        if isinstance(row, dict) and row.get("cycleAvailable") is False:
-            covered.update(row.get("toolKeys") or [])
-    def _drop_covered(events: list[dict]) -> list[dict]:
-        return [
-            event
-            for event in events
-            if (tool := str(event.get("tool_key") or "").strip().lower()) not in covered
-            and profile_family_tool_key(tool) not in covered
-        ]
-
-    unassigned_priced = _drop_covered(unassigned_priced)
-    unassigned_unpriced = _drop_covered(unassigned_unpriced)
-    valued = []
-    for row in groups_data:
-        if not isinstance(row, dict):
-            valued.append(
-                _annotate_cycle(
-                    assemble_group_valuation(
-                        row,
-                        group_priced.get(row.group_id, []),
-                        group_unpriced.get(row.group_id, []),
-                        sources_data,
-                        pricing=pricing,
-                        as_of=as_of_utc,
-                    ),
-                    cycles[row.group_id],
-                )
-            )
-        else:
-            valued.append(row)
-    report = assemble_plans_value_report(
-        "this_cycle",
-        as_of_utc,
-        zone,
-        valued,
-        assemble_unassigned_summary(unassigned_priced, unassigned_unpriced, pricing=pricing),
-        sources_data,
-        start_utc,
-        end_utc,
-    )
-    report["periodLabel"] = "Each plan's current quota window"
-    return report
+    return active_groups, group_slots, cycles, start_utc, end_utc
 
 
 def _assemble_report(
@@ -799,43 +749,68 @@ def _assemble_report(
     today = as_of_utc.astimezone(zone).date()
     plans = _flatten_plans_for_groups(connection, today)
     sources_data = load_source_health(connection, as_of=as_of_utc)
+    cycles: dict | None = None
     if period == "this_cycle":
-        return _assemble_cycle_report(
-            connection=connection,
-            pricing=pricing,
-            as_of_utc=as_of_utc,
-            zone=zone,
-            plans=plans,
-            sources_data=sources_data,
+        active_groups, group_slots, cycles, start_utc, end_utc = _prepare_cycle_windows(
+            connection, as_of_utc, zone, plans
         )
+        load_events = bool(cycles)
+    else:
+        start_utc, end_utc, _local_start, _local_end = resolve_period_bounds(
+            period, as_of_utc, zone
+        )
+        active_groups = build_groups(plans, start_utc, end_utc, zone)
+        group_slots = active_groups
+        load_events = True
 
-    start_utc, end_utc, _local_start, _local_end = resolve_period_bounds(
-        period, as_of_utc, zone
-    )
-    groups = build_groups(plans, start_utc, end_utc, zone)
+    if load_events:
+        priced = load_priced_usage_events(connection, start_utc, end_utc)
+        unpriced = load_unpriced_usage_events(connection, start_utc, end_utc)
+    else:
+        priced = []
+        unpriced = []
+    group_priced, unassigned_priced = assign_events_to_groups(priced, active_groups)
+    group_unpriced, unassigned_unpriced = assign_events_to_groups(unpriced, active_groups)
+    if cycles is not None:
+        covered = {tool for group in active_groups for tool in group.tool_keys}
+        for row in group_slots:
+            if isinstance(row, dict) and row.get("cycleAvailable") is False:
+                covered.update(row.get("toolKeys") or [])
 
-    priced = load_priced_usage_events(connection, start_utc, end_utc)
-    unpriced = load_unpriced_usage_events(connection, start_utc, end_utc)
-    group_priced, unassigned_priced = assign_events_to_groups(priced, groups)
-    group_unpriced, unassigned_unpriced = assign_events_to_groups(unpriced, groups)
+        def _drop_covered(events: list[dict]) -> list[dict]:
+            return [
+                event
+                for event in events
+                if (tool := str(event.get("tool_key") or "").strip().lower()) not in covered
+                and profile_family_tool_key(tool) not in covered
+            ]
 
-    groups_data = [
-        assemble_group_valuation(
-            group,
-            group_priced.get(group.group_id, []),
-            group_unpriced.get(group.group_id, []),
+        unassigned_priced = _drop_covered(unassigned_priced)
+        unassigned_unpriced = _drop_covered(unassigned_unpriced)
+
+    groups_data = []
+    for slot in group_slots:
+        if isinstance(slot, dict):
+            groups_data.append(slot)
+            continue
+        row = assemble_group_valuation(
+            slot,
+            group_priced.get(slot.group_id, []),
+            group_unpriced.get(slot.group_id, []),
             sources_data,
             pricing=pricing,
             as_of=as_of_utc,
         )
-        for group in groups
-    ]
+        if cycles is not None:
+            row = _annotate_cycle(row, cycles[slot.group_id])
+        groups_data.append(row)
+
     unassigned_data = assemble_unassigned_summary(
         unassigned_priced,
         unassigned_unpriced,
         pricing=pricing,
     )
-    return assemble_plans_value_report(
+    report = assemble_plans_value_report(
         period,
         as_of_utc,
         zone,
@@ -845,6 +820,9 @@ def _assemble_report(
         start_utc,
         end_utc,
     )
+    if period == "this_cycle":
+        report["periodLabel"] = "Each plan's current quota window"
+    return report
 
 
 def fetch_plans_value_report(

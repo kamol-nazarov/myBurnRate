@@ -59,36 +59,6 @@ STATUS_NO_RECORDS = "no_records"
 STATUS_MEASURED_ZERO = "measured_zero"
 
 
-def _as_mapping(obj: Any) -> Mapping[str, Any]:
-    if isinstance(obj, Mapping):
-        return obj
-    if hasattr(obj, "__dataclass_fields__"):
-        return {key: getattr(obj, key) for key in obj.__dataclass_fields__}
-    if hasattr(obj, "__dict__"):
-        return {
-            key: value
-            for key, value in vars(obj).items()
-            if not key.startswith("_") and not callable(value)
-        }
-    raise TypeError(f"expected mapping or object, got {type(obj)!r}")
-
-
-def _get(obj: Any, *keys: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        for key in keys:
-            if key in obj and obj[key] is not None:
-                return obj[key]
-        return default
-    for key in keys:
-        if hasattr(obj, key):
-            value = getattr(obj, key)
-            if value is not None:
-                return value
-    return default
-
-
 def _decimal(value: Any) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
@@ -213,48 +183,36 @@ def _tool_key(event: Mapping[str, Any]) -> str:
 
 
 def _interval_payload(intervals: Any) -> list[dict]:
-    output: list[dict] = []
-    for item in intervals or ():
-        if isinstance(item, Mapping):
-            start = item.get("startUtc") or item.get("start_utc") or item.get("start")
-            end = item.get("endUtc") or item.get("end_utc") or item.get("end")
-        elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            start, end = item[0], item[1]
-        else:
-            continue
-        if isinstance(start, datetime):
-            start = _iso(start)
-        if isinstance(end, datetime):
-            end = _iso(end)
-        output.append({"startUtc": start, "endUtc": end})
-    return output
+    return [
+        {
+            "startUtc": _iso(start) if isinstance(start, datetime) else start,
+            "endUtc": _iso(end) if isinstance(end, datetime) else end,
+        }
+        for start, end in intervals or ()
+    ]
 
 
 def _plan_payload(plans: Any) -> list[dict]:
     rows: list[dict] = []
     for plan in plans or ():
-        mapping = _as_mapping(plan) if not isinstance(plan, Mapping) else plan
         amount = _decimal(
-            mapping.get("accrued_cost")
-            if mapping.get("accrued_cost") is not None
-            else mapping.get("accruedCostUsd")
-            if mapping.get("accruedCostUsd") is not None
-            else mapping.get("amount_usd")
-            if mapping.get("amount_usd") is not None
-            else mapping.get("configuredCostUsd")
+            next(
+                (
+                    plan[key]
+                    for key in ("accrued_cost", "accruedCostUsd", "amount_usd")
+                    if plan.get(key) is not None
+                ),
+                None,
+            )
         )
-        raw_amount = (
-            mapping.get("amount_usd")
-            if mapping.get("amount_usd") is not None
-            else mapping.get("amountUsd")
-        )
+        raw_amount = plan.get("amount_usd")
         rows.append(
             {
-                "planId": mapping.get("plan_id") or mapping.get("planId") or mapping.get("id"),
-                "name": mapping.get("name"),
-                "toolKey": mapping.get("tool_key") or mapping.get("toolKey"),
+                "planId": plan.get("plan_id") or plan.get("id"),
+                "name": plan.get("name"),
+                "toolKey": plan.get("tool_key"),
                 "accruedCostUsd": _money_str(amount) if amount is not None else None,
-                "cadence": mapping.get("cadence"),
+                "cadence": plan.get("cadence"),
                 "amountUsd": (
                     _money_str(_decimal(raw_amount))
                     if raw_amount is not None
@@ -324,8 +282,7 @@ def _collection_evidence(
     """
     wanted = {canonical_tool_key(str(key).strip().lower()) for key in tool_keys if key}
     sources: list[dict] = []
-    for row in source_health or ():
-        mapping = row if isinstance(row, Mapping) else _as_mapping(row)
+    for mapping in source_health or ():
         if mapping.get("relevant") is False:
             continue
         source = _collection_source_id(mapping.get("source"))
@@ -459,8 +416,7 @@ def _accumulate_events(
 
     # Table placement records past pricing availability, not present value.
     # Apply the same exclusions and event-time valuation to both tables.
-    for raw in chain(events or (), unpriced_events or ()):
-        event = raw if isinstance(raw, Mapping) else _as_mapping(raw)
+    for event in chain(events or (), unpriced_events or ()):
         tokens = measured_tokens(event)
         tool_tokens[_tool_key(event)] = tool_tokens.get(_tool_key(event), 0) + tokens
         summary.measured_tokens += tokens
@@ -695,31 +651,12 @@ def _pricing_coverage_payload(
     }
 
 
-def assemble_group_valuation(
-    group: Any,
+def _evaluate_bucket(
     events: list[dict] | None,
     unpriced_events: list[dict] | None,
-    source_health: list[dict] | None,
     *,
     pricing: PricingEngine | None = None,
-    as_of: datetime | None = None,
-) -> dict:
-    """Build one plan/group comparison row with explanation data."""
-    group_map = group if isinstance(group, Mapping) else _as_mapping(group)
-    group_id = _get(group_map, "group_id", "groupId", default="unknown")
-    name = _get(group_map, "name", default=str(group_id))
-    tool_keys = tuple(
-        _get(group_map, "tool_keys", "toolKeys", default=()) or ()
-    )
-    plan_ids = tuple(_get(group_map, "plan_ids", "planIds", default=()) or ())
-    plans = _get(group_map, "plans", default=[]) or []
-    active_intervals = _get(group_map, "active_intervals", "activeIntervals", default=[]) or []
-    accrued = _decimal(_get(group_map, "accrued_cost", "accruedCostUsd", "configuredCostUsd"))
-    if accrued is None:
-        accrued = ZERO
-    if accrued < ZERO:
-        raise ValueError("configured accrued cost must be nonnegative")
-
+) -> tuple[dict, ValueSummary, str, Decimal | None, dict, dict]:
     accumulated = _accumulate_events(
         events=list(events or []),
         unpriced_events=list(unpriced_events or []),
@@ -732,14 +669,6 @@ def assemble_group_valuation(
         + accumulated["excluded_scope"]
     )
     usage_status, usage_value = _usage_status(summary, excluded_total=excluded_total)
-    multiple = _multiple_payload(
-        usage_value=usage_value,
-        usage_status=usage_status,
-        accrued_cost=accrued,
-        summary=summary,
-        excluded_scope=accumulated["excluded_scope"],
-    )
-    collection = _collection_evidence(source_health, tool_keys=tool_keys)
     coverage = _pricing_coverage_payload(
         summary=summary,
         usage_status=usage_status,
@@ -748,6 +677,57 @@ def assemble_group_valuation(
         excluded_charge_only=accumulated["excluded_charge_only"],
         excluded_scope=accumulated["excluded_scope"],
     )
+    tool_breakdown = [
+        {"toolKey": key, "tokens": tokens}
+        for key, tokens in sorted(accumulated["tool_tokens"].items())
+    ]
+    base = {
+        "usageValueUsd": _money_str(usage_value),
+        "usageValueStatus": usage_status,
+        "events": summary.events,
+        "tokens": summary.measured_tokens,
+        "pricedTokens": summary.priced_tokens,
+        "unpricedTokens": summary.unpriced_tokens,
+        "toolBreakdown": tool_breakdown,
+        "pricingCoverage": coverage,
+    }
+    return accumulated, summary, usage_status, usage_value, coverage, base
+
+
+def assemble_group_valuation(
+    group: Any,
+    events: list[dict] | None,
+    unpriced_events: list[dict] | None,
+    source_health: list[dict] | None,
+    *,
+    pricing: PricingEngine | None = None,
+    as_of: datetime | None = None,
+) -> dict:
+    """Build one plan/group comparison row with explanation data."""
+    group_map = group if isinstance(group, Mapping) else vars(group)
+    group_id = group_map.get("group_id") if group_map.get("group_id") is not None else "unknown"
+    name = group_map.get("name") if group_map.get("name") is not None else str(group_id)
+    tool_keys = tuple(group_map.get("tool_keys") or ())
+    plan_ids = tuple(group_map.get("plan_ids") or ())
+    plans = group_map.get("plans") or []
+    active_intervals = group_map.get("active_intervals") or []
+    accrued = _decimal(group_map.get("accrued_cost"))
+    if accrued is None:
+        accrued = ZERO
+    if accrued < ZERO:
+        raise ValueError("configured accrued cost must be nonnegative")
+
+    accumulated, summary, usage_status, usage_value, coverage, base = _evaluate_bucket(
+        events, unpriced_events, pricing=pricing
+    )
+    multiple = _multiple_payload(
+        usage_value=usage_value,
+        usage_status=usage_status,
+        accrued_cost=accrued,
+        summary=summary,
+        excluded_scope=accumulated["excluded_scope"],
+    )
+    collection = _collection_evidence(source_health, tool_keys=tool_keys)
     plan_rows = _plan_payload(plans)
     interval_rows = _interval_payload(active_intervals)
 
@@ -762,10 +742,7 @@ def assemble_group_valuation(
     else:
         usage_label = _money_str(usage_value)
 
-    association_basis = (
-        _get(group_map, "association_basis", "associationBasis")
-        or "configured_tool_association"
-    )
+    association_basis = group_map.get("association_basis") or "configured_tool_association"
 
     cost_formula_parts = []
     for plan in plan_rows:
@@ -863,29 +840,19 @@ def assemble_group_valuation(
         "plans": plan_rows,
         "activeIntervals": interval_rows,
         "configuredCostUsd": _money_str(accrued),
-        "usageValueUsd": _money_str(usage_value),
-        "usageValueStatus": usage_status,
+        **base,
         "usageValueLabel": usage_label,
         "usageValueBasis": explanation["referenceValue"]["basis"],
         "multiple": multiple["multiple"],
         "multipleBasis": multiple["multipleBasis"],
         "multipleReasonCode": multiple["multipleReasonCode"],
         "multipleReason": multiple["multipleReason"],
-        "pricingCoverage": coverage,
         "collectionEvidence": collection,
         "attribution": {
             "basis": association_basis,
             "label": "Configured tool association",
             "note": explanation["tools"]["note"],
         },
-        "events": summary.events,
-        "tokens": summary.measured_tokens,
-        "pricedTokens": summary.priced_tokens,
-        "unpricedTokens": summary.unpriced_tokens,
-        "toolBreakdown": [
-            {"toolKey": key, "tokens": tokens}
-            for key, tokens in sorted(accumulated["tool_tokens"].items())
-        ],
         "reportedChargesUsd": _money_str(summary.reported_charges)
         if summary.reported_charge_events
         else None,
@@ -900,25 +867,8 @@ def assemble_unassigned_summary(
     pricing: PricingEngine | None = None,
 ) -> dict:
     """Summarize usage outside any safe plan/group association."""
-    accumulated = _accumulate_events(
-        events=list(unassigned_events or []),
-        unpriced_events=list(unassigned_unpriced or []),
-        pricing=pricing,
-    )
-    summary: ValueSummary = accumulated["summary"]
-    excluded_total = (
-        accumulated["excluded_api_only"]
-        + accumulated["excluded_charge_only"]
-        + accumulated["excluded_scope"]
-    )
-    usage_status, usage_value = _usage_status(summary, excluded_total=excluded_total)
-    coverage = _pricing_coverage_payload(
-        summary=summary,
-        usage_status=usage_status,
-        unpriced_model_stats=accumulated["unpriced_model_stats"],
-        excluded_api_only=accumulated["excluded_api_only"],
-        excluded_charge_only=accumulated["excluded_charge_only"],
-        excluded_scope=accumulated["excluded_scope"],
+    accumulated, _, usage_status, usage_value, coverage, base = _evaluate_bucket(
+        unassigned_events, unassigned_unpriced, pricing=pricing
     )
     explanation = {
         "title": "Unassigned / no configured plan",
@@ -932,26 +882,15 @@ def assemble_unassigned_summary(
             "excluded": accumulated["exclusion_notes"],
         },
         "pricingCoverage": coverage,
-        "tools": [
-            {"toolKey": key, "tokens": tokens}
-            for key, tokens in sorted(accumulated["tool_tokens"].items())
-        ],
+        "tools": base["toolBreakdown"],
     }
     return {
-        "usageValueUsd": _money_str(usage_value),
-        "usageValueStatus": usage_status,
-        "events": summary.events,
-        "tokens": summary.measured_tokens,
-        "pricedTokens": summary.priced_tokens,
-        "unpricedTokens": summary.unpriced_tokens,
-        "toolBreakdown": explanation["tools"],
-        "pricingCoverage": coverage,
+        **base,
         "excludedApiOnlyEvents": accumulated["excluded_api_only"],
         "excludedChargeOnlyEvents": accumulated["excluded_charge_only"],
         "excludedScopeEvents": accumulated["excluded_scope"],
         "explanation": explanation,
     }
-
 
 def assemble_plans_value_report(
     period_key: str,
