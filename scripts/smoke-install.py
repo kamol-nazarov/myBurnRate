@@ -1,9 +1,11 @@
 """Disposable non-editable package smoke; never starts a provider scheduler."""
 
 import argparse
+import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -65,34 +67,68 @@ def main():
         python = (
             work / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         )
-        subprocess.run(
-            [str(python), "-m", "pip", "install", "--upgrade", "pip"], check=True
-        )
-        if args.private_source:
-            source = args.private_source.resolve()
-            subprocess.run(
-                [
-                    str(python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "-r",
-                    str(source / "requirements-spend.txt"),
-                ],
-                check=True,
-            )
-            env["PYTHONPATH"] = str(source)
-            env["SPEND_PRICING_PATH"] = str(source / "pricing")
+        uv = shutil.which("uv")
+        if uv:
+            if args.private_source:
+                source = args.private_source.resolve()
+                subprocess.run(
+                    [
+                        uv,
+                        "pip",
+                        "install",
+                        "--python",
+                        str(python),
+                        "-r",
+                        str(source / "requirements-spend.txt"),
+                    ],
+                    check=True,
+                )
+                env["PYTHONPATH"] = str(source)
+                env["SPEND_PRICING_PATH"] = str(source / "pricing")
+            else:
+                build_cmd = (
+                    [sys.executable, "-m", "build", "--wheel", "--outdir", str(work)]
+                    if importlib.util.find_spec("build") is not None
+                    else [uv, "build", "--wheel", "--out-dir", str(work)]
+                )
+                subprocess.run(build_cmd, cwd=ROOT, check=True)
+                (wheel,) = work.glob("*.whl")
+                subprocess.run(
+                    [uv, "pip", "install", "--python", str(python), str(wheel)],
+                    cwd=work,
+                    check=True,
+                )
         else:
             subprocess.run(
-                [sys.executable, "-m", "build", "--wheel", "--outdir", str(work)],
-                cwd=ROOT,
-                check=True,
+                [str(python), "-m", "pip", "install", "--upgrade", "pip"], check=True
             )
-            (wheel,) = work.glob("*.whl")
-            subprocess.run(
-                [str(python), "-m", "pip", "install", str(wheel)], cwd=work, check=True
-            )
+            if args.private_source:
+                source = args.private_source.resolve()
+                subprocess.run(
+                    [
+                        str(python),
+                        "-m",
+                        "pip",
+                        "install",
+                        "-r",
+                        str(source / "requirements-spend.txt"),
+                    ],
+                    check=True,
+                )
+                env["PYTHONPATH"] = str(source)
+                env["SPEND_PRICING_PATH"] = str(source / "pricing")
+            else:
+                subprocess.run(
+                    [sys.executable, "-m", "build", "--wheel", "--outdir", str(work)],
+                    cwd=ROOT,
+                    check=True,
+                )
+                (wheel,) = work.glob("*.whl")
+                subprocess.run(
+                    [str(python), "-m", "pip", "install", str(wheel)],
+                    cwd=work,
+                    check=True,
+                )
 
         def run(*arguments, check=True):
             return subprocess.run(
@@ -118,7 +154,7 @@ def main():
             "import uvicorn; from spend_app.api import create_app; app=create_app(enable_scheduler=False); "
             "server=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port="
             + str(port)
-            + ")); "
+            + ",timeout_graceful_shutdown=2,timeout_keep_alive=1)); "
             "app.add_api_route('/_smoke/stop',lambda:setattr(server,'should_exit',True),methods=['POST']); server.run()"
         )
         process = subprocess.Popen(
@@ -134,7 +170,10 @@ def main():
             base = f"http://127.0.0.1:{port}"
             for _ in range(100):
                 try:
-                    with opener.open(base + "/healthz", timeout=1) as response:
+                    with opener.open(
+                        Request(base + "/healthz", headers={"Connection": "close"}),
+                        timeout=1,
+                    ) as response:
                         assert response.status == 200
                     break
                 except OSError:
@@ -146,7 +185,11 @@ def main():
             # Web pages were removed: non-API paths return 404 JSON with REQ-404.
             for removed_path in ("/", "/hud", "/setup", "/auth", "/connections"):
                 try:
-                    opener.open(base + removed_path, timeout=5)
+                    with opener.open(
+                        Request(base + removed_path, headers={"Connection": "close"}),
+                        timeout=5,
+                    ):
+                        pass
                     raise AssertionError(f"Expected 404 for {removed_path}")
                 except HTTPError as exc:
                     assert exc.code == 404, (removed_path, exc.code)
@@ -160,7 +203,11 @@ def main():
             ).stdout.strip()
             assert int(desktop_html) > 10000
             try:
-                opener.open(base + "/api/spend", timeout=5)
+                with opener.open(
+                    Request(base + "/api/spend", headers={"Connection": "close"}),
+                    timeout=5,
+                ):
+                    pass
                 raise AssertionError(
                     "Expected anonymous local API access to be refused"
                 )
@@ -174,7 +221,7 @@ def main():
                 "from spend_app.local_access import key_path; "
                 "print(key_path(default_database_path()))",
             ).stdout.strip()
-            headers = local_api_headers(key_path)
+            headers = {**local_api_headers(key_path), "Connection": "close"}
             for endpoint in (
                 "/api/spend",
                 "/api/spend/summary?window=1d",
@@ -201,7 +248,12 @@ def main():
         finally:
             try:
                 with opener.open(
-                    Request(base + "/_smoke/stop", method="POST"), timeout=5
+                    Request(
+                        base + "/_smoke/stop",
+                        method="POST",
+                        headers={"Connection": "close"},
+                    ),
+                    timeout=5,
                 ):
                     pass
                 process.wait(timeout=20)

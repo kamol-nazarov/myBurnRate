@@ -124,7 +124,7 @@ document.querySelector('#native').addEventListener('load', async () => {
             self.wfile.write(body)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     try:
         html = _chrome_dump(f"http://127.0.0.1:{server.server_port}/", 800, tmp_path)
         report = _probe(html)

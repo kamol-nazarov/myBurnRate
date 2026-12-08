@@ -74,7 +74,7 @@ def partition(
 def weights_from_reports(reports: list[Path], files: list[str]) -> dict[str, float]:
     """Seconds per test file, summed over the test cases in the given JUnit reports."""
     by_module = {name[: -len(".py")].replace("/", "."): name for name in files}
-    totals: dict[str, float] = {}
+    totals: dict[str, float] = {name: 0.0 for name in files}
     for report in reports:
         for case in ET.parse(report).iter("testcase"):
             module = case.get("classname", "")

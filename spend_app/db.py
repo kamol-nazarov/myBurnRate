@@ -385,7 +385,10 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=30000")
-        connection.execute("PRAGMA journal_mode=WAL")
+        if not is_memory:
+            mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA cache_size=-2000")
@@ -816,13 +819,13 @@ def _run_health_probe(conn: sqlite3.Connection) -> bool:
 def _probe_database_corrupt(db_path: Path) -> bool:
     """Probe ``db_path`` for SQLite corruption, falling back to RW for WAL/hot-journal crash recovery."""
     try:
-        with connect_readonly(db_path, busy_timeout_ms=5000) as probe:
+        with connect_readonly(db_path, busy_timeout_ms=15000) as probe:
             return _run_health_probe(probe)
     except sqlite3.OperationalError as exc:
         if _is_readonly_recovery_error(db_path, exc):
-            conn = sqlite3.connect(db_path, timeout=5)
+            conn = sqlite3.connect(db_path, timeout=15)
             try:
-                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA busy_timeout=15000")
                 return _run_health_probe(conn)
             except sqlite3.DatabaseError as rw_exc:
                 if _is_sqlite_corruption_error(rw_exc):
@@ -1708,6 +1711,47 @@ def _once_meta_migration(path: Path, marker: str) -> Iterator[sqlite3.Connection
         yield connection
 
 
+def _apply_usage_cache_revisions(connection: sqlite3.Connection) -> None:
+    marker = "cache.usage-revisions.v1"
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS usage_cache_revisions ("
+        "bucket INTEGER PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
+    )
+
+    def touch(reference: str, condition: str) -> str:
+        return (
+            "INSERT INTO usage_cache_revisions(bucket, revision) "
+            f"SELECT {_usage_cache_bucket_sql(reference)}, 1 WHERE {condition} "
+            "ON CONFLICT(bucket) DO UPDATE SET revision=usage_cache_revisions.revision+1;"
+        )
+
+    for table in ("usage_events", "unpriced_usage_events"):
+        for action, reference in (("INSERT", "NEW"), ("DELETE", "OLD")):
+            connection.execute(
+                f"CREATE TRIGGER IF NOT EXISTS cache_{table}_{action.lower()} "
+                f"AFTER {action} ON {table} "
+                f"BEGIN {touch(reference, reference + '.occurred_epoch_us IS NOT NULL')} END"
+            )
+        new_bucket = _usage_cache_bucket_sql("NEW")
+        old_bucket = _usage_cache_bucket_sql("OLD")
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS cache_{table}_update AFTER UPDATE ON {table} "
+            f"BEGIN {touch('OLD', 'OLD.occurred_epoch_us IS NOT NULL')} "
+            + touch(
+                "NEW",
+                "NEW.occurred_epoch_us IS NOT NULL AND "
+                f"(OLD.occurred_epoch_us IS NULL OR ({new_bucket}) != ({old_bucket}))",
+            )
+            + " END"
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO usage_cache_revisions(bucket, revision) "
+            f"SELECT {_usage_cache_bucket_sql('')}, 1 FROM {table} "
+            "WHERE occurred_epoch_us IS NOT NULL GROUP BY 1"
+        )
+    connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (marker,))
+
+
 def ensure_usage_cache_revisions(path: Path) -> None:
     """Track changed usage hours independently of the compacted sync journal.
 
@@ -1719,43 +1763,7 @@ def ensure_usage_cache_revisions(path: Path) -> None:
     with _once_meta_migration(path, marker) as connection:
         if connection is None:
             return
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS usage_cache_revisions ("
-            "bucket INTEGER PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
-        )
-
-        def touch(reference: str, condition: str) -> str:
-            return (
-                "INSERT INTO usage_cache_revisions(bucket, revision) "
-                f"SELECT {_usage_cache_bucket_sql(reference)}, 1 WHERE {condition} "
-                "ON CONFLICT(bucket) DO UPDATE SET revision=usage_cache_revisions.revision+1;"
-            )
-
-        for table in ("usage_events", "unpriced_usage_events"):
-            for action, reference in (("INSERT", "NEW"), ("DELETE", "OLD")):
-                connection.execute(
-                    f"CREATE TRIGGER IF NOT EXISTS cache_{table}_{action.lower()} "
-                    f"AFTER {action} ON {table} "
-                    f"BEGIN {touch(reference, reference + '.occurred_epoch_us IS NOT NULL')} END"
-                )
-            new_bucket = _usage_cache_bucket_sql("NEW")
-            old_bucket = _usage_cache_bucket_sql("OLD")
-            connection.execute(
-                f"CREATE TRIGGER IF NOT EXISTS cache_{table}_update AFTER UPDATE ON {table} "
-                f"BEGIN {touch('OLD', 'OLD.occurred_epoch_us IS NOT NULL')} "
-                + touch(
-                    "NEW",
-                    "NEW.occurred_epoch_us IS NOT NULL AND "
-                    f"(OLD.occurred_epoch_us IS NULL OR ({new_bucket}) != ({old_bucket}))",
-                )
-                + " END"
-            )
-            connection.execute(
-                "INSERT OR IGNORE INTO usage_cache_revisions(bucket, revision) "
-                f"SELECT {_usage_cache_bucket_sql('')}, 1 FROM {table} "
-                "WHERE occurred_epoch_us IS NOT NULL GROUP BY 1"
-            )
-        connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (marker,))
+        _apply_usage_cache_revisions(connection)
 
 
 def has_usage_cache_revisions(connection: sqlite3.Connection) -> bool:
@@ -2044,9 +2052,78 @@ def _present_init_markers(path: Path) -> set[str]:
         return set()
 
 
+# Keep in lockstep with _initialize_steps(): every schema object, trigger,
+# index, and app_meta marker added to the full initialization path must be
+# mirrored here (enforced by tests_spend/test_fresh_init_equivalence.py).
+def _initialize_fresh_steps_in_one_tx(path: Path) -> bool:
+    from spend_app import auth_model, profile_store
+    from spend_app.provider_cost_sync import apply_provider_cost_journal_on_connection
+
+    db_path = Path(path)
+    with connect(db_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        busy = connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM usage_events) "
+            "OR EXISTS(SELECT 1 FROM unpriced_usage_events) "
+            "OR EXISTS(SELECT 1 FROM ingest_runs) "
+            "OR EXISTS(SELECT 1 FROM provider_cost_buckets) "
+            "OR EXISTS(SELECT 1 FROM quotas) "
+            "OR EXISTS(SELECT 1 FROM app_meta WHERE key IN ("
+            "'connections.v1','connections.v2','machines.v1','accounts.v1','app_setup.v1','burnrate.connections.v1'"
+            "))"
+        ).fetchone()[0]
+        if busy:
+            return False
+        schema = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='quotas'"
+        ).fetchone()
+        if schema is None or "UNIQUE(provider_key, limit_key, polled_at, source)" not in schema[0]:
+            return False
+        _apply_usage_change_journal(connection, seed=False)
+        apply_provider_cost_journal_on_connection(connection)
+        _apply_usage_cache_revisions(connection)
+        _apply_sync_storage(connection)
+        connection.execute(USAGE_KEYS_SQL.strip().rstrip(";"))
+        auth_model.apply_fresh_schema_on_connection(connection)
+        profile_store.ensure_migrated(connection)
+        now_stamp = utc_now()
+        zero_repair = json.dumps({"removedEvents": 0, "at": now_stamp})
+        ingest_ok = json.dumps({"updatedRows": 0, "at": now_stamp})
+        connection.executemany(
+            "INSERT OR IGNORE INTO app_meta(key, value) VALUES(?, ?)",
+            (
+                ("quotas.origin_uniqueness.v1", "1"),
+                ("quotas.observed_at.v1", "1"),
+                (RETIRED_USAGE_KEY, zero_repair),
+                (GROK_DEDUPE_KEY, zero_repair),
+                (MUSE_ROLLUP_CLEANUP_KEY, zero_repair),
+                (ORGANIZATION_TWIN_REPAIR_KEY, zero_repair),
+                (INGEST_ERROR_REDACT_KEY, ingest_ok),
+                ("sync.activity_tool_labels.v1", "1"),
+            ),
+        )
+    resolved = str(db_path.resolve())
+    with _USAGE_KEYS_LOCK:
+        _USAGE_KEYS_READY.add(resolved)
+    with _RETIRED_USAGE_LOCK:
+        _RETIRED_USAGE_CHECKED.add(resolved)
+    with _GROK_DEDUPE_LOCK:
+        _GROK_DEDUPE_CHECKED.add(resolved)
+    with _MUSE_ROLLUP_LOCK:
+        _MUSE_ROLLUP_CHECKED.add(resolved)
+    with _ORGANIZATION_TWIN_LOCK:
+        _ORGANIZATION_TWIN_CHECKED.add(resolved)
+    return True
+
+
 def _initialize_steps(path: Path) -> None:
     from spend_app.subscription_schema import upgrade_database
+    is_memory = str(path) == ":memory:"
+    db_path = Path(path)
+    was_absent = not is_memory and (not db_path.exists() or db_path.stat().st_size == 0)
     upgrade_database(path, _initialize_base)
+    if was_absent and _initialize_fresh_steps_in_one_tx(path):
+        return
     done = _present_init_markers(path)
     if "quotas.origin_uniqueness.v1" not in done:
         ensure_quota_origin_uniqueness(path)
@@ -2128,48 +2205,53 @@ def initialize(path: Path) -> None:
             _RECOVERY_CHECKED.add(resolved)
 
 
-def ensure_sync_storage(path: Path) -> None:
-    """Age sync receipts and keep corrupt stored amounts eligible for repricing."""
+def _apply_sync_storage(connection: sqlite3.Connection) -> None:
     from spend_app.organization import PROVIDER_COST_ID_SQL
 
+    marker = "sync.safe_storage.v1"
+    for table in ("sync_usage_receipts", "sync_usage_conflicts"):
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        if "received_at" not in columns:
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0"
+            )
+        connection.execute(f"UPDATE {table} SET received_at=unixepoch() WHERE received_at=0")
+        connection.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{table}_received ON {table}(machine_id, received_at, mark)"
+        )
+    connection.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_provider_cost_buckets_identity "
+        f"ON provider_cost_buckets(({PROVIDER_COST_ID_SQL})) WHERE organization_scope IS NOT NULL"
+    )
+    invalid_price = (
+        "(typeof(computed_cost_usd) NOT IN ('integer','real') "
+        "OR abs(computed_cost_usd) > 1.7976931348623157e308)"
+    )
+    event_fields = (
+        "source,tool_key,model_key,occurred_at,session_id,project,input_tokens,cached_input_tokens,"
+        "cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,raw_id,ingested_at,"
+        "admin_request_count,admin_context_window,organization_scope,occurred_epoch_us,grok_turn_elapsed_ms"
+    )
+    connection.execute(
+        f"INSERT OR IGNORE INTO unpriced_usage_events({event_fields},telemetry_complete,unclassified_tokens,cost_usd) "
+        f"SELECT {event_fields},1,0,cost_usd FROM usage_events WHERE {invalid_price}"
+    )
+    connection.execute(f"DELETE FROM usage_events WHERE {invalid_price}")
+    for table in ("usage_events", "unpriced_usage_events"):
+        connection.execute(
+            f"UPDATE {table} SET cost_usd=NULL WHERE cost_usd IS NOT NULL AND "
+            "(typeof(cost_usd) NOT IN ('integer','real') OR abs(cost_usd) > 1.7976931348623157e308)"
+        )
+    connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (marker,))
+
+
+def ensure_sync_storage(path: Path) -> None:
+    """Age sync receipts and keep corrupt stored amounts eligible for repricing."""
     marker = "sync.safe_storage.v1"
     with _once_meta_migration(path, marker) as connection:
         if connection is None:
             return
-        for table in ("sync_usage_receipts", "sync_usage_conflicts"):
-            columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-            if "received_at" not in columns:
-                connection.execute(
-                    f"ALTER TABLE {table} ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0"
-                )
-            connection.execute(f"UPDATE {table} SET received_at=unixepoch() WHERE received_at=0")
-            connection.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_{table}_received ON {table}(machine_id, received_at, mark)"
-            )
-        connection.execute(
-            f"CREATE INDEX IF NOT EXISTS idx_provider_cost_buckets_identity "
-            f"ON provider_cost_buckets(({PROVIDER_COST_ID_SQL})) WHERE organization_scope IS NOT NULL"
-        )
-        invalid_price = (
-            "(typeof(computed_cost_usd) NOT IN ('integer','real') "
-            "OR abs(computed_cost_usd) > 1.7976931348623157e308)"
-        )
-        event_fields = (
-            "source,tool_key,model_key,occurred_at,session_id,project,input_tokens,cached_input_tokens,"
-            "cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,raw_id,ingested_at,"
-            "admin_request_count,admin_context_window,organization_scope,occurred_epoch_us,grok_turn_elapsed_ms"
-        )
-        connection.execute(
-            f"INSERT OR IGNORE INTO unpriced_usage_events({event_fields},telemetry_complete,unclassified_tokens,cost_usd) "
-            f"SELECT {event_fields},1,0,cost_usd FROM usage_events WHERE {invalid_price}"
-        )
-        connection.execute(f"DELETE FROM usage_events WHERE {invalid_price}")
-        for table in ("usage_events", "unpriced_usage_events"):
-            connection.execute(
-                f"UPDATE {table} SET cost_usd=NULL WHERE cost_usd IS NOT NULL AND "
-                "(typeof(cost_usd) NOT IN ('integer','real') OR abs(cost_usd) > 1.7976931348623157e308)"
-            )
-        connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (marker,))
+        _apply_sync_storage(connection)
 
 
 def ensure_quota_origin_uniqueness(path: Path) -> None:
@@ -2236,66 +2318,72 @@ def ensure_usage_change_journal(path: Path) -> None:
         if migrated():
             return
         seed = not connection.execute("SELECT 1 FROM app_meta WHERE key=?", (v1,)).fetchone()
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS usage_changes ("
-            "seq INTEGER PRIMARY KEY AUTOINCREMENT, raw_id TEXT NOT NULL)"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS usage_change_marks ("
-            "seq INTEGER PRIMARY KEY, raw_id TEXT NOT NULL, mark TEXT NOT NULL, "
-            "legacy INTEGER NOT NULL DEFAULT 0)"
-        )
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(usage_change_marks)")}
-        if "legacy" not in columns:
-            connection.execute("ALTER TABLE usage_change_marks ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0")
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_usage_change_marks_raw ON usage_change_marks(raw_id, seq)"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS sync_usage_receipts ("
-            "machine_id TEXT NOT NULL, mark BLOB NOT NULL, PRIMARY KEY(machine_id, mark)) WITHOUT ROWID"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS sync_usage_conflicts ("
-            "machine_id TEXT NOT NULL, mark BLOB NOT NULL, raw_id TEXT NOT NULL, change TEXT NOT NULL, "
-            "PRIMARY KEY(machine_id,mark)) WITHOUT ROWID"
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sync_usage_conflicts_raw ON sync_usage_conflicts(machine_id,raw_id)"
-        )
-        if seed:
-            connection.execute("DELETE FROM usage_change_marks")
-        connection.execute(
-            "INSERT OR IGNORE INTO usage_change_marks(seq,raw_id,mark,legacy) "
-            "SELECT seq,raw_id,lower(hex(randomblob(16))),1 FROM usage_changes"
-        )
-        connection.execute(
-            "CREATE TRIGGER IF NOT EXISTS journal_usage_changes_checkpoint AFTER INSERT ON usage_changes "
-            "BEGIN INSERT INTO usage_change_marks(seq,raw_id,mark) "
-            "VALUES(NEW.seq,NEW.raw_id,lower(hex(randomblob(16)))); END"
-        )
-        for table in ("usage_events", "unpriced_usage_events"):
-            for action, reference in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
-                connection.execute(
-                    f"CREATE TRIGGER IF NOT EXISTS journal_{table}_{action.lower()} "
-                    f"AFTER {action} ON {table} WHEN {reference}.raw_id NOT LIKE 'm:%' "
-                    f"BEGIN INSERT INTO usage_changes(raw_id) VALUES({reference}.raw_id); END"
-                )
+        _apply_usage_change_journal(connection, seed=seed)
+
+
+def _apply_usage_change_journal(connection: sqlite3.Connection, *, seed: bool) -> None:
+    v1 = "usage_changes.initialized.v1"
+    marker = "usage_changes.checkpoints.v2"
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS usage_changes ("
+        "seq INTEGER PRIMARY KEY AUTOINCREMENT, raw_id TEXT NOT NULL)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS usage_change_marks ("
+        "seq INTEGER PRIMARY KEY, raw_id TEXT NOT NULL, mark TEXT NOT NULL, "
+        "legacy INTEGER NOT NULL DEFAULT 0)"
+    )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(usage_change_marks)")}
+    if "legacy" not in columns:
+        connection.execute("ALTER TABLE usage_change_marks ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_usage_change_marks_raw ON usage_change_marks(raw_id, seq)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS sync_usage_receipts ("
+        "machine_id TEXT NOT NULL, mark BLOB NOT NULL, PRIMARY KEY(machine_id, mark)) WITHOUT ROWID"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS sync_usage_conflicts ("
+        "machine_id TEXT NOT NULL, mark BLOB NOT NULL, raw_id TEXT NOT NULL, change TEXT NOT NULL, "
+        "PRIMARY KEY(machine_id,mark)) WITHOUT ROWID"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sync_usage_conflicts_raw ON sync_usage_conflicts(machine_id,raw_id)"
+    )
+    if seed:
+        connection.execute("DELETE FROM usage_change_marks")
+    connection.execute(
+        "INSERT OR IGNORE INTO usage_change_marks(seq,raw_id,mark,legacy) "
+        "SELECT seq,raw_id,lower(hex(randomblob(16))),1 FROM usage_changes"
+    )
+    connection.execute(
+        "CREATE TRIGGER IF NOT EXISTS journal_usage_changes_checkpoint AFTER INSERT ON usage_changes "
+        "BEGIN INSERT INTO usage_change_marks(seq,raw_id,mark) "
+        "VALUES(NEW.seq,NEW.raw_id,lower(hex(randomblob(16)))); END"
+    )
+    for table in ("usage_events", "unpriced_usage_events"):
+        for action, reference in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
             connection.execute(
-                f"CREATE TRIGGER IF NOT EXISTS journal_{table}_rename AFTER UPDATE OF raw_id ON {table} "
-                "WHEN OLD.raw_id != NEW.raw_id AND OLD.raw_id NOT LIKE 'm:%' "
-                "BEGIN INSERT INTO usage_changes(raw_id) VALUES(OLD.raw_id); END"
+                f"CREATE TRIGGER IF NOT EXISTS journal_{table}_{action.lower()} "
+                f"AFTER {action} ON {table} WHEN {reference}.raw_id NOT LIKE 'm:%' "
+                f"BEGIN INSERT INTO usage_changes(raw_id) VALUES({reference}.raw_id); END"
             )
-            if seed:
-                connection.execute(
-                    f"INSERT INTO usage_changes(raw_id) SELECT raw_id FROM {table} "
-                    "WHERE raw_id NOT LIKE 'm:%' ORDER BY id"
-                )
-        if seed:
-            connection.execute("UPDATE usage_change_marks SET legacy=1")
-        connection.executemany(
-            "INSERT OR IGNORE INTO app_meta(key,value) VALUES(?, '1')", ((v1,), (marker,))
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS journal_{table}_rename AFTER UPDATE OF raw_id ON {table} "
+            "WHEN OLD.raw_id != NEW.raw_id AND OLD.raw_id NOT LIKE 'm:%' "
+            "BEGIN INSERT INTO usage_changes(raw_id) VALUES(OLD.raw_id); END"
         )
+        if seed:
+            connection.execute(
+                f"INSERT INTO usage_changes(raw_id) SELECT raw_id FROM {table} "
+                "WHERE raw_id NOT LIKE 'm:%' ORDER BY id"
+            )
+    if seed:
+        connection.execute("UPDATE usage_change_marks SET legacy=1")
+    connection.executemany(
+        "INSERT OR IGNORE INTO app_meta(key,value) VALUES(?, '1')", ((v1,), (marker,))
+    )
 
 
 # Event identity and alias records (one or more per usage event) live in their

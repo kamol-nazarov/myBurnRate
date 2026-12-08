@@ -156,9 +156,9 @@ def upgrade_database(path: Path, initialize_base):
                 if not path.is_file():
                     raise FileNotFoundError(path) from exc
                 rw_uri = path.resolve().as_uri() + "?mode=rw"
-                rw_conn = sqlite3.connect(rw_uri, uri=True, timeout=5)
+                rw_conn = sqlite3.connect(rw_uri, uri=True, timeout=15)
             try:
-                rw_conn.execute("PRAGMA busy_timeout=5000")
+                rw_conn.execute("PRAGMA busy_timeout=15000")
                 (
                     version,
                     unknown_version,

@@ -124,6 +124,26 @@ def _ensure_session_binding_schema(connection):
     connection.commit()
 
 
+def apply_fresh_schema_on_connection(connection):
+    """Create auth_model tables, triggers, indexes, and marker on an open BEGIN IMMEDIATE connection."""
+    for sql in (
+        "CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "actor_type TEXT NOT NULL, actor_id TEXT, action TEXT NOT NULL, target TEXT NOT NULL, "
+        "outcome TEXT NOT NULL, timestamp TEXT NOT NULL, source TEXT)",
+        "CREATE TRIGGER IF NOT EXISTS admin_audit_no_update BEFORE UPDATE ON admin_audit "
+        "BEGIN SELECT RAISE(ABORT, 'admin audit is append-only'); END",
+        "CREATE TRIGGER IF NOT EXISTS admin_audit_no_delete BEFORE DELETE ON admin_audit "
+        "BEGIN SELECT RAISE(ABORT, 'admin audit is append-only'); END",
+        "CREATE TABLE IF NOT EXISTS owner_sessions (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, "
+        "role TEXT NOT NULL, token_hash TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "last_used_at TEXT, expires_at TEXT NOT NULL, revoked_at TEXT, device_label TEXT NOT NULL, "
+        "machine_id TEXT, auth_time TEXT, password_authenticated INTEGER NOT NULL DEFAULT 0)",
+        "CREATE INDEX IF NOT EXISTS owner_sessions_machine ON owner_sessions(machine_id)",
+    ):
+        connection.execute(sql)
+    connection.execute("INSERT OR IGNORE INTO app_meta(key,value) VALUES(?,?)", (MARKER, stamp()))
+
+
 def ensure_schema(path):
     with connect(path) as connection:
         # admin_audit and append-only triggers must be ensured unconditionally so

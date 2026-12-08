@@ -80,6 +80,8 @@ def test_grok_and_claude_collectors_fall_through_immediately_while_paused(monkey
 
 def test_external_quota_endpoints_are_called_at_most_once_per_cache_window(tmp_path: Path, monkeypatch) -> None:
     limits._CACHE.clear()
+    clock = {"now": 5000.0}
+    monkeypatch.setattr("spend_app.limits.time.monotonic", lambda: clock["now"])
     counts = {"claude": 0, "zai": 0, "codex": 0}
 
     def counting(name, payload):

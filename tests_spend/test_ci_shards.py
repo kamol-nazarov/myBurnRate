@@ -250,3 +250,8 @@ def test_every_job_skips_on_a_draft(workflow: str) -> None:
     for name, job in _workflow(workflow)["jobs"].items():
         guard = job.get("if")
         assert guard in (NOT_A_DRAFT, f"always() && {NOT_A_DRAFT}"), name
+
+
+def test_every_test_file_has_a_recorded_weight() -> None:
+    missing = sorted(set(shard_tests.test_files()) - set(shard_tests.load_weights()))
+    assert not missing, f"add weights to shard_weights.json for: {missing}"
