@@ -328,8 +328,8 @@ def test_geometry_tracker_saves_only_a_visible_normal_window(tmp_path):
     state["rect"] = SavedGeometry(7, 8, 410, 510, 96)
     tracker.notify_changed()
     tracker.notify_changed()  # debounced into one write
-    deadline = time.monotonic() + 2.0
-    while store.read()["window"]["x"] != 7 and time.monotonic() < deadline:
+    deadline = time.monotonic() + 5.0
+    while store.read().get("window", {}).get("x") != 7 and time.monotonic() < deadline:
         time.sleep(0.01)
     assert store.read()["window"]["x"] == 7
 

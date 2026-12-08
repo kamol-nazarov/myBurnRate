@@ -538,6 +538,7 @@ def test_run_webview_sets_up_the_log_for_real_runs_only(monkeypatch, tmp_path):
     import sys
     import types
 
+    monkeypatch.setenv("BURNRATE_DATA_ROOT", str(tmp_path / "data"))
     seen = []
     monkeypatch.setattr(ww, "configure_desktop_logging", lambda *a, **k: seen.append(1))
     monkeypatch.setattr(ww, "_focus_existing_window", lambda title: False)

@@ -126,6 +126,7 @@ def test_benchmark_uses_authorized_json_api(tmp_path):
             "COMSPEC",
             "ProgramFiles",
             "USERPROFILE",
+            "LOCALAPPDATA",
         )
         if name in os.environ
     }
@@ -133,7 +134,7 @@ def test_benchmark_uses_authorized_json_api(tmp_path):
     fixture_env["PSModulePath"] = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
     fixture_env["BURNRATE_DATA_ROOT"] = str(tmp_path)
     with FastThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
-        serving = Thread(target=server.serve_forever, daemon=True)
+        serving = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         serving.start()
         try:
             result = subprocess.run(
