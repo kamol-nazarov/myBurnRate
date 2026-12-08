@@ -29,7 +29,14 @@ from spend_app.pricing import PricingEngine
 from spend_app.timeutil import epoch_micros, iso_utc
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE_ROOT = Path(r"C:\Dev\_work\worktrees\simplify-baseline")
+# A checkout of 7c90b0d (the milestone baseline): BURNRATE_BASELINE_ROOT, or a sibling worktree
+# named simplify-baseline. Without one, the whole-endpoint comparison is skipped, never run
+# against the current code by mistake.
+BASELINE_ROOT = Path(os.environ.get("BURNRATE_BASELINE_ROOT") or ROOT.parent / "simplify-baseline")
+requires_baseline = pytest.mark.skipif(
+    not (BASELINE_ROOT / "spend_app" / "aggregate.py").is_file(),
+    reason="needs a 7c90b0d checkout; set BURNRATE_BASELINE_ROOT",
+)
 
 BASE_TIME = datetime(2026, 11, 10, 0, 0, 0, tzinfo=UTC)
 TOOLS = ("codex", "claude-code", "opencode", "grok", "antigravity")
@@ -780,11 +787,16 @@ import json, sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, r"C:\\Dev\\_work\\worktrees\\simplify-baseline")
+baseline = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(baseline))
 from spend_app import aggregate
 from spend_app.pricing import PricingEngine
 
-pricing = PricingEngine.load(Path(r"C:\\Dev\\_work\\worktrees\\simplify-baseline") / "pricing").snapshot_engine()
+# Refuse to compare against anything but the baseline: the import must come from that checkout,
+# and it must predate _enriched_usage.
+assert Path(aggregate.__file__).resolve().is_relative_to(baseline), aggregate.__file__
+assert not hasattr(aggregate, "_enriched_usage"), "baseline checkout already has _enriched_usage"
+pricing = PricingEngine.load(baseline / "pricing").snapshot_engine()
 
 for line in sys.stdin:
     req = json.loads(line)
@@ -829,7 +841,7 @@ for line in sys.stdin:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     return subprocess.Popen(
-        [sys.executable, "-c", worker_code],
+        [sys.executable, "-c", worker_code, str(BASELINE_ROOT)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -849,6 +861,7 @@ def _call_baseline(proc: subprocess.Popen, req: dict) -> str:
     return line.rstrip("\r\n")
 
 
+@requires_baseline
 def test_whole_endpoints_match_baseline_interleaved_with_writes(
     tmp_path: Path,
     pricing_engine: PricingEngine,
