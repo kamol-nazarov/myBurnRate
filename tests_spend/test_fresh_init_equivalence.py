@@ -83,3 +83,24 @@ def test_fresh_fast_init_matches_full_step_by_step_init(tmp_path: Path, monkeypa
     assert fast_objects == full_objects
     assert list(fast_meta) == list(full_meta)
     assert fast_meta == full_meta
+
+
+def test_fast_init_steps_aside_when_another_initializer_already_ran_a_step(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Two processes initialize one new file, e.g. the desktop and its tracker at first launch.
+    # A created the file (so it takes the fast path); B saw an existing file and has committed
+    # one ordinary step. A must finish the ordinary way, not collide on B's marker.
+    from spend_app.provider_cost_sync import ensure_provider_cost_journal
+    from spend_app.subscription_schema import upgrade_database
+
+    racing_db = tmp_path / "racing.db"
+    full_db = tmp_path / "full.db"
+    upgrade_database(racing_db, db._initialize_base)  # A: the new file's base schema
+    ensure_provider_cost_journal(racing_db)  # B: one ordinary step, committed
+    assert db._initialize_fresh_steps_in_one_tx(racing_db) is False  # A steps aside
+    db.initialize(racing_db)
+
+    monkeypatch.setattr(db, "_initialize_fresh_steps_in_one_tx", lambda _path: False)
+    db.initialize(full_db)
+    assert _snapshot(racing_db) == _snapshot(full_db)

@@ -2060,8 +2060,12 @@ def _initialize_fresh_steps_in_one_tx(path: Path) -> bool:
     from spend_app.provider_cost_sync import apply_provider_cost_journal_on_connection
 
     db_path = Path(path)
+    markers = ",".join("?" for _ in _INITIALIZE_ONCE_MARKERS)
     with connect(db_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
+        # Another process may have opened the same new file and started the ordinary steps,
+        # each of which commits its own marker. If any has, finish the ordinary way: the steps
+        # below insert those markers and would collide.
         busy = connection.execute(
             "SELECT EXISTS(SELECT 1 FROM usage_events) "
             "OR EXISTS(SELECT 1 FROM unpriced_usage_events) "
@@ -2070,7 +2074,8 @@ def _initialize_fresh_steps_in_one_tx(path: Path) -> bool:
             "OR EXISTS(SELECT 1 FROM quotas) "
             "OR EXISTS(SELECT 1 FROM app_meta WHERE key IN ("
             "'connections.v1','connections.v2','machines.v1','accounts.v1','app_setup.v1','burnrate.connections.v1'"
-            "))"
+            f")) OR EXISTS(SELECT 1 FROM app_meta WHERE key IN ({markers}))",
+            _INITIALIZE_ONCE_MARKERS,
         ).fetchone()[0]
         if busy:
             return False
