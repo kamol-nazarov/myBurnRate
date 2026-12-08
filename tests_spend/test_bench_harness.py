@@ -1,0 +1,701 @@
+"""Fast determinism and helper tests for the external benchmark harness (bench/)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from bench import run as bench_run
+from bench.fixtures import (
+    ANCHOR_UTC,
+    BATCH_EVENTS,
+    BATCH_PROVIDER_COUNTS,
+    DAYS_SPAN,
+    LARGE_HISTORY_EVENTS,
+    LOCAL_PROVIDER_WEIGHTS,
+    PROVIDER_MODELS,
+    SEED,
+    _allocate_counts,
+    build_history_db,
+    build_isolated_env,
+    write_empty_sources,
+    write_local_sources,
+    write_new_batch,
+)
+from bench.run import (
+    DASHBOARD_ENDPOINTS,
+    DASHBOARD_MIX_SEQUENCE,
+    MIX_COUNT,
+    STANDING_BACKGROUND_PROCESS_NAMES,
+    BudgetExceededError,
+    LoadContendedError,
+    LoadGuard,
+    _aggregate_collection_reps,
+    _aggregate_dashboard_reps,
+    _descendants_of,
+    _is_live_burnrate_cmdline,
+    _project_10h_from_h,
+    _read_collection_verification,
+    build_mix_sequence,
+    main,
+    parse_args,
+    percentile,
+    run_single,
+    summarize_latencies,
+    summarize_samples,
+)
+
+
+def _tree_digest(root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        rel = path.relative_to(root).as_posix()
+        if path.suffix in {".db", ".sqlite"}:
+            with closing(sqlite3.connect(path)) as conn:
+                dump = "\n".join(conn.iterdump()).encode("utf-8")
+            out[rel] = hashlib.sha256(dump).hexdigest()
+        else:
+            out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
+def test_write_new_batch_is_deterministic_and_complete(tmp_path):
+    h1, a1 = tmp_path / "r1" / "home", tmp_path / "r1" / "ag"
+    h2, a2 = tmp_path / "r2" / "home", tmp_path / "r2" / "ag"
+
+    meta1 = write_new_batch(h1, a1)
+    meta2 = write_new_batch(h2, a2)
+
+    assert meta1 == meta2
+    assert meta1["totalEvents"] == BATCH_EVENTS == sum(BATCH_PROVIDER_COUNTS.values())
+    assert set(meta1["providers"].keys()) == set(PROVIDER_MODELS.keys())
+    for prov, expected in BATCH_PROVIDER_COUNTS.items():
+        assert meta1["providers"][prov]["events"] == expected
+    assert meta1["unpricedExpected"] > 0
+    assert meta1["pricedExpected"] > 0
+
+    assert _tree_digest(h1) == _tree_digest(h2)
+    assert _tree_digest(a1) == _tree_digest(a2)
+
+
+def test_write_local_sources_covers_all_models_and_400_day_span(tmp_path):
+    counts = _allocate_counts(4_000, LOCAL_PROVIDER_WEIGHTS)
+    assert sum(counts.values()) == 4_000
+    assert sum(_allocate_counts(LARGE_HISTORY_EVENTS, LOCAL_PROVIDER_WEIGHTS).values()) == LARGE_HISTORY_EVENTS
+
+    meta = write_local_sources(
+        tmp_path / "home",
+        tmp_path / "ag",
+        counts,
+        seed=SEED,
+        start_utc=ANCHOR_UTC - timedelta(days=DAYS_SPAN),
+        end_utc=ANCHOR_UTC,
+        tag="small",
+        weighted_recent=True,
+    )
+    assert meta["totalEvents"] == 4_000
+    assert meta["distinctModels"] >= 40
+    assert meta["pricedExpected"] > 0
+    assert meta["unpricedExpected"] > 0
+
+
+def test_build_history_db_smoke_uses_app_ingest_and_sync_without_cache(tmp_path):
+    target_db = tmp_path / "mini_history.db"
+    meta = build_history_db(target_db, 400, ag_stage_dir=tmp_path / "ag_stage")
+
+    assert target_db.is_file()
+    assert meta["storedTotal"] == 400
+    assert meta["storedPriced"] + meta["storedUnpriced"] == 400
+    assert meta["storedPriced"] > 0
+    assert meta["storedUnpriced"] > 0
+    assert meta["computers"] == 3
+    assert meta["distinctModels"] >= 40
+
+
+def test_build_isolated_env_and_empty_sources(tmp_path):
+    home = tmp_path / "h"
+    data = tmp_path / "d"
+    ag = tmp_path / "ag"
+    env = build_isolated_env(home, data)
+    assert env["HOME"] == str(home)
+    assert env["USERPROFILE"] == str(home)
+    assert env["LOCALAPPDATA"] == str(home / "AppData" / "Local")
+    assert env["BURNRATE_DATA_ROOT"] == str(data)
+    assert env["SPEND_DATABASE_PATH"] == str(data / "spend.db")
+    assert "BURNRATE_HUB_URL" not in env
+    assert "GROK_HOME" not in env
+
+    write_empty_sources(home, ag)
+    assert (home / ".claude" / "projects").is_dir()
+    assert (home / ".codex" / "sessions").is_dir()
+    assert (home / ".local" / "share" / "opencode" / "opencode.db").is_file()
+    assert (ag / "sessions" / "keepalive.jsonl").is_file()
+
+
+def test_dashboard_mix_weights_and_determinism():
+    assert sum(int(spec["weight"]) for spec in DASHBOARD_ENDPOINTS.values()) == MIX_COUNT
+    seq1 = build_mix_sequence()
+    seq2 = build_mix_sequence()
+    assert seq1 == seq2 == list(DASHBOARD_MIX_SEQUENCE)
+    assert len(seq1) == 200
+    for name, spec in DASHBOARD_ENDPOINTS.items():
+        assert seq1.count(name) == spec["weight"]
+    windows = {
+        spec["params"].get("window")
+        for spec in DASHBOARD_ENDPOINTS.values()
+        if spec["path"] == "/api/spend/summary"
+    }
+    assert windows == {"1d", "7d", "30d", "all"}
+
+
+def test_stats_projection_and_cli_parsing():
+    assert percentile([10.0, 20.0, 30.0, 40.0], 50.0) == 25.0
+    assert percentile([10.0, 20.0, 30.0, 40.0], 95.0) == 38.5
+    s = summarize_samples([10.0, 10.5, 11.0, 10.2, 10.4, 10.6, 10.8])
+    assert s["count"] == 7
+    assert s["median"] == 10.5
+    assert s["spreadPct"] is not None and s["spreadPct"] < 10.0
+
+    lat = summarize_latencies([1.0, 2.0, 3.0, 4.0])
+    assert lat == {"count": 4, "p50": 2.5, "p95": 3.85, "min": 1.0, "max": 4.0}
+
+    h_agg = _aggregate_collection_reps(
+        [
+            {
+                "capped": False,
+                "wallSeconds": 20.0,
+                "ingestPassSeconds": 17.0,
+                "slowest": [["traycer_local", 9.0], ["claude_local", 2.0]],
+                "perCollector": {
+                    "traycer_local": {"seconds": 0.4, "eventsWritten": 450, "status": "success"},
+                    "claude_local": {"seconds": 2.0, "eventsWritten": 1000, "status": "success"},
+                },
+            }
+        ],
+        105_000,
+    )
+    assert h_agg["slowestCollectorSeconds"]["traycer_local"]["median"] == 9.0
+    proj = _project_10h_from_h(h_agg)
+    assert proj is not None
+    assert proj["components"] == {"traycer_local_s": 90.0, "other_s": 12.0}
+    assert proj["projectedSeconds"] == 102.0
+
+    dash_rep = {
+        "capped": True,
+        "capSeconds": 360.0,
+        "capReason": "dashboard_cap",
+        "truncatedAt": "mix",
+        "plannedRequests": 200,
+        "completedRequests": 2,
+        "elapsedSeconds": 360.1,
+        "mix": summarize_latencies([10.0, 20.0]),
+        "mixMemoHit": summarize_latencies([10.0]),
+        "mixMemoMiss": summarize_latencies([20.0]),
+        "mixUnmemoized": summarize_latencies([5.0]),
+        "allSamplesMs": [10.0, 20.0],
+        "hitSamplesMs": [10.0],
+        "missSamplesMs": [20.0],
+        "unmemoizedSamplesMs": [5.0],
+        "endpoints": {
+            name: {
+                **summarize_latencies([10.0]),
+                "memoHit": summarize_latencies([10.0]),
+                "memoMiss": summarize_latencies([]),
+            }
+            for name in DASHBOARD_ENDPOINTS
+        },
+        "endpointRawMs": {name: [10.0] for name in DASHBOARD_ENDPOINTS},
+        "endpointHitRawMs": {name: [10.0] for name in DASHBOARD_ENDPOINTS},
+        "endpointMissRawMs": {name: [] for name in DASHBOARD_ENDPOINTS},
+    }
+    dash_agg = _aggregate_dashboard_reps([dash_rep])
+    assert dash_agg["mix"]["acrossRepsP95"]["median"] == 19.5
+    assert dash_agg["cappedCount"] == 1
+    assert dash_agg["completedRequests"] == 2
+    assert dash_agg["plannedRequests"] == 200
+    assert dash_agg["repCaps"][0]["capReason"] == "dashboard_cap"
+
+    args_default = parse_args(["--repo", "."])
+    assert args_default.reps == 7
+    assert args_default.dashboard_reps == 1
+    assert args_default.dashboard_cap_seconds == 360.0
+    assert args_default.collection_10h is False
+    assert args_default.collection_10h_reps is None
+    assert args_default.collection_10h_cap_seconds == 600.0
+    assert args_default.time_budget_minutes == 15.0
+
+    args_single = parse_args(
+        ["--repo", ".", "--label", "base", "--collection-10h", "--dashboard-reps", "3", "--time-budget-minutes", "20", "--load-threshold-pct", "12"]
+    )
+    assert args_single.repo == Path(".")
+    assert args_single.collection_10h is True
+    assert args_single.dashboard_reps == 3
+    assert args_single.time_budget_minutes == 20.0
+    assert args_single.load_threshold_pct == 12.0
+
+    args_ab = parse_args(["--ab", "a", "b", "--reps", "7"])
+    assert args_ab.ab == [Path("a"), Path("b")]
+    assert args_ab.reps == 7
+    assert args_ab.dashboard_reps == 1
+
+
+def test_main_defaults_skip_10h_and_opt_in_enables_10h(monkeypatch, tmp_path):
+    captured: list[dict] = []
+
+    def fake_run_single(repo, **kwargs):
+        captured.append(kwargs)
+        return {"label": "fake", "status": "ok"}
+
+    monkeypatch.setattr(bench_run, "run_single", fake_run_single)
+
+    out1 = tmp_path / "r1.json"
+    rc1 = main(["--repo", ".", "--output", str(out1)])
+    assert rc1 == 0
+    assert captured[-1]["skip_collection_10h"] is True
+    assert captured[-1]["collection_10h_reps"] == 0
+    assert captured[-1]["dashboard_reps"] == 1
+    assert captured[-1]["dashboard_cap_seconds"] == 360.0
+    assert captured[-1]["cap_10h_seconds"] == 600.0
+    assert captured[-1]["time_budget_minutes"] == 15.0
+
+    out2 = tmp_path / "r2.json"
+    rc2 = main(["--repo", ".", "--collection-10h", "--output", str(out2)])
+    assert rc2 == 0
+    assert captured[-1]["skip_collection_10h"] is False
+    assert captured[-1]["collection_10h_reps"] == 1
+    assert json.loads(out2.read_text(encoding="utf-8"))["status"] == "ok"
+
+
+def test_read_collection_verification_ignores_history_runs_and_sums_chunks(tmp_path):
+    db = tmp_path / "verify.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE usage_events (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE unpriced_usage_events (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE ingest_runs ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, status TEXT, "
+            "started_at TEXT, finished_at TEXT, events_written INTEGER)"
+        )
+        conn.execute("INSERT INTO usage_events VALUES (1), (2)")
+        conn.execute("INSERT INTO unpriced_usage_events VALUES (1)")
+        conn.execute(
+            "INSERT INTO ingest_runs (source, status, started_at, finished_at, events_written) "
+            "VALUES ('claude_local', 'success', '2026-12-08T10:00:00Z', '2026-12-08T10:00:05Z', 999)"
+        )
+        conn.execute(
+            "INSERT INTO ingest_runs (source, status, started_at, finished_at, events_written) "
+            "VALUES ('sync:m1', 'success', '2026-12-08T10:00:00Z', '2026-12-08T10:00:01Z', 500)"
+        )
+        conn.execute(
+            "INSERT INTO ingest_runs (source, status, started_at, finished_at, events_written) "
+            "VALUES ('claude_local', 'partial', '2026-12-08T12:00:00Z', '2026-12-08T12:00:01Z', 600)"
+        )
+        conn.execute(
+            "INSERT INTO ingest_runs (source, status, started_at, finished_at, events_written) "
+            "VALUES ('claude_local', 'success', '2026-12-08T12:00:01Z', '2026-12-08T12:00:02.5Z', 400)"
+        )
+        conn.commit()
+
+    out = _read_collection_verification(db, min_ingest_id=2)
+    assert out["total"] == 3
+    assert set(out["perCollector"].keys()) == {"claude_local"}
+    assert out["perCollector"]["claude_local"]["eventsWritten"] == 1000
+    assert out["perCollector"]["claude_local"]["seconds"] == 2.5
+    assert out["perCollector"]["claude_local"]["status"] == "success"
+    assert out["perCollector"]["claude_local"]["chunks"] == 2
+
+
+def test_load_guard_exclusions_and_retry_behavior():
+    assert _is_live_burnrate_cmdline(
+        r'"C:\Users\kamol\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe" -I -m spend_app desktop'
+    )
+    assert _is_live_burnrate_cmdline(
+        r'C:\Users\kamol\AppData\Local\BURNRATE\native-python\Scripts\pythonw.exe -m spend_app.service --port 17331'
+    )
+    assert not _is_live_burnrate_cmdline("python -m pytest tests_spend -n 6")
+    assert not _is_live_burnrate_cmdline(r"python bench\run.py --repo .")
+
+    tree = {10: (1, "python.exe"), 20: (10, "python.exe"), 30: (20, "python.exe"), 40: (99, "node.exe")}
+    assert _descendants_of({10}, tree) == {10, 20, 30}
+
+    clock = [0.0]
+    samples_seq = iter(
+        [
+            {"systemCpuPct": 42.0, "ownTreeCpuPct": 0.1, "liveBurnrateCpuPct": 1.0, "otherCpuPct": 40.9, "busyProcesses": [{"pid": 999, "name": "python.exe", "cpuPct": 35.0, "commandLine": "pytest"}]},
+            {"systemCpuPct": 8.0, "ownTreeCpuPct": 0.1, "liveBurnrateCpuPct": 2.0, "otherCpuPct": 5.9, "busyProcesses": []},
+        ]
+    )
+    guard = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=10.0,
+        max_wait_seconds=30.0,
+        sampler=lambda: next(samples_seq),
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        monotonic_fn=lambda: clock[0],
+    )
+    guard.check("H_collection_1")
+    rep = guard.report()
+    assert rep["retries"] == 1
+    assert rep["contended"] is False
+    assert rep["totalChecks"] == 2
+    assert rep["samples"][0]["passed"] is False
+    assert rep["samples"][1]["passed"] is True
+
+    # Timeout path records contended state & run_single emits null numbers
+    clock2 = [0.0]
+    busy_sample = {
+        "systemCpuPct": 60.0,
+        "ownTreeCpuPct": 0.0,
+        "liveBurnrateCpuPct": 0.0,
+        "otherCpuPct": 60.0,
+        "busyProcesses": [{"pid": 123, "name": "python.exe", "cpuPct": 55.0, "commandLine": "pytest"}],
+    }
+    contended_guard = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=5.0,
+        max_wait_seconds=10.0,
+        sampler=lambda: busy_sample,
+        sleep_fn=lambda s: clock2.__setitem__(0, clock2[0] + s),
+        monotonic_fn=lambda: clock2[0],
+    )
+    with pytest.raises(LoadContendedError):
+        contended_guard.check("startup")
+    assert contended_guard.contended is True
+
+    # run_single immediately aborts as status='contended' with zero benchmark numbers
+    clock3 = [0.0]
+    single_guard = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=5.0,
+        max_wait_seconds=0.0,
+        sampler=lambda: busy_sample,
+        sleep_fn=lambda s: clock3.__setitem__(0, clock3[0] + s),
+        monotonic_fn=lambda: clock3[0],
+    )
+    receipt = run_single(
+        Path("."),
+        label="contended-test",
+        reps=1,
+        collection_10h_reps=1,
+        cap_10h_seconds=60.0,
+        skip_collection_10h=False,
+        skip_dashboard=False,
+        load_guard=single_guard,
+    )
+    assert receipt["status"] == "contended"
+    assert receipt["contended"] is True
+    assert receipt["collection"] is None
+    assert receipt["dashboard_10H"] is None
+    assert receipt["loadGuard"]["contended"] is True
+    assert receipt["loadGuard"]["samples"][0]["busyProcesses"][0]["pid"] == 123
+
+
+def test_load_guard_stops_as_contended_when_wait_exceeds_time_budget():
+    clock = [0.0]
+    busy_sample = {
+        "systemCpuPct": 55.0,
+        "ownTreeCpuPct": 0.0,
+        "liveBurnrateCpuPct": 0.0,
+        "standingBackgroundCpuPct": 8.0,
+        "otherCpuPct": 47.0,
+        "busyProcesses": [{"pid": 456, "name": "node.exe", "cpuPct": 40.0, "commandLine": "build"}],
+    }
+    sleeps: list[float] = []
+    guard = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=10.0,
+        max_wait_seconds=300.0,
+        sampler=lambda: busy_sample,
+        sleep_fn=lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s)),
+        monotonic_fn=lambda: clock[0],
+    )
+    # 5 seconds budget (< retry_seconds=10s): must not sleep 10s; stop immediately as contended
+    receipt = run_single(
+        Path("."),
+        label="budget-contended-test",
+        reps=1,
+        skip_collection_10h=True,
+        skip_dashboard=True,
+        time_budget_minutes=5.0 / 60.0,
+        load_guard=guard,
+    )
+    assert sleeps == []
+    assert receipt["status"] == "contended"
+    assert receipt["contended"] is True
+    assert receipt["truncated"] is False
+    assert receipt["loadGuard"]["budgetExhausted"] is True
+    assert receipt["loadGuard"]["contendedStage"] == "H_collection_1"
+
+
+def test_run_single_time_budget_truncates_and_preserves_partial_results(monkeypatch):
+    clock = [0.0]
+    quiet = {"systemCpuPct": 8.0, "ownTreeCpuPct": 0.1, "liveBurnrateCpuPct": 0.5, "otherCpuPct": 7.4, "busyProcesses": []}
+
+    def fake_ensure_histories():
+        return {
+            "anchorUtc": "2026-12-08T00:00:00Z",
+            "daysSpan": 400,
+            "timeBands": {},
+            "history_100k": {"storedTotal": 100_000},
+            "history_1m": {"storedTotal": 1_000_000},
+            "batch": {"totalEvents": 5_000},
+        }
+
+    col_calls = 0
+
+    def fake_collection_once(repo, py_exe, cached_db, *, expected_total_after, cap_seconds=None, stage="collection", budget_deadline=None, monotonic_fn=None):
+        nonlocal col_calls
+        col_calls += 1
+        clock[0] += 10.0
+        return {
+            "capped": False,
+            "wallSeconds": 10.0,
+            "ingestPassSeconds": 8.0,
+            "slowest": [["claude_local", 2.0]],
+            "failed": [],
+            "perCollector": {"claude_local": {"seconds": 2.0, "eventsWritten": 1000, "status": "success"}},
+            "storedTotal": expected_total_after,
+            "storedPriced": expected_total_after - 100,
+            "storedUnpriced": 100,
+        }
+
+    def fake_dashboard_once(repo, py_exe, cached_db, *, cap_seconds=360.0, stage="dashboard_10H", budget_deadline=None, monotonic_fn=None):
+        partial_rep = {
+            "capped": True,
+            "capSeconds": cap_seconds,
+            "capReason": "time_budget",
+            "truncatedAt": "mix",
+            "plannedRequests": 200,
+            "completedRequests": 2,
+            "elapsedSeconds": 5.0,
+            "mix": summarize_latencies([15.0, 25.0]),
+            "mixMemoHit": summarize_latencies([15.0]),
+            "mixMemoMiss": summarize_latencies([25.0]),
+            "mixUnmemoized": summarize_latencies([]),
+            "endpoints": {
+                name: {**summarize_latencies([15.0]), "memoHit": summarize_latencies([15.0]), "memoMiss": summarize_latencies([])}
+                for name in DASHBOARD_ENDPOINTS
+            },
+            "allSamplesMs": [15.0, 25.0],
+            "hitSamplesMs": [15.0],
+            "missSamplesMs": [25.0],
+            "unmemoizedSamplesMs": [],
+            "endpointRawMs": {name: [15.0] for name in DASHBOARD_ENDPOINTS},
+            "endpointHitRawMs": {name: [15.0] for name in DASHBOARD_ENDPOINTS},
+            "endpointMissRawMs": {name: [] for name in DASHBOARD_ENDPOINTS},
+        }
+        raise BudgetExceededError(stage, partial_rep=partial_rep)
+
+    monkeypatch.setattr(bench_run, "ensure_cached_histories", fake_ensure_histories)
+    monkeypatch.setattr(bench_run, "collect_machine_metadata", lambda _py: {"cpu": "test", "logicalCores": 8})
+    monkeypatch.setattr(bench_run, "_traycer_explain_notes", lambda _db: {})
+    monkeypatch.setattr(bench_run, "run_collection_once", fake_collection_once)
+    monkeypatch.setattr(bench_run, "run_dashboard_once", fake_dashboard_once)
+
+    guard = LoadGuard(
+        enabled=True,
+        sampler=lambda: quiet,
+        rep_sampler=lambda _s: [quiet],
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        monotonic_fn=lambda: clock[0],
+    )
+    receipt = run_single(
+        Path("."),
+        label="truncate-test",
+        reps=2,
+        dashboard_reps=1,
+        skip_collection_10h=True,
+        skip_dashboard=False,
+        time_budget_minutes=15.0,
+        load_guard=guard,
+    )
+    assert col_calls == 2
+    assert receipt["status"] == "truncated"
+    assert receipt["truncated"] is True
+    assert receipt["truncatedPhase"] == "dashboard_10H_1"
+    assert receipt["contended"] is False
+    assert receipt["collection"]["H_100k"]["reps"] == 2
+    assert receipt["collection"]["H_100k"]["wallSeconds"]["median"] == 10.0
+    assert receipt["dashboard_10H"]["completedRequests"] == 2
+    assert receipt["dashboard_10H"]["mix"]["pooled"]["p50"] == 20.0
+
+
+def test_load_guard_in_rep_contention_marks_discards_and_reruns():
+    clock = [0.0]
+    quiet = {"systemCpuPct": 6.0, "ownTreeCpuPct": 1.0, "liveBurnrateCpuPct": 0.5, "otherCpuPct": 4.5, "busyProcesses": []}
+    straddle_ok = {
+        "systemCpuPct": 28.0,
+        "ownTreeCpuPct": 0.0,
+        "liveBurnrateCpuPct": 0.5,
+        "otherCpuPct": 27.5,
+        "ownChildExited": True,
+        "busyProcesses": [{"pid": 11, "name": "node.exe", "cpuPct": 0.5, "commandLine": "idle"}],
+    }
+    in_rep_spike = {
+        "systemCpuPct": 55.0,
+        "ownTreeCpuPct": 2.0,
+        "liveBurnrateCpuPct": 0.5,
+        "otherCpuPct": 52.5,
+        "ownChildExited": False,
+        "busyProcesses": [{"pid": 777, "name": "python.exe", "cpuPct": 45.0, "commandLine": "pytest -n 6"}],
+    }
+
+    rep_calls = 0
+    rep_samples_plan = [
+        [quiet, in_rep_spike],  # attempt 1: contended during rep -> discard & rerun
+        [quiet, straddle_ok],   # attempt 2: clean (straddle_ok ignored since ownChildExited & busy<=15%)
+    ]
+
+    def fake_rep():
+        nonlocal rep_calls
+        rep_calls += 1
+        return {"wallSeconds": 99.0 if rep_calls == 1 else 12.0}
+
+    guard = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=5.0,
+        max_wait_seconds=120.0,
+        sampler=lambda: quiet,
+        rep_sampler=lambda _stage: rep_samples_plan[rep_calls - 1],
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        monotonic_fn=lambda: clock[0],
+    )
+    res = guard.run_rep("H_collection_1", fake_rep)
+    assert rep_calls == 2
+    assert res["wallSeconds"] == 12.0
+    assert res["loadContended"] is False
+    assert res["loadSummary"]["inRepSamples"] == 2
+    assert res["loadSummary"]["maxOtherCpuPct"] == 4.5
+
+    report = guard.report()
+    assert report["contendedRepCount"] == 1
+    assert report["contendedReps"][0]["loadContended"] is True
+    assert report["contendedReps"][0]["wallSeconds"] == 99.0
+    assert report["contendedReps"][0]["maxOtherCpuPct"] == 52.5
+    assert report["retries"] == 1
+    assert report["inRepSamples"] == 4
+
+    # Persistent in-rep contention aborts with LoadContendedError
+    clock_abort = [0.0]
+    abort_guard = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=5.0,
+        max_wait_seconds=0.0,
+        sampler=lambda: quiet,
+        rep_sampler=lambda _stage: [in_rep_spike],
+        sleep_fn=lambda s: clock_abort.__setitem__(0, clock_abort[0] + s),
+        monotonic_fn=lambda: clock_abort[0],
+    )
+    with pytest.raises(LoadContendedError):
+        abort_guard.run_rep("H_collection_1", lambda: {"wallSeconds": 50.0})
+    assert abort_guard.contended is True
+    assert abort_guard.contended_stage == "H_collection_1_in_rep"
+
+
+def test_load_guard_reports_standing_background_separately(tmp_path):
+    assert STANDING_BACKGROUND_PROCESS_NAMES == (
+        "traycer-host.exe",
+        "Traycer.exe",
+        "Antigravity.exe",
+        "msedgewebview2.exe",
+        "claude.exe",
+    )
+    sample_ok = {
+        "systemCpuPct": 18.0,
+        "ownTreeCpuPct": 0.2,
+        "liveBurnrateCpuPct": 0.8,
+        "standingBackgroundCpuPct": 14.5,
+        "standingBackgroundByProcess": {
+            "traycer-host.exe": 11.8,
+            "Traycer.exe": 1.0,
+            "Antigravity.exe": 0.9,
+            "msedgewebview2.exe": 0.6,
+            "claude.exe": 0.2,
+        },
+        "otherCpuPct": 2.5,
+        "busyProcesses": [],
+    }
+    sample_spike = {
+        "systemCpuPct": 72.0,
+        "ownTreeCpuPct": 0.2,
+        "liveBurnrateCpuPct": 0.8,
+        "standingBackgroundCpuPct": 14.0,
+        "standingBackgroundByProcess": {
+            "traycer-host.exe": 11.5,
+            "Traycer.exe": 1.0,
+            "Antigravity.exe": 0.8,
+            "msedgewebview2.exe": 0.5,
+            "claude.exe": 0.2,
+        },
+        "otherCpuPct": 57.0,
+        "busyProcesses": [{"pid": 888, "name": "python.exe", "cpuPct": 52.0, "commandLine": "pytest"}],
+    }
+    seq = iter([sample_spike, sample_ok])
+    clock = [0.0]
+    guard = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=10.0,
+        max_wait_seconds=30.0,
+        sampler=lambda: next(seq),
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        monotonic_fn=lambda: clock[0],
+    )
+    guard.check("startup")
+    rep = guard.report()
+    assert rep["retries"] == 1
+    assert rep["contended"] is False
+    assert "standing_background" in rep["exclusions"]
+    assert rep["standingBackgroundExes"] == list(STANDING_BACKGROUND_PROCESS_NAMES)
+    assert rep["standingBackgroundCpuPct"] == 14.25
+    assert rep["standingBackgroundMaxCpuPct"] == 14.5
+    assert rep["standingBackgroundByProcess"]["traycer-host.exe"] == 11.65
+    assert rep["medianOtherCpuPct"] == 29.75
+
+
+def test_load_guard_ignores_isolated_unwatched_blip_but_catches_sustained_or_busy():
+    quiet = {"systemCpuPct": 16.0, "ownTreeCpuPct": 1.0, "liveBurnrateCpuPct": 0.5, "standingBackgroundCpuPct": 10.0, "otherCpuPct": 4.5, "busyProcesses": []}
+    blip = {"systemCpuPct": 35.0, "ownTreeCpuPct": 1.0, "liveBurnrateCpuPct": 0.5, "standingBackgroundCpuPct": 10.0, "otherCpuPct": 23.5, "busyProcesses": []}
+    clock = [0.0]
+
+    # 1 isolated unwatched blip out of 8 samples (12.5%, streak=1, median=4.5%) is accepted
+    guard_ok = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=5.0,
+        max_wait_seconds=60.0,
+        sampler=lambda: quiet,
+        rep_sampler=lambda _stage: [quiet, quiet, blip, quiet, quiet, quiet, quiet, quiet],
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        monotonic_fn=lambda: clock[0],
+    )
+    out = guard_ok.run_rep("10H_collection_1", lambda: {"wallSeconds": 580.0})
+    assert out["loadContended"] is False
+    assert out["loadSummary"]["contendedSampleCount"] == 1
+    assert out["loadSummary"]["maxContendedStreak"] == 1
+    assert guard_ok.report()["contendedRepCount"] == 0
+
+    # Sustained 5-sample streak without busyProcesses still discards & reruns
+    attempts = 0
+    def rep_fn():
+        nonlocal attempts
+        attempts += 1
+        return {"wallSeconds": 720.0 if attempts == 1 else 580.0}
+
+    guard_streak = LoadGuard(
+        threshold_pct=15.0,
+        retry_seconds=5.0,
+        max_wait_seconds=120.0,
+        sampler=lambda: quiet,
+        rep_sampler=lambda _stage: ([blip] * 5 + [quiet] * 15) if attempts == 1 else ([quiet] * 10),
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        monotonic_fn=lambda: clock[0],
+    )
+    out2 = guard_streak.run_rep("10H_collection_1", rep_fn)
+    assert attempts == 2
+    assert out2["wallSeconds"] == 580.0
+    assert guard_streak.report()["contendedRepCount"] == 1
