@@ -37,13 +37,6 @@ STATE_LABELS = {
     "receiving_usage": "Receiving usage",
 }
 
-#: (connection source, display name, executables, data-folder resolver)
-HEADLINE_TOOLS = (
-    ("claude_local", "Claude Code", ("claude",), "claude"),
-    ("codex_local", "Codex", ("codex",), "codex"),
-    ("opencode_local", "OpenCode", ("opencode",), "opencode"),
-)
-
 #: All 8 non-retired local harnesses:
 #: (connection source, display name, executables, data-folder kind, headline, manual_only)
 LOCAL_TOOLS = (
