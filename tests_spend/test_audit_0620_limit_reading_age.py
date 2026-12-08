@@ -26,7 +26,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from spend_app import aggregate, freshness, hud_data, limits, quotas, reading_age, sync
+from spend_app import (
+    aggregate,
+    codex_quota,
+    freshness,
+    hud_data,
+    limits,
+    quotas,
+    reading_age,
+    sync,
+)
 from spend_app.claude_statusline import collect_snapshot
 from spend_app.db import (
     UsageEvent,
@@ -303,7 +312,7 @@ def test_only_claude_lanes_store_the_time_with_the_row(tmp_path):
         )
         observed = {(item[0], item[1]): (item[2], item[3]) for item in found}
         codex_record = connection.execute(
-            "SELECT value FROM app_meta WHERE key='codex.quota-observation.v1'"
+            "SELECT value FROM app_meta WHERE key=?", (codex_quota.KEY,)
         ).fetchone()
     assert observed[("claude-code-work", "weekly")] == ("pct", taken)
     # A lane with nothing to read stores no time, whatever its source said.
@@ -1162,7 +1171,7 @@ def test_an_interrupted_upgrade_changes_nothing_and_can_be_run_again(tmp_path):
     with connect(db) as connection:
         # Stands in for a crash between adding the column and recording that it was added.
         connection.execute(
-            "CREATE TRIGGER power_cut BEFORE INSERT ON app_meta WHEN NEW.key='quotas.observed_at.v1' "
+            f"CREATE TRIGGER power_cut BEFORE INSERT ON app_meta WHEN NEW.key='{MARKER}' "
             "BEGIN SELECT RAISE(ABORT, 'power cut'); END"
         )
 
