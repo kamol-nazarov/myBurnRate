@@ -63,6 +63,9 @@ _MEMO_LOCK = threading.Lock()
 _MEMO_INFLIGHT: dict[tuple[str, tuple], threading.Event] = {}
 _SUMMARY_COMPUTE_LOCK = threading.RLock()
 _MEMO_ENTRIES_PER_NAME = 6
+# One "enriched_hour" entry per hour of valued events, shared by every window that covers it:
+# enough for a two-day window plus its edges, and no more than one copy of each hour.
+_MEMO_ENTRY_LIMITS = {"enriched_hour": 50}
 
 
 def _memo(name: str, key: tuple, compute):
@@ -106,7 +109,7 @@ def _memo(name: str, key: tuple, compute):
             bucket = _MEMO.setdefault(name, OrderedDict())
             bucket[key] = value
             bucket.move_to_end(key)
-            while len(bucket) > _MEMO_ENTRIES_PER_NAME:
+            while len(bucket) > _MEMO_ENTRY_LIMITS.get(name, _MEMO_ENTRIES_PER_NAME):
                 bucket.popitem(last=False)
         return value
     finally:
@@ -1499,11 +1502,63 @@ def _tracked_from_loaded(
     return parts
 
 
+_SETTLED_WINDOW_MAX = timedelta(hours=48)
+
+
+def _load_enriched(connection, pricing: PricingEngine, start: datetime, end: datetime,
+                   tool: str, machine: str) -> tuple[list[dict], list[dict]]:
+    events, staged = _load_usage_events(connection, start, end, tool, machine)
+    return _enrich(events, pricing), _enrich(staged, pricing)
+
+
+def _enriched_usage(connection, pricing: PricingEngine, start: datetime, end: datetime,
+                    tool: str = "all", machine: str = "all") -> tuple[list[dict], list[dict]]:
+    """Valued priced and staged events for ``[start, end)``, equal to loading the range in one read.
+
+    The HUD, nav and summary re-read the same day on every poll. Each whole hour inside a range of
+    up to two days is kept once, for every tool and machine, behind the table activity stamp, which
+    changes on any write to either usage table; the tool and machine filters are per row, so they
+    apply to a kept hour exactly as in SQL. Only the partial hours at the edges are read again.
+    Organization and Cursor rows are reconciled across the loaded set, so a range holding any is
+    read in one piece.
+    """
+    pricing = _snapshot_pricing(pricing)
+    first = start.replace(minute=0, second=0, microsecond=0)
+    first = first if first == start else first + timedelta(hours=1)
+    last = end.replace(minute=0, second=0, microsecond=0)
+    if end - start > _SETTLED_WINDOW_MAX or last <= first:
+        return _load_enriched(connection, pricing, start, end, tool, machine)
+    base_key = (_connection_identity(connection), pricing_digest(pricing), _table_activity_stamp(connection))
+
+    def hour(at: datetime) -> tuple[list[dict], list[dict]]:
+        stop = at + timedelta(hours=1)
+        return _memo("enriched_hour", (*base_key, _iso(at)),
+                     lambda: _load_enriched(connection, pricing, at, stop, "all", "all"))
+
+    def keep(event: dict) -> bool:
+        return (tool == "all" or event["tool_key"] == tool) and (
+            machine == "all" or row_machine_id(event["raw_id"]) == machine)
+
+    hours = int((last - first) / timedelta(hours=1))
+    parts = [
+        _load_enriched(connection, pricing, start, first, tool, machine),
+        *(hour(first + timedelta(hours=index)) for index in range(hours)),
+        _load_enriched(connection, pricing, last, end, tool, machine),
+    ]
+    # Checked before filtering: a kept hour is loaded for every tool and machine, so its own
+    # reconciliation could differ from a filtered read's.
+    if any(row.get("organization_scope") or row.get("source") in _CURSOR_EVENT_SOURCE_SET
+           for part in parts for rows in part for row in rows):
+        return _load_enriched(connection, pricing, start, end, tool, machine)
+    return ([event for part in parts for event in part[0] if keep(event)],
+            [event for part in parts for event in part[1] if keep(event)])
+
+
 def usage_projection(connection, pricing: PricingEngine, start: datetime, end: datetime,
                      tool: str = "all", machine: str = "all") -> list[dict]:
     """Every recorded observation, valued identically regardless of storage table."""
-    events, staged = _load_usage_events(connection, start, end, tool, machine)
-    return _enrich([*events, *staged], pricing)
+    events, staged = _enriched_usage(connection, pricing, start, end, tool, machine)
+    return [*events, *staged]
 
 
 def _tracked_value(
@@ -1517,8 +1572,7 @@ def _tracked_value(
     cap_date: date | None = None,
     machine: str = "all",
 ) -> TrackedParts:
-    events, unpriced = _load_usage_events(connection, start, end, tool, machine)
-    enriched = _enrich(events, pricing)
+    enriched, enriched_unpriced = _enriched_usage(connection, pricing, start, end, tool, machine)
     subscriptions, by_tool = _subscription_cost(
         connection, start, end, timezone, cap_date=cap_date
     )
@@ -1526,10 +1580,10 @@ def _tracked_value(
         subscription_tool = _subscription_tool_key(tool)
         subscriptions = by_tool.get(subscription_tool, Decimal(0))
     return _tracked_from_loaded(
-        unpriced=unpriced,
         enriched=enriched,
         subscriptions=subscriptions,
         pricing=pricing,
+        enriched_unpriced=enriched_unpriced,
     )
 
 
@@ -1884,23 +1938,30 @@ def _unavailable_limit_row(provider_key: str, limit_key: str, label: str) -> dic
 
 
 def _table_activity_stamp(connection) -> tuple:
-    # Use only indexed O(1) metadata (no unindexed MAX(ingested_at) full table scan).
-    usage = tuple(
-        connection.execute(
-            "SELECT COUNT(*), MAX(id), MAX(occurred_at) FROM usage_events"
-        ).fetchone()
-    )
-    unpriced = tuple(
-        connection.execute(
-            "SELECT COUNT(*), MAX(id), MAX(occurred_at) FROM unpriced_usage_events"
-        ).fetchone()
-    )
     revs = tuple(
         connection.execute(
             "SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM usage_cache_revisions"
         ).fetchone()
     )
-    return usage, unpriced, revs
+    if not has_usage_cache_revisions(connection):
+        return tuple(
+            tuple(connection.execute(f"SELECT COUNT(*), MAX(id), MAX(occurred_at) FROM {table}").fetchone())
+            for table in ("usage_events", "unpriced_usage_events")
+        ) + (revs,)
+    # The revision triggers bump `revs` on every insert, update or delete of a row with an epoch, so a
+    # whole-table COUNT(*) only adds the rows without one; it read every index entry on each request.
+    # The stamp changes exactly when the old one did. One MAX() per query keeps SQLite's O(1) path.
+    return tuple(
+        tuple(
+            connection.execute(sql.format(table)).fetchone()[0]
+            for sql in (
+                "SELECT COUNT(*) FROM {} WHERE occurred_epoch_us IS NULL",
+                "SELECT MAX(id) FROM {}",
+                "SELECT MAX(occurred_at) FROM {}",
+            )
+        )
+        for table in ("usage_events", "unpriced_usage_events")
+    ) + (revs,)
 
 
 def _attach_observed_grok_routes(capacity: list[dict], connection) -> None:
@@ -2847,11 +2908,9 @@ def aggregate_summary(
     zone = ZoneInfo(timezone)
     with connect_readonly(database_path) as connection:
         window = _actualize_all_window(connection, window, timezone)
-        events, unpriced_events = _load_usage_events(connection, window.start, window.end, tool, machine)
+        enriched, enriched_unpriced = _enriched_usage(connection, pricing, window.start, window.end, tool, machine)
         charge_conflicts: list[str] = []
         authority = _cost_buckets(connection, window.start, window.end, machine, conflicts=charge_conflicts)
-        enriched = _enrich(events, pricing, authority)
-        enriched_unpriced = _enrich(unpriced_events, pricing)
         local_now = now.astimezone(zone)
         account_view = machine == "all"
         subscription_total, subscription_by_tool = (
@@ -2994,10 +3053,7 @@ def aggregate_summary(
             _all_parts, month_usage, month_usage_complete = _month_usage(
                 connection, pricing, month_start, now, "all", machine
             )
-            all_events, all_unpriced = _load_usage_events(
-                connection, window.start, window.end, "all", machine
-            )
-            account_events = (*_enrich(all_events, pricing), *_enrich(all_unpriced, pricing))
+            account_events = tuple(usage_projection(connection, pricing, window.start, window.end, "all", machine))
         # OpenCode and ZCode use different plan keys but the provider returns
         # identical quota counters: they consume one shared Z.AI subscription.
         # Attribute both harnesses' published-rate value to that single plan.
@@ -3092,8 +3148,7 @@ def aggregate_summary(
             else:
                 # Local midnight is outside the last 24 hours only in the final
                 # hour of a 25-hour day.
-                loaded, staged = _load_usage_events(connection, today_start, now, tool, machine)
-                today_events = [*_enrich(loaded, pricing), *_enrich(staged, pricing)]
+                today_events = usage_projection(connection, pricing, today_start, now, tool, machine)
             selected_today = _since_midnight(today_events, pricing, today_start, now, zone)
         burn, tokens_per_day = _seven_day_pace(connection, pricing, now, timezone, machine)
         day_coverage = _day_coverage(connection, timezone, now)
@@ -3349,13 +3404,11 @@ def aggregate_entity(
         window = _actualize_all_window(connection, window, timezone)
         selected_tool = tool if kind == "model" and tool and tool != "all" else None
         tool_filter = key if kind == "tool" else selected_tool or "all"
-        events, unpriced_events = _load_usage_events(connection, window.start, window.end, tool_filter, machine)
+        enriched, enriched_unpriced = _enriched_usage(connection, pricing, window.start, window.end, tool_filter, machine)
         if kind == "model":
             model_keys = reporting_model_keys(key)
-            events = [event for event in events if event["model_key"] in model_keys]
-            unpriced_events = [event for event in unpriced_events if event["model_key"] in model_keys]
-        enriched = _enrich(events, pricing)
-        enriched_unpriced = _enrich(unpriced_events, pricing)
+            enriched = [event for event in enriched if event["model_key"] in model_keys]
+            enriched_unpriced = [event for event in enriched_unpriced if event["model_key"] in model_keys]
         cap_date = now.astimezone(zone).date()
         subscriptions = Decimal(0)
         if kind == "tool":
