@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import os
 import sqlite3
+import subprocess
+import sys
+import time
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
@@ -44,8 +49,13 @@ from bench.run import (
     _read_collection_verification,
     build_mix_sequence,
     main,
+    DEFAULT_AUTH_KEY_WAIT_SECONDS,
+    _stop_serve,
+    _wait_for_token,
     parse_args,
     percentile,
+    run_collection_once,
+    run_dashboard_once,
     run_single,
     summarize_latencies,
     summarize_samples,
@@ -229,6 +239,7 @@ def test_stats_projection_and_cli_parsing():
     assert args_default.collection_10h_reps is None
     assert args_default.collection_10h_cap_seconds == 600.0
     assert args_default.time_budget_minutes == 15.0
+    assert args_default.tmp_dir is None
 
     args_single = parse_args(
         ["--repo", ".", "--label", "base", "--collection-10h", "--dashboard-reps", "3", "--time-budget-minutes", "20", "--load-threshold-pct", "12"]
@@ -264,11 +275,13 @@ def test_main_defaults_skip_10h_and_opt_in_enables_10h(monkeypatch, tmp_path):
     assert captured[-1]["cap_10h_seconds"] == 600.0
     assert captured[-1]["time_budget_minutes"] == 15.0
 
+    custom_tmp = tmp_path / "custom_tmp"
     out2 = tmp_path / "r2.json"
-    rc2 = main(["--repo", ".", "--collection-10h", "--output", str(out2)])
+    rc2 = main(["--repo", ".", "--collection-10h", "--tmp-dir", str(custom_tmp), "--output", str(out2)])
     assert rc2 == 0
     assert captured[-1]["skip_collection_10h"] is False
     assert captured[-1]["collection_10h_reps"] == 1
+    assert captured[-1]["tmp_dir"] == custom_tmp
     assert json.loads(out2.read_text(encoding="utf-8"))["status"] == "ok"
 
 
@@ -449,7 +462,7 @@ def test_run_single_time_budget_truncates_and_preserves_partial_results(monkeypa
 
     col_calls = 0
 
-    def fake_collection_once(repo, py_exe, cached_db, *, expected_total_after, cap_seconds=None, stage="collection", budget_deadline=None, monotonic_fn=None):
+    def fake_collection_once(repo, py_exe, cached_db, *, expected_total_after, cap_seconds=None, stage="collection", budget_deadline=None, monotonic_fn=None, tmp_dir=None):
         nonlocal col_calls
         col_calls += 1
         clock[0] += 10.0
@@ -465,7 +478,7 @@ def test_run_single_time_budget_truncates_and_preserves_partial_results(monkeypa
             "storedUnpriced": 100,
         }
 
-    def fake_dashboard_once(repo, py_exe, cached_db, *, cap_seconds=360.0, stage="dashboard_10H", budget_deadline=None, monotonic_fn=None):
+    def fake_dashboard_once(repo, py_exe, cached_db, *, cap_seconds=360.0, stage="dashboard_10H", budget_deadline=None, monotonic_fn=None, tmp_dir=None):
         partial_rep = {
             "capped": True,
             "capSeconds": cap_seconds,
@@ -699,3 +712,150 @@ def test_load_guard_ignores_isolated_unwatched_blip_but_catches_sustained_or_bus
     assert attempts == 2
     assert out2["wallSeconds"] == 580.0
     assert guard_streak.report()["contendedRepCount"] == 1
+
+
+def test_wait_for_token_default_180s_and_budget_enforcement(tmp_path):
+    assert DEFAULT_AUTH_KEY_WAIT_SECONDS == 180.0
+    assert inspect.signature(_wait_for_token).parameters["timeout_s"].default == 180.0
+
+    class _AliveProc:
+        def poll(self):
+            return None
+
+    key_file = tmp_path / "access.key"
+    proc = _AliveProc()
+
+    # Budget shorter than 180s stops at budget_deadline
+    clock_budget = [0.0]
+
+    def mono_budget():
+        val = clock_budget[0]
+        clock_budget[0] += 5.0
+        return val
+
+    with pytest.raises(BudgetExceededError):
+        _wait_for_token(key_file, proc, budget_deadline=12.0, monotonic_fn=mono_budget)
+
+    # Without budget exhaustion, waiting > 30s (e.g., 100s) succeeds once key appears,
+    # and reaches TimeoutError only after 180s.
+    clock_slow = [0.0]
+    calls = 0
+
+    def mono_slow():
+        nonlocal calls
+        calls += 1
+        val = clock_slow[0]
+        clock_slow[0] += 40.0
+        if calls == 3:
+            key_file.write_text("a" * 64, encoding="utf-8")
+        return val
+
+    tok = _wait_for_token(key_file, proc, monotonic_fn=mono_slow)
+    assert tok == "a" * 64
+
+    missing_key = tmp_path / "missing.key"
+    clock_to = [0.0]
+
+    def mono_to():
+        val = clock_to[0]
+        clock_to[0] += 60.0
+        return val
+
+    with pytest.raises(TimeoutError):
+        _wait_for_token(missing_key, proc, monotonic_fn=mono_to)
+
+
+@pytest.mark.parametrize("runner_kind", ["collection", "dashboard"])
+def test_startup_wait_for_token_failure_kills_serve_tree_and_removes_tmp_dir(monkeypatch, tmp_path, runner_kind):
+    dummy_db = tmp_path / "cached.db"
+    with closing(sqlite3.connect(dummy_db)) as conn:
+        conn.execute("CREATE TABLE ingest_runs (id INTEGER PRIMARY KEY)")
+        conn.commit()
+
+    tmp_root = tmp_path / "bench_tmp"
+    child_pid_file = tmp_path / "grandchild.pid"
+    spawned: dict = {}
+
+    def fake_start_serve(repo, py_exe, home_dir, data_dir, log_path):
+        # Spawn a parent process that launches a detached-like child process so we test whole-tree kill.
+        script = (
+            "import pathlib, subprocess, sys, time; "
+            f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+            "time.sleep(60)"
+        )
+        kwargs = {"stdout": log_path.open("wb"), "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        start_ft = bench_run._win32_now_filetime() if os.name == "nt" else None
+        proc = subprocess.Popen([sys.executable, "-c", script], **kwargs)
+        proc._bench_log_handle = kwargs["stdout"]  # type: ignore[attr-defined]
+        proc._bench_start_ft = start_ft  # type: ignore[attr-defined]
+        spawned["proc"] = proc
+        # Wait briefly so grandchild PID file is written before _wait_for_token fails
+        deadline = time.monotonic() + 5.0
+        while not child_pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return proc, 0, []
+
+    def fake_wait_for_token(*args, **kwargs):
+        raise TimeoutError("forced startup timeout")
+
+    monkeypatch.setattr(bench_run, "write_new_batch", lambda *a, **kw: {})
+    monkeypatch.setattr(bench_run, "write_empty_sources", lambda *a, **kw: None)
+    monkeypatch.setattr(bench_run, "clear_dir", lambda *a, **kw: None)
+    monkeypatch.setattr(bench_run, "_start_serve", fake_start_serve)
+    monkeypatch.setattr(bench_run, "_wait_for_token", fake_wait_for_token)
+
+    try:
+        if runner_kind == "collection":
+            with pytest.raises(TimeoutError, match="forced startup timeout"):
+                run_collection_once(
+                    tmp_path,
+                    Path(sys.executable),
+                    dummy_db,
+                    expected_total_after=10,
+                    tmp_dir=tmp_root,
+                )
+        else:
+            with pytest.raises(TimeoutError, match="forced startup timeout"):
+                run_dashboard_once(
+                    tmp_path,
+                    Path(sys.executable),
+                    dummy_db,
+                    tmp_dir=tmp_root,
+                )
+
+        proc = spawned["proc"]
+        assert proc.poll() is not None, "Serve parent process was orphaned after _wait_for_token failure!"
+
+        if child_pid_file.is_file():
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            if os.name == "nt":
+                snap = bench_run._win32_process_snapshot()
+                assert child_pid not in snap, f"Serve child PID {child_pid} survived cleanup!"
+            else:
+                with pytest.raises(OSError):
+                    os.kill(child_pid, 0)
+
+        assert list(tmp_root.glob("mbr_bench_*")) == [], "Per-rep temp folder leaked after startup failure!"
+    finally:
+        proc = spawned.get("proc")
+        if proc is not None and proc.poll() is None:
+            _stop_serve(proc, force=True)
+
+
+def test_run_collection_once_cleans_tmp_dir_on_setup_failure(monkeypatch, tmp_path):
+    missing_db = tmp_path / "does_not_exist.db"
+    tmp_root = tmp_path / "custom_tmp"
+    with pytest.raises(FileNotFoundError):
+        run_collection_once(
+            tmp_path,
+            Path(sys.executable),
+            missing_db,
+            expected_total_after=10,
+            tmp_dir=tmp_root,
+        )
+    assert list(tmp_root.glob("mbr_bench_*")) == []

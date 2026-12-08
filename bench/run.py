@@ -57,6 +57,7 @@ DEFAULT_DASHBOARD_REPS = 1
 DEFAULT_DASHBOARD_CAP_SECONDS = 360.0
 DEFAULT_10H_CAP_SECONDS = 600.0
 DEFAULT_TIME_BUDGET_MINUTES = 15.0
+DEFAULT_AUTH_KEY_WAIT_SECONDS = 180.0
 DEFAULT_LOAD_THRESHOLD_PCT = 15.0
 DEFAULT_LOAD_SAMPLE_SECONDS = 3.0
 DEFAULT_LOAD_RETRY_SECONDS = 10.0
@@ -998,19 +999,82 @@ def collect_machine_metadata(py_exe: Path) -> dict:
     return info
 
 
-def _stop_serve(proc: subprocess.Popen, *, force: bool = False) -> None:
-    if proc.poll() is not None:
+def _kill_process_tree_nt(
+    pid: int,
+    *,
+    min_create_ft: int | None = None,
+    known_descendants: dict[int, int | None] | None = None,
+) -> None:
+    if pid != os.getpid():
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    try:
+        snap = _win32_process_snapshot()
+    except OSError:
         return
+
+    candidates = (_descendants_of({pid}, snap) - {pid, os.getpid()})
+    targets: set[int] = set()
+    for cpid in candidates:
+        if min_create_ft is not None:
+            pt = _win32_process_times(cpid)
+            if pt is not None and pt[0] + 10_000_000 < min_create_ft:
+                continue
+        targets.add(cpid)
+
+    for cpid, orig_ft in (known_descendants or {}).items():
+        if cpid in snap and cpid != os.getpid():
+            if orig_ft is not None:
+                pt = _win32_process_times(cpid)
+                if pt is None or pt[0] != orig_ft:
+                    continue
+            targets.add(cpid)
+
+    for tpid in sorted(targets):
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(tpid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _stop_serve(proc: subprocess.Popen, *, force: bool = False) -> None:
+    pid = getattr(proc, "pid", None)
+    min_create_ft = getattr(proc, "_bench_start_ft", None)
+    known_descendants: dict[int, int | None] = {}
+    if os.name == "nt" and isinstance(pid, int):
+        try:
+            snap0 = _win32_process_snapshot()
+            for cpid in _descendants_of({pid}, snap0) - {pid, os.getpid()}:
+                pt = _win32_process_times(cpid)
+                known_descendants[cpid] = pt[0] if pt is not None else None
+        except OSError:
+            pass
+
+    if proc.poll() is not None:
+        if os.name == "nt" and isinstance(pid, int):
+            _kill_process_tree_nt(pid, min_create_ft=min_create_ft, known_descendants=known_descendants)
+        return
+
     if force:
-        if os.name == "nt":
+        if os.name == "nt" and isinstance(pid, int):
+            _kill_process_tree_nt(pid, min_create_ft=min_create_ft, known_descendants=known_descendants)
+        elif hasattr(os, "killpg") and isinstance(pid, int):
             try:
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    check=False,
-                    timeout=5,
-                )
-            except (OSError, subprocess.SubprocessError):
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
                 pass
         if proc.poll() is None:
             try:
@@ -1021,7 +1085,10 @@ def _stop_serve(proc: subprocess.Popen, *, force: bool = False) -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+        if os.name == "nt" and isinstance(pid, int):
+            _kill_process_tree_nt(pid, min_create_ft=min_create_ft, known_descendants=known_descendants)
         return
+
     if os.name == "nt":
         try:
             proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -1029,28 +1096,58 @@ def _stop_serve(proc: subprocess.Popen, *, force: bool = False) -> None:
             proc.terminate()
     else:
         proc.terminate()
+
+    timed_out = False
     try:
         proc.wait(timeout=15)
-        return
     except subprocess.TimeoutExpired:
-        pass
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        if os.name == "nt":
+        timed_out = True
+    if timed_out and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    if timed_out or proc.poll() is None:
+        if os.name == "nt" and isinstance(pid, int):
+            _kill_process_tree_nt(pid, min_create_ft=min_create_ft, known_descendants=known_descendants)
+        elif hasattr(os, "killpg") and isinstance(pid, int):
             try:
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    check=False,
-                    timeout=5,
-                )
-            except (OSError, subprocess.SubprocessError):
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
                 pass
-        proc.kill()
-        proc.wait(timeout=5)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    if os.name == "nt" and isinstance(pid, int):
+        _kill_process_tree_nt(pid, min_create_ft=min_create_ft, known_descendants=known_descendants)
+
+
+def _make_rep_temp_dir(prefix: str, tmp_dir: Path | None) -> Path:
+    if tmp_dir is not None:
+        base = Path(tmp_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+def _remove_temp_dir(tmp: Path | None) -> None:
+    if tmp is None:
+        return
+    for attempt in range(5):
+        if not tmp.exists():
+            return
+        shutil.rmtree(tmp, ignore_errors=True)
+        if not tmp.exists():
+            return
+        time.sleep(0.05 * (attempt + 1))
 
 
 def _read_sqlite_with_retry(db_path: Path, query_fn, *, immutable: bool = False):
@@ -1074,28 +1171,32 @@ def _read_collection_verification(db_path: Path, *, min_ingest_id: int = 0) -> d
     def _query(conn: sqlite3.Connection) -> dict:
         priced = int(conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0])
         unpriced = int(conn.execute("SELECT COUNT(*) FROM unpriced_usage_events").fetchone()[0])
-        runs = conn.execute(
-            """
-            SELECT source, status,
-                   ROUND((julianday(finished_at) - julianday(started_at)) * 86400.0, 4) AS sec,
-                   events_written
-            FROM ingest_runs
-            WHERE id > ?
-            ORDER BY id ASC
-            """,
-            (min_ingest_id,),
+        rows = conn.execute(
+            "SELECT source, status, started_at, finished_at, events_written "
+            "FROM ingest_runs WHERE id > ? ORDER BY id",
+            (int(min_ingest_id),),
         ).fetchall()
         per_collector: dict[str, dict] = {}
-        for source, status, sec, written in runs:
+        for source, status, started_at, finished_at, events_written in rows:
+            if not source or str(source).startswith("sync:"):
+                continue
+            dt_s: float | None = None
+            if started_at and finished_at:
+                try:
+                    t_start = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+                    t_end = datetime.fromisoformat(str(finished_at).replace("Z", "+00:00"))
+                    dt_s = max(0.0, (t_end - t_start).total_seconds())
+                except ValueError:
+                    dt_s = None
             entry = per_collector.setdefault(
-                source,
-                {"status": status, "seconds": 0.0, "eventsWritten": 0, "chunks": 0},
+                str(source),
+                {"seconds": 0.0, "eventsWritten": 0, "status": str(status), "chunks": 0},
             )
-            entry["status"] = status
-            if sec is not None:
-                entry["seconds"] = round(entry["seconds"] + float(sec), 4)
-            entry["eventsWritten"] += int(written or 0)
             entry["chunks"] += 1
+            entry["eventsWritten"] += int(events_written or 0)
+            entry["status"] = str(status)
+            if dt_s is not None:
+                entry["seconds"] = round(float(entry["seconds"]) + dt_s, 3)
         return {
             "priced": priced,
             "unpriced": unpriced,
@@ -1117,6 +1218,9 @@ def _start_serve(repo: Path, py_exe: Path, home_dir: Path, data_dir: Path, log_p
     }
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    start_ft = _win32_now_filetime() if os.name == "nt" else None
     log_handle = log_path.open("wb")
     kwargs["stdout"] = log_handle
     try:
@@ -1125,6 +1229,7 @@ def _start_serve(repo: Path, py_exe: Path, home_dir: Path, data_dir: Path, log_p
         log_handle.close()
         raise
     proc._bench_log_handle = log_handle  # type: ignore[attr-defined]
+    proc._bench_start_ft = start_ft  # type: ignore[attr-defined]
     return proc, port, cmd
 
 
@@ -1140,7 +1245,7 @@ def _close_serve_logs(proc: subprocess.Popen) -> None:
 def _wait_for_token(
     key_file: Path,
     proc: subprocess.Popen,
-    timeout_s: float = 30.0,
+    timeout_s: float = DEFAULT_AUTH_KEY_WAIT_SECONDS,
     *,
     stage: str = "startup",
     budget_deadline: float | None = None,
@@ -1173,111 +1278,114 @@ def run_collection_once(
     stage: str = "collection",
     budget_deadline: float | None = None,
     monotonic_fn=time.monotonic,
+    tmp_dir: Path | None = None,
 ) -> dict:
     """Measure one isolated serve collection pass over the 5,000-event batch."""
     if budget_deadline is not None and monotonic_fn() >= budget_deadline:
         raise BudgetExceededError(stage)
 
-    tmp = Path(tempfile.mkdtemp(prefix="mbr_bench_col_"))
-    home_dir = tmp / "home"
-    data_dir = tmp / "data"
-    home_dir.mkdir(parents=True, exist_ok=True)
-    prepare_data_dir_markers(data_dir)
-    db_path = data_dir / "spend.db"
-    shutil.copy2(cached_db, db_path)
-    prev_max_ingest_id = _read_sqlite_with_retry(
-        db_path,
-        lambda c: int(c.execute("SELECT COALESCE(MAX(id), 0) FROM ingest_runs").fetchone()[0]),
-    )
-    clear_dir(AG_STAGE_DIR)
-    write_new_batch(home_dir, AG_STAGE_DIR)
-
-    log_path = tmp / "serve.log"
-    key_file = data_dir / ".burnrate-auth" / "access.key"
-
-    proc: subprocess.Popen | None = None
-    t0 = time.perf_counter()
-    budget_cut = False
+    tmp = _make_rep_temp_dir("mbr_bench_col_", tmp_dir)
     try:
-        proc, port, _cmd = _start_serve(repo, py_exe, home_dir, data_dir, log_path)
-        token = _wait_for_token(
-            key_file,
-            proc,
-            stage=stage,
-            budget_deadline=budget_deadline,
-            monotonic_fn=monotonic_fn,
+        home_dir = tmp / "home"
+        data_dir = tmp / "data"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        prepare_data_dir_markers(data_dir)
+        db_path = data_dir / "spend.db"
+        shutil.copy2(cached_db, db_path)
+        prev_max_ingest_id = _read_sqlite_with_retry(
+            db_path,
+            lambda c: int(c.execute("SELECT COALESCE(MAX(id), 0) FROM ingest_runs").fetchone()[0]),
         )
-        headers = {"Authorization": f"Bearer {token}"}
-        ingest_info: dict = {}
-        capped = False
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=60.0) as client:
-            while True:
-                if budget_deadline is not None and monotonic_fn() >= budget_deadline:
-                    budget_cut = True
-                    raise BudgetExceededError(stage)
-                elapsed = time.perf_counter() - t0
-                if cap_seconds is not None and elapsed >= cap_seconds:
-                    capped = True
-                    break
-                if proc.poll() is not None:
-                    log_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-2000:]
-                    raise RuntimeError(f"serve exited during collection ({proc.returncode}):\n{log_tail}")
-                try:
-                    req_timeout = 60.0
-                    if budget_deadline is not None:
-                        rem_b = max(0.5, budget_deadline - monotonic_fn())
-                        req_timeout = min(req_timeout, rem_b)
-                    resp = client.get("/healthz?supervisor=true", headers=headers, timeout=req_timeout)
-                    if resp.status_code == 200:
-                        payload = resp.json()
-                        ing = payload.get("ingest") or {}
-                        if int(ing.get("passes") or 0) >= 1:
-                            t1 = time.perf_counter()
-                            ingest_info = ing
-                            elapsed = t1 - t0
-                            break
-                except httpx.HTTPError:
-                    pass
-                time.sleep(0.1 if elapsed < 20.0 else 0.5)
-    except BudgetExceededError:
-        budget_cut = True
-        raise
-    finally:
-        if proc is not None:
-            _stop_serve(proc, force=budget_cut or capped)
-            _close_serve_logs(proc)
-        if budget_cut:
-            clear_dir(AG_STAGE_DIR)
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    if capped:
         clear_dir(AG_STAGE_DIR)
-        shutil.rmtree(tmp, ignore_errors=True)
-        return {
-            "capped": True,
-            "capSeconds": cap_seconds,
-            "wallSeconds": None,
-            "display": f"> {int(cap_seconds)}s (cap)",
-        }
+        write_new_batch(home_dir, AG_STAGE_DIR)
 
-    verified = _read_collection_verification(db_path, min_ingest_id=prev_max_ingest_id)
-    if verified["total"] != expected_total_after:
-        raise RuntimeError(
-            f"Collection count mismatch on {cached_db.name}: expected {expected_total_after}, got {verified['total']}"
-        )
-    clear_dir(AG_STAGE_DIR)
-    shutil.rmtree(tmp, ignore_errors=True)
-    return {
-        "capped": False,
-        "wallSeconds": round(elapsed, 3),
-        "ingestPassSeconds": ingest_info.get("lastPassSeconds"),
-        "slowest": ingest_info.get("slowest") or [],
-        "failed": ingest_info.get("failed") or [],
-        "perCollector": verified["perCollector"],
-        "storedTotal": verified["total"],
-        "storedPriced": verified["priced"],
-        "storedUnpriced": verified["unpriced"],
-    }
+        log_path = tmp / "serve.log"
+        key_file = data_dir / ".burnrate-auth" / "access.key"
+
+        proc: subprocess.Popen | None = None
+        t0 = time.perf_counter()
+        budget_cut = False
+        capped = False
+        failed = False
+        ingest_info: dict = {}
+        elapsed = 0.0
+        try:
+            proc, port, _cmd = _start_serve(repo, py_exe, home_dir, data_dir, log_path)
+            token = _wait_for_token(
+                key_file,
+                proc,
+                stage=stage,
+                budget_deadline=budget_deadline,
+                monotonic_fn=monotonic_fn,
+            )
+            headers = {"Authorization": f"Bearer {token}"}
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=60.0) as client:
+                while True:
+                    if budget_deadline is not None and monotonic_fn() >= budget_deadline:
+                        budget_cut = True
+                        raise BudgetExceededError(stage)
+                    elapsed = time.perf_counter() - t0
+                    if cap_seconds is not None and elapsed >= cap_seconds:
+                        capped = True
+                        break
+                    if proc.poll() is not None:
+                        log_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-2000:]
+                        raise RuntimeError(f"serve exited during collection ({proc.returncode}):\n{log_tail}")
+                    try:
+                        req_timeout = 60.0
+                        if budget_deadline is not None:
+                            rem_b = max(0.5, budget_deadline - monotonic_fn())
+                            req_timeout = min(req_timeout, rem_b)
+                        resp = client.get("/healthz?supervisor=true", headers=headers, timeout=req_timeout)
+                        if resp.status_code == 200:
+                            payload = resp.json()
+                            ing = payload.get("ingest") or {}
+                            if int(ing.get("passes") or 0) >= 1:
+                                t1 = time.perf_counter()
+                                ingest_info = ing
+                                elapsed = t1 - t0
+                                break
+                    except httpx.HTTPError:
+                        pass
+                    time.sleep(0.1 if elapsed < 20.0 else 0.5)
+        except BudgetExceededError:
+            budget_cut = True
+            raise
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if proc is not None:
+                _stop_serve(proc, force=budget_cut or capped or failed)
+                _close_serve_logs(proc)
+
+        if capped:
+            return {
+                "capped": True,
+                "capSeconds": cap_seconds,
+                "wallSeconds": None,
+                "display": f"> {int(cap_seconds)}s (cap)",
+            }
+
+        verified = _read_collection_verification(db_path, min_ingest_id=prev_max_ingest_id)
+        if verified["total"] != expected_total_after:
+            raise RuntimeError(
+                f"Collection count mismatch on {cached_db.name}: expected {expected_total_after}, got {verified['total']}"
+            )
+        return {
+            "capped": False,
+            "wallSeconds": round(elapsed, 3),
+            "ingestPassSeconds": ingest_info.get("lastPassSeconds"),
+            "slowest": ingest_info.get("slowest") or [],
+            "failed": ingest_info.get("failed") or [],
+            "perCollector": verified["perCollector"],
+            "storedTotal": verified["total"],
+            "storedPriced": verified["priced"],
+            "storedUnpriced": verified["unpriced"],
+        }
+    finally:
+        clear_dir(AG_STAGE_DIR)
+        _remove_temp_dir(tmp)
 
 
 def run_dashboard_once(
@@ -1289,196 +1397,203 @@ def run_dashboard_once(
     stage: str = "dashboard_10H",
     budget_deadline: float | None = None,
     monotonic_fn=time.monotonic,
+    tmp_dir: Path | None = None,
 ) -> dict:
     """Start serve on a fresh copy of 10H, send up to 10 warmup + 200 mixed requests within cap."""
     if budget_deadline is not None and monotonic_fn() >= budget_deadline:
         raise BudgetExceededError(stage)
 
-    tmp = Path(tempfile.mkdtemp(prefix="mbr_bench_dash_"))
-    home_dir = tmp / "home"
-    data_dir = tmp / "data"
-    home_dir.mkdir(parents=True, exist_ok=True)
-    prepare_data_dir_markers(data_dir)
-    db_path = data_dir / "spend.db"
-    shutil.copy2(cached_db, db_path)
-    write_empty_sources(home_dir, AG_STAGE_DIR)
-
-    log_path = tmp / "serve.log"
-    key_file = data_dir / ".burnrate-auth" / "access.key"
-
-    proc: subprocess.Popen | None = None
-    per_endpoint_all: dict[str, list[float]] = {k: [] for k in DASHBOARD_ENDPOINTS}
-    per_endpoint_hit: dict[str, list[float]] = {k: [] for k in DASHBOARD_ENDPOINTS}
-    per_endpoint_miss: dict[str, list[float]] = {k: [] for k in DASHBOARD_ENDPOINTS}
-    mix_all_ms: list[float] = []
-    mix_hit_ms: list[float] = []
-    mix_miss_ms: list[float] = []
-    mix_unmemoized_ms: list[float] = []
-    seen_clock_keys: set[tuple[str, str]] = set()
-    seen_settled_endpoints: set[str] = set()
-
-    dash_t0 = monotonic_fn()
-    cap_deadline = (dash_t0 + float(cap_seconds)) if (cap_seconds is not None and cap_seconds > 0) else None
-    capped = False
-    cap_reason: str | None = None
-    truncated_at: str | None = None
-    budget_cut = False
-
-    def _effective_remaining() -> float | None:
-        rems = []
-        now_m = monotonic_fn()
-        if cap_deadline is not None:
-            rems.append(cap_deadline - now_m)
-        if budget_deadline is not None:
-            rems.append(budget_deadline - now_m)
-        return min(rems) if rems else None
-
-    def _check_deadlines(phase_name: str) -> bool:
-        nonlocal capped, cap_reason, truncated_at, budget_cut
-        now_m = monotonic_fn()
-        if budget_deadline is not None and now_m >= budget_deadline:
-            capped = True
-            cap_reason = "time_budget"
-            truncated_at = phase_name
-            budget_cut = True
-            return True
-        if cap_deadline is not None and now_m >= cap_deadline:
-            capped = True
-            cap_reason = "dashboard_cap"
-            truncated_at = phase_name
-            return True
-        return False
-
+    tmp = _make_rep_temp_dir("mbr_bench_dash_", tmp_dir)
     try:
-        proc, port, _cmd = _start_serve(repo, py_exe, home_dir, data_dir, log_path)
-        token = _wait_for_token(
-            key_file,
-            proc,
-            stage=stage,
-            budget_deadline=budget_deadline,
-            monotonic_fn=monotonic_fn,
-        )
-        auth_headers = {"Authorization": f"Bearer {token}"}
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=180.0) as client:
-            ready_deadline = time.perf_counter() + 60.0
-            while time.perf_counter() < ready_deadline:
-                if _check_deadlines("startup"):
-                    break
-                if proc.poll() is not None:
-                    log_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-2000:]
-                    raise RuntimeError(f"serve exited before ready ({proc.returncode}):\n{log_tail}")
-                try:
-                    hz = client.get("/healthz?supervisor=true", headers=auth_headers)
-                    if hz.status_code == 200 and int((hz.json().get("ingest") or {}).get("passes") or 0) >= 1:
-                        break
-                except httpx.HTTPError:
-                    pass
-                time.sleep(0.1)
-            else:
-                raise TimeoutError("Timed out waiting for serve initial pass during dashboard setup")
+        home_dir = tmp / "home"
+        data_dir = tmp / "data"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        prepare_data_dir_markers(data_dir)
+        db_path = data_dir / "spend.db"
+        shutil.copy2(cached_db, db_path)
+        write_empty_sources(home_dir, AG_STAGE_DIR)
 
-            def _send(ep_name: str, *, record: bool, phase_name: str) -> bool:
-                nonlocal capped, cap_reason, truncated_at, budget_cut
-                if _check_deadlines(phase_name):
-                    return False
-                rem = _effective_remaining()
-                req_timeout = 180.0 if rem is None else min(180.0, max(0.5, rem))
-                spec = DASHBOARD_ENDPOINTS[ep_name]
-                req_headers = {**auth_headers, **spec["headers"]}
-                t_req0 = time.perf_counter()
-                try:
-                    resp = client.get(spec["path"], params=spec["params"], headers=req_headers, timeout=req_timeout)
-                except httpx.TimeoutException:
+        log_path = tmp / "serve.log"
+        key_file = data_dir / ".burnrate-auth" / "access.key"
+
+        proc: subprocess.Popen | None = None
+        per_endpoint_all: dict[str, list[float]] = {k: [] for k in DASHBOARD_ENDPOINTS}
+        per_endpoint_hit: dict[str, list[float]] = {k: [] for k in DASHBOARD_ENDPOINTS}
+        per_endpoint_miss: dict[str, list[float]] = {k: [] for k in DASHBOARD_ENDPOINTS}
+        mix_all_ms: list[float] = []
+        mix_hit_ms: list[float] = []
+        mix_miss_ms: list[float] = []
+        mix_unmemoized_ms: list[float] = []
+        seen_clock_keys: set[tuple[str, str]] = set()
+        seen_settled_endpoints: set[str] = set()
+
+        dash_t0 = monotonic_fn()
+        cap_deadline = (dash_t0 + float(cap_seconds)) if (cap_seconds is not None and cap_seconds > 0) else None
+        capped = False
+        cap_reason: str | None = None
+        truncated_at: str | None = None
+        budget_cut = False
+        failed = False
+
+        def _effective_remaining() -> float | None:
+            rems = []
+            now_m = monotonic_fn()
+            if cap_deadline is not None:
+                rems.append(cap_deadline - now_m)
+            if budget_deadline is not None:
+                rems.append(budget_deadline - now_m)
+            return min(rems) if rems else None
+
+        def _check_deadlines(phase_name: str) -> bool:
+            nonlocal capped, cap_reason, truncated_at, budget_cut
+            now_m = monotonic_fn()
+            if budget_deadline is not None and now_m >= budget_deadline:
+                capped = True
+                cap_reason = "time_budget"
+                truncated_at = phase_name
+                budget_cut = True
+                return True
+            if cap_deadline is not None and now_m >= cap_deadline:
+                capped = True
+                cap_reason = "dashboard_cap"
+                truncated_at = phase_name
+                return True
+            return False
+
+        try:
+            proc, port, _cmd = _start_serve(repo, py_exe, home_dir, data_dir, log_path)
+            token = _wait_for_token(
+                key_file,
+                proc,
+                stage=stage,
+                budget_deadline=budget_deadline,
+                monotonic_fn=monotonic_fn,
+            )
+            auth_headers = {"Authorization": f"Bearer {token}"}
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=180.0) as client:
+                ready_deadline = monotonic_fn() + DEFAULT_AUTH_KEY_WAIT_SECONDS
+                while monotonic_fn() < ready_deadline:
+                    if _check_deadlines("startup"):
+                        break
+                    if proc.poll() is not None:
+                        log_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-2000:]
+                        raise RuntimeError(f"serve exited before ready ({proc.returncode}):\n{log_tail}")
+                    try:
+                        hz = client.get("/healthz?supervisor=true", headers=auth_headers)
+                        if hz.status_code == 200 and int((hz.json().get("ingest") or {}).get("passes") or 0) >= 1:
+                            break
+                    except httpx.HTTPError:
+                        pass
+                    time.sleep(0.1)
+                else:
+                    raise TimeoutError("Timed out waiting for serve initial pass during dashboard setup")
+
+                def _send(ep_name: str, *, record: bool, phase_name: str) -> bool:
+                    nonlocal capped, cap_reason, truncated_at, budget_cut
                     if _check_deadlines(phase_name):
                         return False
-                    raise
-                dt_ms = (time.perf_counter() - t_req0) * 1000.0
-                if resp.status_code != 200:
-                    raise RuntimeError(f"{ep_name} returned HTTP {resp.status_code}: {resp.text[:300]}")
-                body = resp.json()
+                    rem = _effective_remaining()
+                    req_timeout = 180.0 if rem is None else min(180.0, max(0.5, rem))
+                    spec = DASHBOARD_ENDPOINTS[ep_name]
+                    req_headers = {**auth_headers, **spec["headers"]}
+                    t_req0 = time.perf_counter()
+                    try:
+                        resp = client.get(spec["path"], params=spec["params"], headers=req_headers, timeout=req_timeout)
+                    except httpx.TimeoutException:
+                        if _check_deadlines(phase_name):
+                            return False
+                        raise
+                    dt_ms = (time.perf_counter() - t_req0) * 1000.0
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"{ep_name} returned HTTP {resp.status_code}: {resp.text[:300]}")
+                    body = resp.json()
 
-                scope = spec["memoScope"]
-                memo_status = "unmemoized"
-                if scope == "clock":
-                    gen_at = str(body.get("generatedAt") or "")
-                    ck = (ep_name, gen_at)
-                    if ck in seen_clock_keys:
-                        memo_status = "hit"
-                    else:
-                        memo_status = "miss"
-                        seen_clock_keys.add(ck)
-                elif scope == "settled":
-                    if ep_name in seen_settled_endpoints:
-                        memo_status = "hit"
-                    else:
-                        memo_status = "miss"
-                        seen_settled_endpoints.add(ep_name)
+                    scope = spec["memoScope"]
+                    memo_status = "unmemoized"
+                    if scope == "clock":
+                        gen_at = str(body.get("generatedAt") or "")
+                        ck = (ep_name, gen_at)
+                        if ck in seen_clock_keys:
+                            memo_status = "hit"
+                        else:
+                            memo_status = "miss"
+                            seen_clock_keys.add(ck)
+                    elif scope == "settled":
+                        if ep_name in seen_settled_endpoints:
+                            memo_status = "hit"
+                        else:
+                            memo_status = "miss"
+                            seen_settled_endpoints.add(ep_name)
 
-                if not record:
+                    if not record:
+                        return True
+                    per_endpoint_all[ep_name].append(dt_ms)
+                    mix_all_ms.append(dt_ms)
+                    if memo_status == "hit":
+                        per_endpoint_hit[ep_name].append(dt_ms)
+                        mix_hit_ms.append(dt_ms)
+                    elif memo_status == "miss":
+                        per_endpoint_miss[ep_name].append(dt_ms)
+                        mix_miss_ms.append(dt_ms)
+                    else:
+                        mix_unmemoized_ms.append(dt_ms)
                     return True
-                per_endpoint_all[ep_name].append(dt_ms)
-                mix_all_ms.append(dt_ms)
-                if memo_status == "hit":
-                    per_endpoint_hit[ep_name].append(dt_ms)
-                    mix_hit_ms.append(dt_ms)
-                elif memo_status == "miss":
-                    per_endpoint_miss[ep_name].append(dt_ms)
-                    mix_miss_ms.append(dt_ms)
-                else:
-                    mix_unmemoized_ms.append(dt_ms)
-                return True
 
-            if not capped:
-                for ep in WARMUP_SEQUENCE:
-                    if not _send(ep, record=False, phase_name="warmup"):
-                        break
-            if not capped:
-                for ep in DASHBOARD_MIX_SEQUENCE:
-                    if not _send(ep, record=True, phase_name="mix"):
-                        break
-    except BudgetExceededError:
-        budget_cut = True
-        capped = True
-        cap_reason = "time_budget"
-        truncated_at = truncated_at or "startup"
-    finally:
-        if proc is not None:
-            _stop_serve(proc, force=budget_cut or capped)
-            _close_serve_logs(proc)
-        clear_dir(AG_STAGE_DIR)
-        shutil.rmtree(tmp, ignore_errors=True)
+                if not capped:
+                    for ep in WARMUP_SEQUENCE:
+                        if not _send(ep, record=False, phase_name="warmup"):
+                            break
+                if not capped:
+                    for ep in DASHBOARD_MIX_SEQUENCE:
+                        if not _send(ep, record=True, phase_name="mix"):
+                            break
+        except BudgetExceededError:
+            budget_cut = True
+            capped = True
+            cap_reason = "time_budget"
+            truncated_at = truncated_at or "startup"
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if proc is not None:
+                _stop_serve(proc, force=budget_cut or capped or failed)
+                _close_serve_logs(proc)
 
-    endpoints_out = {}
-    for ep_name in DASHBOARD_ENDPOINTS:
-        endpoints_out[ep_name] = {
-            **summarize_latencies(per_endpoint_all[ep_name]),
-            "memoHit": summarize_latencies(per_endpoint_hit[ep_name]),
-            "memoMiss": summarize_latencies(per_endpoint_miss[ep_name]),
+        endpoints_out = {}
+        for ep_name in DASHBOARD_ENDPOINTS:
+            endpoints_out[ep_name] = {
+                **summarize_latencies(per_endpoint_all[ep_name]),
+                "memoHit": summarize_latencies(per_endpoint_hit[ep_name]),
+                "memoMiss": summarize_latencies(per_endpoint_miss[ep_name]),
+            }
+        rep_out = {
+            "capped": capped,
+            "capSeconds": cap_seconds,
+            "capReason": cap_reason,
+            "truncatedAt": truncated_at,
+            "plannedRequests": MIX_COUNT,
+            "completedRequests": len(mix_all_ms),
+            "elapsedSeconds": round(monotonic_fn() - dash_t0, 3),
+            "mix": summarize_latencies(mix_all_ms),
+            "mixMemoHit": summarize_latencies(mix_hit_ms),
+            "mixMemoMiss": summarize_latencies(mix_miss_ms),
+            "mixUnmemoized": summarize_latencies(mix_unmemoized_ms),
+            "endpoints": endpoints_out,
+            "allSamplesMs": [round(x, 3) for x in mix_all_ms],
+            "hitSamplesMs": [round(x, 3) for x in mix_hit_ms],
+            "missSamplesMs": [round(x, 3) for x in mix_miss_ms],
+            "unmemoizedSamplesMs": [round(x, 3) for x in mix_unmemoized_ms],
+            "endpointRawMs": {k: [round(x, 3) for x in v] for k, v in per_endpoint_all.items()},
+            "endpointHitRawMs": {k: [round(x, 3) for x in v] for k, v in per_endpoint_hit.items()},
+            "endpointMissRawMs": {k: [round(x, 3) for x in v] for k, v in per_endpoint_miss.items()},
         }
-    rep_out = {
-        "capped": capped,
-        "capSeconds": cap_seconds,
-        "capReason": cap_reason,
-        "truncatedAt": truncated_at,
-        "plannedRequests": MIX_COUNT,
-        "completedRequests": len(mix_all_ms),
-        "elapsedSeconds": round(monotonic_fn() - dash_t0, 3),
-        "mix": summarize_latencies(mix_all_ms),
-        "mixMemoHit": summarize_latencies(mix_hit_ms),
-        "mixMemoMiss": summarize_latencies(mix_miss_ms),
-        "mixUnmemoized": summarize_latencies(mix_unmemoized_ms),
-        "endpoints": endpoints_out,
-        "allSamplesMs": [round(x, 3) for x in mix_all_ms],
-        "hitSamplesMs": [round(x, 3) for x in mix_hit_ms],
-        "missSamplesMs": [round(x, 3) for x in mix_miss_ms],
-        "unmemoizedSamplesMs": [round(x, 3) for x in mix_unmemoized_ms],
-        "endpointRawMs": {k: [round(x, 3) for x in v] for k, v in per_endpoint_all.items()},
-        "endpointHitRawMs": {k: [round(x, 3) for x in v] for k, v in per_endpoint_hit.items()},
-        "endpointMissRawMs": {k: [round(x, 3) for x in v] for k, v in per_endpoint_miss.items()},
-    }
-    if budget_cut:
-        raise BudgetExceededError(stage, partial_rep=rep_out)
-    return rep_out
+        if budget_cut:
+            raise BudgetExceededError(stage, partial_rep=rep_out)
+        return rep_out
+    finally:
+        clear_dir(AG_STAGE_DIR)
+        _remove_temp_dir(tmp)
 
 
 def _aggregate_dashboard_reps(rep_results: list[dict]) -> dict:
@@ -1759,6 +1874,7 @@ def run_single(
     skip_collection_10h: bool = True,
     skip_dashboard: bool = False,
     time_budget_minutes: float | None = DEFAULT_TIME_BUDGET_MINUTES,
+    tmp_dir: Path | None = None,
     load_guard: LoadGuard | None = None,
 ) -> dict:
     repo = repo.resolve()
@@ -1793,7 +1909,7 @@ def run_single(
                 stage = f"H_collection_{idx + 1}"
                 res = guard.run_rep(
                     stage,
-                    lambda s=stage, bd=budget_deadline, mf=guard._monotonic: run_collection_once(
+                    lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
                         repo,
                         py_exe,
                         HISTORY_100K_PATH,
@@ -1801,6 +1917,7 @@ def run_single(
                         stage=s,
                         budget_deadline=bd,
                         monotonic_fn=mf,
+                        tmp_dir=td,
                     ),
                 )
                 h_runs.append(res)
@@ -1811,7 +1928,7 @@ def run_single(
                     stage = f"10H_collection_{idx + 1}"
                     res = guard.run_rep(
                         stage,
-                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic: run_collection_once(
+                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
                             repo,
                             py_exe,
                             HISTORY_1M_PATH,
@@ -1820,6 +1937,7 @@ def run_single(
                             stage=s,
                             budget_deadline=bd,
                             monotonic_fn=mf,
+                            tmp_dir=td,
                         ),
                     )
                     h10_runs.append(res)
@@ -1833,7 +1951,7 @@ def run_single(
                     stage = f"dashboard_10H_{idx + 1}"
                     res = guard.run_rep(
                         stage,
-                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic: run_dashboard_once(
+                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_dashboard_once(
                             repo,
                             py_exe,
                             HISTORY_1M_PATH,
@@ -1841,6 +1959,7 @@ def run_single(
                             stage=s,
                             budget_deadline=bd,
                             monotonic_fn=mf,
+                            tmp_dir=td,
                         ),
                     )
                     dash_runs.append(res)
@@ -1937,6 +2056,7 @@ def run_ab(
     skip_collection_10h: bool = True,
     skip_dashboard: bool = False,
     time_budget_minutes: float | None = DEFAULT_TIME_BUDGET_MINUTES,
+    tmp_dir: Path | None = None,
     load_guard: LoadGuard | None = None,
 ) -> dict:
     base_repo = base_repo.resolve()
@@ -1978,16 +2098,16 @@ def run_ab(
                 st_a = f"AB_H_A_{idx + 1}"
                 ra = guard.run_rep(
                     st_a,
-                    lambda s=st_a, bd=budget_deadline, mf=guard._monotonic: run_collection_once(
-                        base_repo, base_py, HISTORY_100K_PATH, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf
+                    lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
+                        base_repo, base_py, HISTORY_100K_PATH, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
                     ),
                 )
                 a_h.append(ra)
                 st_b = f"AB_H_B_{idx + 1}"
                 rb = guard.run_rep(
                     st_b,
-                    lambda s=st_b, bd=budget_deadline, mf=guard._monotonic: run_collection_once(
-                        cand_repo, cand_py, HISTORY_100K_PATH, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf
+                    lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
+                        cand_repo, cand_py, HISTORY_100K_PATH, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
                     ),
                 )
                 b_h.append(rb)
@@ -1998,16 +2118,16 @@ def run_ab(
                     st_a = f"AB_10H_A_{idx + 1}"
                     ra = guard.run_rep(
                         st_a,
-                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic: run_collection_once(
-                            base_repo, base_py, HISTORY_1M_PATH, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf
+                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
+                            base_repo, base_py, HISTORY_1M_PATH, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
                         ),
                     )
                     a_10h.append(ra)
                     st_b = f"AB_10H_B_{idx + 1}"
                     rb = guard.run_rep(
                         st_b,
-                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic: run_collection_once(
-                            cand_repo, cand_py, HISTORY_1M_PATH, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf
+                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
+                            cand_repo, cand_py, HISTORY_1M_PATH, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
                         ),
                     )
                     b_10h.append(rb)
@@ -2020,16 +2140,16 @@ def run_ab(
                     st_a = f"AB_dash_A_{idx + 1}"
                     ra = guard.run_rep(
                         st_a,
-                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic: run_dashboard_once(
-                            base_repo, base_py, HISTORY_1M_PATH, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf
+                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_dashboard_once(
+                            base_repo, base_py, HISTORY_1M_PATH, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
                         ),
                     )
                     a_dash.append(ra)
                     st_b = f"AB_dash_B_{idx + 1}"
                     rb = guard.run_rep(
                         st_b,
-                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic: run_dashboard_once(
-                            cand_repo, cand_py, HISTORY_1M_PATH, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf
+                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_dashboard_once(
+                            cand_repo, cand_py, HISTORY_1M_PATH, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
                         ),
                     )
                     b_dash.append(rb)
@@ -2224,6 +2344,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--load-retry-seconds", type=float, default=DEFAULT_LOAD_RETRY_SECONDS, help="Seconds between retries when contended (default: 10.0)")
     parser.add_argument("--load-max-wait-seconds", type=float, default=DEFAULT_LOAD_MAX_WAIT_SECONDS, help="Max wait seconds before aborting as contended (default: 300.0)")
     parser.add_argument("--no-load-guard", action="store_true", help="Disable CPU load guard")
+    parser.add_argument("--tmp-dir", type=Path, default=None, help="Parent directory for temporary per-rep folders (default: system temp dir)")
     parser.add_argument("--output", type=Path, help="Output JSON receipt path")
     return parser.parse_args(argv)
 
@@ -2260,6 +2381,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_collection_10h=skip_10h,
             skip_dashboard=args.skip_dashboard,
             time_budget_minutes=args.time_budget_minutes,
+            tmp_dir=args.tmp_dir,
             load_guard=guard,
         )
     else:
@@ -2274,6 +2396,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_collection_10h=skip_10h,
             skip_dashboard=args.skip_dashboard,
             time_budget_minutes=args.time_budget_minutes,
+            tmp_dir=args.tmp_dir,
             load_guard=guard,
         )
     out_path = args.output or _default_output_path(receipt)
