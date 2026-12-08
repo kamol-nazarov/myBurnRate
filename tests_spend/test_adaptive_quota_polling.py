@@ -20,9 +20,26 @@ from spend_app.quotas import (
     QuotaSample,
     _apply_throttle,
     claude_quota_samples,
-    lane_is_active,
+    _provider_active_from_snapshot,
+    _recent_active_tools_and_runs,
     poll_quotas,
 )
+
+
+def lane_is_active(database_path: Path | str, provider_key: str, *, now: datetime | None = None) -> bool:
+    moment = now or datetime.now(UTC)
+    active_tools, live_run_ids, extra_opencode_keys, extra_claude_keys = _recent_active_tools_and_runs(
+        Path(database_path), moment
+    )
+    return _provider_active_from_snapshot(
+        database_path,
+        provider_key,
+        moment=moment,
+        active_tools=active_tools,
+        live_run_ids=live_run_ids,
+        extra_opencode_keys=extra_opencode_keys,
+        extra_claude_keys=extra_claude_keys,
+    )
 
 
 def _sample(provider: str, limit: str = "weekly", pct: float = 10.0) -> QuotaSample:
