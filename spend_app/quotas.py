@@ -2003,4 +2003,3 @@ def split_quota_label(label: str) -> tuple[str, str | None]:
         name, reason = label.split(LABEL_REASON_SEPARATOR, 1)
         return name, reason
     return label, None
-

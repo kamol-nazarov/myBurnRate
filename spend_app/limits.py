@@ -22,6 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -756,8 +757,9 @@ def _claude_usage_windows(usage: dict) -> list[dict]:
                 continue
             kind = str(item.get("kind") or "").strip().lower()
             group = str(item.get("group") or "").strip().lower()
-            if kind in kind_specs:
-                win_key, label = kind_specs[kind]
+            spec = kind_specs.get(kind)
+            if spec is not None and spec[0] not in seen_keys:
+                win_key, label = spec
             elif kind == "weekly_scoped" or (group == "weekly" and isinstance(item.get("scope"), dict)):
                 scope = item.get("scope") if isinstance(item.get("scope"), dict) else {}
                 model_scope = scope.get("model") if isinstance(scope.get("model"), dict) else {}
@@ -765,12 +767,13 @@ def _claude_usage_windows(usage: dict) -> list[dict]:
                 if not display_name:
                     continue
                 win_key = _claude_scoped_key(display_name, f"weekly-model-{index}")
+                if win_key in seen_keys:
+                    continue
                 label = f"Weekly · {display_name}"
             else:
                 continue
-            if win_key not in seen_keys:
-                seen_keys.add(win_key)
-                windows.append(_pct_window(win_key, label, used, item.get("resets_at")))
+            seen_keys.add(win_key)
+            windows.append(_pct_window(win_key, label, used, item.get("resets_at")))
     return windows
 
 
@@ -1724,9 +1727,9 @@ def _codex_active_sessions(
     cutoff = int((now or datetime.now(UTC)).astimezone(UTC).timestamp()) - CODEX_ACTIVITY_MAX_AGE_SECONDS
 
     def load() -> list[tuple]:
-        history = sqlite_read_only(history_path)
-        state = sqlite_read_only(state_path)
-        try:
+        with ExitStack() as stack:
+            history = stack.enter_context(closing(sqlite_read_only(history_path)))
+            state = stack.enter_context(closing(sqlite_read_only(state_path)))
             turns = history.execute(
                 """
                 SELECT thread_id, MAX(started_at) AS started_at
@@ -1752,9 +1755,6 @@ def _codex_active_sessions(
                     rows.append((int(turn[1] or 0), int(thread[4] or 0), str(thread[0]),
                                  str(thread[1] or thread[2] or "Codex task"), str(thread[3] or "codex")))
             return rows
-        finally:
-            history.close()
-            state.close()
 
     raw_rows = _cached_sqlite_rows(_CODEX_ACTIVITY_CACHE, (str(state_path), str(history_path)), (state_sig, history_sig), load)
     if raw_rows is None:

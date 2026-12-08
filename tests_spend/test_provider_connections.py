@@ -84,11 +84,14 @@ def test_grok_and_claude_collectors_fall_through_immediately_while_paused(monkey
         lambda: {
             "key": "claude-code",
             "status": "exact",
-            "observedAt": "2026-09-01T22:00:00Z",
             "windows": [{"key": "5h", "usedPct": 12.0}, {"key": "weekly", "usedPct": 24.0}],
         },
     )
-    assert [s.unit for s in quotas._claude_quota_collector()] == ["pct", "pct"]
+    samples = quotas._claude_quota_collector()
+    assert [(s.limit_key, s.unit, s.pct, s.source) for s in samples] == [
+        ("5h", "pct", 12.0, "claude_code_cache"),
+        ("weekly", "pct", 24.0, "claude_code_cache"),
+    ]
     limits._CACHE.pop("claude_quota_poll", None)
     limits.reset_traycer_profile_breaker()
 
