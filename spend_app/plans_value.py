@@ -183,16 +183,22 @@ def _tool_key(event: Mapping[str, Any]) -> str:
 
 
 def _interval_payload(intervals: Any) -> list[dict]:
-    return [
-        {
-            "startUtc": _iso(start) if isinstance(start, datetime) else start,
-            "endUtc": _iso(end) if isinstance(end, datetime) else end,
-        }
-        for start, end in intervals or ()
-    ]
+    rows: list[dict] = []
+    for item in intervals or ():
+        if isinstance(item, Mapping):
+            raise TypeError("interval items must be (start, end) tuples, not mappings")
+        start, end = item
+        rows.append(
+            {
+                "startUtc": _iso(start) if isinstance(start, datetime) else start,
+                "endUtc": _iso(end) if isinstance(end, datetime) else end,
+            }
+        )
+    return rows
 
 
 def _plan_payload(plans: Any) -> list[dict]:
+    """Project snake_case plan dicts into report rows."""
     rows: list[dict] = []
     for plan in plans or ():
         amount = _decimal(
@@ -703,7 +709,10 @@ def assemble_group_valuation(
     pricing: PricingEngine | None = None,
     as_of: datetime | None = None,
 ) -> dict:
-    """Build one plan/group comparison row with explanation data."""
+    """Build one plan/group comparison row with explanation data.
+
+    Expects a PlanGroup or snake_case dict, with intervals as (start, end) tuples.
+    """
     group_map = group if isinstance(group, Mapping) else vars(group)
     group_id = group_map.get("group_id") if group_map.get("group_id") is not None else "unknown"
     name = group_map.get("name") if group_map.get("name") is not None else str(group_id)
@@ -840,19 +849,26 @@ def assemble_group_valuation(
         "plans": plan_rows,
         "activeIntervals": interval_rows,
         "configuredCostUsd": _money_str(accrued),
-        **base,
+        "usageValueUsd": base["usageValueUsd"],
+        "usageValueStatus": base["usageValueStatus"],
         "usageValueLabel": usage_label,
         "usageValueBasis": explanation["referenceValue"]["basis"],
         "multiple": multiple["multiple"],
         "multipleBasis": multiple["multipleBasis"],
         "multipleReasonCode": multiple["multipleReasonCode"],
         "multipleReason": multiple["multipleReason"],
+        "pricingCoverage": base["pricingCoverage"],
         "collectionEvidence": collection,
         "attribution": {
             "basis": association_basis,
             "label": "Configured tool association",
             "note": explanation["tools"]["note"],
         },
+        "events": base["events"],
+        "tokens": base["tokens"],
+        "pricedTokens": base["pricedTokens"],
+        "unpricedTokens": base["unpricedTokens"],
+        "toolBreakdown": base["toolBreakdown"],
         "reportedChargesUsd": _money_str(summary.reported_charges)
         if summary.reported_charge_events
         else None,
@@ -891,6 +907,7 @@ def assemble_unassigned_summary(
         "excludedScopeEvents": accumulated["excluded_scope"],
         "explanation": explanation,
     }
+
 
 def assemble_plans_value_report(
     period_key: str,

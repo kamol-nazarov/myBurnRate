@@ -13,6 +13,7 @@ transitions, multiple timezones, direct unit edge cases, and PricingEngine cards
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 import sqlite3
 import threading
@@ -1338,6 +1339,15 @@ def _isolate_caches():
         _BASELINE_CACHE.clear()
 
 
+def _assert_json_equivalent(actual: Any, expected: Any, context: str = "") -> None:
+    assert actual == expected, context
+    assert json.dumps(actual, allow_nan=False) == json.dumps(expected, allow_nan=False), (
+        f"JSON key-order or serialization mismatch ({context})"
+        if context
+        else "JSON key-order or serialization mismatch"
+    )
+
+
 def _normalize_report(report: dict) -> dict:
     """Validate generatedAt is an ISO UTC timestamp and remove it for payload diffing."""
     copy = dict(report)
@@ -1364,8 +1374,10 @@ def _assert_reports_equivalent(
         curr = fetch_plans_value_report(
             connection, settings, current_pricing, period, as_of=as_of
         )
-    assert _normalize_report(curr) == _normalize_report(base), (
-        f"Report mismatch for period={period}, tz={tz_name}, as_of={as_of.isoformat()}"
+    _assert_json_equivalent(
+        _normalize_report(curr),
+        _normalize_report(base),
+        f"period={period}, tz={tz_name}, as_of={as_of.isoformat()}",
     )
     return curr
 
@@ -2262,7 +2274,7 @@ def test_assemble_group_valuation_dataclass_and_dict_edge_cases() -> None:
             pricing=current_pricing,
             as_of=end,
         )
-        assert curr == base
+        _assert_json_equivalent(curr, base, f"group={type(grp).__name__}")
 
     # Negative accrued cost raises ValueError in both
     with pytest.raises(ValueError, match="nonnegative"):
@@ -2333,10 +2345,10 @@ def test_assemble_group_valuation_dataclass_and_dict_edge_cases() -> None:
         ),
     ]
     for ev_p, ev_u in unassigned_cases:
-        assert assemble_unassigned_summary(
-            ev_p, ev_u, pricing=current_pricing
-        ) == _baseline_assemble_unassigned_summary(
-            ev_p, ev_u, pricing=baseline_pricing
+        _assert_json_equivalent(
+            assemble_unassigned_summary(ev_p, ev_u, pricing=current_pricing),
+            _baseline_assemble_unassigned_summary(ev_p, ev_u, pricing=baseline_pricing),
+            "unassigned",
         )
 
 
