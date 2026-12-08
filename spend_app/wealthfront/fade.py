@@ -8,7 +8,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from spend_app.wealthfront import _wf_attr
+from spend_app.wealthfront import _wf_attr, win32_user32
 
 if TYPE_CHECKING:
     from spend_app.wealthfront_window import DesktopBridge
@@ -27,38 +27,19 @@ class Win32Fade:
         import ctypes
         from ctypes import wintypes
 
-        from spend_app.wealthfront import _win32_dll
-
         self._ctypes = ctypes
         self._wintypes = wintypes
-        u, is_private = _win32_dll("user32")
-        if not is_private:
-            self._u = u
-            return
-        u.IsWindow.argtypes = [wintypes.HWND]
-        u.IsWindow.restype = wintypes.BOOL
-        u.IsIconic.argtypes = [wintypes.HWND]
-        u.IsIconic.restype = wintypes.BOOL
-        u.IsWindowVisible.argtypes = [wintypes.HWND]
-        u.IsWindowVisible.restype = wintypes.BOOL
-        u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-        u.GetCursorPos.restype = wintypes.BOOL
-        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-        u.GetWindowRect.restype = wintypes.BOOL
-        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
-        u.GetAsyncKeyState.restype = ctypes.c_short
-        u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-        u.GetWindowLongW.restype = wintypes.LONG
-        u.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
-        u.SetWindowLongW.restype = wintypes.LONG
-        u.SetLayeredWindowAttributes.argtypes = [
-            wintypes.HWND,
-            wintypes.COLORREF,
-            ctypes.c_ubyte,
-            wintypes.DWORD,
-        ]
-        u.SetLayeredWindowAttributes.restype = wintypes.BOOL
-        self._u = u
+        self._u = win32_user32(
+            "IsWindow",
+            "IsIconic",
+            "IsWindowVisible",
+            "GetCursorPos",
+            "GetWindowRect",
+            "GetAsyncKeyState",
+            "GetWindowLongW",
+            "SetWindowLongW",
+            "SetLayeredWindowAttributes",
+        )
 
     def is_window(self, hwnd: int) -> bool:
         return bool(self._u.IsWindow(hwnd))

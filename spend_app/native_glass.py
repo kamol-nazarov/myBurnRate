@@ -25,6 +25,7 @@ import threading
 from collections.abc import Callable
 
 from spend_app.native_tray import run_on_ui
+from spend_app.wealthfront import bind_comctl32_subclass, bind_user32_prototypes
 
 LOGGER = logging.getLogger(__name__)
 
@@ -134,15 +135,6 @@ class _Win32:
             ]
 
         self.Margins = Margins
-        self.SubclassProc = ctypes.WINFUNCTYPE(
-            ctypes.c_ssize_t,
-            wintypes.HWND,
-            ctypes.c_uint,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-            ctypes.c_size_t,
-            ctypes.c_size_t,
-        )
         dwm = self.dwmapi
         dwm.DwmSetWindowAttribute.argtypes = [
             wintypes.HWND,
@@ -151,57 +143,18 @@ class _Win32:
             wintypes.DWORD,
         ]
         dwm.DwmSetWindowAttribute.restype = ctypes.c_long
-        dwm.DwmGetWindowAttribute.argtypes = [
-            wintypes.HWND,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        dwm.DwmGetWindowAttribute.restype = ctypes.c_long
         dwm.DwmExtendFrameIntoClientArea.argtypes = [
             wintypes.HWND,
             ctypes.POINTER(Margins),
         ]
         dwm.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
-        self.user32.SendMessageW.argtypes = [
-            wintypes.HWND,
-            ctypes.c_uint,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        ]
-        self.user32.SendMessageW.restype = ctypes.c_ssize_t
-        self.user32.GetForegroundWindow.restype = ctypes.c_void_p
-        self.user32.SetWindowPos.argtypes = [
-            wintypes.HWND,
-            wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.UINT,
-        ]
-        self.user32.SetWindowPos.restype = wintypes.BOOL
-        cc = self.comctl32
-        cc.SetWindowSubclass.argtypes = [
-            wintypes.HWND,
-            self.SubclassProc,
-            ctypes.c_size_t,
-            ctypes.c_size_t,
-        ]
-        cc.SetWindowSubclass.restype = wintypes.BOOL
-        cc.RemoveWindowSubclass.argtypes = [
-            wintypes.HWND,
-            self.SubclassProc,
-            ctypes.c_size_t,
-        ]
-        cc.RemoveWindowSubclass.restype = wintypes.BOOL
-        cc.DefSubclassProc.argtypes = [
-            wintypes.HWND,
-            ctypes.c_uint,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        ]
-        cc.DefSubclassProc.restype = ctypes.c_ssize_t
+        bind_user32_prototypes(
+            self.user32,
+            "SendMessageW",
+            "GetForegroundWindow",
+            "SetWindowPos",
+        )
+        self.SubclassProc = bind_comctl32_subclass(self.comctl32)
 
     def set_dword(self, hwnd: int, attribute: int, value: int) -> int:
         number = self.ctypes.c_int(value)
@@ -210,13 +163,6 @@ class _Win32:
                 hwnd, attribute, self.ctypes.byref(number), self.ctypes.sizeof(number)
             )
         )
-
-    def get_dword(self, hwnd: int, attribute: int) -> int | None:
-        number = self.ctypes.c_int(0)
-        result = self.dwmapi.DwmGetWindowAttribute(
-            hwnd, attribute, self.ctypes.byref(number), self.ctypes.sizeof(number)
-        )
-        return int(number.value) if result == 0 else None
 
     def extend_frame(self, hwnd: int, margin: int) -> int:
         margins = self.Margins(margin, margin, margin, margin)

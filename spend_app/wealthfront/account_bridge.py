@@ -38,98 +38,6 @@ class _AccountBridgeMixin:
     MACHINE_TOKEN_VAULT_REF = "burnrate-machine-token"
     PENDING_REVOKE_VAULT_REF = "burnrate-pending-revoke-index"
 
-    def connect_hub_account(
-        self,
-        username: str,
-        password: str,
-        computer_name: str = "",
-        mode: str = "login",
-        setup_token: str = "",
-    ) -> dict:
-        if self._demo:
-            return {"ok": False, "error": "Hub sign-in is disabled in demo mode."}
-        clean_user = (username or "").strip()
-        if not clean_user:
-            return {
-                "ok": False,
-                "code": "AUTH-106",
-                "error": format_error("AUTH-106"),
-            }
-        auth_mode = (
-            "register" if str(mode or "").strip().lower() == "register" else "login"
-        )
-        if auth_mode == "register":
-            from spend_app.setup_wizard import MIN_PASSWORD_LENGTH, normalize_email
-
-            normalized = normalize_email(clean_user)
-            if normalized is None:
-                return {
-                    "ok": False,
-                    "code": "AUTH-106",
-                    "error": format_error("AUTH-106"),
-                }
-            clean_user = normalized
-            if len(password) < MIN_PASSWORD_LENGTH:
-                return {
-                    "ok": False,
-                    "code": "AUTH-105",
-                    "error": format_error("AUTH-105"),
-                }
-        elif not password:
-            return {
-                "ok": False,
-                "code": "AUTH-101",
-                "error": format_error("AUTH-101"),
-            }
-        clean_comp = (computer_name or "").strip()
-        try:
-            res = self._client.request(
-                "/api/setup/account",
-                {
-                    "mode": auth_mode,
-                    "username": clean_user,
-                    "password": password,
-                    "computerName": clean_comp,
-                    "testSync": True,
-                },
-            )
-            try:
-                self._client.request("/api/setup/defer", {})
-            except DesktopError:
-                pass
-            with self._owner_session_lock:
-                self._owner_session = None
-                self._owner_session_expires_at = None
-                self._owner_session_gen = None
-                self._machine_token = None
-                self._machine_token_gen = None
-            self._get_owner_session_info()
-            self._get_machine_token()
-            self._clear_quota_cache()
-            out = {
-                "ok": True,
-                "account": res.get("account") or {},
-                "setup": res.get("setup") or {},
-            }
-            sync_res = res.get("syncResult")
-            if isinstance(sync_res, dict) and sync_res.get("ok") is False:
-                warn_code = sync_res.get("code") or "SYNC-201"
-                out["warningCode"] = warn_code
-                out["warning"] = format_error(warn_code)
-                out["syncResult"] = sync_res
-            if res.get("subscriptionHistoryPending"):
-                from spend_app.setup_wizard import PLAN_HISTORY_PENDING
-
-                out["warning"] = PLAN_HISTORY_PENDING
-            return out
-        except DesktopError as exc:
-            code = getattr(exc, "code", None)
-            if code:
-                return {"ok": False, "code": code, "error": str(exc)}
-            return {"ok": False, "code": "HUB-501", "error": format_error("HUB-501")}
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "HUB-501", "error": format_error("HUB-501")}
-
     def set_account_email(self, email: str, password: str) -> dict:
         if self._demo:
             return {"ok": False, "error": "Account changes are disabled in demo mode."}
@@ -1058,23 +966,10 @@ class _AccountBridgeMixin:
             token=session_token,
             fresh_session=True,
         )
-        if reg_err is not None:
-            try:
-                revoke_or_queue_owner_session(
-                    db_path,
-                    hub_url,
-                    session_token,
-                    vault=vault_for_cleanup,
-                    client=hub_client,
-                )
-            except CodedError as q_exc:
-                return self._h5_err(q_exc.code)
-            return self._h5_err_from_call(reg_err)
-
-        machine = reg_data.get("machine") if isinstance(reg_data.get("machine"), dict) else {}
+        machine = (reg_data or {}).get("machine") if isinstance((reg_data or {}).get("machine"), dict) else {}
         machine_id = str(machine.get("id") or "").strip()
-        machine_token = str(reg_data.get("token") or "").strip()
-        if not machine_token:
+        machine_token = str((reg_data or {}).get("token") or "").strip()
+        if reg_err is not None or not machine_token:
             try:
                 revoke_or_queue_owner_session(
                     db_path,
@@ -1085,7 +980,7 @@ class _AccountBridgeMixin:
                 )
             except CodedError as q_exc:
                 return self._h5_err(q_exc.code)
-            return self._h5_err("HUB-501")
+            return self._h5_err_from_call(reg_err) if reg_err is not None else self._h5_err("HUB-501")
 
         expires_at = auth_data.get("expiresAt")
         acct_raw = dict(auth_data.get("account") or {}) if isinstance(auth_data.get("account"), dict) else {}
@@ -1748,6 +1643,34 @@ class _AccountBridgeMixin:
             deferred_history=deferred,
         )
 
+    def _post_cloud(
+        self,
+        endpoint: str,
+        json_body: dict[str, object],
+        *,
+        owner: bool = False,
+        hub_url: str = "",
+        require_dict: bool = False,
+    ) -> tuple[dict | None, dict | None]:
+        if owner:
+            origin, token, err = self._require_hub_owner()
+            if err is not None:
+                return None, err
+            assert origin is not None and token is not None
+            data, _, call_err = self._call_hub(
+                origin, "POST", endpoint, json_body=json_body, token=token
+            )
+        else:
+            origin, err = self._resolve_cloud_origin(hub_url)
+            if err is not None or origin is None:
+                return None, err or self._h5_err("NET-001")
+            data, _, call_err = self._call_hub(
+                origin, "POST", endpoint, json_body=json_body, handshake=True
+            )
+        if call_err is not None or (require_dict and not isinstance(data, dict)):
+            return None, self._h5_err_from_call(call_err or {"code": "HUB-501"})
+        return data, None
+
     def cloud_register_start(self, email: str, password: str, hub_url: str = "") -> dict:
         if self._demo:
             return self._h5_err("HUB-501", message="Account actions are disabled in demo mode.")
@@ -1758,18 +1681,13 @@ class _AccountBridgeMixin:
             return self._h5_err("AUTH-106")
         if len(str(password or "")) < MIN_PASSWORD_LENGTH:
             return self._h5_err("AUTH-105")
-        origin, err = self._resolve_cloud_origin(hub_url)
-        if err is not None or origin is None:
-            return err or self._h5_err("NET-001")
-        data, _, call_err = self._call_hub(
-            origin,
-            "POST",
+        data, err = self._post_cloud(
             "/api/cloud/register",
-            json_body={"email": clean_email, "password": str(password)},
-            handshake=True,
+            {"email": clean_email, "password": str(password)},
+            hub_url=hub_url,
         )
-        if call_err is not None:
-            return self._h5_err_from_call(call_err)
+        if err is not None:
+            return err
         return {
             "ok": True,
             "verificationRequired": True,
@@ -1868,18 +1786,13 @@ class _AccountBridgeMixin:
         clean_email = normalize_email(str(email or "").strip())
         if clean_email is None:
             return self._h5_err("AUTH-106")
-        origin, err = self._resolve_cloud_origin(hub_url)
-        if err is not None or origin is None:
-            return err or self._h5_err("NET-001")
-        data, _, call_err = self._call_hub(
-            origin,
-            "POST",
+        data, err = self._post_cloud(
             "/api/cloud/password-reset/request",
-            json_body={"email": clean_email},
-            handshake=True,
+            {"email": clean_email},
+            hub_url=hub_url,
         )
-        if call_err is not None:
-            return self._h5_err_from_call(call_err)
+        if err is not None:
+            return err
         return {
             "ok": True,
             "message": str((data or {}).get("message") or "If an account exists for that email, a reset code was sent."),
@@ -1905,23 +1818,20 @@ class _AccountBridgeMixin:
             return self._h5_err("AUTH-108")
         if len(str(new_password or "")) < MIN_PASSWORD_LENGTH:
             return self._h5_err("AUTH-105")
-        origin, err = self._resolve_cloud_origin(hub_url)
-        if err is not None or origin is None:
-            return err or self._h5_err("NET-001")
-        data, _, call_err = self._call_hub(
-            origin,
-            "POST",
+        data, err = self._post_cloud(
             "/api/cloud/password-reset/confirm",
-            json_body={
+            {
                 "email": clean_email,
                 "code": clean_code,
                 "newPassword": str(new_password),
                 "disconnectDevices": bool(disconnect_devices),
             },
-            handshake=True,
+            hub_url=hub_url,
+            require_dict=True,
         )
-        if call_err is not None or not isinstance(data, dict):
-            return self._h5_err_from_call(call_err or {"code": "HUB-501"})
+        if err is not None:
+            return err
+        assert data is not None
         return {
             "ok": True,
             "revokedSessions": int(data.get("revokedSessions") or 0),
@@ -1938,19 +1848,13 @@ class _AccountBridgeMixin:
             return self._h5_err("AUTH-106")
         if not password:
             return self._h5_err("AUTH-101")
-        hub_url, token, err = self._require_hub_owner()
+        data, err = self._post_cloud(
+            "/api/cloud/email-change/request",
+            {"password": str(password), "newEmail": clean_new},
+            owner=True,
+        )
         if err is not None:
             return err
-        assert hub_url is not None and token is not None
-        data, _, call_err = self._call_hub(
-            hub_url,
-            "POST",
-            "/api/cloud/email-change/request",
-            json_body={"password": str(password), "newEmail": clean_new},
-            token=token,
-        )
-        if call_err is not None:
-            return self._h5_err_from_call(call_err)
         return {"ok": True, "targetEmail": str((data or {}).get("targetEmail") or clean_new)}
 
     def cloud_email_change_confirm(self, code: str) -> dict:
@@ -1959,19 +1863,15 @@ class _AccountBridgeMixin:
         clean_code = str(code or "").strip()
         if not re.fullmatch(r"\d{6}", clean_code):
             return self._h5_err("AUTH-108")
-        hub_url, token, err = self._require_hub_owner()
+        data, err = self._post_cloud(
+            "/api/cloud/email-change/confirm",
+            {"code": clean_code},
+            owner=True,
+            require_dict=True,
+        )
         if err is not None:
             return err
-        assert hub_url is not None and token is not None
-        data, _, call_err = self._call_hub(
-            hub_url,
-            "POST",
-            "/api/cloud/email-change/confirm",
-            json_body={"code": clean_code},
-            token=token,
-        )
-        if call_err is not None or not isinstance(data, dict):
-            return self._h5_err_from_call(call_err or {"code": "HUB-501"})
+        assert data is not None
         new_email = str(data.get("email") or "").strip()
         db_path = self._db_path()
         if db_path is not None and db_path.is_file() and new_email:
@@ -1998,19 +1898,13 @@ class _AccountBridgeMixin:
             return self._h5_err("APP-901", message="Type DELETE to permanently delete your cloud account.")
         if not password:
             return self._h5_err("AUTH-101")
-        hub_url, token, err = self._require_hub_owner()
+        _, err = self._post_cloud(
+            "/api/cloud/account/delete",
+            {"password": str(password), "confirm": "DELETE"},
+            owner=True,
+        )
         if err is not None:
             return err
-        assert hub_url is not None and token is not None
-        _, _, call_err = self._call_hub(
-            hub_url,
-            "POST",
-            "/api/cloud/account/delete",
-            json_body={"password": str(password), "confirm": "DELETE"},
-            token=token,
-        )
-        if call_err is not None:
-            return self._h5_err_from_call(call_err)
 
         from spend_app.connection_secrets import clear_spoke_credentials
 

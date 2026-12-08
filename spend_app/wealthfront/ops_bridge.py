@@ -115,16 +115,29 @@ class _OpsBridgeMixin:
         msg = str(exc) if isinstance(exc, DesktopError) and str(exc) else format_error(code)
         return {"ok": False, "code": code, "error": msg}
 
-    def get_setup_scan(self) -> dict:
+    def _run_h11(self, fn):
         try:
             self._ensure_ready()
-            return _wf_attr("build_setup_scan_data", build_setup_scan_data)(
-                self._client, demo=self._demo
-            )
+            return fn()
         except DesktopError as exc:
             return self._h11_error(exc)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+
+    @staticmethod
+    def _setup_progress_payload(raw: dict) -> dict:
+        return {
+            "ok": True,
+            "heartbeat": raw.get("heartbeat") or {},
+            "sources": raw.get("sources") or [],
+        }
+
+    def get_setup_scan(self) -> dict:
+        return self._run_h11(
+            lambda: _wf_attr("build_setup_scan_data", build_setup_scan_data)(
+                self._client, demo=self._demo
+            )
+        )
 
     def run_setup_scan(self) -> dict:
         scan_builder = _wf_attr("build_setup_scan_data", build_setup_scan_data)
@@ -132,18 +145,16 @@ class _OpsBridgeMixin:
             data = scan_builder(self._client, demo=True)
             data["started"] = data.get("checkedAt")
             return data
-        try:
-            self._ensure_ready()
+
+        def _run():
             scan_res = self._client.request("/api/setup/scan", {})
             data = scan_builder(self._client, demo=False)
             if isinstance(scan_res, dict):
                 data["started"] = scan_res.get("started")
                 data["harnesses"] = scan_res.get("harnesses") or []
             return data
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+
+        return self._run_h11(_run)
 
     def get_setup_progress(self) -> dict:
         if self._demo:
@@ -153,23 +164,12 @@ class _OpsBridgeMixin:
                 ).get("progress")
                 or {}
             )
-            return {
-                "ok": True,
-                "heartbeat": progress.get("heartbeat") or {},
-                "sources": progress.get("sources") or [],
-            }
-        try:
-            self._ensure_ready()
-            res = self._client.request("/api/setup/progress")
-            return {
-                "ok": True,
-                "heartbeat": res.get("heartbeat") or {},
-                "sources": res.get("sources") or [],
-            }
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+            return self._setup_progress_payload(progress)
+        return self._run_h11(
+            lambda: self._setup_progress_payload(
+                self._client.request("/api/setup/progress")
+            )
+        )
 
     def set_setup_consent(self, key: str, enabled: bool) -> dict:
         if self._demo:
@@ -177,8 +177,8 @@ class _OpsBridgeMixin:
         clean_key = str(key or "").strip()
         if not clean_key:
             return {"ok": False, "error": "Choose a setting to change."}
-        try:
-            self._ensure_ready()
+
+        def _run():
             res = self._client.request(
                 "/api/setup/consent", {"switches": {clean_key: bool(enabled)}}
             )
@@ -187,10 +187,8 @@ class _OpsBridgeMixin:
                 "consent": res.get("consent") or [],
                 "warning": res.get("warning"),
             }
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+
+        return self._run_h11(_run)
 
     def complete_onboarding(self, computer_name: str = "") -> dict:
         if self._demo:
@@ -199,26 +197,22 @@ class _OpsBridgeMixin:
         clean_name = str(computer_name or "").strip()
         if clean_name:
             body["computerName"] = clean_name
-        try:
-            self._ensure_ready()
-            res = self._client.request("/api/setup/complete", body)
-            return {"ok": True, "setup": res.get("setup") or {}}
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+        return self._run_h11(
+            lambda: {
+                "ok": True,
+                "setup": self._client.request("/api/setup/complete", body).get("setup") or {},
+            }
+        )
 
     def defer_onboarding(self) -> dict:
         if self._demo:
             return {"ok": True, "setup": {}}
-        try:
-            self._ensure_ready()
-            res = self._client.request("/api/setup/defer", {})
-            return {"ok": True, "setup": res.get("setup") or {}}
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+        return self._run_h11(
+            lambda: {
+                "ok": True,
+                "setup": self._client.request("/api/setup/defer", {}).get("setup") or {},
+            }
+        )
 
     def get_notification_settings(self) -> dict:
         if self._demo:
@@ -229,18 +223,16 @@ class _OpsBridgeMixin:
                 "available": False,
                 "kinds": [{"key": k, "label": lbl, "on": True} for k, lbl in KINDS],
             }
-        try:
-            self._ensure_ready()
+
+        def _run():
             res = self._client.request("/api/setup/notifications")
             return {
                 "ok": True,
                 "available": bool(res.get("available")),
                 "kinds": res.get("kinds") or [],
             }
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+
+        return self._run_h11(_run)
 
     def set_notification_kind(self, key: str, enabled: bool) -> dict:
         if self._demo:
@@ -248,8 +240,8 @@ class _OpsBridgeMixin:
         clean_key = str(key or "").strip()
         if not clean_key:
             return {"ok": False, "error": "Choose a notification to change."}
-        try:
-            self._ensure_ready()
+
+        def _run():
             res = self._client.request(
                 "/api/setup/notifications", {"kinds": {clean_key: bool(enabled)}}
             )
@@ -269,10 +261,8 @@ class _OpsBridgeMixin:
                 "kinds": kinds,
                 "lowQuotaAlerts": self._low_quota_alerts,
             }
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+
+        return self._run_h11(_run)
 
     def send_test_notification(self) -> dict:
         if self._demo:
@@ -294,14 +284,12 @@ class _OpsBridgeMixin:
     def get_diagnostics_report(self) -> dict:
         if self._demo:
             return {"ok": False, "error": "Diagnostics are disabled in demo mode."}
-        try:
-            self._ensure_ready()
-            res = self._client.request("/api/setup/diagnostics", {})
-            return {"ok": True, "text": str(res.get("text") or "")}
-        except DesktopError as exc:
-            return self._h11_error(exc)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {"ok": False, "code": "APP-901", "error": format_error("APP-901")}
+        return self._run_h11(
+            lambda: {
+                "ok": True,
+                "text": str(self._client.request("/api/setup/diagnostics", {}).get("text") or ""),
+            }
+        )
 
     def trigger_sync(self) -> dict:
         if self._demo:
@@ -716,16 +704,7 @@ class _OpsBridgeMixin:
             }
         settings = getattr(self._client, "settings", None)
         if settings is None:
-            return {
-                "ok": False,
-                "checkedAt": None,
-                "checks": [],
-                "dbSizeBytes": None,
-                "walSizeBytes": None,
-                "unpricedModels": 0,
-                "lastRecovery": None,
-                "error": "Diagnostics settings unavailable.",
-            }
+            return self._diag_health_error("Diagnostics settings unavailable.")
         try:
             from spend_app import diagnostics_repair
 
@@ -736,33 +715,48 @@ class _OpsBridgeMixin:
             )
         except Exception:
             LOGGER.debug("Diagnostics health check failed", exc_info=True)
-            return {
-                "ok": False,
-                "checkedAt": None,
-                "checks": [],
-                "dbSizeBytes": None,
-                "walSizeBytes": None,
-                "unpricedModels": 0,
-                "lastRecovery": None,
-                "error": "Could not run diagnostics health check.",
-            }
+            return self._diag_health_error("Could not run diagnostics health check.")
+
+    @staticmethod
+    def _diag_health_error(error: str) -> dict:
+        return {
+            "ok": False,
+            "checkedAt": None,
+            "checks": [],
+            "dbSizeBytes": None,
+            "walSizeBytes": None,
+            "unpricedModels": 0,
+            "lastRecovery": None,
+            "error": error,
+        }
+
+    @staticmethod
+    def _diag_repair_error(error: str) -> dict:
+        return {"ok": False, "actions": [], "health": None, "error": error}
+
+    @staticmethod
+    def _bundle_result(
+        *,
+        ok: bool = False,
+        cancelled: bool = False,
+        filename=None,
+        size=None,
+        error: str | None = None,
+    ) -> dict:
+        return {
+            "ok": ok,
+            "cancelled": cancelled,
+            "filename": filename,
+            "bytes": size,
+            "error": error,
+        }
 
     def run_diagnostics_repair(self, action: str = "all_safe") -> dict:
         if self._demo:
-            return {
-                "ok": False,
-                "actions": [],
-                "health": None,
-                "error": "Diagnostics repair is disabled in demo mode.",
-            }
+            return self._diag_repair_error("Diagnostics repair is disabled in demo mode.")
         settings = getattr(self._client, "settings", None)
         if settings is None:
-            return {
-                "ok": False,
-                "actions": [],
-                "health": None,
-                "error": "Diagnostics settings unavailable.",
-            }
+            return self._diag_repair_error("Diagnostics settings unavailable.")
         try:
             from spend_app import diagnostics_repair
 
@@ -778,39 +772,16 @@ class _OpsBridgeMixin:
             return result
         except Exception:
             LOGGER.debug("Diagnostics repair failed", exc_info=True)
-            return {
-                "ok": False,
-                "actions": [],
-                "health": None,
-                "error": "Could not run diagnostics repair.",
-            }
+            return self._diag_repair_error("Could not run diagnostics repair.")
 
     def export_support_bundle(self) -> dict:
         if self._demo:
-            return {
-                "ok": False,
-                "cancelled": False,
-                "filename": None,
-                "bytes": None,
-                "error": "Support bundle export is disabled in demo mode.",
-            }
+            return self._bundle_result(error="Support bundle export is disabled in demo mode.")
         if self._window is None:
-            return {
-                "ok": False,
-                "cancelled": False,
-                "filename": None,
-                "bytes": None,
-                "error": "Window is not ready for support bundle export.",
-            }
+            return self._bundle_result(error="Window is not ready for support bundle export.")
         settings = getattr(self._client, "settings", None)
         if settings is None:
-            return {
-                "ok": False,
-                "cancelled": False,
-                "filename": None,
-                "bytes": None,
-                "error": "Diagnostics settings unavailable.",
-            }
+            return self._bundle_result(error="Diagnostics settings unavailable.")
         default_name = f"burnrate-support-{datetime.now(UTC).strftime('%Y%m%d')}.zip"
         prev_busy = self._ui_busy
         self._ui_busy = True
@@ -825,13 +796,7 @@ class _OpsBridgeMixin:
             )
         except (ImportError, OSError, AttributeError, RuntimeError) as exc:
             LOGGER.debug("Support bundle save dialog skipped: %s", exc)
-            return {
-                "ok": False,
-                "cancelled": False,
-                "filename": None,
-                "bytes": None,
-                "error": "Could not open save dialog.",
-            }
+            return self._bundle_result(error="Could not open save dialog.")
         finally:
             self._ui_busy = prev_busy
 
@@ -841,13 +806,7 @@ class _OpsBridgeMixin:
         elif isinstance(selected, (list, tuple)) and len(selected) > 0:
             chosen = str(selected[0] or "").strip()
         if not chosen:
-            return {
-                "ok": False,
-                "cancelled": True,
-                "filename": None,
-                "bytes": None,
-                "error": None,
-            }
+            return self._bundle_result(cancelled=True)
 
         try:
             from spend_app import diagnostics_repair
@@ -856,29 +815,15 @@ class _OpsBridgeMixin:
                 settings, Path(chosen), client=self._client
             )
             if not res.get("ok"):
-                return {
-                    "ok": False,
-                    "cancelled": False,
-                    "filename": None,
-                    "bytes": None,
-                    "error": res.get("error") or "Could not create support bundle.",
-                }
-            return {
-                "ok": True,
-                "cancelled": False,
-                "filename": res.get("filename"),
-                "bytes": res.get("bytes"),
-                "error": None,
-            }
+                return self._bundle_result(
+                    error=res.get("error") or "Could not create support bundle."
+                )
+            return self._bundle_result(
+                ok=True, filename=res.get("filename"), size=res.get("bytes")
+            )
         except Exception:
             LOGGER.debug("Support bundle export failed", exc_info=True)
-            return {
-                "ok": False,
-                "cancelled": False,
-                "filename": None,
-                "bytes": None,
-                "error": "Could not create support bundle.",
-            }
+            return self._bundle_result(error="Could not create support bundle.")
 
     def connect_all_detected(self) -> dict:
         if self._demo:
