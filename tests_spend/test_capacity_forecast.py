@@ -11,12 +11,14 @@ from tests_spend.local_client_fixture import local_client
 from spend_app.api import create_app
 from spend_app.capacity_forecast import (
     apply_forecasts,
+    default_preferences,
     dismiss_alert,
     evaluate_alerts,
     in_quiet_hours,
+    load_state,
     project_pace,
     record_pace_samples,
-    save_preferences,
+    save_state,
     stale_after_seconds,
     suggestion_line,
 )
@@ -170,6 +172,14 @@ def _database(tmp_path: Path) -> Path:
     database = tmp_path / "spend.db"
     initialize(database)
     return database
+
+
+def _stored_preferences(database: Path, **changes) -> None:
+    """Save forecast preferences the way a database from an older version carries them."""
+    with connect(database) as connection:
+        state = load_state(connection)
+        state["preferences"] = {**default_preferences(), **changes}
+        save_state(connection, state)
 
 
 def _quota(connection, *, provider, pct, resets_at, limit="weekly", label="Weekly", polled_at=None):
@@ -343,7 +353,7 @@ def test_escalation_is_opt_in_and_stale_samples_do_not_alert(tmp_path: Path):
         ])
     primary = evaluate_alerts(database, timezone="UTC", now=NOW)
     assert [item["tier"] for item in primary["active"]] == ["primary"]
-    save_preferences(database, {"threshold": 90, "escalate": True, "quietStart": "22:00", "quietEnd": "07:00", "overrides": {}})
+    _stored_preferences(database, escalate=True)
     both = evaluate_alerts(database, timezone="UTC", now=NOW)
     assert sorted(item["tier"] for item in both["active"]) == ["escalate", "primary"]
 
@@ -401,16 +411,14 @@ def test_override_raises_the_threshold_and_dismiss_hides_the_banner(tmp_path: Pa
             pace("grok", "weekly", 80, NOW - timedelta(minutes=30), resets),
             pace("grok", "weekly", 92, NOW - timedelta(minutes=1), resets),
         ])
-    save_preferences(database, {"threshold": 90, "escalate": False, "quietStart": "22:00", "quietEnd": "07:00", "overrides": {"grok": 95}})
+    _stored_preferences(database, overrides={"grok": 95})
     skipped = evaluate_alerts(database, timezone="UTC", now=NOW)
     assert skipped["active"] == []
-    save_preferences(database, {"threshold": 90, "escalate": False, "quietStart": "22:00", "quietEnd": "07:00", "overrides": {}})
+    _stored_preferences(database)
     fired = evaluate_alerts(database, timezone="UTC", now=NOW)
     assert len(fired["active"]) == 1
     hidden = dismiss_alert(database, fired["active"][0]["id"])
     assert hidden["alerts"] == []
-    with pytest.raises(ValueError):
-        save_preferences(database, {"threshold": 0, "escalate": False, "quietStart": "22:00", "quietEnd": "07:00"})
 
 
 def test_majority_model_is_named_in_the_suggestion(tmp_path: Path):
@@ -530,7 +538,7 @@ def test_model_choice_ignores_events_older_than_a_day(tmp_path: Path):
     assert suggestion == "Shift heavy work to Claude Opus 5 until Friday."
 
 
-def test_preferences_endpoint_is_on_the_summary(tmp_path: Path):
+def test_stored_preferences_are_on_the_summary(tmp_path: Path):
     database = tmp_path / "http.db"
     settings = Settings(
         database_path=database,
@@ -541,18 +549,12 @@ def test_preferences_endpoint_is_on_the_summary(tmp_path: Path):
         cache_hit_threshold=0.75,
         over_routing_token_ceiling=40000,
     )
+    initialize(database)
+    _stored_preferences(
+        database, threshold=85, escalate=True, quietStart="23:00", quietEnd="06:30", overrides={"cursor": 88}
+    )
     client = local_client(create_app(settings, enable_scheduler=False), settings.database_path)
-    saved = client.post("/api/capacity/forecast-preferences", json={
-        "threshold": 85,
-        "escalate": True,
-        "quietStart": "23:00",
-        "quietEnd": "06:30",
-        "overrides": {"cursor": 88},
-    })
-    assert saved.status_code == 200
-    assert saved.json()["preferences"]["threshold"] == 85
     summary = client.get("/api/spend/summary").json()
+    assert summary["capacityForecast"]["preferences"]["threshold"] == 85
     assert summary["capacityForecast"]["preferences"]["overrides"]["cursor"] == 88
     assert summary["capacityForecast"]["preferences"]["escalate"] is True
-    rejected = client.post("/api/capacity/forecast-preferences", json={"threshold": 150, "quietStart": "nope"})
-    assert rejected.status_code == 400

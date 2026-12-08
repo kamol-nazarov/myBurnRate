@@ -438,37 +438,6 @@ def plan_suggestions(connection, rows: list[dict], timezone_name: str) -> dict:
     return {"active": active, "suggestions": suggestions}
 
 
-TOOL_LABELS = {
-    "claude-code": "Claude", "codex": "Codex", "grok": "Grok", "opencode": "Z.AI", "opencode-go": "OpenCode Go",
-    "antigravity": "Antigravity", "muse": "Muse",
-}
-
-
-def plan_issues(plans_payload: dict | None) -> list[dict]:
-    """Active plans that are not compared with any tool's usage, and the fix for each."""
-    issues = []
-    for plan in (plans_payload or {}).get("plans") or []:
-        if plan.get("end_date"):
-            continue  # already has a last active date
-        term = next((term for term in reversed(plan.get("terms") or []) if term.get("status") == "active"), None)
-        if term is None:
-            continue
-        base = {"planId": plan["id"], "version": plan["version"], "termId": term.get("id"), "name": term["name"],
-                "toolKey": term["tool_key"], "amountUsd": str(term["amount_usd"])}
-        if term["tool_key"] == "cursor":
-            issues.append({**base, "issue": "Cursor is no longer tracked, so this plan is not compared with any usage.",
-                           "fix": "end", "fixLabel": "End this plan"})
-            continue
-        if term["tool_key"] == "custom":
-            lowered = term["name"].lower()
-            tool = next((key for key, words in PLAN_NAME_WORDS.items() if any(word in lowered for word in words)), None)
-            if tool:
-                label = TOOL_LABELS.get(tool, tool)
-                issues.append({**base, "issue": f"Saved as a custom plan, so it is not compared with {label} usage.",
-                               "fix": "link", "toolKeyFix": tool, "fixLabel": f"Link to {label}"})
-    return issues
-
-
 def collection_progress(settings) -> dict:
     """The collection loop's heartbeat and each local source's latest run."""
     from spend_app.freshness import SOURCE_NAMES, heartbeat

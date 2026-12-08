@@ -7,7 +7,7 @@ import secrets
 import pytest
 from fastapi.testclient import TestClient
 
-from spend_app import aggregate, auth_throttle, setup_wizard, sync
+from spend_app import aggregate, auth_throttle, sync
 from spend_app.api import create_app
 from spend_app.config import Settings
 from spend_app.db import connect, initialize
@@ -307,72 +307,3 @@ def test_desktop_sign_in_transfers_history_through_native_entrypoint(
         ]
         == "2026-02-28"
     )
-
-
-def _confirm_fields(issue):
-    return {
-        name: issue[name]
-        for name in ("planId", "termId", "version", "fix", "confirmation")
-        if name in issue
-    }
-
-
-def test_setup_plan_confirmation_cannot_fall_back_to_another_database(
-    clients, monkeypatch
-):
-    hs, _, ss, spoke = clients
-    hub_id = _add(hs, "Codex Family")
-    local_id = _add(ss, "Antigravity Personal")
-    assert hub_id == local_id
-    _sign_in(spoke)
-    displayed = spoke.get("/api/setup/plan-issues").json()
-    assert displayed["where"] == "hub"
-    issue = next(item for item in displayed["issues"] if item["planId"] == hub_id)
-    assert issue["name"] == "Codex Family"
-    confirmation = _confirm_fields(issue)
-    before_hub, before_spoke = _stored(hs), _stored(ss)
-    with monkeypatch.context() as offline:
-        offline.setattr(
-            sync, "fetch_from_configured_hub", lambda *_args, **_kwargs: None
-        )
-        failed = spoke.post("/api/setup/plans/fix", headers=UI, json=confirmation)
-        assert failed.status_code == 409, failed.text
-        assert spoke.get("/api/setup/plan-issues").json() == {
-            "issues": [],
-            "where": "hub",
-            "available": False,
-        }
-    assert _stored(hs) == before_hub
-    assert _stored(ss) == before_spoke
-
-    fixed = spoke.post("/api/setup/plans/fix", headers=UI, json=confirmation)
-    assert fixed.status_code == 200, fixed.text
-    assert (
-        next(p for p in _stored(hs) if p["id"] == hub_id)["terms"][0]["tool_key"]
-        == "codex"
-    )
-    assert _stored(ss) == before_spoke
-    assert (
-        spoke.post("/api/setup/plans/fix", headers=UI, json=confirmation).status_code
-        == 409
-    )
-
-
-def test_setup_plan_confirmation_rejects_a_changed_pairing(clients):
-    hs, _, ss, spoke = clients
-    _add(hs, "Codex Family")
-    _sign_in(spoke)
-    issue = spoke.get("/api/setup/plan-issues").json()["issues"][0]
-    before = _stored(hs)
-    with connect(ss.database_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        state = setup_wizard.read_setup_state(conn)
-        state["spokeConfig"]["credentialGeneration"] += 1
-        setup_wizard.write_setup_state(conn, state)
-    reply = spoke.post(
-        "/api/setup/plans/fix",
-        headers=UI,
-        json=_confirm_fields(issue),
-    )
-    assert reply.status_code == 409
-    assert _stored(hs) == before
