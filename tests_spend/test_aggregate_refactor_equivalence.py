@@ -1,10 +1,9 @@
 """Byte-for-byte JSON equivalence tests for the spend_app.aggregate refactor.
 
 Compares full payloads of aggregate_summary, aggregate_entity, and aggregate_nav
-(including _day_coverage and _actualize_all_window) against the read-only
-baseline worktree C:\\Dev\\_work\\worktrees\\simplify-baseline in a subprocess
-using json.dumps(..., sort_keys=False) so key order, float values, and None/flags
-all match identically.
+(including _day_coverage and _actualize_all_window) against a read-only 7c90b0d
+checkout in a subprocess, using json.dumps(..., sort_keys=False) so key order,
+float values, and None/flags all match identically.
 """
 
 from __future__ import annotations
@@ -35,7 +34,16 @@ from tests_spend.test_enriched_usage_equivalence import (
     _seed_three_day_db,
 )
 
-BASELINE_ROOT = Path(r"C:\Dev\_work\worktrees\simplify-baseline")
+# A checkout of 7c90b0d (the milestone baseline): BURNRATE_BASELINE_ROOT, or a sibling worktree
+# named simplify-baseline. Without one these comparisons are skipped, never run against the current
+# code by mistake.
+BASELINE_ROOT = Path(
+    os.environ.get("BURNRATE_BASELINE_ROOT") or Path(__file__).resolve().parents[2] / "simplify-baseline"
+)
+pytestmark = pytest.mark.skipif(
+    not (BASELINE_ROOT / "spend_app" / "aggregate.py").is_file(),
+    reason="needs a 7c90b0d checkout; set BURNRATE_BASELINE_ROOT",
+)
 
 
 @pytest.fixture(scope="module")
@@ -45,17 +53,24 @@ import json, os, sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, r"C:\\\\Dev\\\\_work\\\\worktrees\\\\simplify-baseline")
+baseline = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(baseline))
 os.environ.pop("CLAUDE_CONFIG_DIR", None)
 
 from spend_app import aggregate, claude_accounts, config, opencode_profiles
 from spend_app.pricing import PricingEngine
 
+# Refuse to compare against anything but the baseline: the import must come from that checkout,
+# and it must predate both #78 (_enriched_usage) and this change (_new_stat).
+assert Path(aggregate.__file__).resolve().is_relative_to(baseline), aggregate.__file__
+assert not hasattr(aggregate, "_enriched_usage"), "baseline checkout already has _enriched_usage"
+assert not hasattr(aggregate, "_new_stat"), "baseline checkout already has _new_stat"
+
 config.load_user_env = lambda: None
 opencode_profiles.extra_profiles = lambda: ()
 claude_accounts.extra_accounts = lambda: ()
 
-pricing = PricingEngine.load(Path(r"C:\\\\Dev\\\\_work\\\\worktrees\\\\simplify-baseline") / "pricing").snapshot_engine()
+pricing = PricingEngine.load(baseline / "pricing").snapshot_engine()
 
 for line in sys.stdin:
     req = json.loads(line)
@@ -104,7 +119,7 @@ for line in sys.stdin:
     env.pop("PYTHONPATH", None)
     env.pop("CLAUDE_CONFIG_DIR", None)
     proc = subprocess.Popen(
-        [sys.executable, "-c", worker_code],
+        [sys.executable, "-c", worker_code, str(BASELINE_ROOT)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
