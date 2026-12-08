@@ -15,11 +15,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wintypes
+import getpass
 import json
 import math
 import os
 import platform
 import random
+import re
 import shutil
 import signal
 import socket
@@ -46,6 +48,7 @@ from bench.fixtures import (  # noqa: E402
     SEED,
     build_isolated_env,
     clear_dir,
+    default_cache_dir,
     ensure_cached_histories,
     prepare_data_dir_markers,
     write_empty_sources,
@@ -309,8 +312,30 @@ def _descendants_of(roots: set[int], tree: dict[int, tuple[int, str]]) -> set[in
     return seen
 
 
+_LOCAL_PATH_RE = re.compile(
+    r'(?:file:///)?(?:[A-Za-z]:[/\\][^\s"\']+|(?:/Users/|/home/)[^\s"\']+)'
+)
+
+
+def _sanitize_cmdline(cmd: str) -> str:
+    """Strip local filesystem prefixes and usernames from sampled command lines."""
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        tail = re.split(r"[/\\]+", raw.rstrip("/\\"))[-1]
+        return tail or "<path>"
+
+    cleaned = _LOCAL_PATH_RE.sub(_repl, cmd)
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = ""
+    if user and len(user) >= 3:
+        cleaned = re.sub(rf"\b{re.escape(user)}\b", "<user>", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
 def _truncate_cmd(cmd: str, limit: int = 200) -> str:
-    compact = " ".join(cmd.split())
+    compact = " ".join(_sanitize_cmdline(cmd).split())
     if len(compact) <= limit:
         return compact
     return compact[: limit - 3] + "..."
@@ -926,7 +951,7 @@ def _git_info(repo: Path) -> dict:
     short = _git("rev-parse", "--short", "HEAD")
     branch = _git("rev-parse", "--abbrev-ref", "HEAD")
     dirty = bool(_git("status", "--porcelain"))
-    return {"sha": sha, "shortSha": short, "branch": branch, "dirty": dirty, "repo": str(repo)}
+    return {"sha": sha, "shortSha": short, "branch": branch, "dirty": dirty, "repo": repo.name}
 
 
 def _windows_cpu_name() -> str | None:
@@ -1132,10 +1157,11 @@ def _stop_serve(proc: subprocess.Popen, *, force: bool = False) -> None:
 
 def _make_rep_temp_dir(prefix: str, tmp_dir: Path | None) -> Path:
     if tmp_dir is not None:
-        base = Path(tmp_dir)
+        base = Path(tmp_dir).expanduser()
         base.mkdir(parents=True, exist_ok=True)
-        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
-    return Path(tempfile.mkdtemp(prefix=prefix))
+        base = base.resolve()
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base))).resolve()
+    return Path(tempfile.mkdtemp(prefix=prefix)).resolve()
 
 
 def _remove_temp_dir(tmp: Path | None) -> None:
@@ -1279,16 +1305,23 @@ def run_collection_once(
     budget_deadline: float | None = None,
     monotonic_fn=time.monotonic,
     tmp_dir: Path | None = None,
+    ag_stage_dir: Path | None = None,
 ) -> dict:
     """Measure one isolated serve collection pass over the 5,000-event batch."""
     if budget_deadline is not None and monotonic_fn() >= budget_deadline:
         raise BudgetExceededError(stage)
 
+    stage_dir = Path(ag_stage_dir).expanduser() if ag_stage_dir is not None else (default_cache_dir() / "ag_stage")
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = stage_dir.resolve()
     tmp = _make_rep_temp_dir("mbr_bench_col_", tmp_dir)
     try:
         home_dir = tmp / "home"
         data_dir = tmp / "data"
         home_dir.mkdir(parents=True, exist_ok=True)
+        home_dir = home_dir.resolve()
+        data_dir.mkdir(parents=True, exist_ok=True)
+        data_dir = data_dir.resolve()
         prepare_data_dir_markers(data_dir)
         db_path = data_dir / "spend.db"
         shutil.copy2(cached_db, db_path)
@@ -1296,8 +1329,8 @@ def run_collection_once(
             db_path,
             lambda c: int(c.execute("SELECT COALESCE(MAX(id), 0) FROM ingest_runs").fetchone()[0]),
         )
-        clear_dir(AG_STAGE_DIR)
-        write_new_batch(home_dir, AG_STAGE_DIR)
+        clear_dir(stage_dir)
+        write_new_batch(home_dir, stage_dir)
 
         log_path = tmp / "serve.log"
         key_file = data_dir / ".burnrate-auth" / "access.key"
@@ -1384,7 +1417,7 @@ def run_collection_once(
             "storedUnpriced": verified["unpriced"],
         }
     finally:
-        clear_dir(AG_STAGE_DIR)
+        clear_dir(stage_dir)
         _remove_temp_dir(tmp)
 
 
@@ -1398,20 +1431,27 @@ def run_dashboard_once(
     budget_deadline: float | None = None,
     monotonic_fn=time.monotonic,
     tmp_dir: Path | None = None,
+    ag_stage_dir: Path | None = None,
 ) -> dict:
     """Start serve on a fresh copy of 10H, send up to 10 warmup + 200 mixed requests within cap."""
     if budget_deadline is not None and monotonic_fn() >= budget_deadline:
         raise BudgetExceededError(stage)
 
+    stage_dir = Path(ag_stage_dir).expanduser() if ag_stage_dir is not None else (default_cache_dir() / "ag_stage")
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = stage_dir.resolve()
     tmp = _make_rep_temp_dir("mbr_bench_dash_", tmp_dir)
     try:
         home_dir = tmp / "home"
         data_dir = tmp / "data"
         home_dir.mkdir(parents=True, exist_ok=True)
+        home_dir = home_dir.resolve()
+        data_dir.mkdir(parents=True, exist_ok=True)
+        data_dir = data_dir.resolve()
         prepare_data_dir_markers(data_dir)
         db_path = data_dir / "spend.db"
         shutil.copy2(cached_db, db_path)
-        write_empty_sources(home_dir, AG_STAGE_DIR)
+        write_empty_sources(home_dir, stage_dir)
 
         log_path = tmp / "serve.log"
         key_file = data_dir / ".burnrate-auth" / "access.key"
@@ -1592,7 +1632,7 @@ def run_dashboard_once(
             raise BudgetExceededError(stage, partial_rep=rep_out)
         return rep_out
     finally:
-        clear_dir(AG_STAGE_DIR)
+        clear_dir(stage_dir)
         _remove_temp_dir(tmp)
 
 
@@ -1727,7 +1767,10 @@ def _common_receipt_envelope(
     dashboard_reps: int = DEFAULT_DASHBOARD_REPS,
     dashboard_cap_seconds: float | None = DEFAULT_DASHBOARD_CAP_SECONDS,
     time_budget_minutes: float | None = DEFAULT_TIME_BUDGET_MINUTES,
+    cache_dir: Path | None = None,
 ) -> dict:
+    resolved_cache = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()
+    h100_path = Path((manifest.get("history_100k") or {}).get("path") or (resolved_cache / "history_100k.db"))
     return {
         "schemaVersion": 1,
         "seed": SEED,
@@ -1816,7 +1859,7 @@ def _common_receipt_envelope(
             ),
         },
         "notes": {
-            "traycer_local_scan": _traycer_explain_notes(HISTORY_100K_PATH),
+            "traycer_local_scan": _traycer_explain_notes(h100_path),
         },
     }
 
@@ -1875,13 +1918,18 @@ def run_single(
     skip_dashboard: bool = False,
     time_budget_minutes: float | None = DEFAULT_TIME_BUDGET_MINUTES,
     tmp_dir: Path | None = None,
+    cache_dir: Path | None = None,
     load_guard: LoadGuard | None = None,
 ) -> dict:
     repo = repo.resolve()
     py_exe = _repo_python(repo)
     git_meta = _git_info(repo)
     resolved_label = label or f"{git_meta['branch']}-{git_meta['shortSha']}"
-    manifest = ensure_cached_histories()
+    resolved_cache = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()
+    manifest = ensure_cached_histories(cache_dir=resolved_cache) if cache_dir is not None else ensure_cached_histories()
+    h100_path = Path((manifest.get("history_100k") or {}).get("path") or (resolved_cache / "history_100k.db"))
+    h1m_path = Path((manifest.get("history_1m") or {}).get("path") or (resolved_cache / "history_1m.db"))
+    stage_kwargs = {"ag_stage_dir": resolved_cache / "ag_stage"} if cache_dir is not None else {}
     guard = load_guard or LoadGuard()
 
     run_start = guard._monotonic()
@@ -1909,15 +1957,16 @@ def run_single(
                 stage = f"H_collection_{idx + 1}"
                 res = guard.run_rep(
                     stage,
-                    lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
+                    lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                         repo,
                         py_exe,
-                        HISTORY_100K_PATH,
+                        h100_path,
                         expected_total_after=105_000,
                         stage=s,
                         budget_deadline=bd,
                         monotonic_fn=mf,
                         tmp_dir=td,
+                        **sk,
                     ),
                 )
                 h_runs.append(res)
@@ -1928,16 +1977,17 @@ def run_single(
                     stage = f"10H_collection_{idx + 1}"
                     res = guard.run_rep(
                         stage,
-                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
+                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                             repo,
                             py_exe,
-                            HISTORY_1M_PATH,
+                            h1m_path,
                             expected_total_after=1_005_000,
                             cap_seconds=cap_10h_seconds,
                             stage=s,
                             budget_deadline=bd,
                             monotonic_fn=mf,
                             tmp_dir=td,
+                            **sk,
                         ),
                     )
                     h10_runs.append(res)
@@ -1951,15 +2001,16 @@ def run_single(
                     stage = f"dashboard_10H_{idx + 1}"
                     res = guard.run_rep(
                         stage,
-                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_dashboard_once(
+                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_dashboard_once(
                             repo,
                             py_exe,
-                            HISTORY_1M_PATH,
+                            h1m_path,
                             cap_seconds=dashboard_cap_seconds,
                             stage=s,
                             budget_deadline=bd,
                             monotonic_fn=mf,
                             tmp_dir=td,
+                            **sk,
                         ),
                     )
                     dash_runs.append(res)
@@ -1977,6 +2028,7 @@ def run_single(
                     dashboard_reps=dashboard_reps,
                     dashboard_cap_seconds=dashboard_cap_seconds,
                     time_budget_minutes=time_budget_minutes,
+                    cache_dir=cache_dir,
                 ),
                 "mode": "single",
                 "label": resolved_label,
@@ -2003,6 +2055,7 @@ def run_single(
                     dashboard_reps=dashboard_reps,
                     dashboard_cap_seconds=dashboard_cap_seconds,
                     time_budget_minutes=time_budget_minutes,
+                    cache_dir=cache_dir,
                 ),
                 "mode": "single",
                 "label": resolved_label,
@@ -2028,6 +2081,7 @@ def run_single(
             dashboard_reps=dashboard_reps,
             dashboard_cap_seconds=dashboard_cap_seconds,
             time_budget_minutes=time_budget_minutes,
+            cache_dir=cache_dir,
         ),
         "mode": "single",
         "label": resolved_label,
@@ -2057,6 +2111,7 @@ def run_ab(
     skip_dashboard: bool = False,
     time_budget_minutes: float | None = DEFAULT_TIME_BUDGET_MINUTES,
     tmp_dir: Path | None = None,
+    cache_dir: Path | None = None,
     load_guard: LoadGuard | None = None,
 ) -> dict:
     base_repo = base_repo.resolve()
@@ -2065,7 +2120,11 @@ def run_ab(
     cand_py = _repo_python(cand_repo)
     base_git = _git_info(base_repo)
     cand_git = _git_info(cand_repo)
-    manifest = ensure_cached_histories()
+    resolved_cache = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()
+    manifest = ensure_cached_histories(cache_dir=resolved_cache) if cache_dir is not None else ensure_cached_histories()
+    h100_path = Path((manifest.get("history_100k") or {}).get("path") or (resolved_cache / "history_100k.db"))
+    h1m_path = Path((manifest.get("history_1m") or {}).get("path") or (resolved_cache / "history_1m.db"))
+    stage_kwargs = {"ag_stage_dir": resolved_cache / "ag_stage"} if cache_dir is not None else {}
     guard = load_guard or LoadGuard()
     resolved_label = label or f"ab-{base_git['shortSha']}-vs-{cand_git['shortSha']}"
 
@@ -2098,16 +2157,16 @@ def run_ab(
                 st_a = f"AB_H_A_{idx + 1}"
                 ra = guard.run_rep(
                     st_a,
-                    lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
-                        base_repo, base_py, HISTORY_100K_PATH, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
+                    lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
+                        base_repo, base_py, h100_path, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                     ),
                 )
                 a_h.append(ra)
                 st_b = f"AB_H_B_{idx + 1}"
                 rb = guard.run_rep(
                     st_b,
-                    lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
-                        cand_repo, cand_py, HISTORY_100K_PATH, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
+                    lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
+                        cand_repo, cand_py, h100_path, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                     ),
                 )
                 b_h.append(rb)
@@ -2118,16 +2177,16 @@ def run_ab(
                     st_a = f"AB_10H_A_{idx + 1}"
                     ra = guard.run_rep(
                         st_a,
-                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
-                            base_repo, base_py, HISTORY_1M_PATH, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
+                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
+                            base_repo, base_py, h1m_path, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                         ),
                     )
                     a_10h.append(ra)
                     st_b = f"AB_10H_B_{idx + 1}"
                     rb = guard.run_rep(
                         st_b,
-                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_collection_once(
-                            cand_repo, cand_py, HISTORY_1M_PATH, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
+                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
+                            cand_repo, cand_py, h1m_path, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                         ),
                     )
                     b_10h.append(rb)
@@ -2140,16 +2199,16 @@ def run_ab(
                     st_a = f"AB_dash_A_{idx + 1}"
                     ra = guard.run_rep(
                         st_a,
-                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_dashboard_once(
-                            base_repo, base_py, HISTORY_1M_PATH, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
+                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_dashboard_once(
+                            base_repo, base_py, h1m_path, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                         ),
                     )
                     a_dash.append(ra)
                     st_b = f"AB_dash_B_{idx + 1}"
                     rb = guard.run_rep(
                         st_b,
-                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir: run_dashboard_once(
-                            cand_repo, cand_py, HISTORY_1M_PATH, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td
+                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_dashboard_once(
+                            cand_repo, cand_py, h1m_path, cap_seconds=dashboard_cap_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                         ),
                     )
                     b_dash.append(rb)
@@ -2165,6 +2224,7 @@ def run_ab(
                     dashboard_reps=dashboard_reps,
                     dashboard_cap_seconds=dashboard_cap_seconds,
                     time_budget_minutes=time_budget_minutes,
+                    cache_dir=cache_dir,
                 ),
                 "mode": "ab",
                 "label": resolved_label,
@@ -2202,6 +2262,7 @@ def run_ab(
                     dashboard_reps=dashboard_reps,
                     dashboard_cap_seconds=dashboard_cap_seconds,
                     time_budget_minutes=time_budget_minutes,
+                    cache_dir=cache_dir,
                 ),
                 "mode": "ab",
                 "label": resolved_label,
@@ -2265,6 +2326,7 @@ def run_ab(
             dashboard_reps=dashboard_reps,
             dashboard_cap_seconds=dashboard_cap_seconds,
             time_budget_minutes=time_budget_minutes,
+            cache_dir=cache_dir,
         ),
         "mode": "ab",
         "label": resolved_label,
@@ -2345,6 +2407,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--load-max-wait-seconds", type=float, default=DEFAULT_LOAD_MAX_WAIT_SECONDS, help="Max wait seconds before aborting as contended (default: 300.0)")
     parser.add_argument("--no-load-guard", action="store_true", help="Disable CPU load guard")
     parser.add_argument("--tmp-dir", type=Path, default=None, help="Parent directory for temporary per-rep folders (default: system temp dir)")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="Directory for cached synthetic history DBs (default: BURNRATE_BENCH_CACHE or <tempdir>/burnrate-bench)")
     parser.add_argument("--output", type=Path, help="Output JSON receipt path")
     return parser.parse_args(argv)
 
@@ -2382,6 +2445,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_dashboard=args.skip_dashboard,
             time_budget_minutes=args.time_budget_minutes,
             tmp_dir=args.tmp_dir,
+            cache_dir=args.cache_dir,
             load_guard=guard,
         )
     else:
@@ -2397,6 +2461,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_dashboard=args.skip_dashboard,
             time_budget_minutes=args.time_budget_minutes,
             tmp_dir=args.tmp_dir,
+            cache_dir=args.cache_dir,
             load_guard=guard,
         )
     out_path = args.output or _default_output_path(receipt)
