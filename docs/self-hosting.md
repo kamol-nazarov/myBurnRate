@@ -171,6 +171,10 @@ tailscale serve --bg --https=443 http://127.0.0.1:17331
 
 Other devices on your tailnet then reach the hub at `https://<hub-machine>.<tailnet>.ts.net` (stop Serve with `tailscale serve reset`). Add that hostname to `BURNRATE_ALLOWED_HOSTS` and set `BURNRATE_ACCESS_TOKEN` as above. A tailnet is a network boundary, not an application authentication boundary: always create your owner account right after deploying.
 
+To run the hub container behind Serve, use `deploy/hub/compose.loopback.yaml`. It publishes the
+hub on `127.0.0.1:17331` only, and releases move it by image digest with automatic rollback. See
+[hub container](hub-container.md).
+
 **Tailscale Funnel is out of scope.** [Funnel](https://tailscale.com/kb/1223/funnel) publishes a local listener to the public Internet and exposes usage metadata, model names, and subscriptions. myBurnRate never binds `0.0.0.0`, prints tailnet URLs, or health-checks MagicDNS/Funnel; the only supported remote shape is Serve → `http://127.0.0.1:17331`.
 
 ## Without Docker (Caddy on the tailnet)

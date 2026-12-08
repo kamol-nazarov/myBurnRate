@@ -48,6 +48,11 @@ jobs:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: requirements-dev.txt
+      # Nothing is built from a tag that no trusted key signed. The trusted keys come from prod,
+      # not from the tagged commit, so a tag cannot bring its own key.
+      - name: Signed by a trusted release key
+        shell: bash
+        run: bash .github/scripts/verify_release_tag.sh "$TAG" "$GITHUB_SHA"
       - name: Security regressions before release bundles
         run: |
           python -m pip install --require-hashes -r requirements-dev.txt

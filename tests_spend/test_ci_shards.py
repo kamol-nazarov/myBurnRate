@@ -243,7 +243,19 @@ def test_ci_starts_only_for_a_pull_request_or_by_hand(workflow: str) -> None:
     }
 
 
-@pytest.mark.parametrize("workflow", ["ci.yml", "native-desktop.yml"])
+def test_the_hub_rollout_rehearsal_runs_for_a_ready_pull_request_that_touches_the_rollout() -> None:
+    from fnmatch import fnmatch
+
+    triggers = _workflow("hub-rollout.yml")["on"]
+
+    assert set(triggers) == {"pull_request", "workflow_dispatch"}
+    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened", "ready_for_review"]
+    for changed in ("deploy/hub/rollout.sh", "deploy/hub/compose.loopback.yaml",
+                    "scripts/release_deploy.py", "tests_spend/test_hub_rollout_docker.py"):
+        assert any(fnmatch(changed, pattern) for pattern in triggers["pull_request"]["paths"]), changed
+
+
+@pytest.mark.parametrize("workflow", ["ci.yml", "native-desktop.yml", "hub-rollout.yml"])
 def test_every_job_skips_on_a_draft(workflow: str) -> None:
     # A job without the guard would run on every push to a draft. A draft cannot be merged, so a
     # skipped required check there lets nothing through; marking it ready runs every job.

@@ -1,11 +1,24 @@
+#Requires -Version 7
 <#
 .SYNOPSIS
-Fast, safe one-command production release & deploy pipeline for BURNRATE.
+Two-command production release for BURNRATE: prepare ahead of time, then deploy.
 
 .DESCRIPTION
-With -PrepareCandidate, build and pin the reviewed release-branch image before
-opening a pull request. After the PR is merged and the owner pushes the signed
-version tag, run again to verify the release and optionally deploy it.
+-PrepareCandidate (on the release-prep/<version> branch, version bump and notes committed) builds
+and pins the hub image candidate, opens the release pull request, waits until its checks are green,
+and pre-pulls the image on the hub. Nothing in production changes.
+
+-Deploy is the owner's single instruction. It merges the green release pull request, signs and
+pushes the version tag with the owner's trusted SSH key, then runs the desktop packaging and the
+verified hub rollout side by side. The release is published only when the hub runs the matching
+image digest and is healthy; otherwise nothing is published and the hub is put back. It prints one
+result: the public update link, the hub's running digest and health, and the elapsed time counted
+from the instruction.
+
+-UpdateDesktop installs an already-published release into this PC's managed runtime after checking
+its tag signature, wheel hash, minisign signature and build attestation.
+
+See docs/releasing.md.
 #>
 [CmdletBinding()]
 param(
@@ -14,13 +27,12 @@ param(
     [string]$Version,
 
     [switch]$PrepareCandidate,
+    [switch]$Deploy,
     [switch]$SkipLocalChecks,
-    [switch]$NoPublish,
-    [switch]$DeployHub,
     [ValidatePattern('^[\w.-]+$')]
     [string]$HubHost = "tk-server",
-    [ValidatePattern('^(?:/[\w./-]+)?$')]
-    [string]$HubComposeDir = "",
+    [ValidateRange(60, 3600)]
+    [int]$BudgetSeconds = 300,
     [switch]$UpdateDesktop
 )
 
@@ -38,151 +50,76 @@ function Invoke-Checked([string]$Exe, [string[]]$CommandArgs) {
     }
 }
 
+if ($PrepareCandidate -and $Deploy) {
+    throw "Prepare first, then deploy: pass -PrepareCandidate or -Deploy, not both."
+}
+if (-not ($PrepareCandidate -or $Deploy -or $UpdateDesktop)) {
+    throw "Choose -PrepareCandidate (ahead of time), -Deploy (the release) or -UpdateDesktop."
+}
+
 $repoRoot = (git rev-parse --show-toplevel).Trim()
 Push-Location $repoRoot
 try {
     $tag = "v$Version"
-    $relBranch = "release/$Version"
     $py = Join-Path $repoRoot ".venv\Scripts\python.exe"
     if (-not (Test-Path $py)) { $py = "python" }
-
-    Step "Validating version files for $tag"
-    $initText = Get-Content -Raw -Encoding UTF8 "spend_app/__init__.py"
-    if ($initText -notmatch "__version__\s*=\s*`"$([regex]::Escape($Version))`"") {
-        throw "spend_app/__init__.py does not match version $Version"
-    }
-    $notesPath = "docs/releases/RELEASE-$Version.md"
-    if (-not (Test-Path $notesPath)) {
-        throw "Missing release notes file: $notesPath"
-    }
-
-    if (-not $SkipLocalChecks) {
-        Step "Running local security, packaging, and secret-scan gates"
-        Invoke-Checked $py @("-m", "pytest", "-q", "tests_spend/test_security_runtime.py", "tests_spend/test_packaging.py")
-        Invoke-Checked $py @(".github/scripts/redacted_secret_scan.py")
-    }
+    $helper = Join-Path $repoRoot "scripts\release_deploy.py"
 
     if ($PrepareCandidate) {
-        Step "Pushing $relBranch and building Hub candidate image"
-        $curBranch = (git branch --show-current).Trim()
-        if ($curBranch -ne $relBranch) {
-            throw "Switch to the dedicated $relBranch branch before preparing its candidate."
+        if (-not $SkipLocalChecks) {
+            Step "Running local security, packaging, and secret-scan gates"
+            Invoke-Checked $py @("-m", "pytest", "-q", "tests_spend/test_security_runtime.py", "tests_spend/test_packaging.py")
+            Invoke-Checked $py @(".github/scripts/redacted_secret_scan.py")
         }
-        Invoke-Checked git @("push", "-u", "origin", $relBranch)
-
-        $beforeIds = @((gh run list --workflow hub-image.yml --branch $relBranch --limit 5 --json databaseId | ConvertFrom-Json) | ForEach-Object { [long]$_.databaseId })
-        Invoke-Checked gh @("workflow", "run", "hub-image.yml", "--ref", $relBranch, "-f", "version=$Version")
-
-        $candRunId = $null
-        for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Seconds 2
-            $runs = @(gh run list --workflow hub-image.yml --branch $relBranch --limit 5 --json databaseId,event | ConvertFrom-Json)
-            $fresh = $runs | Where-Object { $_.event -eq "workflow_dispatch" -and ([long]$_.databaseId -notin $beforeIds) } | Select-Object -First 1
-            if ($fresh) { $candRunId = [long]$fresh.databaseId; break }
-        }
-        if (-not $candRunId) { throw "Could not find dispatched hub-image.yml run for $relBranch" }
-        Write-Host "Watching Hub candidate run #$candRunId..."
-        Invoke-Checked gh @("run", "watch", "$candRunId", "--exit-status")
-
-        $log = (gh run view "$candRunId" --log) -join "`n"
-        $pinMatch = [regex]::Match($log, "myburnrate-hub:$([regex]::Escape($Version))-rc\.(\d+)@(sha256:[0-9a-f]{64})")
-        if (-not $pinMatch.Success) {
-            throw "Could not parse candidate digest pin from hub-image.yml run #$candRunId"
-        }
-        $pinRef = $pinMatch.Value
-        $rcTag = "$Version-rc.$($pinMatch.Groups[1].Value)"
-        $digest = $pinMatch.Groups[2].Value
-        Write-Host "Pinned candidate image: $pinRef" -ForegroundColor Green
-
-        Step "Pinning deploy/hub/compose.yaml and preparing the release pull request"
-        $composePath = Join-Path $repoRoot "deploy\hub\compose.yaml"
-        $compose = Get-Content -Raw -Encoding UTF8 $composePath
-        $compose = [regex]::Replace($compose, "ghcr\.io/kamol-nazarov/myburnrate-hub:[^\s}]+", "ghcr.io/kamol-nazarov/$pinRef")
-        $compose = [regex]::Replace($compose, "# The v[^\r\n]+ tag promotes this candidate digest to the [^\r\n]+ image\.", "# The $tag tag promotes this candidate digest to the $Version image.")
-        [IO.File]::WriteAllText($composePath, $compose, [Text.UTF8Encoding]::new($false))
-
-        $today = (Get-Date).ToString("yyyy-MM-dd")
-        $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
-        $changelog = Get-Content -Raw -Encoding UTF8 $changelogPath
-        $updatedChangelog = [regex]::Replace($changelog, "## \[$([regex]::Escape($Version))\] - Unreleased", "## [$Version] - $today")
-        if ($updatedChangelog -ne $changelog) {
-            [IO.File]::WriteAllText($changelogPath, $updatedChangelog, [Text.UTF8Encoding]::new($false))
-        }
-
-        Invoke-Checked git @("add", "deploy/hub/compose.yaml", "CHANGELOG.md")
-        $staged = git diff --cached --name-only
-        if ($staged) {
-            Invoke-Checked git @("commit", "-m", "chore(release): pin the $Version container candidate and date the changelog")
-        }
-        Invoke-Checked git @("push", "origin", $relBranch)
-        Write-Host "Open a pull request from $relBranch to prod. After its checks and merge, sign and push $tag from the owner's environment."
+        Step "Preparing ${tag}: hub image candidate, release pull request, green checks, image on the hub"
+        & $py $helper prepare --version $Version --hub-host $HubHost
+        if ($LASTEXITCODE -ne 0) { throw "Preparing $tag stopped (exit $LASTEXITCODE); see the detail above." }
         return
     }
 
-    Step "Checking the owner-signed $tag against the published Git ref"
-    Invoke-Checked git @("fetch", "--no-tags", "origin", ("{0}:{0}" -f "refs/tags/$tag"))
-    Invoke-Checked git @("-c", "gpg.minTrustLevel=fully", "verify-tag", $tag)
-    $expectedCommit = (git rev-parse --verify "$tag^{commit}").Trim()
-    if ($LASTEXITCODE -ne 0 -or $expectedCommit -notmatch '^[0-9a-f]{40}$') {
-        throw "Could not resolve the signed release tag"
-    }
-    $composeAtTag = (git show ("{0}:deploy/hub/compose.yaml" -f $tag)) -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0) { throw "Cannot read the image pin from $tag." }
-    $pinPattern = 'myburnrate-hub:' + [regex]::Escape($Version) + '-rc\.\d+@sha256:[0-9a-f]{64}'
-    $pins = @([regex]::Matches($composeAtTag, $pinPattern) | ForEach-Object Value | Select-Object -Unique)
-    if ($pins.Count -ne 1) { throw "The signed tag must contain exactly one reviewed image pin." }
-    $pinRef = $pins[0]
-
-    Step "Waiting for Release and Hub promotion workflows on $tag"
-    $relRunId = $null
-    $hubTagRunId = $null
-    for ($i = 0; $i -lt 45; $i++) {
-        Start-Sleep -Seconds 2
-        if (-not $relRunId) {
-            $r = @(gh run list --workflow release.yml --branch $tag --limit 3 --json databaseId | ConvertFrom-Json) | Select-Object -First 1
-            if ($r) { $relRunId = [long]$r.databaseId }
+    if ($Deploy) {
+        # Local checks ran at prepare time on the same commit; repeating them here would only add
+        # to the time counted from the owner's instruction.
+        Step "Deploying $tag (budget $BudgetSeconds s)"
+        $lines = @(& $py $helper deploy --version $Version --hub-host $HubHost --budget $BudgetSeconds)
+        $code = $LASTEXITCODE
+        $result = $null
+        if ($lines.Count -gt 0) {
+            try { $result = $lines[-1] | ConvertFrom-Json } catch { $result = $null }
         }
-        if (-not $hubTagRunId) {
-            $h = @(gh run list --workflow hub-image.yml --branch $tag --limit 3 --json databaseId | ConvertFrom-Json) | Select-Object -First 1
-            if ($h) { $hubTagRunId = [long]$h.databaseId }
+        if ($null -eq $result) { throw "The deploy helper returned no result (exit $code)." }
+        $color = if ($result.status -eq "ok") { "Green" } else { "Red" }
+        Write-Host ""
+        Write-Host "Result:       $($result.status)  $($result.detail)" -ForegroundColor $color
+        Write-Host "Update link:  $($result.update_link)"
+        if ($result.hub) {
+            Write-Host "Hub digest:   $($result.hub.running)"
+            Write-Host "Hub health:   $($result.hub.health)"
         }
-        if ($relRunId -and $hubTagRunId) { break }
-    }
-    if (-not $relRunId -or -not $hubTagRunId) {
-        throw "Timed out waiting for tag workflows (release=$relRunId, hub=$hubTagRunId)"
-    }
-    Write-Host "Watching Hub promotion #$hubTagRunId and Release #$relRunId..."
-    Invoke-Checked gh @("run", "watch", "$hubTagRunId", "--exit-status")
-    Invoke-Checked gh @("run", "watch", "$relRunId", "--exit-status")
-    foreach ($runId in $hubTagRunId,$relRunId) {
-        $publishedCommit = (gh run view "$runId" --json headSha --jq ".headSha").Trim()
-        if ($LASTEXITCODE -ne 0 -or $publishedCommit -ne $expectedCommit) {
-            throw "Workflow $runId was not run at the signed release commit."
-        }
-    }
-
-    if (-not $NoPublish) {
-        Step "Publishing GitHub Release $tag as Latest"
-        Invoke-Checked gh @("release", "edit", $tag, "--draft=false", "--latest")
-    }
-
-    if ($DeployHub) {
-        Step "Updating Hub server on $HubHost to $tag"
-        if ($HubComposeDir) {
-            $digest = ($pinRef -split '@', 2)[1]
-            $image = "ghcr.io/kamol-nazarov/myburnrate-hub@$digest"
-            Invoke-Checked gh @("attestation", "verify", "oci://$image", "--repo", "kamol-nazarov/myBurnRate",
-                "--signer-workflow", "kamol-nazarov/myBurnRate/.github/workflows/hub-image.yml",
-                "--source-ref", "refs/tags/$tag", "--source-digest", $expectedCommit)
-            $verify = ('sudo git -C /opt/burnrate fetch --no-tags origin refs/tags/{0}:refs/tags/{0} && sudo git -C /opt/burnrate -c gpg.ssh.allowedSignersFile=/etc/burnrate/release-allowed-signers -c gpg.minTrustLevel=fully verify-tag refs/tags/{0} && test "$(sudo git -C /opt/burnrate rev-parse --verify refs/tags/{0}^{{commit}})" = {1}' -f $tag,$expectedCommit)
-            $remoteCmd = "$verify && cd '$HubComposeDir' && docker pull '$image' && sed -i 's|ghcr.io/kamol-nazarov/myburnrate-hub:[^}]*|ghcr.io/kamol-nazarov/$pinRef|g' compose.yaml && docker compose up -d && sleep 2 && docker compose ps"
-            Invoke-Checked ssh @($HubHost, $remoteCmd)
-        } else {
-            Invoke-Checked $py @("-m", "spend_app", "hub", "update", "--ssh", $HubHost, "--tag", $tag, "--require-host-preflight")
-        }
+        $verdict = if ($result.within_budget) { "within" } else { "OVER" }
+        Write-Host "Elapsed:      $($result.elapsed_seconds) s ($verdict the $($result.budget_seconds) s budget)"
+        if ($code -ne 0) { exit $code }
     }
 
     if ($UpdateDesktop) {
+        Step "Checking the owner-signed $tag against the trusted keys on prod"
+        Invoke-Checked git @("fetch", "--quiet", "--no-tags", "origin", "+refs/tags/${tag}:refs/tags/$tag", "+refs/heads/prod:refs/remotes/origin/prod")
+        $signers = New-TemporaryFile
+        try {
+            $trusted = git show "origin/prod:.github/release-allowed-signers"
+            if ($LASTEXITCODE -ne 0) { throw "prod has no .github/release-allowed-signers" }
+            [IO.File]::WriteAllLines($signers.FullName, [string[]]$trusted)
+            Invoke-Checked git @("-c", "gpg.ssh.allowedSignersFile=$($signers.FullName)", "-c", "gpg.minTrustLevel=fully", "verify-tag", $tag)
+        } finally {
+            Remove-Item -LiteralPath $signers.FullName -Force -ErrorAction SilentlyContinue
+        }
+        $expectedCommit = (git rev-parse --verify "$tag^{commit}").Trim()
+        if ($LASTEXITCODE -ne 0 -or $expectedCommit -notmatch '^[0-9a-f]{40}$') {
+            throw "Could not resolve the signed release tag"
+        }
+        git merge-base --is-ancestor $expectedCommit origin/prod
+        if ($LASTEXITCODE -ne 0) { throw "$tag is not on prod." }
+
         Step "Upgrading local managed desktop runtime to $Version"
         $runtime = Join-Path $env:LOCALAPPDATA "BURNRATE\native-python"
         $pyExe = Join-Path $runtime "Scripts\python.exe"
@@ -231,8 +168,6 @@ try {
             }
         }
     }
-
-    Write-Host "`nDone! BURNRATE $tag is live in production." -ForegroundColor Green
 } finally {
     Pop-Location
 }
