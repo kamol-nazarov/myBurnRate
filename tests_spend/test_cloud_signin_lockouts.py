@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from spend_app import auth_throttle
-from spend_app.cloud.email_sender import MemoryEmailSender
+from tests_spend.memory_email_sender import MemoryEmailSender
 from tests_spend.test_cloud_auth_hardening import (
     EMAIL,
     HEADERS,
