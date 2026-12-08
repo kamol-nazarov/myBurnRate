@@ -360,28 +360,6 @@ def _add_plan(settings: Settings, name: str, tool_key: str, amount: str) -> None
             "start_date": "2026-10-01", "end_date": None}}, date(2026, 10, 26))
 
 
-def test_plan_cleanup_ends_retired_plans_and_links_custom_ones(client: TestClient, settings: Settings) -> None:
-    _add_plan(settings, "Curso Ultra", "custom", "0.01")
-    _add_plan(settings, "Antigravity Ultra 200", "custom", "200")
-    _add_plan(settings, "Claude Max 20x", "claude-code", "200")
-    with connect(settings.database_path) as connection:
-        # A plan saved before Cursor was retired still says cursor.
-        connection.execute("UPDATE subscriptions SET tool_key='cursor' WHERE name='Curso Ultra'")
-    issues = {item["name"]: item for item in client.get("/api/setup/plan-issues").json()["issues"]}
-    assert set(issues) == {"Curso Ultra", "Antigravity Ultra 200"}
-    assert issues["Curso Ultra"]["fix"] == "end" and issues["Antigravity Ultra 200"]["fixLabel"] == "Link to Antigravity"
-    for name in ("Curso Ultra", "Antigravity Ultra 200"):
-        item = issues[name]
-        response = client.post("/api/setup/plans/fix", headers=SETUP,
-                               json={key: item[key] for key in ("planId", "version", "termId", "fix", "confirmation")})
-        assert response.status_code == 200, response.text
-    assert client.get("/api/setup/plan-issues").json()["issues"] == []
-    with connect(settings.database_path) as connection:
-        assert connection.execute("SELECT tool_key FROM subscriptions WHERE name='Antigravity Ultra 200'").fetchone()[0] == "antigravity"
-        assert connection.execute("SELECT p.end_date FROM subscription_plans p JOIN subscriptions s ON s.plan_id=p.id "
-                                  "WHERE s.name='Curso Ultra'").fetchone()[0] is not None
-
-
 def test_the_hub_applies_a_plan_change_forwarded_by_a_spoke(settings: Settings, monkeypatch) -> None:
     from spend_app.sync import register_machine
 

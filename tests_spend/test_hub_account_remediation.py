@@ -150,8 +150,8 @@ def test_password_throttle_is_specific_to_the_resolved_address(hub):
     assert client.post("/api/account/login", headers=WEB, json=ACCOUNT).status_code == 200
 
 
-def test_forecast_preferences_reject_excessively_long_json(hub):
+def test_forecast_alerts_reject_excessively_long_json(hub):
     _, client = hub
     assert client.post("/api/account/register", headers=WEB, json={**ACCOUNT, "setupToken": SETUP}).status_code == 200
-    result = client.post("/api/capacity/forecast-preferences", headers=WEB, json={"note": "x" * 65536})
+    result = client.post("/api/capacity/forecast-alerts/dismiss", headers=WEB, json={"note": "x" * 65536})
     assert 400 <= result.status_code < 500
