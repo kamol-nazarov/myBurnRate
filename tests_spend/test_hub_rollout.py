@@ -611,6 +611,8 @@ def test_a_rollout_from_a_file_runs_as_its_own_unit_and_prints_its_result(hub):
 
     assert (code, result["status"], result["running"]) == (0, "ok", NEW), err
     assert len(hub.docker()["units"]) == 1
+    # The unit's own progress reaches the command that waited on it.
+    assert "running as burnrate-hub-rollout" in err and f"switching {OLD} -> {NEW}" in err
     assert (hub.tmp / "state" / "request").read_text(encoding="utf-8").split() == [
         "rollout", TAG, hub.commit, NEW, "a1b2c3d4"]
 
@@ -625,6 +627,7 @@ def test_the_same_request_after_a_dropped_connection_gets_the_stored_result(hub)
 
     assert first[:2] == again[:2]
     assert (again[0], again[1]["status"]) == (3, "rolled_back")
+    assert "did not become healthy" in again[2]  # the stored run's reasons come back too
     # No second attempt: the retry only collected the first one's answer.
     assert len(hub.docker()["units"]) == 1
     assert sum(call.startswith("docker compose") and " up -d " in f" {call} " for call in hub.docker()["calls"]) == switches

@@ -74,7 +74,12 @@ NOTE=""
 
 case "$SELF" in */burnrate-rollout.*) trap 'rm -f "$SELF"' EXIT ;; esac
 
-log() { printf '%s\n' "rollout: $*" >&2; }
+# Progress goes to stderr. A detached rollout also keeps it in the state folder, so the command
+# waiting on it can show why it ended the way it did.
+log() {
+    printf '%s\n' "rollout: $*" >&2
+    if [ "${HUB_DETACHED:-0}" = 1 ]; then printf '%s\n' "rollout: $*" >> "$HUB_STATE_DIR/log"; fi
+}
 
 # One JSON line. Every value but the detail is checked against a fixed pattern or is a fixed word; the
 # detail can hold a path, so the two characters JSON cares about are replaced. A detached rollout also
@@ -341,7 +346,7 @@ detach() {
         log "this rollout already finished; its result follows"
     else
         install -m 0700 "$SELF" "$HUB_STATE_DIR/rollout.sh" || refuse "cannot stage the rollout"
-        rm -f "$HUB_STATE_DIR/result"
+        rm -f "$HUB_STATE_DIR/result" "$HUB_STATE_DIR/log"
         printf '%s\n' "$request" > "$HUB_STATE_DIR/request"
         while IFS= read -r name; do
             settings+=("--setenv=$name=${!name}")
@@ -354,6 +359,7 @@ detach() {
     while unit_running; do
         sleep 1
     done
+    if [ -f "$HUB_STATE_DIR/log" ]; then cat "$HUB_STATE_DIR/log" >&2; fi
     if [ -s "$HUB_STATE_DIR/result" ]; then
         local code
         code=$(head -n 1 "$HUB_STATE_DIR/result")
