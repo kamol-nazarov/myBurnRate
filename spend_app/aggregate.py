@@ -1521,7 +1521,23 @@ def _enriched_usage(connection, pricing: PricingEngine, start: datetime, end: da
     apply to a kept hour exactly as in SQL. Only the partial hours at the edges are read again.
     Organization and Cursor rows are reconciled across the loaded set, so a range holding any is
     read in one piece.
+
+    Everything is read in one SQLite read transaction, so the stamp and every slice come from one
+    snapshot: a write committed elsewhere meanwhile is seen whole or not at all, never as a row
+    counted in two hours or in none. A caller's own open transaction is left as it is.
     """
+    own_snapshot = not connection.in_transaction
+    if own_snapshot:
+        connection.execute("BEGIN")
+    try:
+        return _enriched_usage_in_snapshot(connection, pricing, start, end, tool, machine)
+    finally:
+        if own_snapshot:
+            connection.rollback()
+
+
+def _enriched_usage_in_snapshot(connection, pricing: PricingEngine, start: datetime, end: datetime,
+                                tool: str, machine: str) -> tuple[list[dict], list[dict]]:
     pricing = _snapshot_pricing(pricing)
     first = start.replace(minute=0, second=0, microsecond=0)
     first = first if first == start else first + timedelta(hours=1)
