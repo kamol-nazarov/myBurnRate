@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -377,10 +378,12 @@ def main() -> int:
 
 
 def _scratch_root() -> Path:
-    preferred = Path("C:/Dev/_work/artifacts/myburnrate-simplify/parity/work")
-    if preferred.parent.is_dir():
-        preferred.mkdir(exist_ok=True)
-        return preferred
+    """BURNRATE_PARITY_WORK when set (keeps scratch out of a deep temp path), else the temp folder."""
+    preferred = os.environ.get("BURNRATE_PARITY_WORK")
+    if preferred:
+        root = Path(preferred)
+        root.mkdir(parents=True, exist_ok=True)
+        return root
     return Path(tempfile.gettempdir())
 
 
