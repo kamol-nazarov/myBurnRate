@@ -9,6 +9,8 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.21] - 2026-12-07
+
 ### Changed
 
 - **CI: one run per pull request commit, and the Windows tests split across four runners.** `.github/workflows/ci.yml` and `native-desktop.yml` started on every push and on every pull request, so each pull request commit ran all ten required checks twice and a merge waited for both. They now start on pull requests, on pushes to `prod` and `release/**`, and by hand (`workflow_dispatch`). The Windows test job, about 27 minutes on one runner against about 2 on Linux and macOS, now runs as four `pytest-windows-shard` jobs side by side. `.github/scripts/shard_tests.py` puts every test file in exactly one shard, and a `pytest (windows-latest)` job reports their combined result, so the required check names are unchanged. `tests_spend/test_ci_shards.py` checks that no test file is left out, that the reporting job fails when a shard fails, is cancelled or is skipped, and that each workflow keeps a single trigger per pull request commit. Test job time limits drop from 45 to 20 minutes.
