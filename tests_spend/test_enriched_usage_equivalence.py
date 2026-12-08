@@ -1107,3 +1107,41 @@ def test_a_write_committed_during_the_read_is_seen_whole_or_not_at_all(
     raw_ids = [event["raw_id"] for event in actual[0]]
     assert len(raw_ids) == len(set(raw_ids)), "a moved row was counted twice"
     assert actual == expected
+
+
+def test_a_rolled_back_write_never_reaches_other_readers(
+    tmp_path: Path, pricing_engine: PricingEngine
+) -> None:
+    # A caller reads usage inside its own write transaction, then rolls back. A different write is
+    # committed that leaves the same activity stamp. A fresh reader must see the committed value,
+    # not the rolled-back one kept from the first read.
+    db_path = tmp_path / "rollback.db"
+    initialize(db_path)
+    at = BASE_TIME + timedelta(minutes=20)
+    start, end = BASE_TIME, BASE_TIME + timedelta(hours=2)
+    with connect(db_path) as conn:
+        _insert_priced_row(
+            conn, raw_id="rb-1", tool_key="codex", model_key="gpt-5.6-sol",
+            occurred_at=iso_utc(at), occurred_epoch_us=epoch_micros(at), cost_usd=1.0,
+        )
+    aggregate.reset_memo()
+
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    writer.row_factory = sqlite3.Row
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE usage_events SET cost_usd=2.0 WHERE raw_id='rb-1'")
+        inside = aggregate.usage_projection(writer, pricing_engine, start, end)
+        assert writer.in_transaction, "the caller's transaction must stay open"
+        assert [event["cost_usd"] for event in inside] == [2.0]
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+    with connect(db_path) as conn:
+        conn.execute("UPDATE usage_events SET cost_usd=3.0 WHERE raw_id='rb-1'")
+
+    with connect_readonly(db_path) as conn:
+        stored = conn.execute("SELECT cost_usd FROM usage_events WHERE raw_id='rb-1'").fetchone()[0]
+        seen = aggregate.usage_projection(conn, pricing_engine, start, end)
+    assert stored == 3.0
+    assert [event["cost_usd"] for event in seen] == [3.0]
