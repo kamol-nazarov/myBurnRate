@@ -484,6 +484,20 @@ def maintenance_checkpoint_and_optimize(
     }
 
 
+def _remove_database_file(path: Path) -> None:
+    """Remove ``path`` and its ``-wal``/``-shm`` sidecars; a missing file is fine."""
+    path.unlink(missing_ok=True)
+    Path(f"{path}-wal").unlink(missing_ok=True)
+    Path(f"{path}-shm").unlink(missing_ok=True)
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """``moment`` in UTC; a time without a zone is taken to be UTC already."""
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
 def backup_database(src: Path, dst: Path) -> Path:
     """Copy ``src`` to ``dst`` using SQLite's Online Backup API.
 
@@ -508,9 +522,7 @@ def backup_database(src: Path, dst: Path) -> Path:
                 dest.execute("PRAGMA journal_mode=DELETE")
         temporary.replace(dest_path)
     finally:
-        temporary.unlink(missing_ok=True)
-        Path(f"{temporary}-wal").unlink(missing_ok=True)
-        Path(f"{temporary}-shm").unlink(missing_ok=True)
+        _remove_database_file(temporary)
     try:
         from spend_app.local_access import protect_file
 
@@ -658,9 +670,7 @@ def prune_automatic_backups(backups_dir: Path, *, keep: int | None = None) -> in
             if stale.is_dir():
                 shutil.rmtree(stale, ignore_errors=False)
             else:
-                stale.unlink(missing_ok=True)
-                Path(f"{stale}-wal").unlink(missing_ok=True)
-                Path(f"{stale}-shm").unlink(missing_ok=True)
+                _remove_database_file(stale)
             removed += 1
         except OSError:
             continue
@@ -682,11 +692,7 @@ def maybe_create_verified_backup(
     backups_dir = db_path.parent / "backups"
     if backups_dir.exists() and _is_symlink_or_surrogate(backups_dir):
         return None
-    current_dt = now or datetime.now(UTC)
-    if current_dt.tzinfo is None:
-        current_dt = current_dt.replace(tzinfo=UTC)
-    else:
-        current_dt = current_dt.astimezone(UTC)
+    current_dt = _as_utc(now or datetime.now(UTC))
     current_ts = current_dt.timestamp()
     latest_mtime: float | None = None
     if backups_dir.is_dir():
@@ -871,6 +877,15 @@ def _clear_database_caches(path: Path) -> None:
             pass
 
 
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    """True when ``name`` is a table here; an index or view of that name does not count.
+
+    ``name`` is always one of this module's own table names.
+    """
+    sql = f"SELECT 1 FROM sqlite_master WHERE type='table' AND name='{name}'"
+    return connection.execute(sql).fetchone() is not None
+
+
 def _is_verified_restore_candidate(candidate: Path) -> bool:
     if _is_symlink_or_surrogate(candidate) or not candidate.is_file():
         return False
@@ -882,10 +897,7 @@ def _is_verified_restore_candidate(candidate: Path) -> bool:
             rows = [tuple(r) for r in conn.execute("PRAGMA quick_check").fetchall()]
             if rows != [("ok",)]:
                 return False
-            has_meta = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta'"
-            ).fetchone()
-            if not has_meta:
+            if not _table_exists(conn, "app_meta"):
                 return False
             ver_row = conn.execute(
                 "SELECT value FROM app_meta WHERE key='schema_version'"
@@ -1043,19 +1055,13 @@ def recover_corrupt_database(
             else:
                 _seed_fresh_database_file(staging_path)
         except Exception:
-            staging_path.unlink(missing_ok=True)
-            Path(f"{staging_path}-wal").unlink(missing_ok=True)
-            Path(f"{staging_path}-shm").unlink(missing_ok=True)
+            _remove_database_file(staging_path)
             raise
 
         moved_artifacts: list[tuple[Path, Path]] = []
         qdir: Path | None = None
         try:
-            current_dt = now or datetime.now(UTC)
-            if current_dt.tzinfo is None:
-                current_dt = current_dt.replace(tzinfo=UTC)
-            else:
-                current_dt = current_dt.astimezone(UTC)
+            current_dt = _as_utc(now or datetime.now(UTC))
             stamp = current_dt.strftime("%Y%m%dT%H%M%SZ")
             backups_dir.mkdir(parents=True, exist_ok=True)
             candidate_qdir = backups_dir / f"corrupt-{stamp}"
@@ -1064,14 +1070,11 @@ def recover_corrupt_database(
             candidate_qdir.mkdir(parents=True, exist_ok=False)
             qdir = candidate_qdir
             if os.name != "nt":
-                try:
-                    os.chmod(backups_dir, 0o700)
-                except OSError:
-                    pass
-                try:
-                    os.chmod(qdir, 0o700)
-                except OSError:
-                    pass
+                for folder in (backups_dir, qdir):
+                    try:
+                        os.chmod(folder, 0o700)
+                    except OSError:
+                        pass
 
             # Quarantine sidecars BEFORE moving db_path so a concurrent connect()
             # can never create a fresh DB file next to a still-present corrupt -wal.
@@ -1143,9 +1146,7 @@ def recover_corrupt_database(
             raise
         finally:
             if staging_path is not None:
-                staging_path.unlink(missing_ok=True)
-                Path(f"{staging_path}-wal").unlink(missing_ok=True)
-                Path(f"{staging_path}-shm").unlink(missing_ok=True)
+                _remove_database_file(staging_path)
 
         if candidate is not None:
             result = {
@@ -1168,16 +1169,34 @@ def recover_corrupt_database(
     return result
 
 
+@contextmanager
+def _rebuild_transaction(connection: sqlite3.Connection) -> Iterator[None]:
+    """Rebuild tables in one immediate transaction with foreign keys off.
+
+    Whatever the caller had open is committed first. A failure in the ``with``
+    block rolls the rebuild back, and foreign keys are switched on again either
+    way, so a failed rebuild leaves the table as it was.
+    """
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys=OFF")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.execute("COMMIT")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.execute("PRAGMA foreign_keys=ON")
+
+
 def rebuild_subscriptions_for_quarterly(connection: sqlite3.Connection) -> None:
     row = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='subscriptions'"
     ).fetchone()
     if row is None or "quarterly" in (row[0] or ""):
         return
-    connection.commit()
-    connection.execute("PRAGMA foreign_keys=OFF")
-    connection.execute("BEGIN IMMEDIATE")
-    try:
+    with _rebuild_transaction(connection):
         connection.execute("DROP TABLE IF EXISTS subscriptions_rebuild")
         connection.execute(
             """
@@ -1203,12 +1222,6 @@ def rebuild_subscriptions_for_quarterly(connection: sqlite3.Connection) -> None:
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise RuntimeError("subscriptions rebuild produced foreign key violations")
-        connection.execute("COMMIT")
-    except Exception:
-        connection.execute("ROLLBACK")
-        raise
-    finally:
-        connection.execute("PRAGMA foreign_keys=ON")
 
 
 def rebuild_ingest_runs_for_partial(connection: sqlite3.Connection) -> None:
@@ -1217,10 +1230,7 @@ def rebuild_ingest_runs_for_partial(connection: sqlite3.Connection) -> None:
     ).fetchone()
     if row is None or "partial" in (row[0] or ""):
         return
-    connection.commit()
-    connection.execute("PRAGMA foreign_keys=OFF")
-    connection.execute("BEGIN IMMEDIATE")
-    try:
+    with _rebuild_transaction(connection):
         connection.execute("DROP TABLE IF EXISTS ingest_runs_rebuild")
         connection.execute(
             """
@@ -1243,12 +1253,6 @@ def rebuild_ingest_runs_for_partial(connection: sqlite3.Connection) -> None:
         )
         connection.execute("DROP TABLE ingest_runs")
         connection.execute("ALTER TABLE ingest_runs_rebuild RENAME TO ingest_runs")
-        connection.execute("COMMIT")
-    except Exception:
-        connection.execute("ROLLBACK")
-        raise
-    finally:
-        connection.execute("PRAGMA foreign_keys=ON")
 
 
 def ensure_quota_pace_table(connection: sqlite3.Connection) -> None:
@@ -1309,20 +1313,11 @@ def ensure_activity_table_shapes(connection: sqlite3.Connection) -> None:
     stale_quotas = bool(quota_columns) and "provider_key" not in quota_columns
     stale_agent_runs = bool(agent_columns) and "run_id" in agent_columns
     if stale_quotas or stale_agent_runs:
-        connection.commit()
-        connection.execute("PRAGMA foreign_keys=OFF")
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with _rebuild_transaction(connection):
             if stale_quotas:
                 connection.execute("DROP TABLE quotas")
             if stale_agent_runs:
                 connection.execute("DROP TABLE agent_runs")
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
-        finally:
-            connection.execute("PRAGMA foreign_keys=ON")
     connection.executescript(ACTIVITY_SCHEMA_SQL)
 
 
@@ -1398,6 +1393,12 @@ def schema_is_current(connection: sqlite3.Connection) -> bool:
     return REQUIRED_SCHEMA_OBJECTS <= present
 
 
+def _iso_before(stamp: str, delta: timedelta) -> str:
+    """``stamp`` moved back by ``delta``, as an ISO string in the zone ``stamp`` uses."""
+    moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    return (moment - delta).isoformat().replace("+00:00", "Z")
+
+
 def prune_ingest_runs(
     connection: sqlite3.Connection,
     *,
@@ -1413,14 +1414,8 @@ def prune_ingest_runs(
     The newest ``keep_per_source`` rows of every source are always kept, so
     the latest status and last success survive even for dormant sources.
     """
-    stamp = now or utc_now()
-    cutoff = (
-        datetime.fromisoformat(stamp.replace("Z", "+00:00")) - timedelta(hours=retention_hours)
-    ).isoformat().replace("+00:00", "Z")
-    table = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_runs'"
-    ).fetchone()
-    if table is None:
+    cutoff = _iso_before(now or utc_now(), timedelta(hours=retention_hours))
+    if not _table_exists(connection, "ingest_runs"):
         return 0
     cursor = connection.execute(
         """
@@ -1459,14 +1454,9 @@ def prune_quotas(
     limit_key, sync-origin)`` so dormant or synced providers keep their last
     known status.
     """
-    stamp = now or utc_now()
-    cutoff = (
-        datetime.fromisoformat(stamp.replace("Z", "+00:00")) - timedelta(days=retention_days)
-    ).isoformat().replace("+00:00", "Z")
+    cutoff = _iso_before(now or utc_now(), timedelta(days=retention_days))
     removed = 0
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quotas'"
-    ).fetchone():
+    if _table_exists(connection, "quotas"):
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_quotas_lane_id ON quotas(provider_key, limit_key, id)"
         )
@@ -1486,9 +1476,7 @@ def prune_quotas(
             (cutoff, int(keep_per_lane)),
         )
         removed += int(cur.rowcount or 0)
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_pace_samples'"
-    ).fetchone():
+    if _table_exists(connection, "quota_pace_samples"):
         cur_pace = connection.execute(
             "DELETE FROM quota_pace_samples WHERE sampled_at < ?",
             (cutoff,),
@@ -1521,11 +1509,7 @@ def prune_retention_tables(
     that prevent double-counting.
     """
     stamp = now or utc_now()
-    now_dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    if now_dt.tzinfo is None:
-        now_dt = now_dt.replace(tzinfo=UTC)
-    else:
-        now_dt = now_dt.astimezone(UTC)
+    now_dt = _as_utc(datetime.fromisoformat(stamp.replace("Z", "+00:00")))
     balance_cutoff = (now_dt - timedelta(days=balance_retention_days)).isoformat().replace("+00:00", "Z")
     session_cutoff = (now_dt - timedelta(days=session_retention_days)).isoformat().replace("+00:00", "Z")
     request_cutoff = now_dt - timedelta(days=request_retention_days)
@@ -1535,9 +1519,7 @@ def prune_retention_tables(
         "attention_requests": 0,
         "connection_requests": 0,
     }
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='balance_samples'"
-    ).fetchone():
+    if _table_exists(connection, "balance_samples"):
         cur = connection.execute(
             """
             DELETE FROM balance_samples
@@ -1553,9 +1535,7 @@ def prune_retention_tables(
         )
         counts["balance_samples"] = int(cur.rowcount or 0)
 
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_sessions'"
-    ).fetchone():
+    if _table_exists(connection, "owner_sessions"):
         cur = connection.execute(
             """
             DELETE FROM owner_sessions
@@ -1566,9 +1546,7 @@ def prune_retention_tables(
         )
         counts["owner_sessions"] = int(cur.rowcount or 0)
 
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta'"
-    ).fetchone():
+    if _table_exists(connection, "app_meta"):
         attn_rows = connection.execute(
             "SELECT key, value FROM app_meta WHERE key LIKE 'attention.v1.request.%' ORDER BY rowid ASC"
         ).fetchall()
@@ -1641,15 +1619,11 @@ def prune_usage_changes(
     - Superseded earlier entries for the same ``raw_id`` are also compacted to
       their latest ``seq``, matching ``export_sync_batch``'s identity collapse.
     """
-    if not connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_changes'"
-    ).fetchone():
+    if not _table_exists(connection, "usage_changes"):
         return 0
     removed = 0
     safe_seq: int | None = None
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta'"
-    ).fetchone():
+    if _table_exists(connection, "app_meta"):
         rows = connection.execute(
             "SELECT value FROM app_meta WHERE key >= 'sync.cursor.v1:' AND key < 'sync.cursor.v1;'"
         ).fetchall()
@@ -2023,195 +1997,6 @@ def migrate_setup_hub_url(path: Path) -> bool:
         return True
 
 
-_INITIALIZE_ONCE_MARKERS = (
-    "quotas.origin_uniqueness.v1",
-    "quotas.observed_at.v1",
-    "usage_changes.initialized.v1",
-    "usage_changes.checkpoints.v2",
-    "provider_cost_changes.initialized.v1",
-    "cache.usage-revisions.v1",
-    "sync.safe_storage.v1",
-    "usage_keys.migrated.v1",
-    "retired_usage.cursor.v1",
-    "repair.grok_call_dedupe.v1",
-    "repair.muse_rollup_cleanup.v1",
-    "repair.organization_unscoped_twins.v1",
-    "repair.ingest_error_redaction.v1",
-    "repair.spoke_sync_error_redaction.v1",
-    "sync.activity_tool_labels.v1",
-)
-
-
-def _present_init_markers(path: Path) -> set[str]:
-    if str(path) == ":memory:" or not Path(path).is_file():
-        return set()
-    placeholders = ",".join("?" for _ in _INITIALIZE_ONCE_MARKERS)
-    try:
-        with connect_readonly(Path(path)) as connection:
-            return {
-                row[0]
-                for row in connection.execute(
-                    f"SELECT key FROM app_meta WHERE key IN ({placeholders})",
-                    _INITIALIZE_ONCE_MARKERS,
-                )
-            }
-    except sqlite3.Error:
-        return set()
-
-
-# Keep in lockstep with _initialize_steps(): every schema object, trigger,
-# index, and app_meta marker added to the full initialization path must be
-# mirrored here (enforced by tests_spend/test_fresh_init_equivalence.py).
-def _initialize_fresh_steps_in_one_tx(path: Path) -> bool:
-    from spend_app import auth_model, profile_store
-    from spend_app.provider_cost_sync import apply_provider_cost_journal_on_connection
-
-    db_path = Path(path)
-    with connect(db_path) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        busy = connection.execute(
-            "SELECT EXISTS(SELECT 1 FROM usage_events) "
-            "OR EXISTS(SELECT 1 FROM unpriced_usage_events) "
-            "OR EXISTS(SELECT 1 FROM ingest_runs) "
-            "OR EXISTS(SELECT 1 FROM provider_cost_buckets) "
-            "OR EXISTS(SELECT 1 FROM quotas) "
-            "OR EXISTS(SELECT 1 FROM app_meta WHERE key IN ("
-            "'connections.v1','connections.v2','machines.v1','accounts.v1','app_setup.v1','burnrate.connections.v1'"
-            "))"
-        ).fetchone()[0]
-        if busy:
-            return False
-        schema = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='quotas'"
-        ).fetchone()
-        if schema is None or "UNIQUE(provider_key, limit_key, polled_at, source)" not in schema[0]:
-            return False
-        _apply_usage_change_journal(connection, seed=False)
-        apply_provider_cost_journal_on_connection(connection)
-        _apply_usage_cache_revisions(connection)
-        _apply_sync_storage(connection)
-        connection.execute(USAGE_KEYS_SQL.strip().rstrip(";"))
-        auth_model.apply_fresh_schema_on_connection(connection)
-        profile_store.ensure_migrated(connection)
-        now_stamp = utc_now()
-        zero_repair = json.dumps({"removedEvents": 0, "at": now_stamp})
-        ingest_ok = json.dumps({"updatedRows": 0, "at": now_stamp})
-        connection.executemany(
-            "INSERT OR IGNORE INTO app_meta(key, value) VALUES(?, ?)",
-            (
-                ("quotas.origin_uniqueness.v1", "1"),
-                ("quotas.observed_at.v1", "1"),
-                (RETIRED_USAGE_KEY, zero_repair),
-                (GROK_DEDUPE_KEY, zero_repair),
-                (MUSE_ROLLUP_CLEANUP_KEY, zero_repair),
-                (ORGANIZATION_TWIN_REPAIR_KEY, zero_repair),
-                (INGEST_ERROR_REDACT_KEY, ingest_ok),
-                ("sync.activity_tool_labels.v1", "1"),
-            ),
-        )
-    resolved = str(db_path.resolve())
-    with _USAGE_KEYS_LOCK:
-        _USAGE_KEYS_READY.add(resolved)
-    with _RETIRED_USAGE_LOCK:
-        _RETIRED_USAGE_CHECKED.add(resolved)
-    with _GROK_DEDUPE_LOCK:
-        _GROK_DEDUPE_CHECKED.add(resolved)
-    with _MUSE_ROLLUP_LOCK:
-        _MUSE_ROLLUP_CHECKED.add(resolved)
-    with _ORGANIZATION_TWIN_LOCK:
-        _ORGANIZATION_TWIN_CHECKED.add(resolved)
-    return True
-
-
-def _initialize_steps(path: Path) -> None:
-    from spend_app.subscription_schema import upgrade_database
-    is_memory = str(path) == ":memory:"
-    db_path = Path(path)
-    was_absent = not is_memory and (not db_path.exists() or db_path.stat().st_size == 0)
-    upgrade_database(path, _initialize_base)
-    if was_absent and _initialize_fresh_steps_in_one_tx(path):
-        return
-    done = _present_init_markers(path)
-    if "quotas.origin_uniqueness.v1" not in done:
-        ensure_quota_origin_uniqueness(path)
-    if "quotas.observed_at.v1" not in done:
-        ensure_quota_observed_at(path)
-    if "usage_changes.initialized.v1" not in done or "usage_changes.checkpoints.v2" not in done:
-        ensure_usage_change_journal(path)
-    if "provider_cost_changes.initialized.v1" not in done:
-        from spend_app.provider_cost_sync import ensure_provider_cost_journal
-        ensure_provider_cost_journal(path)
-    if "cache.usage-revisions.v1" not in done:
-        ensure_usage_cache_revisions(path)
-    if "sync.safe_storage.v1" not in done:
-        ensure_sync_storage(path)
-    if "usage_keys.migrated.v1" not in done:
-        migrate_usage_keys(path)
-    if "retired_usage.cursor.v1" not in done:
-        retire_cursor_usage(path)
-    if "repair.grok_call_dedupe.v1" not in done:
-        dedupe_grok_calls(path)
-    if "repair.muse_rollup_cleanup.v1" not in done:
-        retire_muse_rollup_events(path)
-    if "repair.organization_unscoped_twins.v1" not in done:
-        remove_unscoped_organization_twins(path)
-    if (
-        "repair.ingest_error_redaction.v1" not in done
-        or "repair.spoke_sync_error_redaction.v1" not in done
-    ):
-        redact_legacy_ingest_errors(path)
-    if "sync.activity_tool_labels.v1" not in done:
-        from spend_app.sync_privacy import scrub_synced_activity_titles
-        scrub_synced_activity_titles(path)
-    migrate_setup_hub_url(path)
-    from spend_app.auth_model import ensure_schema
-    ensure_schema(path)
-    from spend_app.connections import Store
-    Store(path).bootstrap()
-
-
-def initialize(path: Path) -> None:
-    is_memory = str(path) == ":memory:"
-    db_path = Path(path)
-    if not is_memory and _is_symlink_or_surrogate(db_path):
-        raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
-    resolved = None if is_memory else str(db_path.resolve())
-    already_checked = False
-    if resolved is not None:
-        with _RECOVERY_CHECKED_LOCK:
-            already_checked = resolved in _RECOVERY_CHECKED
-
-    recovery: dict | None = None
-    if not already_checked:
-        # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
-        # around the corruption probe + filesystem swap/fresh-seed and releases
-        # it before clearing caches or running _initialize_steps().
-        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
-
-    try:
-        _initialize_steps(path)
-    except sqlite3.DatabaseError as exc:
-        if resolved is not None:
-            with _RECOVERY_CHECKED_LOCK:
-                _RECOVERY_CHECKED.discard(resolved)
-        if not _is_sqlite_corruption_error(exc):
-            raise
-        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
-        _initialize_steps(path)
-
-    if recovery is not None:
-        receipt = {**recovery, "at": utc_now()}
-        with connect(db_path) as connection:
-            connection.execute(
-                "INSERT INTO app_meta(key, value) VALUES('db_recovery.last', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (json.dumps(receipt, sort_keys=True),),
-            )
-    if resolved is not None:
-        with _RECOVERY_CHECKED_LOCK:
-            _RECOVERY_CHECKED.add(resolved)
-
-
 def _apply_sync_storage(connection: sqlite3.Connection) -> None:
     from spend_app.organization import PROVIDER_COST_ID_SQL
 
@@ -2474,7 +2259,7 @@ def migrate_usage_keys_step(path: Path, limit: int = USAGE_KEYS_STEP_ROWS) -> in
         return 0
     moved = 0
     with connect(path) as connection:
-        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta'").fetchone():
+        if not _table_exists(connection, "app_meta"):
             return 0  # not initialized yet; nothing to move
         connection.executescript(USAGE_KEYS_SQL)
         if connection.execute("SELECT 1 FROM app_meta WHERE key=?", (USAGE_KEYS_MARKER,)).fetchone():
@@ -2725,6 +2510,149 @@ def remove_unscoped_organization_twins(path: Path) -> int:
     )
 
 
+def _ensure_provider_cost_journal(path: Path) -> None:
+    # Imported here: provider_cost_sync imports ``connect`` from this module.
+    from spend_app.provider_cost_sync import ensure_provider_cost_journal
+
+    ensure_provider_cost_journal(path)
+
+
+def _scrub_synced_activity_titles(path: Path) -> None:
+    # Imported here: sync_privacy imports ``connect`` from this module.
+    from spend_app.sync_privacy import scrub_synced_activity_titles
+
+    scrub_synced_activity_titles(path)
+
+
+# The one-time steps ``_initialize_steps`` runs after the schema upgrade, in
+# this order, each with the ``app_meta`` markers that record it. A step runs
+# again while any of its markers is missing. Steps are named, not referenced:
+# ``_initialize_steps`` looks each one up in this module when it runs, so a
+# patched ``db.<step>`` is used, as it was when the steps were listed inline.
+_INITIALIZE_ONCE_STEPS = (
+    (("quotas.origin_uniqueness.v1",), "ensure_quota_origin_uniqueness"),
+    (("quotas.observed_at.v1",), "ensure_quota_observed_at"),
+    (("usage_changes.initialized.v1", "usage_changes.checkpoints.v2"), "ensure_usage_change_journal"),
+    (("provider_cost_changes.initialized.v1",), "_ensure_provider_cost_journal"),
+    (("cache.usage-revisions.v1",), "ensure_usage_cache_revisions"),
+    (("sync.safe_storage.v1",), "ensure_sync_storage"),
+    (("usage_keys.migrated.v1",), "migrate_usage_keys"),
+    (("retired_usage.cursor.v1",), "retire_cursor_usage"),
+    (("repair.grok_call_dedupe.v1",), "dedupe_grok_calls"),
+    (("repair.muse_rollup_cleanup.v1",), "retire_muse_rollup_events"),
+    (("repair.organization_unscoped_twins.v1",), "remove_unscoped_organization_twins"),
+    (
+        ("repair.ingest_error_redaction.v1", "repair.spoke_sync_error_redaction.v1"),
+        "redact_legacy_ingest_errors",
+    ),
+    (("sync.activity_tool_labels.v1",), "_scrub_synced_activity_titles"),
+)
+_INITIALIZE_ONCE_MARKERS = tuple(
+    marker for markers, _step in _INITIALIZE_ONCE_STEPS for marker in markers
+)
+
+
+def _present_init_markers(path: Path) -> set[str]:
+    if str(path) == ":memory:" or not Path(path).is_file():
+        return set()
+    placeholders = ",".join("?" for _ in _INITIALIZE_ONCE_MARKERS)
+    try:
+        with connect_readonly(Path(path)) as connection:
+            return {
+                row[0]
+                for row in connection.execute(
+                    f"SELECT key FROM app_meta WHERE key IN ({placeholders})",
+                    _INITIALIZE_ONCE_MARKERS,
+                )
+            }
+    except sqlite3.Error:
+        return set()
+
+
+# Keep in lockstep with _INITIALIZE_ONCE_STEPS and _initialize_steps(): every
+# schema object, trigger, index, and app_meta marker added to the full
+# initialization path must be mirrored here (enforced by
+# tests_spend/test_fresh_init_equivalence.py).
+def _initialize_fresh_steps_in_one_tx(path: Path) -> bool:
+    from spend_app import auth_model, profile_store
+    from spend_app.provider_cost_sync import apply_provider_cost_journal_on_connection
+
+    db_path = Path(path)
+    with connect(db_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        busy = connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM usage_events) "
+            "OR EXISTS(SELECT 1 FROM unpriced_usage_events) "
+            "OR EXISTS(SELECT 1 FROM ingest_runs) "
+            "OR EXISTS(SELECT 1 FROM provider_cost_buckets) "
+            "OR EXISTS(SELECT 1 FROM quotas) "
+            "OR EXISTS(SELECT 1 FROM app_meta WHERE key IN ("
+            "'connections.v1','connections.v2','machines.v1','accounts.v1','app_setup.v1','burnrate.connections.v1'"
+            "))"
+        ).fetchone()[0]
+        if busy:
+            return False
+        schema = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='quotas'"
+        ).fetchone()
+        if schema is None or "UNIQUE(provider_key, limit_key, polled_at, source)" not in schema[0]:
+            return False
+        _apply_usage_change_journal(connection, seed=False)
+        apply_provider_cost_journal_on_connection(connection)
+        _apply_usage_cache_revisions(connection)
+        _apply_sync_storage(connection)
+        connection.execute(USAGE_KEYS_SQL.strip().rstrip(";"))
+        auth_model.apply_fresh_schema_on_connection(connection)
+        profile_store.ensure_migrated(connection)
+        now_stamp = utc_now()
+        zero_repair = json.dumps({"removedEvents": 0, "at": now_stamp})
+        ingest_ok = json.dumps({"updatedRows": 0, "at": now_stamp})
+        connection.executemany(
+            "INSERT OR IGNORE INTO app_meta(key, value) VALUES(?, ?)",
+            (
+                ("quotas.origin_uniqueness.v1", "1"),
+                ("quotas.observed_at.v1", "1"),
+                (RETIRED_USAGE_KEY, zero_repair),
+                (GROK_DEDUPE_KEY, zero_repair),
+                (MUSE_ROLLUP_CLEANUP_KEY, zero_repair),
+                (ORGANIZATION_TWIN_REPAIR_KEY, zero_repair),
+                (INGEST_ERROR_REDACT_KEY, ingest_ok),
+                ("sync.activity_tool_labels.v1", "1"),
+            ),
+        )
+    resolved = str(db_path.resolve())
+    with _USAGE_KEYS_LOCK:
+        _USAGE_KEYS_READY.add(resolved)
+    with _RETIRED_USAGE_LOCK:
+        _RETIRED_USAGE_CHECKED.add(resolved)
+    with _GROK_DEDUPE_LOCK:
+        _GROK_DEDUPE_CHECKED.add(resolved)
+    with _MUSE_ROLLUP_LOCK:
+        _MUSE_ROLLUP_CHECKED.add(resolved)
+    with _ORGANIZATION_TWIN_LOCK:
+        _ORGANIZATION_TWIN_CHECKED.add(resolved)
+    return True
+
+
+def _initialize_steps(path: Path) -> None:
+    from spend_app.subscription_schema import upgrade_database
+    is_memory = str(path) == ":memory:"
+    db_path = Path(path)
+    was_absent = not is_memory and (not db_path.exists() or db_path.stat().st_size == 0)
+    upgrade_database(path, _initialize_base)
+    if was_absent and _initialize_fresh_steps_in_one_tx(path):
+        return
+    done = _present_init_markers(path)
+    for markers, step in _INITIALIZE_ONCE_STEPS:
+        if not done.issuperset(markers):
+            globals()[step](path)
+    migrate_setup_hub_url(path)
+    from spend_app.auth_model import ensure_schema
+    ensure_schema(path)
+    from spend_app.connections import Store
+    Store(path).bootstrap()
+
+
 def _initialize_base(path: Path) -> None:
     with connect(path) as connection:
         if schema_is_current(connection):
@@ -2795,6 +2723,48 @@ def _initialize_base(path: Path) -> None:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
         )
+
+
+def initialize(path: Path) -> None:
+    is_memory = str(path) == ":memory:"
+    db_path = Path(path)
+    if not is_memory and _is_symlink_or_surrogate(db_path):
+        raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
+    resolved = None if is_memory else str(db_path.resolve())
+    already_checked = False
+    if resolved is not None:
+        with _RECOVERY_CHECKED_LOCK:
+            already_checked = resolved in _RECOVERY_CHECKED
+
+    recovery: dict | None = None
+    if not already_checked:
+        # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
+        # around the corruption probe + filesystem swap/fresh-seed and releases
+        # it before clearing caches or running _initialize_steps().
+        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+
+    try:
+        _initialize_steps(path)
+    except sqlite3.DatabaseError as exc:
+        if resolved is not None:
+            with _RECOVERY_CHECKED_LOCK:
+                _RECOVERY_CHECKED.discard(resolved)
+        if not _is_sqlite_corruption_error(exc):
+            raise
+        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+        _initialize_steps(path)
+
+    if recovery is not None:
+        receipt = {**recovery, "at": utc_now()}
+        with connect(db_path) as connection:
+            connection.execute(
+                "INSERT INTO app_meta(key, value) VALUES('db_recovery.last', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(receipt, sort_keys=True),),
+            )
+    if resolved is not None:
+        with _RECOVERY_CHECKED_LOCK:
+            _RECOVERY_CHECKED.add(resolved)
 
 
 def _same_content(existing: sqlite3.Row | None, values: dict) -> bool:

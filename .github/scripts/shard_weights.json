@@ -69,6 +69,7 @@
   "tests_spend/test_d2_full_window.py": 0.0,
   "tests_spend/test_db.py": 24.77,
   "tests_spend/test_db_rw_wal_recovery.py": 83.83,
+  "tests_spend/test_db_simplification_equivalence.py": 9.54,
   "tests_spend/test_deepseek_balance.py": 1.66,
   "tests_spend/test_demo.py": 10.5,
   "tests_spend/test_desktop_security_remediation.py": 0.77,
