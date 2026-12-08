@@ -19,9 +19,12 @@ from spend_app.provider_urgency import profile_family
 from spend_app.timeutil import parse_utc
 
 # A reading older than this is old. It is flagged only while its tool is in
-# use; an idle tool's last reading is expected to age. Same span as the Grok
-# reading's cut-off and as a held lane in ``freshness``.
-OLD_AFTER_SECONDS = 15 * 60
+# use; an idle tool's last reading is expected to age. A day, not minutes:
+# Claude Code was measured going half an hour and longer without refreshing its
+# cached usage while in constant use, so a short span would flag a healthy
+# meter most of the time and teach people to ignore the warning. The age itself
+# is always shown, whatever it is.
+OLD_AFTER_SECONDS = 24 * 60 * 60
 # How far an observation may sit after the poll that read it before the two
 # clocks are taken to disagree. A source can refresh while a poll is running,
 # and a hub already allows a pushed poll time this much.
@@ -109,9 +112,9 @@ def received(
 def describe(row: dict, now: datetime, *, in_use: bool) -> dict:
     """What a card shows about the age of ``row``'s reading.
 
-    ``state`` is ``fresh``, ``old`` (older than ``OLD_AFTER_SECONDS``, tool
-    idle), ``old_in_use`` (the same while the tool is in use: flagged) or
-    ``unknown``.
+    ``state`` is ``fresh`` (no older than ``OLD_AFTER_SECONDS``, a day),
+    ``old`` (older, tool idle), ``old_in_use`` (older while the tool is in
+    use: the one state that is flagged) or ``unknown``.
     """
     observed = observed_time(row)
     if observed is None:

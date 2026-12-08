@@ -26,10 +26,11 @@ LOG = logging.getLogger("burnrate.ingest")
 # lane has not confirmed recently (429 back-off, endpoint answering without
 # usage, collector failing). The slowest healthy idle cadence is 5 minutes.
 LANE_HELD_AFTER_SECONDS = 15 * 60
-# Said of a meter whose polls succeed but keep returning the same old reading
-# (see reading_age): the source itself has to take a new one.
-OLD_READING_DETAIL = ("Polls keep confirming this reading, but its source took it a while ago and has not "
-                      "refreshed it. It updates the next time the tool fetches its usage.")
+# Said of a meter whose polls succeed but keep returning the same reading, over
+# a day old, while its tool is in use (reading_age.OLD_AFTER_SECONDS): the
+# source itself has to take a new one.
+OLD_READING_DETAIL = ("Polls keep confirming this reading, but its source took it more than a day ago and has not "
+                      "refreshed it since. It updates the next time the tool fetches its usage.")
 # Steady-pass runtime limit and the idle deadline at the default cadence.
 INGEST_STALLED_AFTER_SECONDS = 10 * 60
 # The first pass after a start re-reads every store (about 5 minutes on a busy
@@ -213,9 +214,10 @@ def _lane_issues(connection, now: datetime) -> list[dict]:
         old_reading = False
         if age <= LANE_HELD_AFTER_SECONDS:
             # Polls still confirm the value, but the value itself can be old: a
-            # cached reading is re-read unchanged for days. That is a held meter
-            # while the tool is in use on this computer. An idle tool's last
-            # reading is expected to age, and one of unknown age is not judged.
+            # cached reading is re-read unchanged for days. Over a day old it is
+            # a held meter while the tool is in use on this computer. Less than
+            # that is the cache's ordinary state, an idle tool's last reading is
+            # expected to age, and a reading of unknown age is not judged.
             taken = reading_age.observed_time(
                 {"provider_key": provider, "unit": unit, "observed_at": observed_at, "polled_at": polled_at})
             taken_age = None if taken is None else int((now - taken).total_seconds())

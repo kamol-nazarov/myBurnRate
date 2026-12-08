@@ -55,7 +55,8 @@ function readingAge(w) {
   }
   const hours = Math.max(0, (Date.now() - at) / 3600000);
   const span = hours * 60 < 1 ? "just now" : `${fmtSpan(hours)} ago`;
-  /* old_in_use: older than 15 minutes while the tool is being used, so the number may be behind. */
+  /* old_in_use: over a day old while the tool is being used, so the number is behind. The service decides;
+     a younger reading is only ever given its age, because the cache often goes half an hour unrefreshed in use. */
   return { known: true, flagged: age.state === "old_in_use", hours, span, text: `last reading ${span}` };
 }
 

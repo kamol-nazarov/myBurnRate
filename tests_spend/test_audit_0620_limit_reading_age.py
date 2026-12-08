@@ -422,13 +422,34 @@ def test_an_old_reading_is_a_held_meter_only_while_the_tool_is_in_use_here(tmp_p
     ]
 
 
-def test_a_fresh_reading_and_one_of_unknown_age_are_not_reported(tmp_path):
-    fresh, unknown = tmp_path / "fresh.db", tmp_path / "unknown.db"
-    poll(fresh, reading(85, ago(minutes=14)), NOW)
+def test_a_reading_under_a_day_old_or_of_unknown_age_is_not_reported(tmp_path):
+    # Half an hour without a refresh is the cache's ordinary state while the tool is in use,
+    # and so is anything else short of a day.
+    names = ("half-hour", "under-a-day", "unknown")
+    half_hour, under_a_day, unknown = (tmp_path / f"{name}.db" for name in names)
+    poll(half_hour, reading(85, ago(minutes=30)), NOW)
+    poll(under_a_day, reading(85, ago(hours=23, minutes=59)), NOW)
     poll(unknown, reading(85, None), NOW)
-    for db in (fresh, unknown):
+    for db in (half_hour, under_a_day, unknown):
         use_tool(db, ago(minutes=1), "just-now")
         assert lane_issues(db) == []
+
+
+def test_a_reading_just_over_a_day_old_is_reported_only_while_in_use(tmp_path):
+    db = tmp_path / "spend.db"
+    poll(db, reading(85, ago(hours=24, minutes=1)), NOW)
+    assert lane_issues(db) == []  # idle
+
+    use_tool(db, ago(minutes=1), "just-now")
+    (issue,) = lane_issues(db)
+
+    assert (issue["key"], issue["state"], issue["ageSeconds"]) == (
+        "claude-code:weekly",
+        "held",
+        24 * 3600 + 60,
+    )
+    assert issue["detail"] == freshness.OLD_READING_DETAIL
+    assert "more than a day ago" in issue["detail"]
 
 
 def test_a_meter_that_polls_stopped_confirming_is_still_reported_as_before(tmp_path):
@@ -508,12 +529,22 @@ def test_the_card_row_says_how_old_its_reading_is():
         "observedAt": stamp(ago(minutes=3)),
         "state": "fresh",
     }
-    assert age(ago(minutes=15))["state"] == "fresh"  # old starts after fifteen minutes
-    assert age(ago(minutes=16))["state"] == "old"
-    # Flagged only while this tool has usage in the last five minutes.
-    assert age(ago(minutes=16), active={"claude-code"})["state"] == "old_in_use"
-    assert age(ago(minutes=16), active={"codex"})["state"] == "old"
-    assert age(ago(minutes=3), active={"claude-code"})["state"] == "fresh"
+    in_use = {"claude-code"}
+    # Old starts after a day. Until then a reading is only given its age, in use or idle:
+    # half an hour without a refresh is the cache's ordinary state.
+    assert age(ago(minutes=30), active=in_use)["state"] == "fresh"
+    assert age(ago(hours=23, minutes=59))["state"] == "fresh"
+    assert age(ago(hours=23, minutes=59), active=in_use)["state"] == "fresh"
+    assert age(ago(hours=24))["state"] == "fresh"
+    assert age(ago(hours=24), active=in_use)["state"] == "fresh"
+    # Just over a day: old, and flagged only while this tool has usage in the last five minutes.
+    assert age(ago(hours=24, minutes=1))["state"] == "old"
+    assert age(ago(hours=24, minutes=1), active=in_use)["state"] == "old_in_use"
+    assert age(ago(hours=24, minutes=1), active={"codex"})["state"] == "old"
+    assert age(ago(days=5), active=in_use) == {
+        "observedAt": stamp(ago(days=5)),
+        "state": "old_in_use",
+    }
     # An age that is not known is never presented as one.
     assert age(None, active={"claude-code"}) == {"observedAt": None, "state": "unknown"}
     assert age(NOW + timedelta(days=2)) == {"observedAt": None, "state": "unknown"}
@@ -771,10 +802,10 @@ def test_a_hub_flags_an_old_reading_while_any_computer_is_using_the_tool(
     hub = new_hub(tmp_path)
     idle, idle_client = computer(tmp_path, hub, pricing, "pc-a")
     busy, busy_client = computer(tmp_path, hub, pricing, "pc-b")
-    poll(idle, reading(40, ago(hours=2)), NOW)
+    poll(idle, reading(40, ago(days=2)), NOW)
     push(idle, idle_client, pricing)
     assert hub_weekly(hub)["readingAge"] == {
-        "observedAt": stamp(ago(hours=2)),
+        "observedAt": stamp(ago(days=2)),
         "state": "old",
     }
 
@@ -782,7 +813,7 @@ def test_a_hub_flags_an_old_reading_while_any_computer_is_using_the_tool(
     use_tool(busy, ago(minutes=1), "just-now")
     push(busy, busy_client, pricing)
     assert hub_weekly(hub)["readingAge"] == {
-        "observedAt": stamp(ago(hours=2)),
+        "observedAt": stamp(ago(days=2)),
         "state": "old_in_use",
     }
 
@@ -869,7 +900,7 @@ def test_a_0620_computer_still_syncs_and_its_reading_has_an_unknown_age(
     poll(new, reading(95, ago(minutes=20)), ago(minutes=20))
     push(new, new_client, pricing)
     weekly = hub_weekly(hub)
-    assert (weekly["pct"], weekly["readingAge"]["state"]) == (95.0, "old")
+    assert (weekly["pct"], weekly["readingAge"]["state"]) == (95.0, "fresh")
 
 
 def test_two_0620_computers_are_still_ranked_by_their_polls(tmp_path, pricing):
@@ -986,7 +1017,7 @@ def test_a_reading_sent_again_after_a_hub_restore_keeps_its_original_time(
 ):
     hub = new_hub(tmp_path)
     local, client = computer(tmp_path, hub, pricing, "laptop")
-    taken = ago(hours=4)
+    taken = ago(days=2)  # an old reading: sending it again must not make it look new
 
     def record(raw_id: str, when: datetime) -> None:
         use_tool(local, when, raw_id, tool="codex")
@@ -1360,9 +1391,12 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
             observed=ago(seconds=20),
             **lane("claude-code-now"),
         ),
+        # In use and 20 hours old: under a day, so only its age is shown.
         row(
             "pc-a", 50.0, polled=NOW, observed=ago(hours=20), **lane("claude-code-home")
         ),
+        # Three days old on an idle tool: old, and still no warning.
+        row("pc-a", 50.0, polled=NOW, observed=ago(days=3), **lane("claude-code-idle")),
         row("pc-old", 60.0, polled=NOW, **lane("claude-code-lab")),
         # Two limits of one card read at different times: the card states the older one.
         row(
@@ -1391,8 +1425,9 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
             label="Grok Build weekly",
         ),
     ]
+    in_use = {"claude-code", "claude-code-work", "claude-code-home"}
     cards = aggregate._capacity_from_rows(
-        rows, now=NOW, month_to_date={}, active={"claude-code"}
+        rows, now=NOW, month_to_date={}, active=in_use
     )
     providers = merge_provider_entries({"tools": []}, hud={"capacity": cards}, now=NOW)
     ages = {
@@ -1404,6 +1439,8 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
         "observedAt": stamp(ago(days=5)),
         "state": "old_in_use",
     }
+    assert ages[("claude-code-home", "weekly")]["state"] == "fresh"
+    assert ages[("claude-code-idle", "weekly")]["state"] == "old"
     assert ages[("grok", "weekly")] is None
 
     page = {
@@ -1414,10 +1451,12 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
     def quiet(key):
         return page[key]["quiet"].split(" · ")[-1]
 
-    # Fresh, and old while the tool is idle: the age, quietly, at the end of the line under the name.
+    # Under a day old (in use or not), and old while the tool is idle: the age, quietly, at the end
+    # of the line under the name.
     assert quiet("claude-code-now") == "last reading just now"
     assert quiet("claude-code-work") == "last reading 3m ago"
     assert quiet("claude-code-home") == "last reading 20h ago"
+    assert quiet("claude-code-idle") == "last reading 3d ago"
     assert quiet("claude-code-two") == "last reading 2h ago"
     # Unknown: said in words, never as a time.
     assert quiet("claude-code-lab") == "reading age unknown"
@@ -1426,13 +1465,15 @@ def test_the_card_shows_the_age_always_and_warns_only_about_an_old_reading_in_us
         "claude-code-now",
         "claude-code-work",
         "claude-code-home",
+        "claude-code-idle",
         "claude-code-two",
         "claude-code-lab",
         "claude-code-mixed",
     ):
         assert page[key]["warning"] is None and page[key]["spokenWarning"] is False
 
-    # Old while the tool is in use: a warning line of its own, in words, also for a screen reader.
+    # Over a day old while the tool is in use: a warning line of its own, in words, also for a
+    # screen reader.
     flagged = page["claude-code"]
     assert flagged["warning"] == "Old reading · taken 5d ago"
     assert flagged["spokenWarning"] is True and "reading" not in flagged["quiet"]

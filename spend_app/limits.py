@@ -83,9 +83,9 @@ DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 CLAUDE_DESKTOP_HISTORY_MAX_AGE_SECONDS = 45 * 60
 # Claude Code refreshes its cached plan usage while that profile is in use. An
 # older cache is still the latest reading: its fetch time is stored with it
-# (``quotas.observed_at``), so the card shows its age and flags it while the
-# tool is in use. A window whose reset has passed reads as reset. A week-old
-# cache is dropped.
+# (``quotas.observed_at``), so the card shows its age, and flags it once it is
+# over a day old while the tool is in use. A window whose reset has passed
+# reads as reset. A week-old cache is dropped.
 CLAUDE_CACHED_USAGE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 CLAUDE_NO_READING_DETAIL = ("Claude plan usage appears after Claude Code or Claude Desktop fetches it. "
                             "Use Claude Code once and the meter fills in.")
@@ -1338,10 +1338,11 @@ def _claude_from_traycer_result(data: dict, *, now: datetime | None = None) -> d
     Traycer answers from its own cache and says when it captured the usage
     (``usageUpdatedAt``). How old that answer can be is not documented, so it
     gets the rule the Claude Code cache has, not Grok's 15-minute cut-off: the
-    reading is kept with its capture time, which the card shows and flags
-    while the tool is in use, and one more than a week old is dropped. An
-    answer that does not say when it was captured is kept with an unknown age,
-    which is shown as unknown and never outranks a reading whose age is known.
+    reading is kept with its capture time, so the card shows its age and
+    flags it once it is over a day old while the tool is in use, and one more
+    than a week old is dropped. An answer that does not say when it was
+    captured is kept with an unknown age, which is shown as unknown and never
+    outranks a reading whose age is known.
     """
     rate_limits = data.get("rateLimits") if isinstance(data, dict) else None
     if not isinstance(rate_limits, dict) or not rate_limits.get("available"):
