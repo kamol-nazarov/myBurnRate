@@ -860,8 +860,7 @@ def test_startup_wait_for_token_failure_kills_serve_tree_and_removes_tmp_dir(mon
                 snap = bench_run._win32_process_snapshot()
                 assert child_pid not in snap, f"Serve child PID {child_pid} survived cleanup!"
             else:
-                with pytest.raises(OSError):
-                    os.kill(child_pid, 0)
+                assert _posix_pid_gone(child_pid), f"Serve child PID {child_pid} survived cleanup!"
 
         assert list(tmp_root.glob("mbr_bench_*")) == [], "Per-rep temp folder leaked after startup failure!"
     finally:
@@ -958,7 +957,32 @@ def test_build_history_db_handles_noncanonical_temp_and_reports_failing_sources(
     assert "zcode failed" in msg
 
 
-def test_sanitize_cmdline_and_git_info_strip_local_paths(tmp_path):
+def _posix_pid_gone(pid: int, timeout: float = 5.0) -> bool:
+    """True once ``pid`` no longer exists or is a zombie waiting to be reaped.
+
+    A killed child whose parent is also gone is reparented and reaped shortly after; until then
+    ``os.kill(pid, 0)`` still succeeds on Linux, so the state is read from /proc when it exists.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        stat = Path(f"/proc/{pid}/stat")
+        try:
+            if stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+        except (OSError, IndexError):
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def test_sanitize_cmdline_and_git_info_strip_local_paths(tmp_path, monkeypatch):
+    # The scrubber also removes the current OS user name wherever it appears; pin it so the
+    # fixture text does not depend on the machine (on CI runners the user is "runner").
+    monkeypatch.setattr(bench_run.getpass, "getuser", lambda: "dave")
     cmd = (
         r'"C:\Users\alice\AppData\Local\node.exe" '
         r'--import file:///C:/work/repo/preload.mjs '
