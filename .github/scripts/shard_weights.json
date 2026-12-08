@@ -70,6 +70,7 @@
   "tests_spend/test_desktop_self_healing.py": 10.21,
   "tests_spend/test_error_codes_h1.py": 79.06,
   "tests_spend/test_error_redaction.py": 84.91,
+  "tests_spend/test_fresh_init_equivalence.py": 0.44,
   "tests_spend/test_freshness.py": 12.56,
   "tests_spend/test_glass_fade.py": 0.01,
   "tests_spend/test_glass_page.py": 0.01,

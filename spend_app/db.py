@@ -2052,6 +2052,9 @@ def _present_init_markers(path: Path) -> set[str]:
         return set()
 
 
+# Keep in lockstep with _initialize_steps(): every schema object, trigger,
+# index, and app_meta marker added to the full initialization path must be
+# mirrored here (enforced by tests_spend/test_fresh_init_equivalence.py).
 def _initialize_fresh_steps_in_one_tx(path: Path) -> bool:
     from spend_app import auth_model, profile_store
     from spend_app.provider_cost_sync import apply_provider_cost_journal_on_connection
