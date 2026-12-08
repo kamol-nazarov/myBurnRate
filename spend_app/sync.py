@@ -54,7 +54,8 @@ from spend_app.db import (
     upsert_usage_event,
     utc_now,
 )
-from spend_app.capacity_forecast import apply_balance_runway, record_balance_sample
+from spend_app import reading_age
+from spend_app.capacity_forecast import active_provider_keys, apply_balance_runway, record_balance_sample
 from spend_app.ingest import IngestRun
 from spend_app.organization import ORGANIZATION_SOURCES, admin_event_metadata, admin_row_pricing_args
 from spend_app.pricing import PricingEngine, UnpricedModelError
@@ -1052,11 +1053,12 @@ def apply_sync_push(
                 polled_at = _parse_iso(str(item.get("polled_at") or stamp))
                 if polled_at is None:
                     raise ValueError("Quota reading requires a valid timestamp.")
+                pushed_poll = polled_at
                 polled_at = min(polled_at, moment + timedelta(minutes=5))
                 polled_val = polled_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
                 existing = connection.execute(
-                    "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg, polled_at "
-                    "FROM quotas WHERE provider_key=? AND limit_key=? AND source=? "
+                    "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg, polled_at, "
+                    "observed_at FROM quotas WHERE provider_key=? AND limit_key=? AND source=? "
                     "AND julianday(polled_at) <= julianday(?) "
                     "ORDER BY julianday(polled_at) DESC, id DESC LIMIT 1",
                     (provider_key, limit_key, sync_source, (moment + timedelta(minutes=5)).isoformat()),
@@ -1090,10 +1092,24 @@ def apply_sync_push(
                 if limit_key == "balance" and unit_val == "usd" and used_val is not None:
                     record_balance_sample(connection, provider_key=provider_key, source=sync_source,
                                           usd=used_val, sampled_at=polled_val)
-                if existing is not None and tuple(existing)[1:-1] == fields:
+                # When the reading was taken, as its computer reported it. A computer on an
+                # older version sends none, and one that cannot vouch for its time sends
+                # none either; a value that is not a time is ignored, not refused, so it
+                # cannot stop the rest of a push. The reading's age is then unknown: the
+                # poll time is never shown in its place. The hub keeps what was said last,
+                # so a reading sent again (after a hub restore, say) keeps its original time.
+                observed_val = None
+                if (
+                    reading_age.tracked(provider_key)
+                    and unit_val != "unavailable"
+                    and (pct_val is not None or used_val is not None)
+                ):
+                    observed_val = reading_age.received(item.get("observed_at"), pushed_poll, polled_at)
+                if existing is not None and tuple(existing)[1:9] == fields:
                     cursor_upd = connection.execute(
-                        "UPDATE quotas SET polled_at=? WHERE id=? AND polled_at<>?",
-                        (polled_val, existing["id"], polled_val),
+                        "UPDATE quotas SET polled_at=?, observed_at=? "
+                        "WHERE id=? AND (polled_at<>? OR observed_at IS NOT ?)",
+                        (polled_val, observed_val, existing["id"], polled_val, observed_val),
                     )
                     if cursor_upd.rowcount:
                         quotas_changed = True
@@ -1111,6 +1127,7 @@ def apply_sync_push(
                     pct=pct_val,
                     resets_at=resets_val,
                     is_payg=payg_val,
+                    observed_at=observed_val,
                 )
                 quotas_changed = True
 
@@ -1219,6 +1236,30 @@ def _row_timestamps_valid(
 
 def _usage_row_timestamps_valid(row: dict, now: datetime) -> bool:
     return _row_timestamps_valid(row, now, required=("occurred_at",), optional=("ingested_at",))
+
+
+def _pushed_observation(row: dict, now: datetime) -> dict:
+    """``observed_at`` for a pushed reading of a lane that records it, else nothing.
+
+    The field is optional on the wire. A hub that predates it ignores it, and
+    a row without it is pushed exactly as before. It is left out whenever this
+    computer cannot vouch for it: the time is not believable here (dated after
+    its own poll, or after now), or the row's poll time is ahead of this
+    computer's clock, which happens when the clock was fast and was put right.
+    A hub measures a reading's age between those two times, so it is told
+    nothing rather than something wrong, and the reading's age is unknown there.
+    """
+    if not reading_age.tracked(row.get("provider_key")) or row.get("unit") == "unavailable":
+        return {}
+    polled = _parse_iso(row.get("polled_at"))
+    if polled is None or polled - now > reading_age.CLOCK_TOLERANCE:
+        return {}
+    if reading_age.believable(row.get("observed_at"), row.get("polled_at"), now) is None:
+        return {}
+    observed = reading_age.canonical(row.get("observed_at"))
+    if not _row_timestamps_valid({"at": observed}, now, required=("at",), upper=None):
+        return {}
+    return {"observed_at": observed}
 
 
 def export_sync_batch(
@@ -1393,6 +1434,7 @@ def export_sync_batch(
                 "source": r.get("source") or "",
                 "polled_at": r.get("polled_at"),
                 "is_payg": r.get("is_payg"),
+                **_pushed_observation(r, moment),
             })
             for r in verified_quotas
             if r.get("provider_key") != "cursor"
@@ -2710,11 +2752,16 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
     Only the newest local observation per limit counts. When that observation
     is "unavailable", or its window has already reset, an older reading is not
     resurrected in its place, and a local reading never replaces a newer Hub one.
+    "Newer" is the choice a hub makes between computers (``reading_age.newest``):
+    the reading observed last when both times are known, else the later poll,
+    which is what this overlay always compared. Against a Hub that sends no
+    observation times it therefore behaves exactly as before.
     A lane the Hub has no card for yet (an older Hub, or one that has not
     received this computer's first sync) is shown from the local readings.
     """
     from spend_app.codex_quota import timestamp
 
+    active_tools: set[str] = set()
     try:
         with connect(database_path) as connection:
             raw_quotas = [
@@ -2738,6 +2785,12 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
                 verified_quotas = verify_codex_rows(connection, rows=raw_quotas)
             except Exception:
                 verified_quotas = raw_quotas
+            if any(reading_age.tracked(row.get("provider_key")) for row in raw_quotas):
+                # Tools used here in the last five minutes: an old local reading on one is flagged.
+                try:
+                    active_tools = active_provider_keys(connection, datetime.now(UTC))
+                except sqlite3.Error:
+                    active_tools = set()
     except Exception:
         return capacity
 
@@ -2754,10 +2807,12 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
     if not local_by_key:
         return capacity
 
-    def not_older(local_polled, hub_polled) -> bool:
-        hub_at = timestamp(hub_polled)
-        local_at = timestamp(local_polled)
-        return hub_at is None or (local_at is not None and local_at >= hub_at)
+    def not_older(local_row: dict, hub_row: dict, provider_key: str) -> bool:
+        age = hub_row.get("readingAge") if isinstance(hub_row.get("readingAge"), dict) else {}
+        hub_side = {"provider_key": provider_key, "unit": hub_row.get("unit"),
+                    "polled_at": hub_row.get("polledAt"), "observed_at": age.get("observedAt")}
+        # The local row goes last: of two that rank the same, the later one is taken.
+        return reading_age.newest([hub_side, local_row], now_utc) is local_row
 
     def balance(limit_key: str, used, unit) -> bool:
         # An account balance is a dollar amount with no percentage.
@@ -2796,7 +2851,7 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
             if (
                 local_row is not None
                 and (local_row.get("pct") is not None or local_balance)
-                and (not hub_has_reading or not_older(local_row.get("polled_at"), row_item.get("polledAt")))
+                and (not hub_has_reading or not_older(local_row, row_item, provider_key))
             ):
                 updated_row = dict(row_item)
                 updated_row["label"] = local_row.get("label") or row_item.get("label")
@@ -2808,6 +2863,10 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
                 updated_row["etaLabel"] = "available" if local_balance else _eta_label(local_row.get("resets_at"), now_utc)
                 updated_row["source"] = local_row.get("source") or row_item.get("source")
                 updated_row["polledAt"] = local_row.get("polled_at") or row_item.get("polledAt")
+                if reading_age.tracked(provider_key):
+                    # The age shown must be this reading's, not the one it replaces.
+                    updated_row["readingAge"] = reading_age.describe(
+                        local_row, now_utc, in_use=provider_key in active_tools)
                 if local_balance:
                     local_balances.add(provider_key)
                 new_rows.append(updated_row)
@@ -2843,7 +2902,7 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
         keys = {str(row["provider_key"]) for row in local_only}
         # The builder also adds placeholders for every built-in provider; keep only these lanes.
         merged_cards.extend(
-            card for card in _capacity_from_rows(local_only, now=now_utc, month_to_date={})
+            card for card in _capacity_from_rows(local_only, now=now_utc, month_to_date={}, active=active_tools)
             if card["providerKey"] in keys
         )
         local_balances |= keys

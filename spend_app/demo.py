@@ -128,8 +128,10 @@ def seed(database_path: Path, *, now: datetime | None = None, days: int = 30) ->
         for provider, limit, label, pct, resets in meters:
             # Codex reports from the laptop, so no Codex sign-in on this computer is read.
             source = f"sync:{laptop}:demo" if provider == "codex" else "demo"
+            # A Claude reading says when it was taken; the sample one is taken as the demo is seeded.
+            observed = polled if provider == "claude-code" else None
             upsert_quota(connection, provider_key=provider, limit_key=limit, label=label, unit="pct", pct=pct,
-                         resets_at=_iso(resets), source=source, polled_at=polled, is_payg=False)
+                         resets_at=_iso(resets), source=source, polled_at=polled, is_payg=False, observed_at=observed)
         upsert_quota(connection, provider_key="openrouter", limit_key="balance", label="OpenRouter funds remaining",
                      unit="usd", used=23.40, source="demo", polled_at=polled, is_payg=True)
         state = read_setup_state(connection)

@@ -1,13 +1,13 @@
 name: CI
 
-# A pull request commit runs these jobs once. Pushing a branch does not start them on its own,
-# because a branch with an open pull request would then run every job twice and the merge would
-# wait for both. prod and release branches still run on push, so what lands there is checked
-# where it lands. Run a branch that has no pull request by hand from the Actions tab.
+# CI runs only when a pull request is ready to merge. A draft pull request starts the workflow,
+# but every job skips at once; marking it ready for review runs everything, and so does each push
+# after that. Nothing runs on a push to prod: prod takes a pull request only when its branch is up
+# to date and every required check has passed, so a second run there would repeat the first.
+# Run it by hand from the Actions tab for anything else.
 "on":
-  push:
-    branches: [prod, "release/**"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
@@ -32,6 +32,7 @@ defaults:
 jobs:
   pytest:
     name: pytest (${{ matrix.os }})
+    if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -71,6 +72,7 @@ jobs:
   # one shard. To change the number of shards, edit only the list below.
   pytest-windows-shard:
     name: pytest (windows shard ${{ matrix.shard }})
+    if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -117,11 +119,12 @@ jobs:
           retention-days: 14
 
   # The required Windows check. It must run when a shard fails or is cancelled, and say so:
-  # a skipped job counts as passing for a required check.
+  # a skipped job counts as passing for a required check. On a draft it skips like every other
+  # job; a draft cannot be merged, and marking it ready runs everything again.
   pytest-windows:
     name: pytest (windows-latest)
     needs: pytest-windows-shard
-    if: always()
+    if: always() && github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -134,6 +137,7 @@ jobs:
 
   lint:
     name: Python correctness and product lint
+    if: github.event.pull_request.draft != true
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -169,6 +173,7 @@ jobs:
 
   supply-chain:
     name: supply chain (lock, npm)
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -206,6 +211,7 @@ jobs:
 
   pip-audit:
     name: pip-audit
+    if: github.event.pull_request.draft != true
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -232,6 +238,7 @@ jobs:
 
   frontend:
     name: frontend
+    if: github.event.pull_request.draft != true
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -278,6 +285,7 @@ jobs:
           path: test-results/required-browser.xml
 
   package-smoke:
+    if: github.event.pull_request.draft != true
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -290,6 +298,7 @@ jobs:
 
   secret-scan:
     name: secret-scan
+    if: github.event.pull_request.draft != true
     runs-on: windows-latest
     timeout-minutes: 20
     steps:

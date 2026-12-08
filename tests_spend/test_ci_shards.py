@@ -8,7 +8,8 @@ name, so a broken change could merge if any of these stopped holding:
 - the reporting job runs, and fails, when a shard fails, is cancelled or is skipped;
 - every required check name is still produced by exactly one job.
 
-It also pins the triggers, so a pull request commit starts each workflow once and not twice.
+It also pins the triggers: CI runs only for a pull request that is ready to merge (or by hand),
+never on a draft and never on a push to prod.
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ from tests_spend.test_ci_fail_fast import _powershell, _run_as_the_runner_does
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
+# Every CI job's condition: run unless the pull request is a draft. On a manual run there is no
+# pull request, so the expression is true and everything runs.
+NOT_A_DRAFT = "github.event.pull_request.draft != true"
 
 # The status checks the prod and release branch ruleset requires before a merge.
 REQUIRED_CHECKS = {
@@ -201,8 +205,9 @@ def test_required_windows_check_always_runs_and_reads_the_shard_result() -> None
 
     assert job["name"] == "pytest (windows-latest)"
     assert job["needs"] == "pytest-windows-shard"
-    # Without this the job is skipped when a shard fails, and a skipped required check passes.
-    assert job["if"] == "always()"
+    # Without always() the job is skipped when a shard fails, and a skipped required check passes.
+    # On a draft it skips with every other job: a draft cannot be merged.
+    assert job["if"] == f"always() && {NOT_A_DRAFT}"
     assert step["env"] == {"SHARDS": "${{ needs.pytest-windows-shard.result }}"}
     assert "${{" not in step["run"]
 
@@ -226,9 +231,22 @@ def test_required_windows_check_passes_only_when_every_shard_passed(
 
 
 @pytest.mark.parametrize("workflow", ["ci.yml", "native-desktop.yml"])
-def test_a_pull_request_commit_starts_each_workflow_once(workflow: str) -> None:
+def test_ci_starts_only_for_a_pull_request_or_by_hand(workflow: str) -> None:
     triggers = _workflow(workflow)["on"]
 
-    assert "pull_request" in triggers
-    # A push trigger that also matches feature branches runs every pull request commit twice.
-    assert triggers["push"] == {"branches": ["prod", "release/**"]}
+    # No push trigger at all: a push to a branch with a pull request would run everything twice,
+    # and prod only ever receives commits that already passed as an up-to-date pull request.
+    assert set(triggers) == {"pull_request", "workflow_dispatch"}
+    # ready_for_review is what runs CI when a draft is marked ready to merge.
+    assert triggers["pull_request"] == {
+        "types": ["opened", "synchronize", "reopened", "ready_for_review"]
+    }
+
+
+@pytest.mark.parametrize("workflow", ["ci.yml", "native-desktop.yml"])
+def test_every_job_skips_on_a_draft(workflow: str) -> None:
+    # A job without the guard would run on every push to a draft. A draft cannot be merged, so a
+    # skipped required check there lets nothing through; marking it ready runs every job.
+    for name, job in _workflow(workflow)["jobs"].items():
+        guard = job.get("if")
+        assert guard in (NOT_A_DRAFT, f"always() && {NOT_A_DRAFT}"), name

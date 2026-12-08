@@ -353,44 +353,62 @@ def apply_mutation(connection, body, today):
             term = next((t for t in terms if t["id"] == body.get("term_id")), None)
             if term is None:
                 raise PlanError("Term does not exist")
+            stored_end = term["end_date"]
             term.update(validate_term(body.get("values") or {}))
         _validate_overlap(terms)
         if op == "correct":
+            # The subscription end lives on the plan, and "End plan" leaves the
+            # last term's own date empty. A correction moves that end only when
+            # it changes the date stored on the last term: a form that showed
+            # the empty date sends it back untouched, and the plan stays ended.
+            last = terms[-1].get("id") == body.get("term_id")
+            plan_end = (
+                term["end_date"]
+                if last and term["end_date"] != stored_end
+                else plan["end_date"]
+            )
             start = min(iso_date(t["start_date"]) for t in old + terms)
-            end = max(
+            latest = max(
                 [today]
                 + [iso_date(t["end_date"]) for t in old + terms if t["end_date"]]
             )
-            if plan["end_date"] and terms[-1].get("id") == body.get("term_id"):
-                revised = iso_date(terms[-1]["end_date"], True)
-                cap = iso_date(plan["end_date"])
-                if revised is not None and revised <= cap:
-                    end = min(end, cap)
-            elif plan["end_date"]:
-                end = min(end, iso_date(plan["end_date"]))
-            token = hashlib.sha256(
-                json.dumps([plan_id, plan[0], terms], sort_keys=True).encode()
-            ).hexdigest()
             old_end = iso_date(plan["end_date"], True)
-            new_end = (
-                iso_date(terms[-1]["end_date"], True)
-                if terms[-1].get("id") == body.get("term_id")
-                else old_end
-            )
-            impact = {
-                "from": start.isoformat(),
-                "through": end.isoformat(),
-                "before_usd": str(_sum(old, start, end, old_end)),
-                "after_usd": str(_sum(terms, start, end, new_end)),
-                "note": "Preview covers these calendar dates only; open-ended future days are not included.",
-                "preview_token": token,
-            }
+
+            def impact_of(new_end, *outcome):
+                end = latest
+                if old_end and new_end and new_end <= old_end:
+                    end = min(end, old_end)
+                return {
+                    "from": start.isoformat(),
+                    "through": end.isoformat(),
+                    "before_usd": str(_sum(old, start, end, old_end)),
+                    "after_usd": str(_sum(terms, start, end, new_end)),
+                    "note": "Preview covers these calendar dates only; open-ended future days are not included.",
+                    "preview_token": hashlib.sha256(
+                        json.dumps(
+                            [plan_id, plan[0], terms, *outcome], sort_keys=True
+                        ).encode()
+                    ).hexdigest(),
+                }
+
+            impact = impact_of(iso_date(plan_end, True))
+            if last and plan_end and term["end_date"] is None:
+                # Emptying a date the form had filled in from the plan is this
+                # same request, so reopening is a second preview with its own
+                # token. Confirming with that token is what clears the end.
+                impact["reopen"] = impact_of(None, "reopen")
             if preview:
                 return impact
-            if not body.get("confirmed") or body.get("preview_token") != token:
+            token = body.get("preview_token")
+            reopens = "reopen" in impact and token == impact["reopen"]["preview_token"]
+            if not body.get("confirmed") or not (
+                reopens or token == impact["preview_token"]
+            ):
                 raise PlanError(
                     "Preview and explicitly confirm the historical correction first"
                 )
+            if reopens:
+                plan_end = None
         elif preview:
             raise PlanError("Preview is supported for historical correction only")
         for term in terms:
@@ -404,12 +422,12 @@ def apply_mutation(connection, body, today):
                     "UPDATE subscriptions SET name=?,tool_key=?,amount_usd=?,cadence=?,start_date=?,end_date=? WHERE id=?",
                     (*(term[k] for k in TERM_FIELDS), term["id"]),
                 )
-        if op == "correct" and terms[-1].get("id") == body.get("term_id"):
-            # The subscription end lives on the plan. The last term's optional
-            # date is that end, so clearing it makes the plan active again.
+        if op == "correct" and last:
+            # Clearing a date the last term had, or confirming the reopen
+            # preview, makes the plan active again.
             connection.execute(
                 "UPDATE subscription_plans SET end_date=? WHERE id=?",
-                (terms[-1]["end_date"], plan_id),
+                (plan_end, plan_id),
             )
         connection.execute(
             "UPDATE subscription_plans SET version=version+1 WHERE id=?", (plan_id,)
@@ -427,8 +445,8 @@ def apply_mutation(connection, body, today):
             covered_until = iso_date(bounds[1])
             if op == "end":
                 extends = ending is None or ending > covered_until
-            elif op == "correct" and terms[-1].get("id") == body.get("term_id"):
-                revised = iso_date(terms[-1]["end_date"], True)
+            elif op == "correct" and last:
+                revised = iso_date(plan_end, True)
                 extends = revised is None or revised > covered_until
             else:
                 extends = False

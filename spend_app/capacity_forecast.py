@@ -486,9 +486,11 @@ def apply_balance_runway(cards: list[dict], connection, *, now: datetime, provid
             card["fundsRunway"] = runway
 
 
-def active_provider_keys(connection, now: datetime) -> set[str]:
+def active_provider_keys(connection, now: datetime, *, local_only: bool = False) -> set[str]:
+    """Tools with usage in the last five minutes; ``local_only`` leaves out other computers' synced usage."""
     since = _iso(now - timedelta(seconds=300))
     keys: set[str] = set()
+    own_rows = " AND raw_id NOT LIKE 'm:%'" if local_only else ""
     for table in ("usage_events", "unpriced_usage_events"):
         if not _table_exists(connection, table):
             continue
@@ -496,7 +498,7 @@ def active_provider_keys(connection, now: datetime) -> set[str]:
         # instead of scanning the full tool_key index; Python deduplicates below.
         rows = connection.execute(
             f"SELECT tool_key FROM {table} "
-            "WHERE occurred_at >= ? AND source NOT IN (?, ?)",
+            f"WHERE occurred_at >= ? AND source NOT IN (?, ?){own_rows}",
             (since, *sorted(ORGANIZATION_SOURCES)),
         )
         keys.update(row[0] for row in rows if row[0])

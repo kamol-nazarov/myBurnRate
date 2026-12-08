@@ -5757,6 +5757,15 @@ body:not(.dragging-active) #providerList > .provider-item .provider-row:hover .c
 #providerList > .provider-item .provider-speed {
   margin: -3px 0 0 37px;
 }
+/* An old reading on a tool in use: one warning line under the card's header, in words as well as colour. */
+.pc-age {
+  margin: -3px 0 0 37px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
 
 /* =========================================================================
    Glass window (opt-in): html[data-glass="on"] only.
@@ -7290,6 +7299,33 @@ function paceOf(w) {
   return Number.isFinite(Number(w.pace.hoursToDry)) ? w.pace : null;
 }
 
+/* How old the reading behind a limit is. The service sends readingAge only for sources that say when a
+   reading was taken (Claude's cached plan usage can be days old), so most limits have none. An age the
+   service does not know stays unknown: it is never shown as a time. */
+function readingAge(w) {
+  const age = w && w.readingAge && typeof w.readingAge === "object" ? w.readingAge : null;
+  if (!age) return null;
+  const at = Date.parse(age.observedAt || "");
+  if (age.state === "unknown" || !Number.isFinite(at)) {
+    return { known: false, flagged: false, hours: null, span: "", text: "reading age unknown" };
+  }
+  const hours = Math.max(0, (Date.now() - at) / 3600000);
+  const span = hours * 60 < 1 ? "just now" : `${fmtSpan(hours)} ago`;
+  /* old_in_use: over a day old while the tool is being used, so the number is behind. The service decides;
+     a younger reading is only ever given its age, because the cache often goes half an hour unrefreshed in use. */
+  return { known: true, flagged: age.state === "old_in_use", hours, span, text: `last reading ${span}` };
+}
+
+/* The one age a card states: an old reading on a tool in use first, then an unknown age, then the oldest. */
+function cardReadingAge(infos) {
+  const ages = infos.filter(i => !i.muted && i.age).map(i => i.age);
+  if (!ages.length) return null;
+  const oldest = (list) => list.reduce((a, b) => (b.hours > a.hours ? b : a));
+  const flagged = ages.filter(a => a.flagged);
+  if (flagged.length) return oldest(flagged);
+  return ages.find(a => !a.known) || oldest(ages);
+}
+
 
 /* One limit as the card shows it: share left, tone, and the forecast and refill text.
    Tone thresholds are the page's long-standing ones (10% left, or dry within 2h, is "about to run out"). */
@@ -7329,7 +7365,9 @@ function limitInfo(w) {
     if (w.runway || w.forecast) notes.push(w.runway || w.forecast);
     else if (paceState(w) !== "safe") notes.push("no pace forecast yet");
   }
-  return { key, name, muted: false, why: "", rem, tone, dry, reset, detail: notes.join(" · ") };
+  const age = readingAge(w);
+  if (age) notes.push(age.text);
+  return { key, name, muted: false, why: "", rem, tone, dry, reset, detail: notes.join(" · "), age };
 }
 
 /* One bar: the limit's short name and share left above a 6px level bar. The forecast stays in the hover title and accessible label. */
@@ -7393,7 +7431,7 @@ function cardSummary(prov, windows) {
     const tone = (URGENCY_TONE[level] !== undefined ? URGENCY_TONE[level] : head.tone) || "is-ok";
     /* A provider that also reports a dollar balance keeps it visible, in the quiet line. */
     const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd), true, true)} left` : "";
-    return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "", extra };
+    return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "", extra, age: cardReadingAge(infos) };
   }
   if (balWin) {
     const bal = Number(balWin.remainingUsd);
@@ -7485,7 +7523,10 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
 
   const summary = cardSummary(prov, windows);
   const creditWin = windows.find(w => w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined);
-  const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : "", summary.extra || ""].filter(Boolean).join(" · ");
+  /* The reading's age is always in the quiet line; an old reading on a tool in use gets its own warning line instead. */
+  const age = summary.age || null;
+  const oldReading = age && age.flagged ? `Old reading · taken ${age.span}` : "";
+  const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : "", summary.extra || "", age && !age.flagged ? age.text : ""].filter(Boolean).join(" · ");
   const cols = summary.bars.length <= 3 ? Math.max(1, summary.bars.length) : (summary.bars.length === 4 ? 2 : 3);
 
   const enterStyle = doStagger ? `style="animation-delay:${Math.min(idx * 26, 220)}ms"` : "";
@@ -7501,6 +7542,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
           </span>
           ${prov.inUse ? '<span class="sr-only">Active now</span>' : ""}
           ${urgencyLabel ? `<span class="sr-only">${esc(urgencyLabel)}</span>` : ""}
+          ${oldReading ? '<span class="sr-only">Old reading</span>' : ""}
           ${quiet ? `<span class="provider-sub">${esc(quiet)}</span>` : ""}
         </span>
         <span class="pc-stat">
@@ -7527,6 +7569,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
         </div>
       ` : ""}
       ${configuredSpeed ? `<div class="provider-speed" title="Saved Codex default. Individual chats or turns can select another speed.">${configuredSpeed} · configured on this PC</div>` : ""}
+      ${oldReading ? `<div class="pc-age" title="${esc(`${title} is in use, but the reading shown here was taken ${age.span}. It is replaced as soon as a newer reading arrives.`)}">${esc(oldReading)}</div>` : ""}
       ${summary.bars.length ? `<div class="pc-bars" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${summary.bars.join("")}</div>` : ""}
       ${summary.note ? `<div class="pc-note">${esc(summary.note)}</div>` : ""}
       <div class="drawer-collapse">
@@ -9830,14 +9873,16 @@ function editPlan(operation, planId, termId) {
     nextDay.setUTCDate(nextDay.getUTCDate() + 1);
     effectiveDate = nextDay.toISOString().slice(0, 10);
   }
+  // "End plan" keeps the last active day on the plan and leaves the last term's own date empty.
+  const planEnd = operation === "correct" && term === plan.terms.at(-1) && plan.end_date >= term.start_date ? plan.end_date : "";
   const values = {
     name: term?.name || "", tool_key: term?.tool_key || settings.data.tools[0],
     amount_usd: term?.amount_usd || "", cadence: term?.cadence || "monthly",
     start_date: term?.start_date || today, effective_date: effectiveDate,
-    end_date: operation === "end" ? (term.start_date > today ? term.start_date : today) : (term?.end_date || ""),
+    end_date: operation === "end" ? (term.start_date > today ? term.start_date : today) : (term?.end_date || planEnd),
   };
   settings.error = "";
-  settings.editor = { operation, values, plan, term, name: term?.name, authority: settings.data.authority };
+  settings.editor = { operation, values, plan, term, name: term?.name, authority: settings.data.authority, endShown: values.end_date };
   renderOpenPlanSettings();
   document.getElementById("planEditor").querySelector("input")?.focus();
 }
@@ -9880,7 +9925,9 @@ async function submitPlanEdit(form) {
   try {
     const response = await window.pywebview.api.change_plan(authority, body);
     if (!response?.ok) throw new Error(response?.error || "Could not save the plan.");
-    if (body.preview) editor.preview = response.result;
+    // A date the form showed and the user emptied reopens the plan. A server that keeps an ended
+    // plan ended on an empty date offers that as its own preview; an older server reopens anyway.
+    if (body.preview) editor.preview = (editor.endShown && !end_date && response.result.reopen) || response.result;
     else { settings.editor = null; saved = true; }
   } catch (error) {
     settings.error = error.message || "Could not save the plan.";

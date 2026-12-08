@@ -707,6 +707,40 @@ def _unavailable(
     )
 
 
+def _observation_to_store(sample: QuotaSample) -> str | None:
+    """When ``sample``'s reading was taken, for the lanes that store it with the row.
+
+    Codex is not one of them: its observation stays in its verified record
+    (``codex_quota.save_metadata``) and is shown only once the pool's identity
+    checks out.
+    """
+    from spend_app import reading_age
+
+    if sample.unit == UNAVAILABLE_UNIT or not reading_age.tracked(sample.provider_key):
+        return None
+    return reading_age.canonical(sample.observed_at)
+
+
+def _replaces_stored_time(observed_at: str | None, stored: object, polled_at: str) -> bool:
+    """True when a re-read row should take ``observed_at`` as the time its reading was taken.
+
+    That is when the row has none yet or an earlier one. It is also when the
+    stored one is dated after this poll, which a clock that ran fast and was
+    put right leaves behind, and the new one is not: a time that cannot be
+    believed must not block one that can.
+    """
+    from spend_app import reading_age
+    from spend_app.timeutil import parse_utc
+
+    new, old, poll = parse_utc(observed_at), parse_utc(stored), parse_utc(polled_at)
+    if new is None:
+        return False
+    if old is None or new > old:
+        return True
+    tolerance = reading_age.CLOCK_TOLERANCE
+    return poll is not None and old - poll > tolerance and new - poll <= tolerance
+
+
 def unavailable_samples(
     provider_key: str,
     reason: str,
@@ -726,6 +760,9 @@ def claude_quota_samples(
     exact = payload.get("status") == "exact"
     detail = str(payload.get("detail") or "Claude provider quota is unavailable.")
     windows = _windows_by_key(payload)
+    # When the source took this reading. A cached reading can be days old, so the
+    # time travels with every window of it instead of being replaced by the poll time.
+    observed_at = payload.get("observedAt") if isinstance(payload.get("observedAt"), str) else None
     samples: list[QuotaSample] = []
     for limit_key, label, missing_reason in (
         ("5h", f"{name} 5-hour window", "Claude quota omitted the 5-hour percentage."),
@@ -753,6 +790,7 @@ def claude_quota_samples(
                 source=source,
                 pct=max(0.0, used_pct),
                 resets_at=_window_reset(window),
+                observed_at=observed_at,
             )
         )
     if exact:
@@ -783,6 +821,7 @@ def claude_quota_samples(
                     source=source,
                     pct=max(0.0, used_pct),
                     resets_at=_window_reset(window),
+                    observed_at=observed_at,
                 )
             )
     return samples
@@ -1793,11 +1832,12 @@ def poll_quotas(
                         same_origin = " AND source=?" if sample.limit_key == "balance" else ""
                         origin_arg = (sample.source,) if same_origin else ()
                         latest = connection.execute(
-                            "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg, polled_at "
-                            f"FROM quotas WHERE provider_key=? AND limit_key=?{same_origin} "
+                            "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg, polled_at, "
+                            f"observed_at FROM quotas WHERE provider_key=? AND limit_key=?{same_origin} "
                             "ORDER BY polled_at DESC, id DESC LIMIT 1",
                             (sample.provider_key, sample.limit_key, *origin_arg),
                         ).fetchone()
+                        observed_at = _observation_to_store(sample)
                         if sample.pct is not None and not sample.is_payg:
                             paced.append(sample)
                         if (
@@ -1832,6 +1872,16 @@ def poll_quotas(
                                 "UPDATE quotas SET polled_at=? WHERE id=? AND polled_at<?",
                                 (polled_at, latest["id"], polled_at),
                             )
+                            # The poll time moves on every confirmation. The time the
+                            # reading was taken moves only when the source took it again,
+                            # or when a row stored before it was recorded learns it.
+                            if observed_at is not None and _replaces_stored_time(
+                                observed_at, latest["observed_at"], polled_at
+                            ):
+                                connection.execute(
+                                    "UPDATE quotas SET observed_at=? WHERE id=?",
+                                    (observed_at, latest["id"]),
+                                )
                             skipped += 1
                             continue
                         save_metadata(connection, sample, polled_at)
@@ -1848,6 +1898,7 @@ def poll_quotas(
                             source=sample.source,
                             polled_at=polled_at,
                             is_payg=sample.is_payg,
+                            observed_at=observed_at,
                         )
                         written += 1
                 record_pace_samples(connection, paced, polled_at)

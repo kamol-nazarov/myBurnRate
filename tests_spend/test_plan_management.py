@@ -252,6 +252,8 @@ def test_clearing_the_last_term_end_reopens_the_plan(tmp_path):
         preview=True,
         values=values(end_date=None),
     )
+    # "End plan" left the term's own date empty, so this request is also what a
+    # form sends when it only fixes a price. The reopen preview tells them apart.
     mutate(
         db,
         "correct",
@@ -259,7 +261,7 @@ def test_clearing_the_last_term_end_reopens_the_plan(tmp_path):
         expected_version=version,
         term_id=term_id,
         confirmed=True,
-        preview_token=preview["preview_token"],
+        preview_token=preview["reopen"]["preview_token"],
         values=values(end_date=None),
     )
     with connect(db) as c:

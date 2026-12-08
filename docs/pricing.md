@@ -87,7 +87,7 @@ burnrate subscription apply --json '{"action": ...}'
 ```
 
 - **Effective-dated nonoverlapping terms:** Every logical plan has an ID, version, and nonoverlapping terms. `start_date` and `end_date` (last active day) are both **inclusive**: a new term starting Sep 15 closes its predecessor on Sep 14; ending a plan today moves it to **Ended plans** while keeping charges through today.
-- **Change price vs. Correct:** Use **Change price** for a real price change going forward (preserves earlier terms). Use **Correct** to fix a historical typo after reviewing the server-generated before/after preview and affected-day count. Permanent deletion is intentionally unavailable; stale edits receive a conflict until reloaded.
+- **Change price vs. Correct:** Use **Change price** for a real price change going forward (preserves earlier terms). Use **Correct** to fix a historical typo after reviewing the server-generated before/after preview and affected-day count. Permanent deletion is intentionally unavailable; stale edits receive a conflict until reloaded. **Correct** on an ended plan shows its last active day: keep it and the plan stays ended, or empty it to make the plan active again (over the API, confirm with the `preview_token` of the preview's `reopen` entry).
 - **Not a provider cancellation:** Ending a plan in myBurnRate never cancels your subscription with the vendor. Pay-as-you-go balances (OpenRouter, DeepSeek) set `is_payg=1` and never invent a plan cap.
 - **Hub plan adoption:** Signing in to a hub imports each dated local plan once so the hub owns the shared plan history. Subsequent sign-ins preserve hub edits and refresh linked local copies.
 
