@@ -6203,13 +6203,11 @@ function fmtCredits(val) {
   return Math.round(n).toLocaleString();
 }
 
-function fmtMoney(val, complete = true, cleanHero = false) {
+function fmtMoney(val) {
   if (val === null || val === undefined) return "Unpriced";
   const n = Number(val);
   if (!Number.isFinite(n) || n < 0) return "Unpriced";
-  const base = (n > 0 && n < 0.005) ? "<$0.01" : "$" + n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  if (complete || cleanHero) return base;
-  return base.startsWith("<") ? "Partial " + base : base;
+  return (n > 0 && n < 0.005) ? "<$0.01" : "$" + n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 function fmtCountdown(iso) {
@@ -6286,7 +6284,6 @@ const state = {
   version: "",
   update: null,
   /* H10 ops/hud */
-  hudDensity: "compact",
   diagnosticsOpen: false,
   diagnosticsData: null,
   savedOverviewScrollTop: 0,
@@ -6421,14 +6418,14 @@ function animateHeroNumber(targetVal, hasEvents, unavailable) {
      non-animated branch of paintHeroText prints, and do not count toward zero. */
   if (hasEvents && (targetVal === null || targetVal === undefined)) {
     state.displayedUsd = 0;
-    el.textContent = fmtMoney(targetVal, true, true);
+    el.textContent = fmtMoney(targetVal);
     return;
   }
   const end = hasEvents && Number.isFinite(Number(targetVal)) ? Math.max(0, Number(targetVal)) : 0;
   const start = Number.isFinite(state.displayedUsd) ? state.displayedUsd : end;
   if (prefersReducedMotion() || Math.abs(end - start) < 0.01) {
     state.displayedUsd = end;
-    el.textContent = fmtMoney(end, true, true);
+    el.textContent = fmtMoney(end);
     return;
   }
   const t0 = performance.now();
@@ -6438,12 +6435,12 @@ function animateHeroNumber(targetVal, hasEvents, unavailable) {
     const eased = 1 - Math.pow(1 - p, 3);
     const cur = start + (end - start) * eased;
     state.displayedUsd = cur;
-    el.textContent = fmtMoney(cur, true, true);
+    el.textContent = fmtMoney(cur);
     if (p < 1) {
       heroAnimId = requestAnimationFrame(step);
     } else {
       state.displayedUsd = end;
-      el.textContent = fmtMoney(end, true, true);
+      el.textContent = fmtMoney(end);
     }
   }
   heroAnimId = requestAnimationFrame(step);
@@ -6501,8 +6498,8 @@ function isMoreWindowActive() {
   );
 }
 
-function h9ScopeKey(tool = state.tool) {
-  return JSON.stringify([state.analyticsWindow, state.machine, tool || "all"]);
+function h9ScopeKey() {
+  return JSON.stringify([state.analyticsWindow, state.machine, state.tool || "all"]);
 }
 
 /* The summary behind the headline while a tool or a More range is selected.
@@ -6706,11 +6703,11 @@ function scrubTo(idx) {
   document.querySelectorAll("#chartSvg .ch-bar").forEach((b, i) => b.classList.toggle("on", i === idx));
   const pt = best[2];
   cancelAnimationFrame(heroAnimId);
-  const value = fmtMoney(pt.cumulativeUsd, true, true);
+  const value = fmtMoney(pt.cumulativeUsd);
   const partial = pt.cumulativeUsd != null && pt.cumulativeUsdComplete === false;
   document.getElementById("heroValue").textContent = partial ? "≈" + value : value;
   document.getElementById("heroTokens").textContent = `${fmtTokens(pt.cumulativeTokens)} tokens`;
-  const added = pt.bucketUsd === null || pt.bucketUsd === undefined ? "" : ` (+${fmtMoney(Math.max(0, Number(pt.bucketUsd)), true, true)})`;
+  const added = pt.bucketUsd === null || pt.bucketUsd === undefined ? "" : ` (+${fmtMoney(Math.max(0, Number(pt.bucketUsd)))})`;
   document.getElementById("heroTokensContext").textContent = `through ${pt.label}${added}`;
   return true;
 }
@@ -6800,7 +6797,7 @@ function getNormalizedProviders(data) {
     organization: !!t.organization,
     remaining: {
       kind: "usage_only",
-      headline: fmtMoney(t.valueUsd, t.complete !== false, true),
+      headline: fmtMoney(t.valueUsd),
       sub: "API value",
       barPct: 100,
       tone: "muted",
@@ -6848,7 +6845,7 @@ function paintHeroText(data, animate = true) {
     document.getElementById("heroValue").textContent = unavailable
       ? "Unavailable"
       : hasEvents
-        ? fmtMoney(total.valueUsd, total.complete !== false, true)
+        ? fmtMoney(total.valueUsd)
         : "$0.00";
   }
   document.getElementById("subtotalPill").style.display = (!unavailable && hasEvents && total.complete === false) ? "" : "none";
@@ -7067,14 +7064,14 @@ function cardSummary(prov, windows) {
   if (head) {
     const tone = (URGENCY_TONE[level] !== undefined ? URGENCY_TONE[level] : head.tone) || "is-ok";
     /* A provider that also reports a dollar balance keeps it visible, in the quiet line. */
-    const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd), true, true)} left` : "";
+    const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd))} left` : "";
     return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "", extra, age: cardReadingAge(infos) };
   }
   if (balWin) {
     const bal = Number(balWin.remainingUsd);
     const t = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
     const runway = fundsRunwayText(prov, balWin).replace(/^runway (?=~)/, "");
-    return { head: `${fmtMoney(bal, true, true)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars, note: "" };
+    return { head: `${fmtMoney(bal)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars, note: "" };
   }
   if (infos.length) {
     return { head: "—", tone: "is-muted", sub: infos[0].why, bars, note: "" };
@@ -7239,7 +7236,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
                   ${hasApiValue ? `
                     <div class="api-equivalent${chips.length ? " has-sep" : ""}">
                       <span>API equivalent (${esc(periodLabel)})</span>
-                      <strong>${esc(fmtMoney(prov.valueUsd, prov.complete !== false, true))}</strong>
+                      <strong>${esc(fmtMoney(prov.valueUsd))}</strong>
                     </div>
                   ` : ""}
                 </div>
@@ -7251,7 +7248,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
                       <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
                       <span class="model-metrics">
                         <span class="model-tok">${fmtTokens(m.tokens || 0)}</span>
-                        <span class="model-val">${esc(fmtMoney(m.valueUsd, m.complete !== false, true))}</span>
+                        <span class="model-val">${esc(fmtMoney(m.valueUsd))}</span>
                       </span>
                     </div>
                   `).join("")}
@@ -7327,7 +7324,7 @@ function renderWindowItem(w) {
 
   if (w.unit === "usd" && w.remainingUsd !== null && w.remainingUsd !== undefined) {
     const bal = Number(w.remainingUsd);
-    rightHtml = `${esc(fmtMoney(bal, true, true))} left`;
+    rightHtml = `${esc(fmtMoney(bal))} left`;
     barPct = bal >= 25 ? 100 : Math.max(8, (bal / 25) * 100);
     barTone = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
   } else if (!w.unavailable && w.remainingPct !== null && w.remainingPct !== undefined) {
@@ -7386,7 +7383,7 @@ function paintSummary(data) {
   const rate = data.rate || null;
   const perVal = rate ? (hourly ? rate.perHourUsd : rate.perDayUsd) : null;
   const rateKnown = perVal !== null && perVal !== undefined && Number.isFinite(Number(perVal));
-  set("metricRate", rateKnown ? fmtMoney(Number(perVal), true, true) + (rate.complete === false ? "+" : "") : "—");
+  set("metricRate", rateKnown ? fmtMoney(Number(perVal)) + (rate.complete === false ? "+" : "") : "—");
   set("metricRateNote", hourly ? "per hour" : "per day");
 
   let cached = 0, fresh = 0, writes = 0;
@@ -7475,13 +7472,13 @@ function planRoiHtml(toolKey, periodCost, providers, maxVal) {
     const good = mult >= 1;
     const cls = good ? "is-good" : "is-warn";
     const label = val > 0
-      ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)} value`
+      ? `${fmtMultiple(mult)} · ${fmtMoney(val)} value`
       : "0× · unused";
     return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
   }
   if (val > 0 && maxVal > 0) {
     const pct = Math.max(8, Math.min(100, (val / maxVal) * 100));
-    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge">${esc(fmtMoney(val, true, true))} API value</span></div>`;
+    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge">${esc(fmtMoney(val))} API value</span></div>`;
   }
   return "";
 }
@@ -7525,9 +7522,9 @@ function renderPlans(data, providers) {
   const accrued = plans && plans.accruedUsd !== null && plans.accruedUsd !== undefined ? Number(plans.accruedUsd) : NaN;
   const hasAccrued = Number.isFinite(accrued) && accrued > 0;
   document.getElementById("plansSub").textContent = hasAccrued
-    ? `${fmtMoney(accrued, true, true)} accrued this period` : "";
+    ? `${fmtMoney(accrued)} accrued this period` : "";
   const plansMeta = document.getElementById("glancePlansMeta");
-  if (plansMeta) plansMeta.textContent = hasAccrued ? `· ${fmtMoney(accrued, true, true)}` : "";
+  if (plansMeta) plansMeta.textContent = hasAccrued ? `· ${fmtMoney(accrued)}` : "";
   card.classList.toggle("has-rows", rows.length > 0);
 }
 
@@ -7554,7 +7551,7 @@ function setActiveViewTab(view, animate = false) {
   });
 }
 
-function updateGlanceBar(data, providers) {
+function updateGlanceBar(providers) {
   const badgeEl = document.getElementById("glanceUrgentBadge");
   if (!badgeEl) return;
   const urgent = (providers || []).filter(p => {
@@ -7630,7 +7627,7 @@ function renderNoticeBanner(data, providers = null) {
       diagSyncChanged = true;
     }
   }
-  if (diagSyncChanged && state.diagnosticsOpen && typeof renderDiagnosticsView === "function") {
+  if (diagSyncChanged && state.diagnosticsOpen) {
     renderDiagnosticsView();
   }
   const spokeFallback = state.settingsData && state.settingsData.setup && state.settingsData.setup.spokeConfig;
@@ -7656,7 +7653,7 @@ function renderNoticeBanner(data, providers = null) {
   } else if (isHubUnreachable && !(data && data.warning)) {
     notices.push("Could not reach the hub. Usage stays saved locally.");
   }
-  const badgesHtml = (isHubUnreachable && syncMeta && typeof syncBackoffBadgeHtml === "function")
+  const badgesHtml = (isHubUnreachable && syncMeta)
     ? syncBackoffBadgeHtml(syncMeta)
     : "";
   const actionBtn = isHubRejected
@@ -7683,7 +7680,7 @@ function renderReport(data, animateChart = false) {
   const ordinary = providers.filter(p => !p.organization);
   const machines = data.machines || [];
   paintSummary(data);
-  if (typeof renderHudOps === "function") renderHudOps(data);
+  renderHudOps(data);
 
   renderNoticeBanner(data, providers);
 
@@ -7703,8 +7700,8 @@ function renderReport(data, animateChart = false) {
 
   setOnboardingChrome(!providers.length);
   renderPlans(data, ordinary);
-  updateGlanceBar(data, providers);
-  if (typeof h9SyncHeroFromFilter === "function" && ((state.tool && state.tool !== "all") || (typeof isMoreWindowActive === "function" && isMoreWindowActive()))) h9SyncHeroFromFilter();
+  updateGlanceBar(providers);
+  if ((state.tool && state.tool !== "all") || isMoreWindowActive()) h9SyncHeroFromFilter();
   if (!providers.length) {
     renderOnboarding();
     return;
@@ -7982,7 +7979,7 @@ function onboardingPlanCardsHtml(scan) {
   const ob = state.onboarding;
   const rawSuggestions = scan && scan.plans && Array.isArray(scan.plans.suggestions) ? scan.plans.suggestions : [];
   if (!rawSuggestions.length) return "";
-  const dismissed = new Set(typeof getDismissedPlans === "function" ? getDismissedPlans() : []);
+  const dismissed = new Set(getDismissedPlans());
   const suggestions = rawSuggestions.filter(item => item && !dismissed.has(String(item.lane || item.tool_key || "")));
   if (!suggestions.length) return "";
   const cards = suggestions.map(sug => {
@@ -8268,7 +8265,7 @@ function rebuildOnboarding(opts = {}) {
   ob.renderedSig = ob.sig;
   ob.renderedStatus = ob.status;
   const obAcct = list.querySelector(".h5-ob-account");
-  if (obAcct && typeof h5SyncSegThumbs === "function") h5SyncSegThumbs(obAcct, false);
+  if (obAcct) h5SyncSegThumbs(obAcct, false);
   const nextMore = list.querySelector(".ob-more-tools");
   if (nextMore) {
     nextMore.addEventListener("toggle", () => {
@@ -8512,8 +8509,8 @@ async function confirmOnboardingPlan(laneKey) {
       showToast(`Added ${sug.name || "plan"}`);
       announce(`Added ${sug.name || "plan"}`);
       state.lastPlanCheckAt = 0;
-      if (typeof h11RefreshSetupScan === "function") await h11RefreshSetupScan(true);
-      if (typeof checkSuggestedPlan === "function") await checkSuggestedPlan(true);
+      await h11RefreshSetupScan(true);
+      await checkSuggestedPlan(true);
       await loadUsage(true, false);
     } else {
       const errMsg = (res && res.error) || "Could not save plan";
@@ -8530,7 +8527,7 @@ async function confirmOnboardingPlan(laneKey) {
 
 function dismissOnboardingPlan(laneKey) {
   if (!laneKey) return;
-  const existing = typeof getDismissedPlans === "function" ? getDismissedPlans() : [];
+  const existing = getDismissedPlans();
   const next = [...new Set([...existing, laneKey])];
   try { localStorage.setItem("burnrate:hud-dismissed-plans", JSON.stringify(next)); } catch (err) {}
   delete state.onboarding.planDrafts[laneKey];
@@ -8542,7 +8539,7 @@ function dismissOnboardingPlan(laneKey) {
     delete qp.dataset.planKey;
   }
   state.lastPlanCheckAt = 0;
-  if (typeof checkSuggestedPlan === "function") checkSuggestedPlan(true);
+  checkSuggestedPlan(true);
   rebuildOnboarding({ force: true });
 }
 
@@ -9030,17 +9027,15 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
       if (res && res.ok) {
         usageReportCache.set(cacheKey, { at: Date.now(), report: res.report });
         renderReport(res.report, !paintedFromCache && animateChart);
-        if (typeof checkSuggestedPlan === "function") checkSuggestedPlan();
-        if (state.diagnosticsOpen && typeof loadDiagnostics === "function") loadDiagnostics(true);
-        if (typeof loadH9Analytics === "function") {
-          if (state.h9View === "detail" && state.h9Entity) {
-            if (!state.diagnosticsOpen) loadH9Detail(restart);
-          } else {
-            loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
-          }
+        checkSuggestedPlan();
+        if (state.diagnosticsOpen) loadDiagnostics(true);
+        if (state.h9View === "detail" && state.h9Entity) {
+          if (!state.diagnosticsOpen) loadH9Detail(restart);
+        } else {
+          loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
         }
       } else {
-        const errParts = typeof loadErrorParts === "function" ? loadErrorParts(res, "Could not refresh usage") : { code: String((res && res.code) || "") };
+        const errParts = loadErrorParts(res, "Could not refresh usage");
         showToast((res && res.error) || "Could not refresh usage");
         showLoadError(res, "Could not refresh usage");
         document.getElementById("liveBadge").classList.remove("pending");
@@ -9097,7 +9092,7 @@ function positionScopePopover() {
 }
 
 function toggleScopePopover() {
-  if (typeof closeH9RangePopover === "function") closeH9RangePopover(false);
+  closeH9RangePopover(false);
   const pop = document.getElementById("scopePopover");
   const back = document.getElementById("scopeBackdrop");
   if (pop.classList.contains("open")) {
@@ -9150,7 +9145,7 @@ window.selectScope = function(machineId) {
 /* Settings Sheet */
 window.openSettings = async function(tab = "sources", trigger = null) {
   closeScopePopover(false);
-  if (typeof closeH9RangePopover === "function") closeH9RangePopover(false);
+  closeH9RangePopover(false);
   const sheet = document.getElementById("settingsSheet");
   const wasOpen = state.settingsOpen;
   if (!wasOpen) state.settingsTrigger = trigger;
@@ -9477,7 +9472,7 @@ function planSettingsHtml() {
           if (val <= 0 && matchProvidersUnpriced(term.tool_key, provList)) return '<span class="plan-roi-badge">—</span>';
           const mult = val / pCost;
           const cls = mult >= 1 ? "is-good" : "is-warn";
-          return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)}` : "0×")}</span>`;
+          return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)} · ${fmtMoney(val)}` : "0×")}</span>`;
         })()
       : "";
     where.push(`<div class="plan-settings-row">
@@ -9712,7 +9707,7 @@ function paintSettingsBody() {
           })}
         </div>
       ` : ""}
-      ${(apiHas("set_quick_peek_hotkey") || apiHas("hotkey_state")) && typeof quickPeekHotkeyRowHtml === "function" ? `<div id="quickPeekHotkeySlot" data-hk-sig="${esc(typeof quickPeekHotkeySig === "function" ? quickPeekHotkeySig() : "")}">${quickPeekHotkeyRowHtml()}</div>` : ""}
+      ${(apiHas("set_quick_peek_hotkey") || apiHas("hotkey_state")) ? `<div id="quickPeekHotkeySlot" data-hk-sig="${esc(quickPeekHotkeySig())}">${quickPeekHotkeyRowHtml()}</div>` : ""}
       ${state.providerOrder.length ? `
         <div class="toggle-row">
           <div>
@@ -9796,8 +9791,8 @@ function patchGeneralSettingsInPlace() {
   }
 
   const hkSlot = document.getElementById("quickPeekHotkeySlot");
-  if (hkSlot && typeof quickPeekHotkeyRowHtml === "function") {
-    const nextSig = typeof quickPeekHotkeySig === "function" ? quickPeekHotkeySig() : "";
+  if (hkSlot) {
+    const nextSig = quickPeekHotkeySig();
     if (hkSlot.dataset.hkSig !== nextSig) {
       const active = document.activeElement;
       const wasFocused = !!(active && hkSlot.contains(active));
@@ -10172,7 +10167,7 @@ window.toggleSourceEdit = function(source, profileKey = "default") {
 window.openUpdateApiKey = async function(sourceKey) {
   const src = String(sourceKey || "").trim();
   if (!src) return;
-  if (state.diagnosticsOpen && typeof closeDiagnostics === "function") {
+  if (state.diagnosticsOpen) {
     closeDiagnostics(false);
   }
   state.cloudResetOpen = false;
@@ -10889,7 +10884,6 @@ function h5HubAccountHtml(context = "settings") {
         )
       : "";
     const backoffBadges = (info.syncErrRaw === "hub_unreachable" || info.pendingEvents > 0 || info.nextRetrySeconds !== null || info.circuitOpen)
-      && typeof syncBackoffBadgeHtml === "function"
       ? syncBackoffBadgeHtml(info)
       : "";
     const pairOpen = !!(state.cloudPairCodeIssued && state.cloudPairCodeIssued.code);
@@ -11419,7 +11413,7 @@ function h5ClearStaleSyncErrors({ standalone = false } = {}) {
       }
     }
   }
-  if (state.report && typeof renderNoticeBanner === "function") {
+  if (state.report) {
     renderNoticeBanner(state.report);
   }
 }
@@ -11498,9 +11492,7 @@ function h5ApplySignedInResult(res, { isCloud = true, email = "", computerName =
       });
     }
     state.onboarding.data = nextOb;
-    state.onboarding.sig = typeof onboardingSig === "function"
-      ? onboardingSig(state.onboarding.data)
-      : JSON.stringify(state.onboarding.data);
+    state.onboarding.sig = onboardingSig(state.onboarding.data);
   }
 }
 
@@ -11566,9 +11558,7 @@ window.cloudSubmitDeleteAccount = async function() {
         });
       }
       state.onboarding.data = nextOb;
-      state.onboarding.sig = typeof onboardingSig === "function"
-        ? onboardingSig(state.onboarding.data)
-        : JSON.stringify(state.onboarding.data);
+      state.onboarding.sig = onboardingSig(state.onboarding.data);
     }
     showToast("Cloud account deleted. Local history kept.");
     h5RenderAccountSurfaces({ full: true });
@@ -11729,11 +11719,9 @@ window.submitHubAccount = async function(context = "settings") {
     if (isCloud) {
       res = await window.pywebview.api.cloud_login(email, password, computerName);
     } else if (state.accountAuthMode === "register") {
-      if (apiHas("create_account")) res = await window.pywebview.api.create_account(email, password, computerName, setupToken, customUrl);
-      else res = await window.pywebview.api.connect_hub_account(email, password, computerName, "register");
+      res = await window.pywebview.api.create_account(email, password, computerName, setupToken, customUrl);
     } else {
-      if (apiHas("sign_in")) res = await window.pywebview.api.sign_in(email, password, computerName, customUrl);
-      else res = await window.pywebview.api.connect_hub_account(email, password, computerName, "login");
+      res = await window.pywebview.api.sign_in(email, password, computerName, customUrl);
     }
   } catch (err) {
     threw = true;
@@ -11828,9 +11816,7 @@ window.h5SignOut = async function() {
         });
       }
       state.onboarding.data = nextOb;
-      state.onboarding.sig = typeof onboardingSig === "function"
-        ? onboardingSig(state.onboarding.data)
-        : JSON.stringify(state.onboarding.data);
+      state.onboarding.sig = onboardingSig(state.onboarding.data);
     }
     if (res.ok) showToast("Signed out");
     h5RenderAccountSurfaces({ full: true });
@@ -11932,9 +11918,7 @@ window.h5ConfirmRemoveComputer = async function(id) {
       }
       if (Array.isArray(nextMachines) && state.onboarding && state.onboarding.data) {
         state.onboarding.data = Object.assign({}, state.onboarding.data, { machines: nextMachines });
-        state.onboarding.sig = typeof onboardingSig === "function"
-          ? onboardingSig(state.onboarding.data)
-          : JSON.stringify(state.onboarding.data);
+        state.onboarding.sig = onboardingSig(state.onboarding.data);
         if (!state.report || !getNormalizedProviders(state.report).length) {
           rebuildOnboarding({ force: true });
         }
@@ -12763,7 +12747,7 @@ function h11SyncCardHtml() {
   const st = state.syncTrigger;
   const statusText = st.status || "";
   const spoke = (state.settingsData && state.settingsData.setup && state.settingsData.setup.spokeConfig) || null;
-  const backoffBadges = spoke && typeof syncBackoffBadgeHtml === "function" ? syncBackoffBadgeHtml(spoke) : "";
+  const backoffBadges = spoke ? syncBackoffBadgeHtml(spoke) : "";
   return `
     <div class="wf-card" id="h11SyncCard">
       <div class="toggle-row">
@@ -12822,7 +12806,7 @@ function h11DiagnosticsCardHtml() {
   const canCopy = apiHas("get_diagnostics_report");
   const canHealth = apiHas("run_diagnostics_health") || apiHas("run_diagnostics_repair");
   const canExport = apiHas("export_support_bundle");
-  const healthSummary = typeof diagHealthSummaryHtml === "function" ? diagHealthSummaryHtml() : "";
+  const healthSummary = diagHealthSummaryHtml();
   return `
     <div class="wf-card" id="h11DiagnosticsCard">
       <div class="toggle-row">
@@ -12878,7 +12862,7 @@ function h11RenderScanSurfaces(opts = {}) {
   const force = !!(opts && typeof opts === "object" && opts.force);
   if (state.settingsOpen && state.settingsTab === "sources") {
     if (!h11PatchSourcesScanCard()) {
-      const hasDraft = typeof sourcesEditorHasActiveDraft === "function" && sourcesEditorHasActiveDraft();
+      const hasDraft = sourcesEditorHasActiveDraft();
       if (!hasDraft) renderSettingsBody();
     }
   }
@@ -12915,9 +12899,7 @@ async function h11RefreshSetupScan(silent = false, opts = {}) {
     ss.error = "";
     if (state.onboarding.data) {
       state.onboarding.data = Object.assign({}, state.onboarding.data, { scan: res });
-      state.onboarding.sig = typeof onboardingSig === "function"
-        ? onboardingSig(state.onboarding.data)
-        : JSON.stringify(state.onboarding.data);
+      state.onboarding.sig = onboardingSig(state.onboarding.data);
     }
   } else {
     ss.status = "failed";
@@ -13413,7 +13395,7 @@ function h11EnsureSettingsTabExtras(tab) {
   if (tab === "general" && apiHas("get_notification_settings") && state.notifications.status === "idle") {
     h11LoadNotifications(false);
   }
-  if (tab === "general" && apiHas("hotkey_state") && !state.quickPeekHotkey.loaded && typeof loadHotkeyState === "function") {
+  if (tab === "general" && apiHas("hotkey_state") && !state.quickPeekHotkey.loaded) {
     loadHotkeyState(false);
   }
 }
@@ -13477,7 +13459,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (closeCpSelect(true)) { e.preventDefault(); return; }
   if (closeScopePopover(true)) { e.preventDefault(); return; }
-  if (typeof closeH9RangePopover === "function" && closeH9RangePopover(true)) { e.preventDefault(); return; }
+  if (closeH9RangePopover(true)) { e.preventDefault(); return; }
   if (state.diagnosticsOpen && !state.settingsOpen) { e.preventDefault(); closeDiagnostics(true); return; }
   if (state.settingsOpen) {
     e.preventDefault();
@@ -13582,13 +13564,13 @@ let _segResizeRaf = 0;
 window.addEventListener("resize", () => {
   if (state.report) renderChart(false);
   if (document.getElementById("scopePopover").classList.contains("open")) positionScopePopover();
-  if (document.getElementById("h9RangePopover")?.classList.contains("open") && typeof positionH9RangePopover === "function") positionH9RangePopover();
-  if (!_segResizeRaf && typeof h5SyncSegThumbs === "function") {
+  if (document.getElementById("h9RangePopover")?.classList.contains("open")) positionH9RangePopover();
+  if (!_segResizeRaf) {
     _segResizeRaf = requestAnimationFrame(() => {
       _segResizeRaf = 0;
       const acctCard = document.getElementById("h5AccountCard");
       if (acctCard && state.settingsOpen && state.settingsTab === "computers") h5SyncSegThumbs(acctCard, false);
-      const obPanel = document.querySelector("#providerList .h5-ob-account") || document.getElementById("onboardingPanel");
+      const obPanel = document.querySelector("#providerList .h5-ob-account");
       if (obPanel && !obPanel.hidden) h5SyncSegThumbs(obPanel, false);
     });
   }
@@ -13804,7 +13786,7 @@ function h9SyncHeroFromFilter(redrawChart = true) {
         rateEl.textContent = "$0.00";
       } else if (val != null && spanHours != null) {
         const perVal = hourly ? (val / spanHours) : (val / spanHours) * 24;
-        rateEl.textContent = fmtMoney(perVal, true, true) + (totals?.trackedValue == null ? "+" : "");
+        rateEl.textContent = fmtMoney(perVal) + (totals?.trackedValue == null ? "+" : "");
       } else {
         rateEl.textContent = "—";
       }
@@ -14704,7 +14686,7 @@ async function openH9Detail(kind, key, opts = {}) {
   closeScopePopover(false);
   closeH9RangePopover(false);
   if (!opts.preserveFocus) {
-    if (state.diagnosticsOpen && typeof closeDiagnostics === "function") closeDiagnostics(false);
+    if (state.diagnosticsOpen) closeDiagnostics(false);
   }
   const scrollEl = document.getElementById("scrollBody");
   if (state.h9View !== "detail" && scrollEl) {
@@ -15076,7 +15058,7 @@ async function boot() {
     state.trayAvailable = !!init.trayAvailable;
     state.version = init.version ? String(init.version) : "";
     state.update = init.update && typeof init.update === "object" ? init.update : null;
-    if (init.quickPeekHotkey && typeof init.quickPeekHotkey === "object" && typeof applyHotkeyState === "function") {
+    if (init.quickPeekHotkey && typeof init.quickPeekHotkey === "object") {
       applyHotkeyState(init.quickPeekHotkey);
     }
     document.querySelectorAll(".period-pill").forEach(b => {
@@ -15085,8 +15067,7 @@ async function boot() {
       b.setAttribute("aria-pressed", String(on));
     });
     updatePeriodIndicator();
-    if (typeof renderH9Ranges === "function") renderH9Ranges();
-    if (typeof applyHudDensity === "function") applyHudDensity(init.hudDensity || "compact", false);
+    renderH9Ranges();
   }
   reportEffectiveTheme();
   await loadUsage(false, true);
@@ -15160,12 +15141,6 @@ function renderRunningNow(data) {
 
 function renderHudOps(data) {
   renderRunningNow(data);
-}
-
-/* Spacing density unified in Copilot Pulse; keep compatibility shim for older host payloads. */
-function applyHudDensity(density, _persist = false) {
-  state.hudDensity = density === "comfortable" ? "comfortable" : "compact";
-  document.documentElement.classList.remove("is-comfortable");
 }
 
 function diagAgoText(seconds) {
@@ -15243,7 +15218,7 @@ function diagDisplayName(rawKey) {
     return showBadge ? `${exactProv.name} · ${exactProv.badge}` : exactProv.name;
   }
 
-  const storeMatch = typeof findStoreProfileName === "function" ? findStoreProfileName(key) : null;
+  const storeMatch = findStoreProfileName(key);
   if (storeMatch && storeMatch.providerName) {
     return storeMatch.profileName && storeMatch.profileName !== "Default"
       ? `${storeMatch.providerName} · ${storeMatch.profileName}`
@@ -15434,7 +15409,7 @@ function renderDiagHealthResults() {
     expBtn.disabled = busy;
     expBtn.textContent = busy ? "Exporting…" : "Export support bundle (.zip)";
   }
-  if (state.settingsOpen && state.settingsTab === "general" && typeof h11PatchDiagnosticsCard === "function") {
+  if (state.settingsOpen && state.settingsTab === "general") {
     h11PatchDiagnosticsCard();
   }
 }
@@ -15640,7 +15615,7 @@ window.openDiagnostics = async function() {
     state.savedOverviewScrollTop = scrollBody.scrollTop;
   }
   closeScopePopover(false);
-  if (typeof closeH9RangePopover === "function") closeH9RangePopover(false);
+  closeH9RangePopover(false);
   state.diagnosticsOpen = true;
   document.documentElement.classList.add("is-diagnostics");
   document.getElementById("opsBar").hidden = true;
@@ -15734,7 +15709,7 @@ function drawWeekCard(week) {
   ctx.fillStyle = ink;
   ctx.font = "700 112px " + displayFont;
   const valuePrefix = week.complete === false && week.usd != null ? "≥" : "";
-  ctx.fillText(valuePrefix + fmtMoney(week.usd, true, true), 80, 265);
+  ctx.fillText(valuePrefix + fmtMoney(week.usd), 80, 265);
   ctx.fillStyle = muted;
   ctx.font = "25px " + bodyFont;
   ctx.fillText("of AI coding at published API rates", 84, 312);
@@ -15743,7 +15718,7 @@ function drawWeekCard(week) {
     ctx.font = "600 25px " + bodyFont;
     const times = Number(week.usd) / Number(week.planUsd);
     ctx.fillText(
-      "on " + fmtMoney(week.planUsd, true, true) + " of plans" + (times >= 1.5 ? " · " + times.toFixed(1) + "× the plan cost" : ""),
+      "on " + fmtMoney(week.planUsd) + " of plans" + (times >= 1.5 ? " · " + times.toFixed(1) + "× the plan cost" : ""),
       84,
       352
     );
@@ -15781,7 +15756,7 @@ function drawWeekCard(week) {
     ctx.fillStyle = muted;
     ctx.font = "20px " + bodyFont;
     ctx.textAlign = "right";
-    ctx.fillText(fmtMoney(tool.usd, true, true), 1120, y);
+    ctx.fillText(fmtMoney(tool.usd), 1120, y);
     ctx.textAlign = "left";
     ctx.fillStyle = track;
     ctx.fillRect(760, y + 14, 360, 6);
@@ -15913,9 +15888,7 @@ async function checkSuggestedPlan(force = false) {
         showToast("Plan saving unavailable");
         return;
       }
-      const check = typeof validatePlanPriceInput === "function"
-        ? validatePlanPriceInput(priceEl, "")
-        : { ok: false, error: "Enter a valid monthly price." };
+      const check = validatePlanPriceInput(priceEl, "");
       if (!check.ok) {
         if (errEl) {
           errEl.textContent = check.error;
@@ -16012,7 +15985,7 @@ window.retryHubSyncNow = async function(triggerBtn = null) {
   const st = state.syncTrigger;
   if (st.busy) return;
   st.busy = true;
-  if (typeof h11PatchSyncCard === "function") h11PatchSyncCard();
+  h11PatchSyncCard();
   const origText = triggerBtn ? triggerBtn.textContent : "";
   if (triggerBtn) {
     triggerBtn.disabled = true;
@@ -16025,13 +15998,11 @@ window.retryHubSyncNow = async function(triggerBtn = null) {
     } catch (err) {
       res = { ok: false, code: "SYNC-201", error: "Could not sync with hub." };
     }
-    if (typeof applySyncResultToCachedState === "function") {
-      applySyncResultToCachedState(res);
-    }
+    applySyncResultToCachedState(res);
     if (res && res.ok) {
       st.code = "";
       st.isError = false;
-      st.status = res.triggeredAt && typeof h11FormatTime === "function"
+      st.status = res.triggeredAt
         ? `Synced at ${h11FormatTime(res.triggeredAt)}.`
         : "Synced with hub.";
       showToast("Synced with hub");
@@ -16053,7 +16024,7 @@ window.retryHubSyncNow = async function(triggerBtn = null) {
       triggerBtn.disabled = false;
       triggerBtn.textContent = origText || "Retry sync now";
     }
-    if (state.settingsOpen && state.settingsTab === "computers" && typeof h11PatchSyncCard === "function") {
+    if (state.settingsOpen && state.settingsTab === "computers") {
       h11PatchSyncCard();
     }
   }
@@ -16080,12 +16051,12 @@ window.restartLocalService = async function(triggerBtn = null) {
       res = { ok: false, error: "Could not restart local service." };
     }
     if (res && res.ok) {
-      if (typeof clearLoadError === "function") clearLoadError();
+      clearLoadError();
       state.accountError = null;
       showToast("Local service restarted");
       announce("Local service restarted");
       await loadUsage(true, false);
-      if (state.settingsOpen && typeof refreshSettingsData === "function") {
+      if (state.settingsOpen) {
         try { await refreshSettingsData(); } catch (err) {}
       }
       if (state.diagnosticsOpen) {
@@ -16148,8 +16119,8 @@ window.triggerRefreshPricing = async function(triggerBtn = null) {
       announce(msg);
       await loadUsage(false, false);
       if (state.diagnosticsOpen) await loadDiagnostics(false);
-      if (typeof loadH9Analytics === "function" && !state.diagnosticsOpen) {
-        if (state.h9View === "detail" && state.h9Entity && typeof loadH9Detail === "function") {
+      if (!state.diagnosticsOpen) {
+        if (state.h9View === "detail" && state.h9Entity) {
           await loadH9Detail(true);
         } else {
           await loadH9Analytics(true);
@@ -16276,7 +16247,7 @@ document.getElementById("viewNavBar")?.addEventListener("click", (e) => {
   const btn = e.target.closest(".view-tab");
   if (!btn) return;
   const view = btn.dataset.view;
-  if (state.h9View === "detail" && typeof closeH9Detail === "function") {
+  if (state.h9View === "detail") {
     closeH9Detail(false);
   }
   setActiveViewTab(view, true);

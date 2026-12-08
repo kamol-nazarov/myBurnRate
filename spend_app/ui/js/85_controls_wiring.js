@@ -57,7 +57,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (closeCpSelect(true)) { e.preventDefault(); return; }
   if (closeScopePopover(true)) { e.preventDefault(); return; }
-  if (typeof closeH9RangePopover === "function" && closeH9RangePopover(true)) { e.preventDefault(); return; }
+  if (closeH9RangePopover(true)) { e.preventDefault(); return; }
   if (state.diagnosticsOpen && !state.settingsOpen) { e.preventDefault(); closeDiagnostics(true); return; }
   if (state.settingsOpen) {
     e.preventDefault();
@@ -162,13 +162,13 @@ let _segResizeRaf = 0;
 window.addEventListener("resize", () => {
   if (state.report) renderChart(false);
   if (document.getElementById("scopePopover").classList.contains("open")) positionScopePopover();
-  if (document.getElementById("h9RangePopover")?.classList.contains("open") && typeof positionH9RangePopover === "function") positionH9RangePopover();
-  if (!_segResizeRaf && typeof h5SyncSegThumbs === "function") {
+  if (document.getElementById("h9RangePopover")?.classList.contains("open")) positionH9RangePopover();
+  if (!_segResizeRaf) {
     _segResizeRaf = requestAnimationFrame(() => {
       _segResizeRaf = 0;
       const acctCard = document.getElementById("h5AccountCard");
       if (acctCard && state.settingsOpen && state.settingsTab === "computers") h5SyncSegThumbs(acctCard, false);
-      const obPanel = document.querySelector("#providerList .h5-ob-account") || document.getElementById("onboardingPanel");
+      const obPanel = document.querySelector("#providerList .h5-ob-account");
       if (obPanel && !obPanel.hidden) h5SyncSegThumbs(obPanel, false);
     });
   }

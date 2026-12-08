@@ -76,13 +76,11 @@ function fmtCredits(val) {
   return Math.round(n).toLocaleString();
 }
 
-function fmtMoney(val, complete = true, cleanHero = false) {
+function fmtMoney(val) {
   if (val === null || val === undefined) return "Unpriced";
   const n = Number(val);
   if (!Number.isFinite(n) || n < 0) return "Unpriced";
-  const base = (n > 0 && n < 0.005) ? "<$0.01" : "$" + n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  if (complete || cleanHero) return base;
-  return base.startsWith("<") ? "Partial " + base : base;
+  return (n > 0 && n < 0.005) ? "<$0.01" : "$" + n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 function fmtCountdown(iso) {
@@ -159,7 +157,6 @@ const state = {
   version: "",
   update: null,
   /* H10 ops/hud */
-  hudDensity: "compact",
   diagnosticsOpen: false,
   diagnosticsData: null,
   savedOverviewScrollTop: 0,
