@@ -410,6 +410,131 @@ class CloudAuthStore:
             (user_id, actor_type, actor_id, action, target, outcome, source, _stamp(now)),
         )
 
+    def _audit_owner(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        action: str,
+        target: str,
+        *,
+        outcome: str = "success",
+        source: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Audit an account owner acting on their own account (actor and user are the same id)."""
+        self._audit(
+            conn,
+            user_id=user_id,
+            actor_type="owner",
+            actor_id=user_id,
+            action=action,
+            target=target,
+            outcome=outcome,
+            source=source,
+            now=now,
+        )
+
+    def _audit_unauthenticated(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str | None,
+        action: str,
+        target: str,
+        *,
+        outcome: str = "success",
+        source: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Audit an action by someone who has not signed in; ``user_id`` is the account it concerns, if any."""
+        self._audit(
+            conn,
+            user_id=user_id,
+            actor_type="unauthenticated",
+            actor_id=None,
+            action=action,
+            target=target,
+            outcome=outcome,
+            source=source,
+            now=now,
+        )
+
+    def _issue_machine_and_session(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        user_id: str,
+        email: str,
+        max_devices: int,
+        computer_name: str,
+        os_name: str,
+        device_id: str | None,
+        password_authenticated: bool,
+        client_ip: str | None,
+        moment_now: datetime,
+    ) -> dict:
+        """Register or reconnect the caller's computer, open its session, and shape the sign-in result."""
+        paired = self._register_or_reconnect_machine_in_tx(
+            conn,
+            user_id=user_id,
+            max_devices=max_devices,
+            computer_name=computer_name,
+            os_name=os_name,
+            device_id=device_id,
+            source=client_ip,
+            now=moment_now,
+        )
+        session = self._issue_session(
+            conn,
+            user_id=user_id,
+            device_label=computer_name,
+            machine_id=paired["machine"]["id"],
+            password_authenticated=password_authenticated,
+            source=client_ip,
+            now=moment_now,
+        )
+        return _auth_result(user_id, email, session, paired)
+
+    def _user_if_password_matches(self, conn: sqlite3.Connection, user_id: str, password: str) -> sqlite3.Row | None:
+        """The active user's row when ``password`` is theirs, else None (unknown account or wrong password)."""
+        user = conn.execute("SELECT * FROM users WHERE id=? AND status='active'", (user_id,)).fetchone()
+        if user is None or not _verify_password(
+            str(password or ""), user["salt"], user["password_hash"], int(user["iterations"])
+        ):
+            return None
+        return user
+
+    def _replace_email_otp(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        user_id: str,
+        purpose: str,
+        target_email: str,
+        client_ip: str | None,
+        moment_now: datetime,
+    ) -> str:
+        """Consume the user's unconsumed codes for ``purpose``, store a fresh one, and return it."""
+        conn.execute(
+            "UPDATE email_otps SET consumed_at=? WHERE user_id=? AND purpose=? AND consumed_at IS NULL",
+            (_stamp(moment_now), user_id, purpose),
+        )
+        code = _new_otp()
+        conn.execute(
+            "INSERT INTO email_otps(id,user_id,purpose,target_email,code_hash,attempts,"
+            "expires_at,consumed_at,created_ip,created_at) VALUES(?,?,?,?,?,0,?,NULL,?,?)",
+            (
+                secrets.token_hex(16),
+                user_id,
+                purpose,
+                target_email,
+                _sha256(code),
+                _stamp(moment_now + timedelta(minutes=OTP_TTL_MINUTES)),
+                client_ip,
+                _stamp(moment_now),
+            ),
+        )
+        return code
+
     def _issue_session(
         self,
         conn: sqlite3.Connection,
@@ -446,16 +571,7 @@ class CloudAuthStore:
                 _stamp(expires),
             ),
         )
-        self._audit(
-            conn,
-            user_id=user_id,
-            actor_type="owner",
-            actor_id=user_id,
-            action="session.create",
-            target=sid,
-            source=source,
-            now=created,
-        )
+        self._audit_owner(conn, user_id, "session.create", sid, source=source, now=created)
         return {"sessionToken": token, "sessionId": sid, "expiresAt": _stamp(expires)}
 
     def _register_or_reconnect_machine_in_tx(
@@ -522,16 +638,7 @@ class CloudAuthStore:
                 ),
             )
             name_out = clean_name
-        self._audit(
-            conn,
-            user_id=user_id,
-            actor_type="owner",
-            actor_id=user_id,
-            action="machine.register",
-            target=mid,
-            source=source,
-            now=moment_now,
-        )
+        self._audit_owner(conn, user_id, "machine.register", mid, source=source, now=moment_now)
         return {
             "machine": {
                 "id": mid,
@@ -591,13 +698,11 @@ class CloudAuthStore:
                 "SELECT id FROM users WHERE email=? AND status='active'", (clean_email,)
             ).fetchone()
             if existing is not None:
-                self._audit(
+                self._audit_unauthenticated(
                     conn,
-                    user_id=existing["id"],
-                    actor_type="unauthenticated",
-                    actor_id=None,
-                    action="account.register_duplicate",
-                    target=existing["id"],
+                    existing["id"],
+                    "account.register_duplicate",
+                    existing["id"],
                     outcome="ignored",
                     source=client_ip,
                     now=moment_now,
@@ -613,13 +718,11 @@ class CloudAuthStore:
                 and moment_now < held_until
                 and not (held["salt"] == salt_hex and hmac.compare_digest(held["password_hash"], hash_hex))
             ):
-                self._audit(
+                self._audit_unauthenticated(
                     conn,
-                    user_id=None,
-                    actor_type="unauthenticated",
-                    actor_id=None,
-                    action="account.register_conflict",
-                    target=_sha256(clean_email)[:16],
+                    None,
+                    "account.register_conflict",
+                    _sha256(clean_email)[:16],
                     outcome="ignored",
                     source=client_ip,
                     now=moment_now,
@@ -651,15 +754,8 @@ class CloudAuthStore:
                         _stamp(moment_now),
                     ),
                 )
-                self._audit(
-                    conn,
-                    user_id=None,
-                    actor_type="unauthenticated",
-                    actor_id=None,
-                    action="account.register_start",
-                    target=_sha256(clean_email)[:16],
-                    source=client_ip,
-                    now=moment_now,
+                self._audit_unauthenticated(
+                    conn, None, "account.register_start", _sha256(clean_email)[:16], source=client_ip, now=moment_now
                 )
         if rejection is not None:
             raise rejection
@@ -724,36 +820,19 @@ class CloudAuthStore:
                         ),
                     )
                     conn.execute("DELETE FROM pending_registrations WHERE email=?", (clean_email,))
-                    self._audit(
+                    self._audit_owner(conn, uid, "account.register", uid, source=client_ip, now=moment_now)
+                    result = self._issue_machine_and_session(
                         conn,
                         user_id=uid,
-                        actor_type="owner",
-                        actor_id=uid,
-                        action="account.register",
-                        target=uid,
-                        source=client_ip,
-                        now=moment_now,
-                    )
-                    paired = self._register_or_reconnect_machine_in_tx(
-                        conn,
-                        user_id=uid,
+                        email=clean_email,
                         max_devices=self.default_max_devices,
                         computer_name=computer_name,
                         os_name=os_name,
                         device_id=device_id,
-                        source=client_ip,
-                        now=moment_now,
-                    )
-                    session = self._issue_session(
-                        conn,
-                        user_id=uid,
-                        device_label=computer_name,
-                        machine_id=paired["machine"]["id"],
                         password_authenticated=True,
-                        source=client_ip,
-                        now=moment_now,
+                        client_ip=client_ip,
+                        moment_now=moment_now,
                     )
-                    result = _auth_result(uid, clean_email, session, paired)
         if rejection is not None:
             raise rejection
         assert result is not None
@@ -809,13 +888,11 @@ class CloudAuthStore:
                     int(known["iterations"]),
                 )
                 if not (ok and unchanged):
-                    self._audit(
+                    self._audit_unauthenticated(
                         conn,
-                        user_id=row["id"],
-                        actor_type="unauthenticated",
-                        actor_id=None,
-                        action="login",
-                        target=row["id"],
+                        row["id"],
+                        "login",
+                        row["id"],
                         outcome="failure",
                         source=client_ip,
                         now=moment_now,
@@ -823,36 +900,19 @@ class CloudAuthStore:
                     rejection = CloudAuthError("AUTH-101", "Invalid email or password.", status_code=401)
                 else:
                     uid = row["id"]
-                    paired = self._register_or_reconnect_machine_in_tx(
+                    result = self._issue_machine_and_session(
                         conn,
                         user_id=uid,
+                        email=clean_email,
                         max_devices=int(row["max_devices"]),
                         computer_name=computer_name,
                         os_name=os_name,
                         device_id=device_id,
-                        source=client_ip,
-                        now=moment_now,
-                    )
-                    session = self._issue_session(
-                        conn,
-                        user_id=uid,
-                        device_label=computer_name,
-                        machine_id=paired["machine"]["id"],
                         password_authenticated=True,
-                        source=client_ip,
-                        now=moment_now,
+                        client_ip=client_ip,
+                        moment_now=moment_now,
                     )
-                    self._audit(
-                        conn,
-                        user_id=uid,
-                        actor_type="owner",
-                        actor_id=uid,
-                        action="login",
-                        target=uid,
-                        source=client_ip,
-                        now=moment_now,
-                    )
-                    result = _auth_result(uid, clean_email, session, paired)
+                    self._audit_owner(conn, uid, "login", uid, source=client_ip, now=moment_now)
         if rejection is not None:
             raise rejection
         assert result is not None
@@ -889,16 +949,7 @@ class CloudAuthStore:
                 "consumed_at,consumed_machine_id,created_at) VALUES(?,?,?,?,NULL,NULL,?)",
                 (_sha256(raw_norm), user_id, session_id, _stamp(expires), _stamp(moment_now)),
             )
-            self._audit(
-                conn,
-                user_id=user_id,
-                actor_type="owner",
-                actor_id=user_id,
-                action="pairing_code.create",
-                target=user_id,
-                source=client_ip,
-                now=moment_now,
-            )
+            self._audit_owner(conn, user_id, "pairing_code.create", user_id, source=client_ip, now=moment_now)
         return {
             "code": code,
             "expiresAt": _stamp(expires),
@@ -941,42 +992,28 @@ class CloudAuthStore:
                         rejection = CloudAuthError("AUTH-108", "Invalid or expired pairing code.", status_code=401)
                     else:
                         uid = user["id"]
-                        paired = self._register_or_reconnect_machine_in_tx(
+                        # Paired device gets a device-bound session (password_authenticated=0) so it can
+                        # view All computers & sync, but cannot change password/email/delete account.
+                        result = self._issue_machine_and_session(
                             conn,
                             user_id=uid,
+                            email=user["email"],
                             max_devices=int(user["max_devices"]),
                             computer_name=computer_name,
                             os_name=os_name,
                             device_id=device_id,
-                            source=client_ip,
-                            now=moment_now,
+                            password_authenticated=False,
+                            client_ip=client_ip,
+                            moment_now=moment_now,
                         )
+                        machine_id = result["machine"]["id"]
                         conn.execute(
                             "UPDATE device_pairing_codes SET consumed_at=?, consumed_machine_id=? WHERE code_hash=?",
-                            (_stamp(moment_now), paired["machine"]["id"], code_hash),
+                            (_stamp(moment_now), machine_id, code_hash),
                         )
-                        # Paired device gets a device-bound session (password_authenticated=0) so it can
-                        # view All computers & sync, but cannot change password/email/delete account.
-                        session = self._issue_session(
-                            conn,
-                            user_id=uid,
-                            device_label=computer_name,
-                            machine_id=paired["machine"]["id"],
-                            password_authenticated=False,
-                            source=client_ip,
-                            now=moment_now,
+                        self._audit_owner(
+                            conn, uid, "pairing_code.redeem", machine_id, source=client_ip, now=moment_now
                         )
-                        self._audit(
-                            conn,
-                            user_id=uid,
-                            actor_type="owner",
-                            actor_id=uid,
-                            action="pairing_code.redeem",
-                            target=paired["machine"]["id"],
-                            source=client_ip,
-                            now=moment_now,
-                        )
-                        result = _auth_result(uid, user["email"], session, paired)
         if rejection is not None:
             raise rejection
         assert result is not None
@@ -1084,15 +1121,8 @@ class CloudAuthStore:
                 "UPDATE user_sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
                 (_stamp(moment_now), principal.session_id),
             )
-            self._audit(
-                conn,
-                user_id=principal.user_id,
-                actor_type="owner",
-                actor_id=principal.user_id,
-                action="session.revoke",
-                target=principal.session_id,
-                source=client_ip,
-                now=moment_now,
+            self._audit_owner(
+                conn, principal.user_id, "session.revoke", principal.session_id, source=client_ip, now=moment_now
             )
             return self._issue_session(
                 conn,
@@ -1265,16 +1295,7 @@ class CloudAuthStore:
                 (_stamp(moment_now), session_id, user_id),
             )
             if cur.rowcount:
-                self._audit(
-                    conn,
-                    user_id=user_id,
-                    actor_type="owner",
-                    actor_id=user_id,
-                    action="session.revoke",
-                    target=session_id,
-                    source=client_ip,
-                    now=moment_now,
-                )
+                self._audit_owner(conn, user_id, "session.revoke", session_id, source=client_ip, now=moment_now)
             return bool(cur.rowcount)
 
     def revoke_machine(
@@ -1416,47 +1437,27 @@ class CloudAuthStore:
             # At either cap the caller gets the answer an unknown email gets, so the limit does
             # not reveal the account. No code is issued while confirmations are locked either.
             if any(self._password_reset_caps(conn, uid, moment_now)):
-                self._audit(
+                self._audit_unauthenticated(
                     conn,
-                    user_id=uid,
-                    actor_type="unauthenticated",
-                    actor_id=None,
-                    action="account.password_reset_request",
-                    target=uid,
+                    uid,
+                    "account.password_reset_request",
+                    uid,
                     outcome="throttled",
                     source=client_ip,
                     now=moment_now,
                 )
                 return None, None
-            # Invalidate prior unconsumed password_reset codes for this user
-            conn.execute(
-                "UPDATE email_otps SET consumed_at=? WHERE user_id=? AND purpose='password_reset' AND consumed_at IS NULL",
-                (_stamp(moment_now), uid),
-            )
-            code = _new_otp()
-            conn.execute(
-                "INSERT INTO email_otps(id,user_id,purpose,target_email,code_hash,attempts,"
-                "expires_at,consumed_at,created_ip,created_at) VALUES(?,?,?,?,?,0,?,NULL,?,?)",
-                (
-                    secrets.token_hex(16),
-                    uid,
-                    "password_reset",
-                    clean,
-                    _sha256(code),
-                    _stamp(moment_now + timedelta(minutes=OTP_TTL_MINUTES)),
-                    client_ip,
-                    _stamp(moment_now),
-                ),
-            )
-            self._audit(
+            # A new code consumes the user's earlier unconsumed password_reset codes
+            code = self._replace_email_otp(
                 conn,
                 user_id=uid,
-                actor_type="unauthenticated",
-                actor_id=None,
-                action="account.password_reset_request",
-                target=uid,
-                source=client_ip,
-                now=moment_now,
+                purpose="password_reset",
+                target_email=clean,
+                client_ip=client_ip,
+                moment_now=moment_now,
+            )
+            self._audit_unauthenticated(
+                conn, uid, "account.password_reset_request", uid, source=client_ip, now=moment_now
             )
         return uid, code
 
@@ -1537,15 +1538,8 @@ class CloudAuthStore:
                             )
                         # Invalidate any open pairing codes
                         conn.execute("DELETE FROM device_pairing_codes WHERE user_id=?", (uid,))
-                        self._audit(
-                            conn,
-                            user_id=uid,
-                            actor_type="owner",
-                            actor_id=uid,
-                            action="account.password_reset",
-                            target=uid,
-                            source=client_ip,
-                            now=moment_now,
+                        self._audit_owner(
+                            conn, uid, "account.password_reset", uid, source=client_ip, now=moment_now
                         )
                         result = {
                             "ok": True,
@@ -1577,19 +1571,13 @@ class CloudAuthStore:
         rejection: CloudAuthError | None = None
         email_out = ""
         with self._connect(write=True) as conn:
-            user = conn.execute(
-                "SELECT * FROM users WHERE id=? AND status='active'", (user_id,)
-            ).fetchone()
-            if user is None or not _verify_password(
-                str(current_password or ""), user["salt"], user["password_hash"], int(user["iterations"])
-            ):
-                self._audit(
+            user = self._user_if_password_matches(conn, user_id, current_password)
+            if user is None:
+                self._audit_owner(
                     conn,
-                    user_id=user_id,
-                    actor_type="owner",
-                    actor_id=user_id,
-                    action="account.password_change",
-                    target=user_id,
+                    user_id,
+                    "account.password_change",
+                    user_id,
                     outcome="failure",
                     source=client_ip,
                     now=moment_now,
@@ -1612,15 +1600,8 @@ class CloudAuthStore:
                         "UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
                         (stamp_now, user_id),
                     )
-                self._audit(
-                    conn,
-                    user_id=user_id,
-                    actor_type="owner",
-                    actor_id=user_id,
-                    action="account.password_change",
-                    target=user_id,
-                    source=client_ip,
-                    now=moment_now,
+                self._audit_owner(
+                    conn, user_id, "account.password_change", user_id, source=client_ip, now=moment_now
                 )
         if rejection is not None:
             raise rejection
@@ -1642,45 +1623,23 @@ class CloudAuthStore:
             raise CloudAuthError("AUTH-101", "Password is incorrect.", status_code=401)
         moment_now = _moment(now)
         with self._connect(write=True) as conn:
-            user = conn.execute(
-                "SELECT * FROM users WHERE id=? AND status='active'", (user_id,)
-            ).fetchone()
-            if user is None or not _verify_password(
-                str(password or ""), user["salt"], user["password_hash"], int(user["iterations"])
-            ):
+            user = self._user_if_password_matches(conn, user_id, password)
+            if user is None:
                 raise CloudAuthError("AUTH-101", "Password is incorrect.", status_code=401)
             if user["email"] == clean_new:
                 raise CloudAuthError("AUTH-106", "New email matches current email.", status_code=422)
             if conn.execute("SELECT 1 FROM users WHERE email=? AND id != ?", (clean_new, user_id)).fetchone():
                 raise CloudAuthError("AUTH-103", "That email address is already in use.", status_code=409)
-            conn.execute(
-                "UPDATE email_otps SET consumed_at=? WHERE user_id=? AND purpose='email_change' AND consumed_at IS NULL",
-                (_stamp(moment_now), user_id),
-            )
-            code = _new_otp()
-            conn.execute(
-                "INSERT INTO email_otps(id,user_id,purpose,target_email,code_hash,attempts,"
-                "expires_at,consumed_at,created_ip,created_at) VALUES(?,?,?,?,?,0,?,NULL,?,?)",
-                (
-                    secrets.token_hex(16),
-                    user_id,
-                    "email_change",
-                    clean_new,
-                    _sha256(code),
-                    _stamp(moment_now + timedelta(minutes=OTP_TTL_MINUTES)),
-                    client_ip,
-                    _stamp(moment_now),
-                ),
-            )
-            self._audit(
+            code = self._replace_email_otp(
                 conn,
                 user_id=user_id,
-                actor_type="owner",
-                actor_id=user_id,
-                action="account.email_change_request",
-                target=user_id,
-                source=client_ip,
-                now=moment_now,
+                purpose="email_change",
+                target_email=clean_new,
+                client_ip=client_ip,
+                moment_now=moment_now,
+            )
+            self._audit_owner(
+                conn, user_id, "account.email_change_request", user_id, source=client_ip, now=moment_now
             )
         return clean_new, code
 
@@ -1738,15 +1697,8 @@ class CloudAuthStore:
                         else:
                             conn.execute("UPDATE users SET email=? WHERE id=?", (new_email, user_id))
                             conn.execute("UPDATE email_otps SET consumed_at=? WHERE id=?", (stamp_now, otp["id"]))
-                            self._audit(
-                                conn,
-                                user_id=user_id,
-                                actor_type="owner",
-                                actor_id=user_id,
-                                action="account.email_set",
-                                target=user_id,
-                                source=client_ip,
-                                now=moment_now,
+                            self._audit_owner(
+                                conn, user_id, "account.email_set", user_id, source=client_ip, now=moment_now
                             )
                             pair_out = (old_email, new_email)
         if rejection is not None:
@@ -1766,12 +1718,8 @@ class CloudAuthStore:
             raise CloudAuthError("AUTH-101", "Password is incorrect.", status_code=401)
         moment_now = _moment(now)
         with self._connect(write=True) as conn:
-            user = conn.execute(
-                "SELECT * FROM users WHERE id=? AND status='active'", (user_id,)
-            ).fetchone()
-            if user is None or not _verify_password(
-                str(password or ""), user["salt"], user["password_hash"], int(user["iterations"])
-            ):
+            user = self._user_if_password_matches(conn, user_id, password)
+            if user is None:
                 raise CloudAuthError("AUTH-101", "Password is incorrect.", status_code=401)
             email = user["email"]
             # CASCADE removes sessions, machines, email_otps, and device_pairing_codes
