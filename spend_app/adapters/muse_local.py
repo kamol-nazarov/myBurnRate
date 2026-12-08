@@ -17,16 +17,12 @@ Official vs observed:
 
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
 
-from spend_app.adapters.common import UsageRow, failed_result, persist_rows, public_error
+from spend_app.adapters.common import UsageRow, failed_result, public_error
 from spend_app.adapters.local_common import read_jsonl_records
 from spend_app.adapters.muse_records import PARSER_VERSION, reduce_records
-from spend_app.connection_paths import adapter_files
-from spend_app.db import initialize, upsert_session
 from spend_app.pricing import PricingEngine
-from spend_app.timeutil import iso_utc as _iso
 
 SOURCE = "muse_local"
 _FILE_COUNTS = {}
@@ -71,111 +67,16 @@ def ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) ->
 def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -> dict:
     from spend_app.adapters import file_cache
 
-    initialize(database_path)
-    file_cache.warm(database_path, SOURCE, _FILE_SIGNATURES, _FILE_COUNTS)
-    empty_files: list = []
-    parsed_files = 0
-    parsed_events = 0
-    confirmed_events = 0
-    issues = []
-    duplicates_removed = 0
-    skipped_files = 0
-    quarantined = 0
-    usage_rows: list[UsageRow] = []
-    session_rows: list[dict] = []
-    pending_signatures: list[tuple[str, tuple[int, int], int, bool]] = []
-    unreadable: list[str] = []
-    file_names = sorted(adapter_files(session_glob, unreadable=unreadable))
-    # A folder the scan had to skip makes the pass partial.
-    issues.extend(f"muse_folder_{kind}" for kind in unreadable)
-    for file_name in file_names:
-        path = Path(file_name)
-        try:
-            from spend_app.connection_paths import stat_path
-
-            stat = stat_path(path)
-        except OSError:
-            continue
-        from spend_app.connection_paths import cache_identity, file_signature
-
-        cache_key = cache_identity(database_path, path, PARSER_VERSION)
-        cached = _FILE_SIGNATURES.get(cache_key)
-        try:
-            signature = cached if file_cache.unchanged(cached, stat) else file_signature(path, stat)
-        except OSError:
-            issues.append("muse_file_unavailable")
-            continue
-        if _FILE_SIGNATURES.get(cache_key) == signature:
-            skipped_files += 1
-            confirmed_events += _FILE_COUNTS.get(cache_key, 0)
-            continue
-        try:
-            session, events, health = parse_file_with_health(path)
-        except OSError:
-            issues.append("muse_file_unavailable")
-            continue
-        raw_usage_lines = health.parsed
-        if health.partial:
-            issues.append("muse_partial_source_metadata")
-        quarantined += health.quarantined + health.skipped
-        if not session:
-            _FILE_SIGNATURES[cache_key] = signature
-            empty_files.append((cache_key, signature))
-            continue
-        parsed_files += 1
-        duplicates_removed += max(0, raw_usage_lines - len(events))
-        parsed_events += len(events)
-        latest_time: datetime | None = None
-        latest_model: str | None = None
-        for row in events:
-            usage_rows.append(row)
-            latest_time = row.occurred_at
-            latest_model = row.model_key
-        if latest_time and latest_model:
-            session_rows.append(
-                {
-                    "session_id": session["id"],
-                    "project": session["project"],
-                    "started_at": _iso(session["started_at"]),
-                    "ended_at": _iso(latest_time),
-                    "model_key": latest_model,
-                }
-            )
-        pending_signatures.append((cache_key, signature, len(events), not (health.partial or health.quarantined or health.skipped)))
-
-    def cacheable():
-        return [(key, signature, count, 0) for key, signature, count, file_clean in pending_signatures
-                if not issues or file_clean]
-
-    def finalize(connection):
-        for session in session_rows:
-            upsert_session(
-                connection,
-                session_id=session["session_id"],
-                tool_key="muse",
-                project=session["project"],
-                started_at=session["started_at"],
-                ended_at=session["ended_at"],
-                model_key=session["model_key"],
-            )
-        file_cache.save(connection, SOURCE, [*cacheable(), *((key, signature, 0, 0) for key, signature in empty_files)])
-
-    result = persist_rows(
+    return file_cache.ingest_jsonl(
         database_path=database_path,
         pricing=pricing,
         source=SOURCE,
-        usage_rows=usage_rows,
-        finalize=finalize,
-        issues=issues,
+        tool_key="muse",
+        issue_prefix="muse",
+        parser_version=PARSER_VERSION,
+        session_glob=session_glob,
+        signatures=_FILE_SIGNATURES,
+        counts=_FILE_COUNTS,
+        parse_file=parse_file_with_health,
+        track_duplicates=True,
     )
-    for cache_key, signature, count, _unusable in cacheable():
-        _FILE_SIGNATURES[cache_key] = signature
-        _FILE_COUNTS[cache_key] = count
-    result["files"] = parsed_files
-    result["filesSkippedUnchanged"] = skipped_files
-    result["eventsSeen"] = parsed_events + confirmed_events
-    result["eventsAccepted"] = result.get("eventsAccepted", 0) + confirmed_events
-    result["issues"] = sorted(set(issues))
-    result["duplicatesRemoved"] = duplicates_removed
-    result["quarantined"] = result.get("quarantined", 0) + quarantined
-    return result
