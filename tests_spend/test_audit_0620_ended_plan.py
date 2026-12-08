@@ -44,6 +44,7 @@ from spend_app.aggregate import _subscription_cost
 from spend_app.api import create_app
 from spend_app.db import connect, initialize
 from spend_app.plan_service import PlanError, apply_mutation, list_plans
+from spend_app.subscriptions import materialize_subscription_days
 from tests_spend.local_client_fixture import local_client
 from tests_spend.test_api import make_settings
 from tests_spend.test_page_math import run_page
@@ -208,6 +209,38 @@ def test_an_empty_date_reopens_only_with_the_reopen_preview_token(tmp_path):
     assert plan["end_date"] is None
     assert plan["terms"][0]["status"] == "active"
     assert same_money(reopen["after_usd"], cost_through_today(database))
+
+
+def stored_daily_costs(database) -> tuple[int, str, Decimal]:
+    """How many days of plan cost are stored, the last of them, and their total."""
+    with connect(database) as connection:
+        rows = connection.execute(
+            "SELECT date, cost_decimal FROM subscription_daily_costs ORDER BY date"
+        ).fetchall()
+    total = sum((Decimal(row["cost_decimal"]) for row in rows), Decimal(0))
+    return len(rows), rows[-1]["date"], total
+
+
+def test_stored_daily_costs_stop_at_a_kept_end_and_resume_after_a_reopen(tmp_path):
+    database = ended_plan(tmp_path)
+    with connect(database) as connection:
+        materialize_subscription_days(connection, start=date(2026, 8, 1), end=TODAY)
+    # 31 days of August and 20 of September.
+    assert stored_daily_costs(database)[:2] == (51, ENDED)
+    values = plan_values(amount_usd="20.00")
+
+    confirm(database, values, preview(database, values)["preview_token"])
+
+    days, last, total = stored_daily_costs(database)
+    assert (days, last) == (51, ENDED)
+    assert abs(total - AT_20_UNTIL_ENDED) < Decimal("1e-12")
+
+    confirm(database, values, preview(database, values)["reopen"]["preview_token"])
+
+    # Every day from 1 August through 15 December.
+    days, last, total = stored_daily_costs(database)
+    assert (days, last) == (137, TODAY.isoformat())
+    assert abs(total - AT_20_UNTIL_TODAY) < Decimal("1e-12")
 
 
 def test_emptying_a_date_the_term_has_reopens_without_another_step(tmp_path):
