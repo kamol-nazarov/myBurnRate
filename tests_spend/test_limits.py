@@ -20,7 +20,6 @@ from spend_app.limits import (
     _tail_rate_limit,
     _traycer_active_agent_ids,
     _traycer_active_agents_uncached,
-    _traycer_projection_activity,
     _zai_limits_uncached,
 )
 
@@ -223,6 +222,26 @@ def test_traycer_activity_does_not_launch_cli_while_idle(monkeypatch) -> None:
     result = _traycer_active_agent_ids("idle-epic", "sender", potential_activity=False)
     assert result == set()
     assert called is False
+
+
+def _traycer_projection_activity(
+    *,
+    chat_id: str,
+    projection: dict,
+    updated_at_ms: int,
+    active_ids: set[str] | None,
+    now_ms: int,
+) -> tuple[dict | None, dict | None]:
+    summary = limits._projection_lifecycle(projection)
+    if summary is None:
+        return None, None
+    return limits._activity_from_lifecycle(
+        chat_id=chat_id,
+        summary=summary,
+        updated_at_ms=updated_at_ms,
+        active_ids=active_ids,
+        now_ms=now_ms,
+    )
 
 
 def test_traycer_projection_does_not_treat_unmatched_turn_start_as_live() -> None:

@@ -73,8 +73,23 @@ def test_grok_and_claude_collectors_fall_through_immediately_while_paused(monkey
     grok = limits._grok_limits_uncached(Path("Z:/no-such-grok-log.jsonl"))
     assert grok["status"] == "error"
     assert "retried every 15 minutes" in grok["detail"]
-    monkeypatch.setattr("spend_app.limits._claude_limits_uncached", lambda: {"key": "claude-code", "status": "exact", "windows": []})
-    assert limits._claude_limits_via_traycer()["status"] == "exact"
+    import spend_app.quotas as quotas
+    limits._CACHE.pop("claude_quota_poll", None)
+    monkeypatch.setattr(
+        "spend_app.quotas._claude_desktop_limits_uncached",
+        lambda: (_ for _ in ()).throw(RuntimeError("desktop unavailable")),
+    )
+    monkeypatch.setattr(
+        "spend_app.quotas._claude_limits_uncached",
+        lambda: {
+            "key": "claude-code",
+            "status": "exact",
+            "observedAt": "2026-09-01T22:00:00Z",
+            "windows": [{"key": "5h", "usedPct": 12.0}, {"key": "weekly", "usedPct": 24.0}],
+        },
+    )
+    assert [s.unit for s in quotas._claude_quota_collector()] == ["pct", "pct"]
+    limits._CACHE.pop("claude_quota_poll", None)
     limits.reset_traycer_profile_breaker()
 
 

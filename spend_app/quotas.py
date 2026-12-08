@@ -50,16 +50,6 @@ AGENT_LIVE_STATE = "live"
 AGENT_NO_DATA_STATE = "no_data"
 LOG = logging.getLogger("burnrate.quotas")
 LIVE_STATE_ALIASES = frozenset({"live", "running"})
-QUOTA_LIMIT_ORDER = {
-    "claude-code": ("5h", "weekly", "weekly-fable"),
-    "antigravity": ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"),
-    "opencode": ("5h", "weekly"),
-    "muse": ("5h", "weekly"),
-    "opencode-go": ("5h", "weekly", "monthly"),
-    "openrouter": ("balance",),
-}
-
-
 def _is_codex_profile_key(
     provider_key: object, database_path: Path | str | None = None
 ) -> bool:
@@ -92,23 +82,6 @@ def _is_codex_profile_key(
     except Exception:
         return False
 
-
-def _limit_order(provider_key: str) -> tuple[str, ...]:
-    # Extra Claude account and OpenCode profile lanes order their windows like the default lane.
-    if provider_key not in QUOTA_LIMIT_ORDER:
-        from spend_app import claude_accounts, opencode_profiles
-
-        if claude_accounts.is_account_key(provider_key):
-            return QUOTA_LIMIT_ORDER["claude-code"]
-        if opencode_profiles.is_profile_key(provider_key):
-            return QUOTA_LIMIT_ORDER["opencode-go"]
-    return QUOTA_LIMIT_ORDER.get(provider_key, ())
-
-
-PRESSURE_GREEN = "#63c689"
-PRESSURE_BLUE = "#78a8f8"
-PRESSURE_AMBER = "#d9a441"
-PRESSURE_RED = "#dc6c78"
 
 PROVIDER_SOURCES = {
     "codex": "codex_local_telemetry",
@@ -597,22 +570,6 @@ def _provider_active_from_snapshot(
     return False
 
 
-def lane_is_active(database_path: Path | str, provider_key: str, *, now: datetime | None = None) -> bool:
-    """True when the lane's tool produced usage or has a live agent within the activity window."""
-    moment = now or datetime.now(UTC)
-    db_path = Path(database_path)
-    active_tools, live_run_ids, extra_opencode_keys, extra_claude_keys = _recent_active_tools_and_runs(db_path, moment)
-    return _provider_active_from_snapshot(
-        database_path,
-        provider_key,
-        moment=moment,
-        active_tools=active_tools,
-        live_run_ids=live_run_ids,
-        extra_opencode_keys=extra_opencode_keys,
-        extra_claude_keys=extra_claude_keys,
-    )
-
-
 def _apply_throttle(samples: list[QuotaSample], payload: dict) -> list[QuotaSample]:
     if not isinstance(payload, dict) or payload.get("httpStatus") != THROTTLED_STATUS:
         return samples
@@ -754,53 +711,71 @@ def unavailable_samples(
     ]
 
 
-def claude_quota_samples(
-    payload: dict, *, source: str, provider_key: str = "claude-code", name: str = "Claude"
+def _pct_window_samples(
+    provider_key: str,
+    payload: dict,
+    windows_spec: Sequence[tuple[str, str]],
+    *,
+    source: str,
+    unavailable_detail: str,
+    missing_template: str = "",
+    missing_reasons: dict[str, str] | None = None,
+    unit: str = "pct",
+    observed_at: str | None = None,
+    include_credits: bool = False,
 ) -> list[QuotaSample]:
     exact = payload.get("status") == "exact"
-    detail = str(payload.get("detail") or "Claude provider quota is unavailable.")
+    detail = str(payload.get("detail") or unavailable_detail)
     windows = _windows_by_key(payload)
-    # When the source took this reading. A cached reading can be days old, so the
-    # time travels with every window of it instead of being replaced by the poll time.
-    observed_at = payload.get("observedAt") if isinstance(payload.get("observedAt"), str) else None
     samples: list[QuotaSample] = []
-    for limit_key, label, missing_reason in (
-        ("5h", f"{name} 5-hour window", "Claude quota omitted the 5-hour percentage."),
-        ("weekly", f"{name} weekly window", "Claude quota omitted the weekly percentage."),
-    ):
+    for limit_key, label in windows_spec:
         window = windows.get(limit_key) if exact else None
         used_pct = _number(window.get("usedPct")) if isinstance(window, dict) else None
         if used_pct is None:
-            samples.append(
-                _unavailable(
-                    provider_key,
-                    limit_key,
-                    label,
-                    source,
-                    detail if not exact else missing_reason,
-                )
-            )
+            missing_reason = (missing_reasons or {}).get(limit_key) or missing_template.format(label=label)
+            samples.append(_unavailable(provider_key, limit_key, label, source, detail if not exact else missing_reason))
             continue
         samples.append(
             QuotaSample(
                 provider_key=provider_key,
                 limit_key=limit_key,
                 label=label,
-                unit="pct",
+                unit=unit,
                 source=source,
+                used=_number(window.get("used")) if include_credits else None,
+                allowance=_number(window.get("limit")) if include_credits else None,
                 pct=max(0.0, used_pct),
                 resets_at=_window_reset(window),
                 observed_at=observed_at,
             )
         )
-    if exact:
+    return samples
+
+
+def claude_quota_samples(
+    payload: dict, *, source: str, provider_key: str = "claude-code", name: str = "Claude"
+) -> list[QuotaSample]:
+    # When the source took this reading. A cached reading can be days old, so the
+    # time travels with every window of it instead of being replaced by the poll time.
+    observed_at = payload.get("observedAt") if isinstance(payload.get("observedAt"), str) else None
+    samples = _pct_window_samples(
+        provider_key,
+        payload,
+        (("5h", f"{name} 5-hour window"), ("weekly", f"{name} weekly window")),
+        source=source,
+        unavailable_detail="Claude provider quota is unavailable.",
+        missing_reasons={
+            "5h": "Claude quota omitted the 5-hour percentage.",
+            "weekly": "Claude quota omitted the weekly percentage.",
+        },
+        observed_at=observed_at,
+    )
+    if payload.get("status") == "exact":
         for window in payload.get("windows") or []:
             if not isinstance(window, dict):
                 continue
             limit_key = str(window.get("key") or "").strip()
-            if not limit_key.startswith("weekly-"):
-                continue
-            used_pct = _number(window.get("usedPct"))
+            used_pct = _number(window.get("usedPct")) if limit_key.startswith("weekly-") else None
             if used_pct is None:
                 continue
             raw_label = str(window.get("label") or "").strip()
@@ -824,47 +799,6 @@ def claude_quota_samples(
                     observed_at=observed_at,
                 )
             )
-    return samples
-
-
-def _pct_window_samples(
-    provider_key: str,
-    payload: dict,
-    windows_spec: Sequence[tuple[str, str]],
-    *,
-    source: str,
-    unavailable_detail: str,
-    missing_template: str,
-) -> list[QuotaSample]:
-    exact = payload.get("status") == "exact"
-    detail = str(payload.get("detail") or unavailable_detail)
-    windows = _windows_by_key(payload)
-    samples: list[QuotaSample] = []
-    for limit_key, label in windows_spec:
-        window = windows.get(limit_key) if exact else None
-        used_pct = _number(window.get("usedPct")) if isinstance(window, dict) else None
-        if used_pct is None:
-            samples.append(
-                _unavailable(
-                    provider_key,
-                    limit_key,
-                    label,
-                    source,
-                    detail if not exact else missing_template.format(label=label),
-                )
-            )
-            continue
-        samples.append(
-            QuotaSample(
-                provider_key=provider_key,
-                limit_key=limit_key,
-                label=label,
-                unit="pct",
-                source=source,
-                pct=max(0.0, used_pct),
-                resets_at=_window_reset(window),
-            )
-        )
     return samples
 
 
@@ -981,38 +915,51 @@ def opencode_go_quota_samples(payload: dict, *, source: str, provider_key: str =
 
 
 def zai_quota_samples(payload: dict, *, source: str) -> list[QuotaSample]:
-    exact = payload.get("status") == "exact"
-    detail = str(payload.get("detail") or "Z.AI quota is unavailable.")
-    windows = _windows_by_key(payload)
-    samples: list[QuotaSample] = []
-    for limit_key, label in REQUIRED_LIMITS["opencode"]:
-        window = windows.get(limit_key) if exact else None
-        used_pct = _number(window.get("usedPct")) if isinstance(window, dict) else None
-        if used_pct is None:
-            samples.append(
-                _unavailable(
-                    "opencode",
-                    limit_key,
-                    label,
-                    source,
-                    detail if not exact else f"The Z.AI quota endpoint omitted the {label} window.",
-                )
-            )
-            continue
-        samples.append(
+    return _pct_window_samples(
+        "opencode",
+        payload,
+        REQUIRED_LIMITS["opencode"],
+        source=source,
+        unavailable_detail="Z.AI quota is unavailable.",
+        missing_template="The Z.AI quota endpoint omitted the {label} window.",
+        unit="credits",
+        include_credits=True,
+    )
+
+
+def _balance_quota_samples(
+    provider_key: str,
+    payload: dict,
+    *,
+    label: str,
+    source: str,
+    unavailable_detail: str,
+) -> list[QuotaSample]:
+    balance = _windows_by_key(payload).get("balance") if payload.get("status") == "exact" else None
+    remaining = _number(balance.get("remainingUsd")) if balance else None
+    if remaining is None:
+        return [
             QuotaSample(
-                provider_key="opencode",
-                limit_key=limit_key,
+                provider_key=provider_key,
+                limit_key="balance",
                 label=label,
-                unit="credits",
+                unit=UNAVAILABLE_UNIT,
                 source=source,
-                used=_number(window.get("used")),
-                allowance=_number(window.get("limit")),
-                pct=max(0.0, used_pct),
-                resets_at=_window_reset(window),
+                is_payg=True,
+                reason=str(payload.get("detail") or unavailable_detail),
             )
+        ]
+    return [
+        QuotaSample(
+            provider_key=provider_key,
+            limit_key="balance",
+            label=label,
+            unit="usd",
+            source=source,
+            used=remaining,
+            is_payg=True,
         )
-    return samples
+    ]
 
 
 def openrouter_quota_samples(
@@ -1020,33 +967,13 @@ def openrouter_quota_samples(
     collector: Callable[[], dict] | None = None,
 ) -> list[QuotaSample]:
     payload = (collector or _openrouter_credits_uncached)()
-    windows = _windows_by_key(payload)
-    balance = windows.get("balance") if payload.get("status") == "exact" else None
-    remaining = _number(balance.get("remainingUsd")) if balance else None
-    if remaining is None:
-        samples = [
-            QuotaSample(
-                provider_key="openrouter",
-                limit_key="balance",
-                label="OpenRouter funds remaining",
-                unit=UNAVAILABLE_UNIT,
-                source="openrouter_credits_api",
-                is_payg=True,
-                reason=str(payload.get("detail") or "OpenRouter account balance is unavailable."),
-            )
-        ]
-    else:
-        samples = [
-            QuotaSample(
-                provider_key="openrouter",
-                limit_key="balance",
-                label="OpenRouter funds remaining",
-                unit="usd",
-                source="openrouter_credits_api",
-                used=remaining,
-                is_payg=True,
-            )
-        ]
+    samples = _balance_quota_samples(
+        "openrouter",
+        payload,
+        label="OpenRouter funds remaining",
+        source="openrouter_credits_api",
+        unavailable_detail="OpenRouter account balance is unavailable.",
+    )
     return _apply_throttle(samples, payload)
 
 
@@ -1057,32 +984,13 @@ def deepseek_quota_samples(payload: dict, *, source: str = "deepseek_balance_api
     # No connected key: no card at all, as for a computer without DeepSeek.
     if payload.get("status") == "absent":
         return []
-    windows = _windows_by_key(payload)
-    balance = windows.get("balance") if payload.get("status") == "exact" else None
-    remaining = _number(balance.get("remainingUsd")) if balance else None
-    if remaining is None:
-        return [
-            QuotaSample(
-                provider_key="deepseek",
-                limit_key="balance",
-                label=DEEPSEEK_BALANCE_LABEL,
-                unit=UNAVAILABLE_UNIT,
-                source=source,
-                is_payg=True,
-                reason=str(payload.get("detail") or "DeepSeek account balance is unavailable."),
-            )
-        ]
-    return [
-        QuotaSample(
-            provider_key="deepseek",
-            limit_key="balance",
-            label=DEEPSEEK_BALANCE_LABEL,
-            unit="usd",
-            source=source,
-            used=remaining,
-            is_payg=True,
-        )
-    ]
+    return _balance_quota_samples(
+        "deepseek",
+        payload,
+        label=DEEPSEEK_BALANCE_LABEL,
+        source=source,
+        unavailable_detail="DeepSeek account balance is unavailable.",
+    )
 
 
 def _copy_quota_resets(primary: dict, donor: dict | None) -> dict:
@@ -1172,9 +1080,14 @@ def _claude_quota_collector() -> list[QuotaSample]:
     return _apply_throttle(samples, payload)
 
 
+def _has_symlink_or_junction(*paths: Path) -> bool:
+    from spend_app.connection_paths import is_junction
+
+    return any(path.is_symlink() or is_junction(path) for path in paths)
+
+
 def _profile_location_unchanged(profile_or_path, provider: str) -> bool:
     from spend_app import profile_store
-    from spend_app.connection_paths import is_junction
     from spend_app.providers import REGISTRY
 
     spec = REGISTRY.get(provider)
@@ -1188,6 +1101,9 @@ def _profile_location_unchanged(profile_or_path, provider: str) -> bool:
         return False
     if provider == "codex_local":
         raw = raw.strip().replace("\\", "/").removesuffix("/**/*.jsonl")
+    if isinstance(profile_or_path, profile_store.Profile):
+        target = replace(profile_or_path, location=raw) if provider == "codex_local" else profile_or_path
+    else:
         target = profile_store.Profile(
             provider=provider,
             key=getattr(profile_or_path, "key", "extra"),
@@ -1199,74 +1115,43 @@ def _profile_location_unchanged(profile_or_path, provider: str) -> bool:
             account_digest=getattr(profile_or_path, "account_digest", None),
             tool_key=getattr(profile_or_path, "tool_key", None),
         )
-    else:
-        target = (
-            profile_or_path
-            if isinstance(profile_or_path, profile_store.Profile)
-            else profile_store.Profile(
-                provider=provider,
-                key="extra",
-                name="Extra",
-                location=raw,
-                origin="manual",
-                enabled=True,
-                revision=1,
-                account_digest=None,
-                tool_key=None,
-            )
-        )
     if profile_store.location_unchanged(target, conn_spec):
         if provider == "claude_local":
             folder = profile_store._claude_folder_from_location(raw)
-            if folder is not None:
-                state_path = folder / ".claude.json"
-                if state_path.is_symlink() or is_junction(state_path):
-                    return False
+            if folder is not None and _has_symlink_or_junction(folder / ".claude.json"):
+                return False
         elif provider == "opencode_local":
             from spend_app import opencode_profiles
 
             db_path = opencode_profiles._database_from_location(raw)
-            if db_path is not None:
-                for path in (db_path.parent, db_path, db_path.parent / "auth.json"):
-                    if path.is_symlink() or is_junction(path):
-                        return False
+            if db_path is not None and _has_symlink_or_junction(
+                db_path.parent, db_path, db_path.parent / "auth.json"
+            ):
+                return False
         return True
     if provider == "claude_local":
         loc_path = Path(raw.strip()).expanduser()
         if (
             loc_path.name.lower() in {"projects", "transcripts"}
             and not loc_path.exists()
-            and not loc_path.is_symlink()
-            and not is_junction(loc_path)
+            and not _has_symlink_or_junction(loc_path)
         ):
             folder = profile_store._claude_folder_from_location(raw)
-            if folder is not None:
-                folder_profile = profile_store.Profile(
-                    provider=provider,
-                    key=target.key,
-                    name=target.name,
-                    location=str(folder),
-                    origin=target.origin,
-                    enabled=target.enabled,
-                    revision=target.revision,
-                    account_digest=target.account_digest,
-                    tool_key=target.tool_key,
-                )
-                if profile_store.location_unchanged(folder_profile, conn_spec):
-                    state_path = folder / ".claude.json"
-                    return not (state_path.is_symlink() or is_junction(state_path))
+            if folder is not None and profile_store.location_unchanged(
+                replace(target, location=str(folder)), conn_spec
+            ):
+                return not _has_symlink_or_junction(folder / ".claude.json")
     return False
 
 
 def _claude_account_collector(account, *, store_profile=None) -> Callable[[], list[QuotaSample]]:
     """Quota for one extra Claude Code account: its own cached usage, its own lane."""
-    from spend_app.connection_paths import is_junction
     from spend_app.limits import claude_account_limits
 
     def collect() -> list[QuotaSample]:
         if not _profile_location_unchanged(store_profile or account.config_dir, "claude_local"):
             return []
-        if account.state_path.is_symlink() or is_junction(account.state_path):
+        if _has_symlink_or_junction(account.state_path):
             return []
         payload, source = _cached(f"claude_account_poll:{account.key}", 10, lambda: claude_account_limits(account))
         if (
@@ -1297,14 +1182,11 @@ def _collect(name: str, ttl: int, loader: Callable[[], dict], builder, source: s
 
 def _opencode_profile_collector(profile, *, store_profile=None) -> Callable[[], list[QuotaSample]]:
     """Go quota for one extra OpenCode profile: its own stored key, its own lane."""
-    from spend_app.connection_paths import is_junction
-
     def collect() -> list[QuotaSample]:
         if not _profile_location_unchanged(store_profile or profile.database, "opencode_local"):
             return []
-        for path in (profile.database.parent, profile.database, profile.database.parent / "auth.json"):
-            if path.is_symlink() or is_junction(path):
-                return []
+        if _has_symlink_or_junction(profile.database.parent, profile.database, profile.database.parent / "auth.json"):
+            return []
         # Window labels match the default lane; the card names the profile.
         return _collect(
             f"opencode_go_profile_poll:{profile.key}",
@@ -1538,34 +1420,28 @@ _PROVIDER_TO_SOURCE: dict[str, str] = {
 }
 
 
-def shared_limit_lanes(database_path: Path | str) -> dict[str, dict[str, str]]:
-    """Profiles sharing an ``account_digest`` with an earlier profile's lane."""
-    _, shared = _resolve_profile_lanes(database_path)
-    return shared
-
-
 def default_quota_collectors(
     database_path: Path | str,
 ) -> dict[str, Callable[[], list[QuotaSample]]]:
-    result = {
-        "antigravity": lambda: _collect(
-            "antigravity_quota_poll",
-            10,
-            _antigravity_limits_uncached,
-            antigravity_quota_samples,
-            "antigravity_local_rpc",
-        ),
+    simple_lanes = (
+        ("antigravity", "antigravity_quota_poll", "_antigravity_limits_uncached", "antigravity_quota_samples", "antigravity_local_rpc"),
+        ("opencode", "zai_quota_poll", "_zai_limits_uncached", "zai_quota_samples", "zai_quota_endpoint"),
+        ("muse", "muse_quota_poll", "_muse_limits_uncached", "muse_quota_samples", "muse_quota_endpoint"),
+        ("opencode-go", "opencode_go_quota_poll", "_opencode_go_limits_uncached", "opencode_go_quota_samples", "opencode_go_usage_endpoint"),
+        ("deepseek", "deepseek_balance_poll", "_deepseek_balance_uncached", "deepseek_quota_samples", "deepseek_balance_api"),
+    )
+    result: dict[str, Callable[[], list[QuotaSample]]] = {
+        provider: (lambda ck=cache_key, ln=loader_name, bn=builder_name, s=source: _collect(
+            ck, 10, globals()[ln], globals()[bn], s
+        ))
+        for provider, cache_key, loader_name, builder_name, source in simple_lanes
+    }
+    result.update({
         "codex": lambda: _codex_quota_collector(database_path),
         "claude-code": _claude_quota_collector,
         "grok": _grok_quota_collector,
-        "opencode": lambda: _collect("zai_quota_poll", 10, _zai_limits_uncached, zai_quota_samples, "zai_quota_endpoint"),
-        "muse": lambda: _collect("muse_quota_poll", 10, _muse_limits_uncached, muse_quota_samples, "muse_quota_endpoint"),
-        "opencode-go": lambda: _collect("opencode_go_quota_poll", 10, _opencode_go_limits_uncached,
-                                        opencode_go_quota_samples, "opencode_go_usage_endpoint"),
         "openrouter": openrouter_quota_samples,
-        "deepseek": lambda: _collect("deepseek_balance_poll", 10, _deepseek_balance_uncached,
-                                     deepseek_quota_samples, "deepseek_balance_api"),
-    }
+    })
     extra_collectors, _ = _resolve_profile_lanes(database_path)
     result.update(extra_collectors)
     from spend_app.integration_policy import authorize
@@ -1644,6 +1520,153 @@ def _sync_after_update(path, *, kind: str, settings=None, pricing=None) -> None:
         LOG.warning("Immediate %s sync failed (%s); periodic sync will retry", kind, type(exc).__name__)
 
 
+def _collect_due_lanes(
+    db_key: str,
+    resolved: dict[str, Callable[[], list[QuotaSample]]],
+    due_lanes: list[tuple[str, bool]],
+    timeout: float,
+    scheduler: QuotaLaneScheduler | None,
+    balance_ok: dict[str, bool],
+) -> list[tuple[str, list[QuotaSample], bool, bool, bool]]:
+    submitted: dict[str, Future] = {}
+    already_in_flight: set[str] = set()
+    for provider_key, _lane_active in due_lanes:
+        future = _submit_lane((db_key, provider_key), resolved[provider_key], timeout=timeout)
+        if future is None:
+            already_in_flight.add(provider_key)
+        else:
+            submitted[provider_key] = future
+
+    done_futures: set[Future] = set()
+    if submitted:
+        done_futures, not_done_futures = concurrent.futures.wait(
+            submitted.values(),
+            timeout=timeout,
+            return_when=concurrent.futures.ALL_COMPLETED,
+        )
+        for pending in not_done_futures:
+            setattr(pending, "_burnrate_timed_out", True)
+            pending.cancel()
+
+    polled_samples: list[tuple[str, list[QuotaSample], bool, bool, bool]] = []
+    for provider_key, lane_active in due_lanes:
+        failed = False
+        if provider_key in already_in_flight:
+            failed = True
+            LOG.warning("Quota poll for %s is still in flight; skipping duplicate poll", provider_key)
+            samples = unavailable_samples(provider_key, QUOTA_LANE_TIMEOUT_REASON)
+        elif submitted[provider_key] not in done_futures:
+            failed = True
+            LOG.warning("Quota poll for %s timed out after %.2fs", provider_key, timeout)
+            samples = unavailable_samples(provider_key, QUOTA_LANE_TIMEOUT_REASON)
+        else:
+            try:
+                samples = list(submitted[provider_key].result())
+            except PolicyDenied as exc:
+                # Actionable, secret-free denial copy — never a class name.
+                samples = unavailable_samples(provider_key, str(exc))
+            except Exception:
+                failed = True
+                samples = unavailable_samples(provider_key, QUOTA_COLLECTION_FAILED_REASON)
+        if provider_key in BALANCE_SOURCES:
+            balance_ok[provider_key] = any(sample.used is not None for sample in samples)
+        throttled = any(sample.throttle_seconds is not None for sample in samples)
+        failed = failed or any(sample.failed for sample in samples)
+        if scheduler is not None:
+            if throttled:
+                # A provider back-off holds even if saving fails below.
+                scheduler.record(provider_key, samples, active=lane_active)
+            elif failed:
+                # Failure/timeout back-off holds even if saving fails below.
+                scheduler.record_failure(provider_key, active=lane_active)
+        present = {sample.limit_key for sample in samples}
+        for limit_key, label in REQUIRED_LIMITS.get(provider_key, ()):
+            if limit_key not in present:
+                samples.append(
+                    _unavailable(
+                        provider_key,
+                        limit_key,
+                        label,
+                        PROVIDER_SOURCES.get(provider_key, "unavailable"),
+                        "No sample was produced for this limit during the poll.",
+                    )
+                )
+        polled_samples.append((provider_key, samples, lane_active, throttled, failed))
+    return polled_samples
+
+
+def _persist_quota_sample(
+    connection,
+    sample: QuotaSample,
+    polled_at: str,
+    paced: list[QuotaSample],
+    *,
+    allow_resets_guard: bool,
+) -> tuple[int, int]:
+    from spend_app.codex_quota import save_metadata
+
+    fields = _persist_fields(sample)
+    if sample.limit_key == "balance" and sample.unit == "usd" and sample.used is not None:
+        record_balance_sample(
+            connection, provider_key=sample.provider_key, source=sample.source, usd=sample.used, sampled_at=polled_at
+        )
+    same_origin = " AND source=?" if sample.limit_key == "balance" else ""
+    origin_arg = (sample.source,) if same_origin else ()
+    latest = connection.execute(
+        "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg, polled_at, "
+        f"observed_at FROM quotas WHERE provider_key=? AND limit_key=?{same_origin} "
+        "ORDER BY polled_at DESC, id DESC LIMIT 1",
+        (sample.provider_key, sample.limit_key, *origin_arg),
+    ).fetchone()
+    observed_at = _observation_to_store(sample)
+    if sample.pct is not None and not sample.is_payg:
+        paced.append(sample)
+    if (
+        sample.unit == "unavailable"
+        and latest is not None
+        and latest["unit"] != "unavailable"
+        and (
+            str(latest["source"] or "").startswith("sync:")
+            or (allow_resets_guard and latest["resets_at"] and str(latest["resets_at"]) > polled_at)
+        )
+    ):
+        return 0, 1
+    if latest is not None and tuple(latest)[1 : 1 + len(fields)] == fields:
+        # Same observation: no new history row, but the row now
+        # states the most recent poll that confirmed the value so
+        # "last poll" stays truthful.
+        latest_polled = str(latest["polled_at"] or "") if "polled_at" in latest.keys() else ""
+        effective_polled = polled_at if not latest_polled or polled_at >= latest_polled else latest_polled
+        save_metadata(connection, sample, effective_polled)
+        connection.execute(
+            "UPDATE quotas SET polled_at=? WHERE id=? AND polled_at<?",
+            (polled_at, latest["id"], polled_at),
+        )
+        # The poll time moves on every confirmation. The time the
+        # reading was taken moves only when the source took it again,
+        # or when a row stored before it was recorded learns it.
+        if observed_at is not None and _replaces_stored_time(observed_at, latest["observed_at"], polled_at):
+            connection.execute("UPDATE quotas SET observed_at=? WHERE id=?", (observed_at, latest["id"]))
+        return 0, 1
+    save_metadata(connection, sample, polled_at)
+    upsert_quota(
+        connection,
+        provider_key=sample.provider_key,
+        limit_key=sample.limit_key,
+        label=fields[0],
+        used=sample.used,
+        allowance=sample.allowance,
+        unit=sample.unit,
+        pct=sample.pct,
+        resets_at=sample.resets_at,
+        source=sample.source,
+        polled_at=polled_at,
+        is_payg=sample.is_payg,
+        observed_at=observed_at,
+    )
+    return 1, 0
+
+
 def poll_quotas(
     database_path: Path | str,
     *,
@@ -1708,7 +1731,7 @@ def poll_quotas(
     skipped = 0
     polled: list[str] = []
     deferred: list[str] = []
-    paced = []
+    paced: list[QuotaSample] = []
     due_lanes: list[tuple[str, bool]] = []
     for provider_key in sorted(resolved):
         lane_active = bool(is_active(provider_key)) if scheduler is not None else False
@@ -1736,77 +1759,9 @@ def poll_quotas(
             managed_completion = {source: bindings[source] for source in BALANCE_SOURCES if bindings.get(source)}
     balance_ok: dict[str, bool] = {}
 
-    timeout = _effective_lane_timeout(lane_timeout)
-    submitted: dict[str, Future] = {}
-    already_in_flight: set[str] = set()
-    for provider_key, _lane_active in due_lanes:
-        future = _submit_lane((db_key, provider_key), resolved[provider_key], timeout=timeout)
-        if future is None:
-            already_in_flight.add(provider_key)
-        else:
-            submitted[provider_key] = future
-
-    done_futures: set[Future] = set()
-    if submitted:
-        done_futures, not_done_futures = concurrent.futures.wait(
-            submitted.values(),
-            timeout=timeout,
-            return_when=concurrent.futures.ALL_COMPLETED,
-        )
-        for pending in not_done_futures:
-            setattr(pending, "_burnrate_timed_out", True)
-            pending.cancel()
-
-    polled_samples: list[tuple[str, list[QuotaSample], bool, bool, bool]] = []
-    for provider_key, lane_active in due_lanes:
-        failed = False
-        if provider_key in already_in_flight:
-            failed = True
-            LOG.warning("Quota poll for %s is still in flight; skipping duplicate poll", provider_key)
-            samples = unavailable_samples(provider_key, QUOTA_LANE_TIMEOUT_REASON)
-        else:
-            future = submitted[provider_key]
-            if future not in done_futures:
-                failed = True
-                LOG.warning("Quota poll for %s timed out after %.2fs", provider_key, timeout)
-                samples = unavailable_samples(provider_key, QUOTA_LANE_TIMEOUT_REASON)
-            else:
-                try:
-                    samples = list(future.result())
-                except PolicyDenied as exc:
-                    # Actionable, secret-free denial copy — never a class name.
-                    samples = unavailable_samples(provider_key, str(exc))
-                except Exception:
-                    failed = True
-                    samples = unavailable_samples(
-                        provider_key,
-                        QUOTA_COLLECTION_FAILED_REASON,
-                    )
-        if provider_key in BALANCE_SOURCES:
-            balance_ok[provider_key] = any(sample.used is not None for sample in samples)
-        throttled = any(sample.throttle_seconds is not None for sample in samples)
-        if not failed and any(sample.failed for sample in samples):
-            failed = True
-        if scheduler is not None:
-            if throttled:
-                # A provider back-off holds even if saving fails below.
-                scheduler.record(provider_key, samples, active=lane_active)
-            elif failed:
-                # Failure/timeout back-off holds even if saving fails below.
-                scheduler.record_failure(provider_key, active=lane_active)
-        present = {sample.limit_key for sample in samples}
-        for limit_key, label in REQUIRED_LIMITS.get(provider_key, ()):
-            if limit_key not in present:
-                samples.append(
-                    _unavailable(
-                        provider_key,
-                        limit_key,
-                        label,
-                        PROVIDER_SOURCES.get(provider_key, "unavailable"),
-                        "No sample was produced for this limit during the poll.",
-                    )
-                )
-        polled_samples.append((provider_key, samples, lane_active, throttled, failed))
+    polled_samples = _collect_due_lanes(
+        db_key, resolved, due_lanes, _effective_lane_timeout(lane_timeout), scheduler, balance_ok
+    )
 
     try:
         with lock_for(path):
@@ -1817,90 +1772,21 @@ def poll_quotas(
             with connect(path) as connection:
                 for provider_key, samples, _active, _throttled, _failed in polled_samples:
                     source_key = _PROVIDER_TO_SOURCE.get(provider_key)
-                    if (collectors is None and provider_key not in BALANCE_SOURCES
-                            and suppresses_default_profile(source_key, current_bindings.get(source_key))):
+                    if (
+                        collectors is None
+                        and provider_key not in BALANCE_SOURCES
+                        and suppresses_default_profile(source_key, current_bindings.get(source_key))
+                    ):
                         samples = unavailable_samples(
                             provider_key,
                             "Managed location grants usage only. Activity/quota at custom locations are not supported; no default profile was read.",
                         )
                     for sample in samples:
-                        from spend_app.codex_quota import save_metadata
-                        fields = _persist_fields(sample)
-                        if sample.limit_key == "balance" and sample.unit == "usd" and sample.used is not None:
-                            record_balance_sample(connection, provider_key=sample.provider_key, source=sample.source,
-                                                  usd=sample.used, sampled_at=polled_at)
-                        same_origin = " AND source=?" if sample.limit_key == "balance" else ""
-                        origin_arg = (sample.source,) if same_origin else ()
-                        latest = connection.execute(
-                            "SELECT id, label, used, allowance, unit, pct, resets_at, source, is_payg, polled_at, "
-                            f"observed_at FROM quotas WHERE provider_key=? AND limit_key=?{same_origin} "
-                            "ORDER BY polled_at DESC, id DESC LIMIT 1",
-                            (sample.provider_key, sample.limit_key, *origin_arg),
-                        ).fetchone()
-                        observed_at = _observation_to_store(sample)
-                        if sample.pct is not None and not sample.is_payg:
-                            paced.append(sample)
-                        if (
-                            sample.unit == "unavailable"
-                            and latest is not None
-                            and latest["unit"] != "unavailable"
-                            and (
-                                str(latest["source"] or "").startswith("sync:")
-                                or (
-                                    collectors is None
-                                    and latest["resets_at"]
-                                    and str(latest["resets_at"]) > polled_at
-                                )
-                            )
-                        ):
-                            skipped += 1
-                            continue
-                        if latest is not None and tuple(latest)[1 : 1 + len(fields)] == fields:
-                            # Same observation: no new history row, but the row now
-                            # states the most recent poll that confirmed the value so
-                            # "last poll" stays truthful.
-                            latest_polled = (
-                                str(latest["polled_at"] or "")
-                                if "polled_at" in latest.keys()
-                                else ""
-                            )
-                            effective_polled = (
-                                polled_at if not latest_polled or polled_at >= latest_polled else latest_polled
-                            )
-                            save_metadata(connection, sample, effective_polled)
-                            connection.execute(
-                                "UPDATE quotas SET polled_at=? WHERE id=? AND polled_at<?",
-                                (polled_at, latest["id"], polled_at),
-                            )
-                            # The poll time moves on every confirmation. The time the
-                            # reading was taken moves only when the source took it again,
-                            # or when a row stored before it was recorded learns it.
-                            if observed_at is not None and _replaces_stored_time(
-                                observed_at, latest["observed_at"], polled_at
-                            ):
-                                connection.execute(
-                                    "UPDATE quotas SET observed_at=? WHERE id=?",
-                                    (observed_at, latest["id"]),
-                                )
-                            skipped += 1
-                            continue
-                        save_metadata(connection, sample, polled_at)
-                        upsert_quota(
-                            connection,
-                            provider_key=sample.provider_key,
-                            limit_key=sample.limit_key,
-                            label=fields[0],
-                            used=sample.used,
-                            allowance=sample.allowance,
-                            unit=sample.unit,
-                            pct=sample.pct,
-                            resets_at=sample.resets_at,
-                            source=sample.source,
-                            polled_at=polled_at,
-                            is_payg=sample.is_payg,
-                            observed_at=observed_at,
+                        w_delta, s_delta = _persist_quota_sample(
+                            connection, sample, polled_at, paced, allow_resets_guard=(collectors is None)
                         )
-                        written += 1
+                        written += w_delta
+                        skipped += s_delta
                 record_pace_samples(connection, paced, polled_at)
             completed = [source for source in managed_completion if source in polled]
             if completed:
@@ -1908,8 +1794,11 @@ def poll_quotas(
                 from spend_app.config import load_settings
                 service = Service(replace(load_settings(), database_path=path))
                 for source in completed:
-                    service.completion(source, managed_completion[source]["revision"],
-                                       {"status": "success" if balance_ok.get(source) else "failed", "eventsSeen": 0})
+                    service.completion(
+                        source,
+                        managed_completion[source]["revision"],
+                        {"status": "success" if balance_ok.get(source) else "failed", "eventsSeen": 0},
+                    )
     except Exception:
         if scheduler is not None:
             for provider_key, _samples, _active, throttled, failed in polled_samples:
@@ -1941,35 +1830,29 @@ def poll_quotas(
 
 
 def agent_run_records(activity: dict) -> list[AgentRunRecord]:
+    specs = (
+        ("activeAgents", "chatId", "traycer", "Untitled agent", AGENT_LIVE_STATE, "startedAt"),
+        ("unmeteredTurns", "chatId", "traycer", "Untitled agent", AGENT_NO_DATA_STATE, "stoppedAt"),
+        ("grokSessions", "sessionId", "grok", "Grok Build session", AGENT_LIVE_STATE, "startedAt"),
+        ("codexSessions", "sessionId", "codex", "Codex task", AGENT_LIVE_STATE, "lastSeenAt"),
+        ("claudeSessions", "sessionId", "claude", "Claude session", AGENT_LIVE_STATE, "lastSeenAt"),
+        ("zcodeSessions", "sessionId", "zcode", "Zcode session", AGENT_LIVE_STATE, "lastSeenAt"),
+        ("antigravitySessions", "sessionId", "antigravity", "Antigravity session", AGENT_LIVE_STATE, "lastSeenAt"),
+    )
     records: list[AgentRunRecord] = []
-    for agent in activity.get("activeAgents") or []:
-        record = _run_record(agent, state=AGENT_LIVE_STATE, last_seen_field="startedAt")
-        if record:
-            records.append(record)
-    for agent in activity.get("unmeteredTurns") or []:
-        record = _run_record(agent, state=AGENT_NO_DATA_STATE, last_seen_field="stoppedAt")
-        if record:
-            records.append(record)
-    for session in activity.get("grokSessions") or []:
-        record = _grok_run_record(session)
-        if record:
-            records.append(record)
-    for session in activity.get("codexSessions") or []:
-        record = _codex_run_record(session)
-        if record:
-            records.append(record)
-    for key, prefix in (
-        ("claudeSessions", "claude"),
-        ("zcodeSessions", "zcode"),
-        ("antigravitySessions", "antigravity"),
-    ):
-        for session in activity.get(key) or []:
-            record = _local_run_record(session, prefix=prefix)
+    for activity_key, id_field, prefix, default_name, state, last_seen_field in specs:
+        for item in activity.get(activity_key) or []:
+            record = _build_run_record(
+                item,
+                id_field=id_field,
+                prefix=prefix,
+                default_name=default_name,
+                state=state,
+                last_seen_field=last_seen_field,
+            )
             if record:
                 records.append(record)
     return records
-
-
 def _build_run_record(
     item: dict,
     *,
@@ -1993,31 +1876,6 @@ def _build_run_record(
         state=state,
         started_at=str(started_at),
         last_seen_at=str(last_seen_at),
-    )
-
-
-def _grok_run_record(session: dict) -> AgentRunRecord | None:
-    return _build_run_record(
-        session, id_field="sessionId", prefix="grok", default_name="Grok Build session", last_seen_field="startedAt"
-    )
-
-
-def _codex_run_record(session: dict) -> AgentRunRecord | None:
-    return _build_run_record(session, id_field="sessionId", prefix="codex", default_name="Codex task")
-
-
-def _local_run_record(session: dict, *, prefix: str) -> AgentRunRecord | None:
-    return _build_run_record(session, id_field="sessionId", prefix=prefix, default_name=f"{prefix.title()} session")
-
-
-def _run_record(agent: dict, *, state: str, last_seen_field: str) -> AgentRunRecord | None:
-    return _build_run_record(
-        agent,
-        id_field="chatId",
-        prefix="traycer",
-        default_name="Untitled agent",
-        state=state,
-        last_seen_field=last_seen_field,
     )
 
 
@@ -2140,94 +1998,9 @@ def poll_activity(
     }
 
 
-def pressure_color(pct: float | None) -> str:
-    if pct is None:
-        return "unavailable"
-    if pct < 30:
-        return PRESSURE_GREEN
-    if pct < 60:
-        return PRESSURE_BLUE
-    if pct < 85:
-        return PRESSURE_AMBER
-    return PRESSURE_RED
-
-
-def order_capacity_rows(rows: Sequence[QuotaSample]) -> list[QuotaSample]:
-    grouped: dict[str, list[QuotaSample]] = {}
-    for row in rows:
-        grouped.setdefault(row.provider_key, []).append(row)
-    primary_values: dict[str, float] = {}
-    for provider_key, provider_rows in grouped.items():
-        order = _limit_order(provider_key)
-        primary = next(
-            (row for row in provider_rows if order and row.limit_key == order[0]),
-            max(provider_rows, key=lambda row: row.pct if row.pct is not None else float("-inf")),
-        )
-        primary_values[provider_key] = primary.pct if primary.pct is not None else float("-inf")
-
-    def provider_rank(provider_key: str) -> tuple[int, float]:
-        if provider_key in BALANCE_SOURCES:
-            return (1, 0.0)
-        return (0, -primary_values.get(provider_key, float("-inf")))
-
-    def row_key(row: QuotaSample) -> tuple[int, float, int, str]:
-        group, provider_primary = provider_rank(row.provider_key)
-        order = _limit_order(row.provider_key)
-        try:
-            limit_rank = order.index(row.limit_key)
-        except ValueError:
-            limit_rank = len(order) + 100
-        return (group, provider_primary, limit_rank, row.limit_key)
-
-    return sorted(rows, key=row_key)
-
-
 def split_quota_label(label: str) -> tuple[str, str | None]:
     if LABEL_REASON_SEPARATOR in label:
         name, reason = label.split(LABEL_REASON_SEPARATOR, 1)
         return name, reason
     return label, None
 
-
-def derived_used(
-    *,
-    used: float | None = None,
-    allowance: float | None = None,
-    pct: float | None = None,
-) -> float | None:
-    if pct is not None and allowance not in (None, 0):
-        return (pct / 100.0) * allowance
-    return used
-
-
-def quota_note(
-    unit: str,
-    *,
-    used: float | None = None,
-    allowance: float | None = None,
-    pct: float | None = None,
-    label: str | None = None,
-) -> str | None:
-    if unit == UNAVAILABLE_UNIT:
-        if label:
-            _, reason = split_quota_label(label)
-            return reason
-        return None
-    quantity = derived_used(used=used, allowance=allowance, pct=pct)
-    if unit == "usd":
-        if quantity is None:
-            return None
-        if allowance is None:
-            return f"${quantity:,.2f} spent"
-        return f"${quantity:,.2f} of ${allowance:,.2f} spent"
-    if unit == "credits":
-        if quantity is not None and allowance is not None:
-            return f"{quantity:,.0f} of {allowance:,.0f} credits used"
-        if pct is not None:
-            return f"{pct:g}% of credits used"
-        return None
-    if unit == "pct":
-        if pct is not None:
-            return f"{pct:g}% used"
-        return None
-    return None
