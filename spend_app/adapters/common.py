@@ -189,16 +189,20 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
             starts = [getattr(price, "effective_from", None) for price in indexed_models[model]]
             if starts and all(isinstance(start, datetime) for start in starts):
                 earliest[model] = min(starts)
+        floor_sql, floor_args = "", []
         if len(earliest) == len(promotable_models):
             # Narrow the read too. Two days of slack keeps any row whose stored epoch and
-            # parsed time could disagree; the exact check below decides.
-            floor = min(earliest.values()) - timedelta(days=2)
-            floor_sql, floor_args = (
-                " AND (occurred_epoch_us IS NULL OR occurred_epoch_us >= ?)",
-                [int(floor.timestamp() * 1_000_000)],
-            )
-        else:
-            floor_sql, floor_args = "", []
+            # parsed time could disagree; the exact check below decides. A card dated within two
+            # days of the calendar's start has no floor to subtract from, so nothing is narrowed.
+            try:
+                floor = min(earliest.values()) - timedelta(days=2)
+            except OverflowError:
+                floor = None
+            if floor is not None:
+                floor_sql, floor_args = (
+                    " AND (occurred_epoch_us IS NULL OR occurred_epoch_us >= ?)",
+                    [int(floor.timestamp() * 1_000_000)],
+                )
         placeholders = ",".join("?" for _ in promotable_models)
         # rowid order is the order the unfiltered scan always produced, so rows are promoted,
         # and usage_events ids assigned, exactly as before.
