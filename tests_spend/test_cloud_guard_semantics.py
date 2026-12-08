@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime
 
@@ -54,8 +55,10 @@ class _FlakyMailer(MemoryEmailSender):
     def __init__(self) -> None:
         super().__init__()
         self.failing = False
+        self.attempts: list[OutboundEmail] = []
 
     def send(self, message: OutboundEmail) -> None:
+        self.attempts.append(message)
         if self.failing:
             raise EmailDeliveryError("down")
         super().send(message)
@@ -188,6 +191,49 @@ def test_failed_email_on_each_route(tmp_path, caplog: pytest.LogCaptureFixture) 
     resp = post("/api/cloud/account/delete", {"confirm": "DELETE", "password": OTHER_PASSWORD}, bearer)
     assert (resp.status_code, resp.json()) == (200, {"ok": True, "deleted": True})
     assert _warnings(caplog) == ["Account deletion receipt email failed"]
+
+
+def test_failed_alerts_after_reset_and_email_change_keep_the_success_answer(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    app, _store, _ = _cloud(tmp_path, mailer=_FlakyMailer())
+    mailer: _FlakyMailer = app.state.email_sender
+    owner = _register(app, mailer, EMAIL, PASSWORD)
+    client = _client(app, HOME)
+    bearer = {**HEADERS, "Authorization": f"Bearer {owner['sessionToken']}"}
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+
+    # Password reset: the alert that follows a completed reset may fail.
+    assert _request_reset(client, EMAIL).status_code == 202
+    code = _mailed_code(mailer, EMAIL, "password_reset")
+    mailer.failing = True
+    caplog.clear()
+    body = {"email": EMAIL, "code": code, "newPassword": NEW_PASSWORD}
+    resp = client.post("/api/cloud/password-reset/confirm", json=body, headers=HEADERS)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["email"] == EMAIL and resp.json()["revokedSessions"] == 1
+    assert _warnings(caplog) == ["Password changed alert email failed"]
+    mailer.failing = False
+    assert _login(client, EMAIL, NEW_PASSWORD).status_code == 200  # the new password is in force
+
+    # Email change: both the old and the new address still get an alert attempt.
+    session = _login(client, EMAIL, NEW_PASSWORD).json()["sessionToken"]
+    bearer = {**HEADERS, "Authorization": f"Bearer {session}"}
+    new_address = "moved@example.com"
+    asked = client.post(
+        "/api/cloud/email-change/request", json={"password": NEW_PASSWORD, "newEmail": new_address}, headers=bearer
+    )
+    assert asked.status_code == 202, asked.text
+    email_code = _mailed_code(mailer, new_address, "email_change_verify")
+    mailer.failing = True
+    mailer.attempts.clear()
+    caplog.clear()
+    resp = client.post("/api/cloud/email-change/confirm", json={"code": email_code}, headers=bearer)
+    assert (resp.status_code, resp.json()) == (200, {"ok": True, "email": new_address})
+    assert [(m.to, m.tag) for m in mailer.attempts] == [(EMAIL, "email_changed"), (new_address, "email_changed")]
+    assert _warnings(caplog) == ["Email change alert delivery failed"] * 2
+    mailer.failing = False
+    assert _login(client, new_address, NEW_PASSWORD).status_code == 200  # the change took effect
 
 
 # -- Audit trail and pairing --------------------------------------------------
@@ -391,3 +437,82 @@ def test_unsupported_spend_windows_are_a_400_in_both_apps(tmp_path) -> None:
         for path in ("/api/spend/summary", "/api/spend/entity?kind=tool&key=x"):
             bad = client.get(f"{path}{'&' if '?' in path else '?'}window=fortnight", headers=headers)
             assert (bad.status_code, bad.json()) == (400, {"detail": "unsupported spend window"})
+
+
+# -- Pairing redeem under a race and under a fault ---------------------------------------
+
+
+def _counts(store: CloudAuthStore) -> dict[str, list]:
+    with closing(sqlite3.connect(store.path)) as conn:
+        return {
+            "machines": conn.execute("SELECT id FROM user_machines ORDER BY id").fetchall(),
+            "sessions": conn.execute("SELECT id FROM user_sessions ORDER BY id").fetchall(),
+            "codes": conn.execute("SELECT consumed_at, consumed_machine_id FROM device_pairing_codes").fetchall(),
+            "audit": conn.execute("SELECT id, action, target FROM cloud_audit ORDER BY id").fetchall(),
+        }
+
+
+def _owner_with_pairing_code(tmp_path) -> tuple[CloudAuthStore, str]:
+    store = CloudAuthStore(tmp_path / "auth.db")
+    _, code = store.start_registration(EMAIL, PASSWORD, now=NOW)
+    owner = store.verify_registration(EMAIL, code, device_id=DEVICE, now=NOW)
+    issued = store.create_pairing_code(owner["user"]["id"], owner["sessionId"], now=NOW)
+    return store, issued["code"]
+
+
+def test_two_racing_redeems_of_one_code_let_exactly_one_through(tmp_path) -> None:
+    store, code = _owner_with_pairing_code(tmp_path)
+    before = _counts(store)
+    # Separate store objects over the same file: separate connections, as two workers would have.
+    stores = [CloudAuthStore(store.path), CloudAuthStore(store.path)]
+    barrier = threading.Barrier(2)
+    outcomes: list = [None, None]
+
+    def redeem(slot: int) -> None:
+        barrier.wait()
+        try:
+            outcomes[slot] = stores[slot].redeem_pairing_code(
+                code, device_id=f"racing-pc-{slot:06d}", client_ip="198.51.100.9", now=NOW
+            )
+        except CloudAuthError as exc:
+            outcomes[slot] = exc
+
+    threads = [threading.Thread(target=redeem, args=(slot,)) for slot in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    winners = [o for o in outcomes if isinstance(o, dict)]
+    losers = [o for o in outcomes if isinstance(o, CloudAuthError)]
+    assert len(winners) == 1 and len(losers) == 1, outcomes
+    assert (losers[0].code, losers[0].status_code) == ("AUTH-108", 401)
+
+    after = _counts(store)
+    machine_id = winners[0]["machine"]["id"]
+    assert len(after["machines"]) == len(before["machines"]) + 1
+    assert len(after["sessions"]) == len(before["sessions"]) + 1
+    assert after["codes"] == [("2026-11-28T12:00:00Z", machine_id)]
+    redeems = [row for row in after["audit"] if row[1] == "pairing_code.redeem"]
+    assert [row[2] for row in redeems] == [machine_id]
+
+
+def test_a_failure_after_the_machine_is_registered_leaves_a_pairing_redeem_undone(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, code = _owner_with_pairing_code(tmp_path)
+    before = _counts(store)
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError("session store failed")
+
+    monkeypatch.setattr(CloudAuthStore, "_issue_session", explode)
+    with pytest.raises(RuntimeError, match="session store failed"):
+        store.redeem_pairing_code(code, device_id="faulty-pc-000009", client_ip="198.51.100.9", now=NOW)
+    monkeypatch.undo()
+
+    # Nothing persisted: no machine, no session, the code unspent, the audit as it was.
+    assert _counts(store) == before
+    assert before["codes"] == [(None, None)]
+    # And the same code still works afterwards.
+    paired = store.redeem_pairing_code(code, device_id="faulty-pc-000009", now=NOW)
+    assert paired["machine"]["id"]
