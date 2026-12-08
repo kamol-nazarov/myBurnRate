@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from spend_app import auth_model, auth_throttle, setup_wizard, sync
+from spend_app import auth_model, auth_throttle, capacity_forecast, setup_wizard, sync
 from spend_app.api import create_app
 from spend_app.config import Settings
 from spend_app.db import connect, initialize
@@ -151,7 +151,24 @@ def test_password_throttle_is_specific_to_the_resolved_address(hub):
 
 
 def test_forecast_alerts_reject_excessively_long_json(hub):
-    _, client = hub
+    path, client = hub
     assert client.post("/api/account/register", headers=WEB, json={**ACCOUNT, "setupToken": SETUP}).status_code == 200
-    result = client.post("/api/capacity/forecast-alerts/dismiss", headers=WEB, json={"note": "x" * 65536})
-    assert 400 <= result.status_code < 500
+    # One live alert, so a dismiss that got through would change stored state.
+    with connect(path) as connection:
+        state = capacity_forecast.load_state(connection)
+        state["active"] = [{"id": "alert-1", "providerKey": "grok", "title": "Grok Build weekly"}]
+        capacity_forecast.save_state(connection, state)
+        before = capacity_forecast.load_state(connection)
+
+    oversized = client.post(
+        "/api/capacity/forecast-alerts/dismiss", headers=WEB, json={"id": "alert-1", "note": "x" * 65536}
+    )
+    assert oversized.status_code == 400
+    assert oversized.json() == {"error": "Request too large."}
+    with connect(path) as connection:
+        assert capacity_forecast.load_state(connection) == before
+
+    # Without the padding the same dismiss is accepted, so the size limit is what refused it.
+    accepted = client.post("/api/capacity/forecast-alerts/dismiss", headers=WEB, json={"id": "alert-1"})
+    assert accepted.status_code == 200
+    assert accepted.json()["alerts"] == []

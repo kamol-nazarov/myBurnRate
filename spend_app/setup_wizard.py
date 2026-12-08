@@ -666,9 +666,12 @@ def _sign_in_subscriptions(connection, timezone_name: str, body: dict) -> tuple[
 def _sign_in_reply(tx_out: dict, request: Request, account: dict | None) -> JSONResponse:
     """The reply to a register or login, with its session cookie set.
 
-    A session-only sign-in (``account`` is ``None``) gets the session and the
-    plans it brought. Otherwise the reply also describes the owner, adds the
-    register transaction's ``addedPlans``, and clears the dashboard's cached totals.
+    ``account`` is ``None`` for a session-only sign-in. That reply carries the
+    session and, when the computer brought history, the plans that came with it.
+    A session-only sign-in without history gets the session and nothing else:
+    desktops up to 0.6.3 copy every plan in such a reply into their own database.
+    A full sign-in also describes the owner, adds the register transaction's
+    ``addedPlans``, and clears the dashboard's cached totals.
     """
     session = tx_out["session"]
     from spend_app.auth_model import set_session_cookie
@@ -679,9 +682,11 @@ def _sign_in_reply(tx_out: dict, request: Request, account: dict | None) -> JSON
         "ok": True,
         "sessionId": session["sessionId"],
         "expiresAt": session["expiresAt"],
-        "subscriptions": tx_out["subscriptions"],
     }
-    if "subscriptionHistory" in tx_out:
+    with_history = "subscriptionHistory" in tx_out
+    if account is not None or with_history:
+        reply["subscriptions"] = tx_out["subscriptions"]
+    if with_history:
         reply["subscriptionHistory"] = tx_out["subscriptionHistory"]
     if account is not None:
         aggregate.reset_memo()
