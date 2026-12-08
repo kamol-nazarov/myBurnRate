@@ -10,10 +10,12 @@ if (-not (Test-Path -LiteralPath "requirements-dev.txt")) {
 
 $python = (Get-Command python).Source
 if (Get-Command uv -ErrorAction SilentlyContinue) {
-    uv pip install --system --python $python --require-hashes -r requirements-dev.txt
+    # --no-config prevents uv from reading [tool.uv] constraint-dependencies in pyproject.toml,
+    # whose unpinned range (opentelemetry-api>=1.44,<1.46) violates --require-hashes.
+    uv pip install --system --python $python --no-config --require-hashes -r requirements-dev.txt
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    uv pip install --system --python $python --no-deps --no-build-isolation -e .
+    uv pip install --system --python $python --no-config --no-deps --no-build-isolation -e .
     exit $LASTEXITCODE
 }
 

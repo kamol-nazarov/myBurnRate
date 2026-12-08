@@ -35,9 +35,9 @@ jobs:
         run: ./.github/scripts/assert-no-provider-env.ps1
       - name: Install hash-locked dependencies and native build tools
         run: |
-          uv pip install --system --require-hashes -r requirements-ci.txt
+          uv pip install --system --no-config --require-hashes -r requirements-ci.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv pip install --system --no-deps --no-build-isolation -e .
+          uv pip install --system --no-config --no-deps --no-build-isolation -e .
       - name: Verify native accounting, client and updater
         run: python -m pytest tests_spend/test_native_usage.py tests_spend/test_native_desktop.py tests_spend/test_native_frame.py tests_spend/test_native_update.py tests_spend/test_packaging.py -q -n auto --dist loadscope
       - name: Ensure NSIS is available
