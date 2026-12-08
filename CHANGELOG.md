@@ -59,8 +59,7 @@ This project is licensed under Apache-2.0.
 ## [0.6.18] - 2026-12-05
 
 - Lower desktop, collector, database and hub memory use: hidden windows suspend, polling pauses when hidden, caches are bounded.
-- Fixed SQLite recovery and concurrent sync edge cases so real I/O and corruption errors surface clearly.
-- Leaner, more stable test suite with fewer Windows and Ubuntu CI flakes.
+- Fixed SQLite recovery and concurrent sync edge cases; leaner, more stable test suite.
 
 ## [0.6.17] - 2026-12-05
 
@@ -82,10 +81,7 @@ This project is licensed under Apache-2.0.
 
 ## [0.6.15] - 2026-12-04
 
-- Fixed local adapter, connection and storage bugs across Traycer, OpenCode, Grok and Claude, plus pricing cache correctness.
-- Fixed quota, forecast, plan and aggregation edge cases: invalid values, clock steps, DST date ranges, `$0` plans, month-to-date spend.
-- Fixed API, database and sync issues, including hub proxy handling, timestamp filtering, origin validation and stale caches.
-- Fixed desktop UI bugs in Diagnostics, Settings, floating tab races and installer progress.
+- Fixed bugs across local adapters (Traycer, OpenCode, Grok, Claude), quota and forecast edge cases (invalid values, clock steps, DST ranges, `$0` plans), hub sync and origin validation, and desktop UI races in Diagnostics, Settings and the floating tab.
 
 ## [0.6.14] - 2026-11-28
 
@@ -94,11 +90,9 @@ This project is licensed under Apache-2.0.
 
 ## [0.6.13] - 2026-11-28
 
-- Multi-user hosted Cloud mode: email and OTP sign-up, device pairing codes, password reset, account deletion, per-user database isolation and a Docker deployment stack.
-- Settings → Computers adds Cloud and self-hosted hub account screens; a safe online Cloud backup command.
-- Security: 15 privacy, credential and retention fixes (tighter database permissions, secret redaction on run titles, owner data deletion, fuller uninstall cleanup).
-- Security: password length cap, per-device push rate limits, email header injection blocking, bounded caches.
-- Faster Cloud reads; fixed Settings General layout, stale sync errors after Cloud sign-in and Cloud Docker data permissions.
+- Multi-user hosted Cloud mode: email and OTP sign-up, device pairing codes, password reset, account deletion, per-user database isolation, a Docker stack and a safe online backup command; Settings → Computers adds Cloud and hub account screens.
+- Security: 15 privacy, credential and retention fixes (tighter database permissions, secret redaction on run titles, owner data deletion, fuller uninstall cleanup) plus a password length cap, per-device push rate limits, email header injection blocking and bounded caches.
+- Faster Cloud reads; fixed stale sync errors after Cloud sign-in and Cloud Docker data permissions.
 
 ## [0.6.12] - 2026-11-27
 
@@ -170,37 +164,25 @@ This project is licensed under Apache-2.0.
 
 ## [0.6.0] - 2026-11-17
 
-- Added a small always-on-top tab for glancing at limits (Shrink to tab, or the tray's Show tab); clicking it restores the full window.
-- Each provider shows the window that runs out first with percent left, a fuel bar and a status like "dry in ~1h"; prepaid balances show dollars. Red means about to run out, amber means a window will run dry before it refills.
-- Hover or focus a provider for every window with reset time and pace; the tab fits the monitor, folds calm providers into "+N fine", is draggable and follows Auto-fade.
-- The full window lists providers most urgent first and draws a refill timeline per window. Urgency is computed once, so tab and window agree; a saved drag-to-sort order still wins.
-- Full window is larger (440 × 640); Keep on top, Diagnostics, Share week and Settings moved to the footer; clearer loading, empty and error states.
-- Added a rotated, redacted desktop log. Removed the in-page Mini mode, replaced by the tab. Fixed the frameless window opening too small.
+- Added a small always-on-top tab (Shrink to tab, or the tray's Show tab) showing each provider's most urgent window with percent left, a fuel bar and a status like "dry in ~1h"; hover for every window with reset time and pace. It is draggable, remembers its position and follows Auto-fade.
+- The full window lists providers most urgent first with a refill timeline per window; it is larger (440 × 640) and Keep on top, Diagnostics, Share week and Settings moved to the footer. Removed the in-page Mini mode; added a rotated, redacted desktop log.
 - Migration: the window opens at the new size unless you saved one; if you left the app in Mini mode it opens as the tab. A 0.6.0 desktop works with a 0.5.9 hub; no protocol change.
 
 ## [0.5.9] - 2026-11-17
 
-- Hub account is one email and password (12+ characters); the first account registers without a token, then registration closes. Change your password in the app; a forgotten one is reset on the hub's machine. Sign-ins, password changes and computer removals are audited.
-- Each computer registers once with its device id, so signing in again reconnects the same entry; duplicate names are refused and machine tokens refresh themselves. Pairing codes are removed.
-- The hub address is built into release builds and never shown or exposed.
-- Plain-English sign-in and sync errors with codes (for example AUTH-101); a new Hub account screen in Settings.
-- The desktop app now includes the old web dashboard's features (analytics, cost by model, running sessions, Diagnostics, weekly share card, setup scan, notification settings). The browser pages are gone: `burnrate serve` and `demo` serve only the JSON API.
-- Retired the Tauri HUD and the Scoop and winget manifests; the native installer is unchanged. Some dashboard extras (attention panel, Repos today, plan manager screens) were dropped.
-- Security: the hub refuses to start on a public or wildcard address unless allowed, trusts forwarded headers only from listed proxies, and throttles sign-in per real client.
-- Security: owner sessions and machine tokens live only in the OS keychain (old copies move there and credentials rotate); signing out revokes them on the hub, queued if it is unreachable.
-- Security: password and email changes share the sign-in lockout; the hub Compose file refuses public addresses; legacy owner-session routes are removed; the app shows fixed messages instead of raw server text.
-- Migration: databases drop the obsolete pairing table on startup (unused codes are discarded); already-paired computers keep syncing.
+- Hub account is one email and password (12+ characters): the first account registers without a token, then registration closes; change your password in the app; sign-ins, password changes and computer removals are audited. Pairing codes are removed; each computer registers once with its device id and machine tokens refresh themselves.
+- The hub address is built into release builds and never shown. Sign-in and sync errors show plain-English messages with codes (for example AUTH-101); a new Hub account screen in Settings.
+- The desktop app now includes the old web dashboard's features (analytics, cost by model, running sessions, Diagnostics, share card); the browser pages are gone, so `burnrate serve` and `demo` serve only the JSON API. Retired the Tauri HUD and the Scoop and winget manifests.
+- Security: the hub refuses a public or wildcard address unless allowed, trusts forwarded headers only from listed proxies, and throttles sign-in per real client.
+- Security: owner sessions and machine tokens live only in the OS keychain (old copies move there and credentials rotate); signing out revokes them on the hub, queued if it is unreachable; password and email changes share the sign-in lockout; legacy owner-session routes are removed.
+- Migration: databases drop the obsolete pairing table on startup (unused codes discarded); already-paired computers keep syncing.
 - Migration: quit and uninstall the old Tauri HUD and stop any older service first. Put the hub on your tailnet and create the account right after deploying, drop the removed setup-token and registration variables, and set trusted proxies behind Caddy. Older accounts whose name is not an email keep working; the app asks once to add one.
 
 ## [0.5.8] - 2026-11-16
 
-- Several profiles per local tool (Claude Code, Codex, OpenCode, ZCode, Grok Build, Antigravity, Muse), each with its own usage card and limits; folders are auto-detected from sign-in files only, never transcripts.
-- Settings groups sources by provider with Add profile, Dismiss, Rename and Remove; source status reads receiving, added, detected, not found, disabled or error.
-- The HUD no longer shows an update button; install from the tray menu or Settings. Claude Code's second instance becomes a profile.
-- Security: the installer installs only through the verified path (URL, size, SHA-256, signature); desktop launch trusts a pinned certificate, not a subject name.
-- Security: login, registration and pairing require same-origin JSON requests, secrets stay out of URLs and bodies, hubs must use HTTPS except on loopback.
-- Security: first-owner setup token hardened; stored errors redacted; name-only pairing cannot revive a revoked machine; legacy machine tokens marked for rotation are refused after 14 days; the spoke HUD stops showing a hub view after the hub rejects its session.
-- Security: smaller attack surface (API docs disabled, tighter content policy, no updates installable from web pages).
+- Several profiles per local tool (Claude Code, Codex, OpenCode, ZCode, Grok Build, Antigravity, Muse), each with its own usage card and limits; folders are auto-detected from sign-in files only. Settings groups sources by provider with Add profile, Dismiss, Rename and Remove.
+- Security: the installer installs only through the verified path (URL, size, SHA-256, signature); desktop launch trusts a pinned certificate; login, registration and pairing require same-origin JSON requests; hubs must use HTTPS except on loopback.
+- Security: first-owner setup token hardened; stored errors redacted; name-only pairing cannot revive a revoked machine; legacy machine tokens marked for rotation are refused after 14 days; smaller attack surface (API docs disabled, tighter content policy).
 - Migration: connection settings move to a new version, old one kept for rollback; pairing codes issued before this release expired.
 
 ## [0.5.7] - 2026-11-14
@@ -211,10 +193,9 @@ This project is licensed under Apache-2.0.
 
 ## [0.5.6] - 2026-11-14
 
-- Separate usage rows for OpenCode custom providers such as Isoquant, with history reassigned in place.
-- Rewrote the README, security policy and contributing guide for the native app.
-- Security: authorization rebuilt around owner, machine and anonymous roles with hashed expiring tokens, one-use pairing invitations and an append-only audit log; hub authentication fails closed; first-account takeover fixed with a setup token, rate limits and stronger password hashing.
-- Security: DNS-rebinding Host checks on reads; Actions and build tools pinned; hash-locked dependencies with CI audits; installer verifies a signature as well as its checksum; strict desktop content policy and token redaction.
+- Separate usage rows for OpenCode custom providers such as Isoquant; rewrote the README, security policy and contributing guide.
+- Security: authorization rebuilt around owner, machine and anonymous roles with hashed expiring tokens, one-use pairing invitations and an append-only audit log; hub authentication fails closed; first-account takeover fixed (setup token, rate limits, stronger password hashing).
+- Security: DNS-rebinding Host checks; Actions and build tools pinned; hash-locked dependencies with CI audits; installer verifies a signature as well as its checksum; strict desktop content policy and token redaction.
 - Migration: legacy machine records get a 180-day expiry and must rotate tokens; existing owners keep passwords; the history backfill runs once.
 
 ## [0.5.5] - 2026-11-14
@@ -225,12 +206,11 @@ This project is licensed under Apache-2.0.
 
 ## [0.5.4] - 2026-11-13
 
-- Added a native Windows usage window: value and tokens for today, 7 days, month or all time, per-tool limit drawers, chart and computer filter, with Dark and System themes, keyboard navigation and reduced-motion support.
-- Rows show what is left of a plan window or prepaid balance; drag-to-sort; the window remembers position and size and keeps BURNRATE in the tray, which warns when a balance runs low.
+- Added a native Windows usage window: value and tokens for today, 7 days, month or all time, per-tool limit drawers, chart and computer filter, Dark and System themes, keyboard navigation. Rows show what is left of a plan window or prepaid balance; closing keeps BURNRATE in the tray, which warns when a balance runs low.
 - Sign in to a hub from Settings with address, account and computer name; no pairing code.
-- Per-user installer with in-app updates that verify size, checksum and signature, only after you click; optional signing for local builds.
-- The hub bounds expensive reads and answers busy with a retry hint; `burnrate hub update` is stricter before restarting. Added a CSRF and DNS-rebinding guard, a rotating log and retention pruning.
-- Fixed invalid or revoked machine tokens being accepted, duplicate source changes, plan editing from paired computers, quarterly plan accrual, timestamp and price-card edge cases, Muse tokens counting twice, and Windows repainting a caption over the frame.
+- Per-user installer with in-app updates that verify size, checksum and signature, only after you click.
+- Added a CSRF and DNS-rebinding guard, bounded expensive hub reads, a rotating log and retention pruning.
+- Fixed invalid or revoked machine tokens being accepted, duplicate source changes, plan editing from paired computers, quarterly plan accrual, timestamp and price-card edge cases, and Muse tokens counting twice.
 
 ## [0.5.3] - 2026-10-28
 
@@ -247,14 +227,11 @@ This project is licensed under Apache-2.0.
 
 ## [0.5.0] - 2026-10-26
 
-- Added a real installer bundling the service (no Python, git or PowerShell needed), installing per user, starting at sign-in with a tray switch, and checking GitHub Releases for signed updates.
-- A new variable moves the database, settings and logs together; each data root gets its own process lock.
-- macOS and Linux support: `.dmg` for Apple Silicon, an AppImage and a `.deb`, tested on all three.
-- Releases build on GitHub Actions from version tags with provenance attestations, checksums and a signed update manifest; they stay drafts until published by hand.
-- Added Scoop and winget manifests, a Docker image and a Compose file for a hub, a demo mode with made-up usage, and a share button that copies the last seven days as an image.
+- Added a real installer bundling the service (no Python, git or PowerShell needed): per-user, starts at sign-in with a tray switch, and checks GitHub Releases for signed updates. A new variable moves the database, settings and logs together.
+- macOS and Linux support: `.dmg` for Apple Silicon, an AppImage and a `.deb`. Releases build on GitHub Actions from version tags with provenance attestations, checksums and a signed update manifest.
+- Added Scoop and winget manifests, a Docker image and Compose file for a hub, a demo mode, and a share button that copies the last seven days as an image.
 - BURNRATE no longer reuses Claude's sign-in or calls Anthropic's plan-usage endpoint; Claude meters come from cached plan usage, Claude Desktop history or Traycer.
-- A tool's own cost estimate no longer outranks the published card; rate cards can price peak hours; a weekly workflow flags price cards needing attention.
-- The HUD shows a capacity card only for tools in use, and marks a partial day with "≥".
+- A tool's own cost estimate no longer outranks the published card; rate cards can price peak hours.
 - Fixed Grok Build usage counted twice, missing rate cards for GPT-6 Sol, Grok 4.7, Grok 4.7 Fast and DeepSeek Flash, a wrong Claude Sonnet 5.5 cache-hit price, and dropped DeepSeek reasoning tokens.
 - Migration: every database, a hub included, removes stored Grok duplicates once at start-up after a backup.
 
@@ -304,10 +281,9 @@ This project is licensed under Apache-2.0.
 
 ## [0.3.0-beta.13] - 2026-10-19
 
-- Freshness alarm for failed or stale sources, held meters, hub sync failure, stalled collection and hub version mismatch; a watchdog restarts a stalled service (max 3 per hour).
-- Dashboard, Sidecar HUD and setup wizard redesigned as one "Instrument" system with dark and light themes, segmented quota meters with an even-pace tick, new brand mark and provider logos.
-- Faster passes: unchanged OpenCode, ZCode, Grok and Claude Code files are not re-read (Claude from about 20 to 4 seconds); `dashboard.log` rotates at 5 MB.
-- Fixed the dashboard scrolling itself at phone widths and the Traycer source failing every pass.
+- Freshness alarm for failed or stale sources, held meters, hub sync failure and stalled collection; a watchdog restarts a stalled service (max 3 per hour).
+- Dashboard, Sidecar HUD and setup wizard redesigned as one "Instrument" system with dark and light themes, segmented quota meters and provider logos.
+- Faster passes: unchanged OpenCode, ZCode, Grok and Claude Code files are not re-read; `dashboard.log` rotates at 5 MB. Fixed the Traycer source failing every pass.
 
 ## [0.3.0-beta.9] - 2026-10-14
 
