@@ -365,8 +365,9 @@ def resolve_pricing_gaps(connection, pricing: PricingEngine, *, tracked: bool = 
     Contract of the tracked sweep: it covers every product writer and ordinary DML by natural key
     (``raw_id`` for events, ``model_key`` for summaries), including REPLACE and conflicting UPDATEs.
     It does not cover a direct write that assigns the hidden ``rowid`` of either table (that could
-    displace a row without any trigger running); no product code does, and a static test keeps it so.
-    Dead ids in ``unpriced_pending`` after an implicit REPLACE or a rekey are storage only: the next
+    displace a row without any trigger running); no product code does, and a best-effort static test (not a SQL parser) watches for it.
+    The displaced row's DELETE trigger does not run on a REPLACE (other triggers do). Dead ids in
+    ``unpriced_pending`` after an implicit REPLACE or a rekey are storage only: the next successful
     tracked sweep clears them.
 
     A price is not resolution. A gap event is cleared only after its raw_id has been staged into

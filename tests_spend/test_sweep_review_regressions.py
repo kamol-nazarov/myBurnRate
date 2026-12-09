@@ -562,20 +562,73 @@ def test_a_direct_promotion_call_pins_the_engine_it_is_given(tmp_path, monkeypat
         assert state[0] == common._promotion_digest(_engine_expanded())  # and certified under it
 
 
+import re as _re
+
+_GAP_TABLE = r'(?:main\.)?["`\[]?pricing_gap(?:_events|s)["`\]]?'
+_ROWID_NAME = r'["`\[]?(?:rowid|_rowid_|oid)["`\]]?'
+_GAP_INSERT = _re.compile(
+    rf"(?:INSERT\s+(?:OR\s+\w+\s+)?|REPLACE\s+)INTO\s+{_GAP_TABLE}\s*\(([^)]*)\)", _re.IGNORECASE | _re.DOTALL
+)
+_GAP_UPDATE = _re.compile(
+    rf"UPDATE\s+(?:OR\s+\w+\s+)?{_GAP_TABLE}\s+SET\b(.*?)(?:\bWHERE\b|;|\"\"\"|'''|$)",
+    _re.IGNORECASE | _re.DOTALL,
+)
+
+
+def _assigns_a_hidden_rowid(source: str) -> bool:
+    """Best-effort static check, not a SQL parser: does ``source`` hold an INSERT / REPLACE INTO / UPDATE
+    of pricing_gap_events or pricing_gaps that names the hidden rowid (rowid, _rowid_, oid; any case,
+    quoted or not, in any column position)? Dynamically built SQL is out of its reach."""
+    for match in _GAP_INSERT.finditer(source):
+        if _re.search(rf"(?:^|,)\s*{_ROWID_NAME}\s*(?:,|$)", match.group(1), _re.IGNORECASE):
+            return True
+    for match in _GAP_UPDATE.finditer(source):
+        if _re.search(rf"(?:^|[\s,]){_ROWID_NAME}\s*=", match.group(1), _re.IGNORECASE):
+            return True
+    return False
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO pricing_gap_events(rowid, raw_id, model_key) VALUES(?,?,?)",
+        "INSERT OR REPLACE INTO pricing_gap_events(raw_id, rowid, model_key) VALUES(?,?,?)",
+        "REPLACE INTO pricing_gap_events(rowid, raw_id) VALUES(?, ?)",
+        "INSERT INTO \"pricing_gaps\" (model_key, _rowid_) VALUES(?, ?)",
+        "INSERT INTO main.pricing_gaps (OID, model_key) VALUES(?, ?)",
+        "UPDATE pricing_gaps SET rowid=? WHERE model_key=?",
+        "UPDATE pricing_gap_events SET model_key=?, _rowid_ = ? WHERE raw_id=?",
+        "UPDATE OR REPLACE pricing_gap_events SET oid=5 WHERE raw_id='x'",
+        'UPDATE pricing_gaps SET "rowid" = ? WHERE 1',
+        "UPDATE [pricing_gaps] SET [rowid]=?",
+    ],
+)
+def test_the_rowid_guard_catches_every_ordinary_spelling(statement):
+    assert _assigns_a_hidden_rowid(f'conn.execute("""{statement}""")')
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO pricing_gap_events(raw_id, model_key, source, occurred_at) VALUES(?,?,?,?)",
+        "INSERT OR IGNORE INTO pricing_gap_events(raw_id,model_key,source,occurred_at) VALUES(?,?,?,?)",
+        "UPDATE pricing_gaps SET occurrences=?, sample_raw_id=? WHERE model_key=?",
+        "DELETE FROM pricing_gap_events WHERE rowid=?",
+        "SELECT rowid FROM pricing_gaps",
+        "INSERT INTO other_table(rowid, a) VALUES(?, ?)",
+    ],
+)
+def test_the_rowid_guard_leaves_ordinary_writes_alone(statement):
+    assert not _assigns_a_hidden_rowid(f'conn.execute("""{statement}""")')
+
+
 def test_no_product_code_assigns_the_hidden_rowid_of_the_tracked_gap_tables():
     """R1: the incremental gap sweep covers writes by natural key (raw_id / model_key), which is every
     product writer. A write that assigns a rowid could displace a row without any trigger running."""
-    import re
-
     root = Path(__file__).resolve().parents[1] / "spend_app"
-    pattern = re.compile(
-        r"(INSERT\s+(?:OR\s+\w+\s+)?INTO\s+pricing_gap(?:_events|s)\s*\(\s*rowid|"
-        r"UPDATE\s+(?:OR\s+\w+\s+)?pricing_gap(?:_events|s)\s+SET[^;]*\browid\s*=)",
-        re.IGNORECASE,
-    )
     hits = [
-        f"{path.relative_to(root)}"
+        str(path.relative_to(root))
         for path in root.rglob("*.py")
-        if pattern.search(path.read_text(encoding="utf-8", errors="ignore"))
+        if _assigns_a_hidden_rowid(path.read_text(encoding="utf-8", errors="ignore"))
     ]
     assert hits == [], f"product code writes a hidden rowid of a tracked table: {hits}"
