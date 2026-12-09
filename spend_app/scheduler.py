@@ -456,7 +456,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     # so they stay off the first pass after a start: the earliest is the second pass. When the
     # last one is older than the interval (it is stored, so frequent restarts do not forget it)
     # it runs then, and on the interval after that.
-    prune_clock = PruneClock()
+    prune_clock: PruneClock | None = None
 
     local_ingest_interval = {
         "seconds": settings.local_ingest_interval_seconds,
@@ -466,7 +466,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     }
 
     def local_ingest_jobs() -> None:
-        nonlocal last_maintenance_mono, in_process_passes
+        nonlocal last_maintenance_mono, in_process_passes, prune_clock
         if scheduler.collection_stopping.is_set():
             return
         # Collection is not gated on viewers: an unwatched machine keeps its
@@ -530,6 +530,8 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
             db_lifecycle.start_background_check(settings.database_path, _probe_database_corrupt)
         now_mono = time.monotonic()
         try:
+            if prune_clock is None:
+                prune_clock = PruneClock()
             prune_clock.after_pass(settings.database_path, now_mono)
         except Exception as exc:
             errors.append(exc)

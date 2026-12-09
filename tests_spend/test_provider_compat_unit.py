@@ -135,6 +135,12 @@ class FakeEventDB:
         if sql.startswith("SELECT value FROM app_meta"):
             value = self.meta.get(params[0])
             return SimpleNamespace(fetchone=lambda: (value,) if value is not None else None)
+        if sql.startswith("PRAGMA"):
+            return SimpleNamespace(fetchone=lambda: None)
+        if sql.startswith("SELECT 1 FROM") and "INDEXED BY" in sql:
+            # The Traycer-history probe: the literal source is 'traycer_local', the one parameter the tool.
+            found = any(row["source"] == "traycer_local" and row["tool_key"] == params[0] for row in self.events.values())
+            return SimpleNamespace(fetchone=lambda: (1,) if found else None)
         if sql.startswith("SELECT 1 FROM"):
             found = any(row["source"] == params[0] and row["tool_key"] == params[1] for row in self.events.values())
             return SimpleNamespace(fetchone=lambda: (1,) if found else None)
