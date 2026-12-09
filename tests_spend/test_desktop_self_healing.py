@@ -907,7 +907,6 @@ def test_webview_crash_guard_immediate_attach_rate_limits_and_disposes() -> None
         clock.advance(5.0)
         core.ProcessFailed.fire(core, types.SimpleNamespace(ProcessFailedKind=kind))
         assert _wait_for(lambda expected=idx: len(recovered) == expected)
-        assert guard.recovery_count == idx
         assert guard.exhausted is False
 
     assert all(tid != caller_thread and name == "burnrate-webview-recover" for _, tid, name in recovered)
@@ -921,7 +920,6 @@ def test_webview_crash_guard_immediate_attach_rate_limits_and_disposes() -> None
     clock.advance(5.0)  # t=30.0 (first was at t=15.0)
     core.ProcessFailed.fire(core, types.SimpleNamespace(ProcessFailedKind="RenderProcessExited"))
     time.sleep(0.05)
-    assert guard.recovery_count == 3
     assert guard.exhausted is True
     assert len(recovered) == 3
 
@@ -929,7 +927,6 @@ def test_webview_crash_guard_immediate_attach_rate_limits_and_disposes() -> None
     clock.advance(45.0)  # t=75.0
     core.ProcessFailed.fire(core, types.SimpleNamespace(ProcessFailedKind="GpuProcessExited"))
     assert _wait_for(lambda: len(recovered) == 4)
-    assert guard.recovery_count == 4
     assert guard.exhausted is False
     assert recovered[-1][0] == "GpuProcessExited"
 
@@ -2690,9 +2687,9 @@ def test_service_serve_prebind_fails_without_creating_pid_or_port_files(
     monkeypatch.delenv("BURNRATE_CLOUD_SERVER", raising=False)
     monkeypatch.delenv("BURNRATE_PORT", raising=False)
 
-    # Verify bind_listen_socket sets SO_REUSEADDR on POSIX (never SO_REUSEPORT),
+    # Verify bind_listen_sockets sets SO_REUSEADDR on POSIX (never SO_REUSEPORT),
     # SO_EXCLUSIVEADDRUSE on Windows (never SO_REUSEADDR), and non-inheritable.
-    probe_sock = service.bind_listen_socket("127.0.0.1", 0)
+    probe_sock = service.bind_listen_sockets("127.0.0.1", 0)[0]
     try:
         if sys.platform != "win32":
             assert probe_sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) != 0

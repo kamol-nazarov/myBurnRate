@@ -929,12 +929,14 @@ def test_traycer_wait_timeouts_report_error_and_trigger_failure_backoff_in_poll_
             assert "timed out" in grok_payload["detail"].lower()
             assert "did not expose" not in grok_payload["detail"].lower()
 
-            # 3. _claude_limits_via_traycer also catches wait_same TimeoutError and reports error/timeout
-            claude_payload = limits._claude_limits_via_traycer()
-            assert claude_payload["status"] == "error"
-            assert claude_payload.get("timedOut") is True
-            assert "timed out" in claude_payload["detail"].lower()
-            assert "did not expose" not in claude_payload["detail"].lower()
+            # 3. _claude_quota_collector also catches wait_same TimeoutError and reports failed timeout samples
+            with limits._CACHE_LOCK:
+                limits._CACHE.pop("claude_quota_poll", None)
+            claude_samples = quotas._claude_quota_collector()
+            assert claude_samples
+            assert all(sample.unit == "unavailable" and sample.failed for sample in claude_samples)
+            assert all(sample.reason and "timed out" in sample.reason.lower() for sample in claude_samples)
+            assert all("did not expose" not in (sample.reason or "").lower() for sample in claude_samples)
 
             # 4. poll_quotas with real _grok_quota_collector & _claude_quota_collector triggers failure backoff!
             with limits._CACHE_LOCK:

@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from spend_app.cloud.email_sender import MemoryEmailSender
+from tests_spend.memory_email_sender import MemoryEmailSender
 from tests_spend.test_cloud_auth_hardening import (
     HEADERS,
     OTHER_PASSWORD,

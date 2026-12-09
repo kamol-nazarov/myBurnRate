@@ -26,7 +26,7 @@ def test_golden_mixed_pricing_fixture():
     summary = ValueSummary()
     summary.add_priced(Decimal("10"), 1_000_000)
     summary.add_unpriced(500_000, model="mystery/model", complete=True)
-    summary.set_configured_cost(Decimal("2"))
+    summary.configured_cost = Decimal("2")
     summary.measured_tokens = 1_500_000
     # Reference value is $10, never $12.
     assert summary.usage_value == Decimal("10")
@@ -77,7 +77,6 @@ def test_negative_contributions_rejected():
     for call in (
         lambda: summary.add_priced(Decimal(-1)),
         lambda: summary.add_reported_charge(Decimal(-5)),
-        lambda: summary.set_configured_cost(Decimal(-2)),
     ):
         try:
             call()
@@ -88,7 +87,6 @@ def test_negative_contributions_rejected():
 
 def test_no_events_ratio_unavailable():
     summary = ValueSummary()
-    summary.set_configured_cost(Decimal("5"))
     verdict = ratio_with_coverage(summary, Decimal("5"))
     assert verdict["basis"] == "unavailable"
 

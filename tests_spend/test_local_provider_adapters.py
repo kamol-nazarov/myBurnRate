@@ -11,7 +11,7 @@ from spend_app.adapters.local_common import (
     sqlite_read_only,
 )
 from spend_app.adapters.opencode_local import ingest as ingest_opencode
-from spend_app.adapters.opencode_local import parse_database as parse_opencode
+from spend_app.adapters.opencode_local import plan_rows as plan_opencode_rows, read_session_snapshots as read_opencode_snapshots
 from spend_app.adapters.traycer_local import ingest as ingest_traycer
 from spend_app.adapters.traycer_local import parse_database as parse_traycer
 from spend_app.aggregate import aggregate_entity, aggregate_summary
@@ -106,7 +106,7 @@ def test_opencode_excludes_traycer_openrouter_mirror(tmp_path: Path) -> None:
     connection.commit()
     connection.close()
 
-    rows = parse_opencode(database)
+    rows = plan_opencode_rows(read_opencode_snapshots(database), {})[0]
     assert [row.session_id for row in rows] == ["direct"]
     assert rows[0].model_key == "opencode:glm-5.3-flash"
 
@@ -429,7 +429,7 @@ def test_opencode_omitted_reasoning_stays_null(tmp_path: Path) -> None:
     )
     connection.commit()
     connection.close()
-    rows = parse_opencode(database)
+    rows = plan_opencode_rows(read_opencode_snapshots(database), {})[0]
     assert len(rows) == 1
     assert rows[0].reasoning_tokens is None
     assert rows[0].project == "ExampleProject"
@@ -443,7 +443,7 @@ def test_opencode_tolerates_missing_session_table(tmp_path: Path) -> None:
     connection.commit()
     connection.close()
     with pytest.raises(sqlite3.OperationalError, match="no such table"):
-        parse_opencode(database)
+        plan_opencode_rows(read_opencode_snapshots(database), {})[0]
 
 
 def test_opencode_fixture_skips_mirrors_and_is_idempotent(tmp_path: Path) -> None:
@@ -456,7 +456,7 @@ def test_opencode_fixture_skips_mirrors_and_is_idempotent(tmp_path: Path) -> Non
     assert expected_direct
     assert expected_mirrors
 
-    parsed = parse_opencode(source)
+    parsed = plan_opencode_rows(read_opencode_snapshots(source), {})[0]
     assert {row.session_id for row in parsed} == {session["id"] for session in expected_direct}
     assert all(row.model_key == "opencode:glm-5.3-flash" for row in parsed)
     assert all(row.tool_key == "opencode" for row in parsed)
@@ -465,7 +465,7 @@ def test_opencode_fixture_skips_mirrors_and_is_idempotent(tmp_path: Path) -> Non
     assert sample.input_tokens == 11_059 + 10_496
     assert sample.cached_input_tokens == 10_496
     first_ids = [row.raw_id for row in parsed]
-    assert first_ids == [row.raw_id for row in parse_opencode(source)]
+    assert first_ids == [row.raw_id for row in plan_opencode_rows(read_opencode_snapshots(source), {})[0]]
 
     first = ingest_opencode(database_path=spend, pricing=pricing, source_database=source)
     second = ingest_opencode(database_path=spend, pricing=pricing, source_database=source)

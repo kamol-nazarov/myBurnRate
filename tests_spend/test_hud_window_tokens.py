@@ -20,7 +20,6 @@ from spend_app.hud_data import (
     _window_start,
     lane_usage_pace,
     live_snapshot,
-    local_usage_machine,
     recorded_usage,
 )
 from spend_app.native_usage import usage_report
@@ -222,17 +221,11 @@ def test_a_spoke_counts_its_own_rows_under_the_hub_machine_id(tmp_path):
         event(connection, "m:shop-computer-3cd4:theirs", "claude-code", "claude-opus-5-5",
               NOW - timedelta(hours=1), fresh=900)
     pricing = PricingEngine.load(settings.pricing_path)
-    assert local_usage_machine(settings, "mydesktop-ed05") == "local"
-    assert local_usage_machine(settings, "shop-computer-3cd4") == "shop-computer-3cd4"
-    assert local_usage_machine(settings, "all") == "all"
-    own = recorded_usage(settings, pricing, now=NOW, machine=local_usage_machine(settings, "mydesktop-ed05"))
+    # A spoke's own rows are stored unprefixed, so they belong to "local".
+    own = recorded_usage(settings, pricing, now=NOW, machine="local")
     other = recorded_usage(settings, pricing, now=NOW, machine="shop-computer-3cd4")
     assert own["navigation"]["todayTokens"] == 100
     assert other["navigation"]["todayTokens"] == 900
-    with connect(settings.database_path) as connection:
-        state = {"role": "hub", "account": {"machineId": "mydesktop-ed05"}}
-        write_setup_state(connection, state)
-    assert local_usage_machine(settings, "mydesktop-ed05") == "mydesktop-ed05"
 
 
 def test_window_starts_follow_each_window_length():

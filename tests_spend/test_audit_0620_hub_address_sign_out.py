@@ -26,7 +26,7 @@ from spend_app import aggregate, auth_throttle, sync
 from spend_app.api import create_app
 from spend_app.cloud.app import create_cloud_app
 from spend_app.cloud.auth_store import CloudAuthStore
-from spend_app.cloud.email_sender import MemoryEmailSender
+from tests_spend.memory_email_sender import MemoryEmailSender
 from spend_app.cloud.tenant import TenantManager
 from spend_app.connection_secrets import (
     clear_spoke_credentials,

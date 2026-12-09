@@ -715,6 +715,23 @@ def _terminate_verified_pid(pid: int, timeout: float = 10.0, *, proc=None) -> bo
     return _wait_exit(kill_wait)
 
 
+def _mapped_service_error(response, data, path: str, token: str) -> DesktopError:
+    """The error a failed response from the local service maps to."""
+    mapped = map_http_error(
+        response.status_code,
+        data,
+        headers=getattr(response, "headers", None),
+        endpoint_path=path,
+        has_machine_token=token.startswith(("br_m_", "br_cm_")),
+        local_service=True,
+    )
+    return DesktopError(
+        format_error(mapped.code, retry_after=mapped.retry_after),
+        response.status_code,
+        code=mapped.code,
+    )
+
+
 class NativeClient:
     def __init__(self, settings: Settings, port=17331, *, allow_port_fallback: bool = False):
         if type(port) is not int or not 1 <= port <= 65535:
@@ -771,12 +788,18 @@ class NativeClient:
                     )
                 return cached
 
-            if real_http:
-                if not self._pid_file_allows_bearer(target_port):
-                    raise DesktopError(
-                        "Local BURNRATE service identity could not be verified.",
-                        code="APP-901",
-                    )
+            # A stand-in client is only probed for BURNRATE when the ownership files exist.
+            bearer_allowed = (
+                self._pid_file_allows_bearer(target_port)
+                if real_http
+                else self._allow_bearer_for_port(target_port)
+            )
+            if not bearer_allowed:
+                raise DesktopError(
+                    "Local BURNRATE service identity could not be verified.",
+                    code="APP-901",
+                )
+            if real_http or self._has_ownership_files():
                 unauth = self._unauthenticated_burnrate_check(
                     client, target_port, check_protocol=False
                 )
@@ -791,27 +814,6 @@ class NativeClient:
                         "Local BURNRATE service identity could not be verified.",
                         code="APP-901",
                     )
-            else:
-                if not self._allow_bearer_for_port(target_port):
-                    raise DesktopError(
-                        "Local BURNRATE service identity could not be verified.",
-                        code="APP-901",
-                    )
-                if self._has_ownership_files():
-                    unauth = self._unauthenticated_burnrate_check(
-                        client, target_port, check_protocol=False
-                    )
-                    if unauth is None:
-                        raise DesktopError(
-                            format_error("APP-901"),
-                            503,
-                            code="APP-901",
-                        )
-                    if not unauth:
-                        raise DesktopError(
-                            "Local BURNRATE service identity could not be verified.",
-                            code="APP-901",
-                        )
 
             path = "/api/auth/bootstrap"
             bootstrap = client.post(
@@ -824,19 +826,7 @@ class NativeClient:
                     data = bootstrap.json()
                 except ValueError:
                     data = None
-                mapped = map_http_error(
-                    bootstrap.status_code,
-                    data,
-                    headers=getattr(bootstrap, "headers", None),
-                    endpoint_path=path,
-                    has_machine_token=token.startswith(("br_m_", "br_cm_")),
-                    local_service=True,
-                )
-                raise DesktopError(
-                    format_error(mapped.code, retry_after=mapped.retry_after),
-                    bootstrap.status_code,
-                    code=mapped.code,
-                )
+                raise _mapped_service_error(bootstrap, data, path, token)
             session_token = extract_cookie(bootstrap)
             if not session_token:
                 raise DesktopError(
@@ -914,19 +904,7 @@ class NativeClient:
                 except ValueError:
                     data = None
                 if not response.is_success:
-                    mapped = map_http_error(
-                        response.status_code,
-                        data,
-                        headers=getattr(response, "headers", None),
-                        endpoint_path=path,
-                        has_machine_token=token.startswith(("br_m_", "br_cm_")),
-                        local_service=True,
-                    )
-                    raise DesktopError(
-                        format_error(mapped.code, retry_after=mapped.retry_after),
-                        response.status_code,
-                        code=mapped.code,
-                    )
+                    raise _mapped_service_error(response, data, path, token)
                 if not isinstance(data, dict):
                     raise DesktopError(
                         format_error("APP-901"),

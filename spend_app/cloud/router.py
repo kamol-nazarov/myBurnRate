@@ -26,6 +26,7 @@ from spend_app.cloud.auth_store import (
 from spend_app.cloud.email_sender import (
     EmailDeliveryError,
     EmailSender,
+    OutboundEmail,
     account_deleted_receipt,
     email_change_verification_email,
     email_changed_alert,
@@ -163,6 +164,10 @@ async def _parse_cloud_json(request: Request, *, max_bytes: int = _MAX_AUTH_BODY
     return data
 
 
+def _no_store(content: object, status_code: int = 200) -> JSONResponse:
+    return JSONResponse(content, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
 def _cloud_error_response(exc: CloudAuthError) -> JSONResponse:
     payload = error_payload(exc.code, retry_after=exc.retry_after, include_message=True)
     payload["error"]["detail"] = exc.message
@@ -170,6 +175,15 @@ def _cloud_error_response(exc: CloudAuthError) -> JSONResponse:
     if exc.retry_after:
         headers["Retry-After"] = str(exc.retry_after)
     return JSONResponse(payload, status_code=exc.status_code, headers=headers)
+
+
+def _too_many_attempts(wait: int) -> JSONResponse:
+    return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+
+
+def _failed_attempt_response(exc: CloudAuthError, wait: int) -> JSONResponse:
+    """The 429 once this failed attempt has locked its throttle (``wait`` > 0), else the failure itself."""
+    return _too_many_attempts(wait) if wait else _cloud_error_response(exc)
 
 
 def cloud_auth_router(
@@ -209,11 +223,21 @@ def cloud_auth_router(
             )
         return principal
 
+    async def _send_email(message: OutboundEmail, failure_warning: str | None) -> bool:
+        """Send ``message``; on a delivery failure log ``failure_warning`` (if any) and return False."""
+        try:
+            await run_in_threadpool(email_sender.send, message)
+        except EmailDeliveryError:
+            if failure_warning:
+                LOGGER.warning(failure_warning)
+            return False
+        return True
+
     @router.post("/api/cloud/register")
     async def register_start(request: Request):
         ip = resolve_client_ip(request)
         if wait := register_ip_throttle.retry_after(ip):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
         try:
             body = await _parse_cloud_json(request)
         except CloudAuthError as exc:
@@ -224,7 +248,7 @@ def cloud_auth_router(
         clean_email = normalize_email(raw_email)
         if clean_email is not None:
             if wait := register_email_throttle.retry_after(clean_email):
-                return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+                return _too_many_attempts(wait)
             register_email_throttle.fail(clean_email)
         register_ip_throttle.fail(ip)
 
@@ -241,25 +265,22 @@ def cloud_auth_router(
 
         assert clean_email is not None
         if state == "pending" and code is not None:
-            try:
-                await run_in_threadpool(email_sender.send, verification_email(clean_email, code))
-            except EmailDeliveryError:
-                LOGGER.warning("Resend delivery failed during registration start")
+            if not await _send_email(
+                verification_email(clean_email, code), "Resend delivery failed during registration start"
+            ):
                 return error_response("CLOUD-503", status_code=503, include_message=True)
         elif state == "existing":
-            try:
-                await run_in_threadpool(email_sender.send, existing_account_signup_alert(clean_email))
-            except EmailDeliveryError:
-                LOGGER.warning("Resend alert failed for existing account signup attempt")
+            await _send_email(
+                existing_account_signup_alert(clean_email), "Resend alert failed for existing account signup attempt"
+            )
 
-        return JSONResponse(
+        return _no_store(
             {
                 "ok": True,
                 "verificationRequired": True,
                 "message": "Check your email for a 6-digit verification code.",
             },
-            status_code=202,
-            headers={"Cache-Control": "no-store"},
+            202,
         )
 
     @router.post("/api/cloud/register/verify")
@@ -274,7 +295,7 @@ def cloud_auth_router(
         clean_email = normalize_email(raw_email) or raw_email.strip().lower()
         tkey = f"{ip}|{clean_email}"
         if wait := otp_throttle.retry_after(tkey):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
 
         code = str(body.get("code") or "")
         computer_name = str(body.get("computerName") or "Connected Computer")
@@ -293,10 +314,8 @@ def cloud_auth_router(
                 now=now_fn(),
             )
         except CloudAuthError as exc:
-            wait = otp_throttle.fail(tkey)
-            if wait:
-                return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
-            return _cloud_error_response(exc)
+            # Any failure counts here, whatever its status.
+            return _failed_attempt_response(exc, otp_throttle.fail(tkey))
 
         otp_throttle.succeed(tkey)
         return await _finalize_cloud_auth(verified, body, provision=True)
@@ -306,7 +325,7 @@ def cloud_auth_router(
         ip = resolve_client_ip(request)
         address = _address_bucket(ip)
         if wait := login_address_throttle.retry_after(address):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
         try:
             body = await _parse_cloud_json(request)
         except CloudAuthError as exc:
@@ -316,7 +335,7 @@ def cloud_auth_router(
         clean_email = normalize_email(raw_email) or raw_email.strip().lower()
         tkey = f"{ip}|{clean_email}"
         if wait := login_throttle.retry_after(tkey):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
         login_address_throttle.fail(address)
 
         password = str(body.get("password") or "")
@@ -336,11 +355,9 @@ def cloud_auth_router(
                 now=now_fn(),
             )
         except CloudAuthError as exc:
-            if exc.status_code == 401:
-                wait = login_throttle.fail(tkey)
-                if wait:
-                    return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
-            return _cloud_error_response(exc)
+            # Only a 401 (wrong credentials) counts here.
+            wait = login_throttle.fail(tkey) if exc.status_code == 401 else 0
+            return _failed_attempt_response(exc, wait)
 
         login_throttle.succeed(tkey)
         return await _finalize_cloud_auth(logged, body, provision=False, ensure_exists=True)
@@ -362,13 +379,13 @@ def cloud_auth_router(
             client_ip=ip,
             now=now_fn(),
         )
-        return JSONResponse({"ok": True, **data}, headers={"Cache-Control": "no-store"})
+        return _no_store({"ok": True, **data})
 
     @router.post("/api/cloud/pair")
     async def redeem_pairing_code(request: Request):
         ip = resolve_client_ip(request)
         if wait := pair_throttle.retry_after(ip):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
         try:
             body = await _parse_cloud_json(request)
         except CloudAuthError as exc:
@@ -390,11 +407,9 @@ def cloud_auth_router(
                 now=now_fn(),
             )
         except CloudAuthError as exc:
-            if exc.status_code == 401:
-                wait = pair_throttle.fail(ip)
-                if wait:
-                    return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
-            return _cloud_error_response(exc)
+            # Only a 401 (bad or expired code) counts here.
+            wait = pair_throttle.fail(ip) if exc.status_code == 401 else 0
+            return _failed_attempt_response(exc, wait)
 
         pair_throttle.succeed(ip)
         return await _finalize_cloud_auth(paired, body, provision=False, extra={"paired": True})
@@ -431,13 +446,9 @@ def cloud_auth_router(
                 body.get("subscriptionHistory"),
             )
         except PlanError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=422, headers={"Cache-Control": "no-store"})
+            return _no_store({"error": str(exc)}, 422)
 
-        return JSONResponse(
-            {"ok": True, **(extra or {}), **auth_result, "subscriptionHistory": sub_history},
-            status_code=200,
-            headers={"Cache-Control": "no-store"},
-        )
+        return _no_store({"ok": True, **(extra or {}), **auth_result, "subscriptionHistory": sub_history})
 
     @router.post("/api/cloud/password-reset/request")
     async def password_reset_request(request: Request):
@@ -452,12 +463,12 @@ def cloud_auth_router(
         clean_email = email_key or raw_email.strip().lower()
         tkey = f"{ip}|{clean_email}"
         if wait := reset_throttle.retry_after(tkey):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
         if email_key is not None:
             # No new code while confirmations for this email are locked: it could not be used.
             wait = max(reset_request_caps.retry_after(email_key), reset_failure_caps.retry_after(email_key))
             if wait:
-                return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+                return _too_many_attempts(wait)
             reset_request_caps.hit(email_key)
         reset_throttle.fail(tkey)
 
@@ -468,19 +479,17 @@ def cloud_auth_router(
             now=now_fn(),
         )
         if uid is not None and code is not None and normalize_email(raw_email):
-            try:
-                await run_in_threadpool(email_sender.send, password_reset_email(clean_email, code))
-            except EmailDeliveryError:
-                LOGGER.warning("Resend delivery failed for password reset request")
+            if not await _send_email(
+                password_reset_email(clean_email, code), "Resend delivery failed for password reset request"
+            ):
                 return error_response("CLOUD-503", status_code=503, include_message=True)
 
-        return JSONResponse(
+        return _no_store(
             {
                 "ok": True,
                 "message": "If an account exists for that email, a 6-digit reset code has been sent.",
             },
-            status_code=202,
-            headers={"Cache-Control": "no-store"},
+            202,
         )
 
     @router.post("/api/cloud/password-reset/confirm")
@@ -496,9 +505,9 @@ def cloud_auth_router(
         clean_email = email_key or raw_email.strip().lower()
         tkey = f"{ip}|{clean_email}"
         if wait := otp_throttle.retry_after(tkey):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
         if email_key is not None and (wait := reset_failure_caps.retry_after(email_key)):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
 
         code = str(body.get("code") or "")
         new_password = str(body.get("newPassword") or "")
@@ -515,14 +524,13 @@ def cloud_auth_router(
                 now=now_fn(),
             )
         except CloudAuthError as exc:
+            wait = 0
             if exc.status_code == 401:
                 wait = otp_throttle.fail(tkey)
                 if email_key is not None:
                     # Counted per email and never cleared by a new code or a later success.
                     wait = max(wait, reset_failure_caps.hit(email_key))
-                if wait:
-                    return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
-            return _cloud_error_response(exc)
+            return _failed_attempt_response(exc, wait)
 
         otp_throttle.succeed(tkey)
         reset_uid = result.pop("userId", None)
@@ -532,15 +540,12 @@ def cloud_auth_router(
                 await run_in_threadpool(_mark_all_tenant_machines_revoked, db_path)
             except FileNotFoundError:
                 pass
-        try:
-            await run_in_threadpool(
-                email_sender.send,
-                password_changed_alert(result["email"], disconnected_devices=disconnect_devices),
-            )
-        except EmailDeliveryError:
-            LOGGER.warning("Password changed alert email failed")
+        await _send_email(
+            password_changed_alert(result["email"], disconnected_devices=disconnect_devices),
+            "Password changed alert email failed",
+        )
 
-        return JSONResponse(result, status_code=200, headers={"Cache-Control": "no-store"})
+        return _no_store(result)
 
     @router.post("/api/cloud/password/change")
     async def password_change(request: Request):
@@ -565,15 +570,12 @@ def cloud_auth_router(
         except CloudAuthError as exc:
             return _cloud_error_response(exc)
 
-        try:
-            await run_in_threadpool(
-                email_sender.send,
-                password_changed_alert(result["email"], disconnected_devices=False),
-            )
-        except EmailDeliveryError:
-            LOGGER.warning("Password changed alert email failed")
+        await _send_email(
+            password_changed_alert(result["email"], disconnected_devices=False),
+            "Password changed alert email failed",
+        )
 
-        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        return _no_store({"ok": True})
 
     @router.post("/api/cloud/email-change/request")
     async def email_change_request(request: Request):
@@ -597,18 +599,12 @@ def cloud_auth_router(
         except CloudAuthError as exc:
             return _cloud_error_response(exc)
 
-        try:
-            await run_in_threadpool(
-                email_sender.send,
-                email_change_verification_email(target_email, code),
-            )
-        except EmailDeliveryError:
+        if not await _send_email(email_change_verification_email(target_email, code), None):
             return error_response("CLOUD-503", status_code=503, include_message=True)
 
-        return JSONResponse(
+        return _no_store(
             {"ok": True, "targetEmail": target_email, "message": "Check your new email for a 6-digit code."},
-            status_code=202,
-            headers={"Cache-Control": "no-store"},
+            202,
         )
 
     @router.post("/api/cloud/email-change/confirm")
@@ -633,15 +629,11 @@ def cloud_auth_router(
             return _cloud_error_response(exc)
 
         for recipient in (old_email, new_email):
-            try:
-                await run_in_threadpool(
-                    email_sender.send,
-                    email_changed_alert(recipient, new_email=new_email),
-                )
-            except EmailDeliveryError:
-                LOGGER.warning("Email change alert delivery failed")
+            await _send_email(
+                email_changed_alert(recipient, new_email=new_email), "Email change alert delivery failed"
+            )
 
-        return JSONResponse({"ok": True, "email": new_email}, headers={"Cache-Control": "no-store"})
+        return _no_store({"ok": True, "email": new_email})
 
     @router.post("/api/cloud/account/delete")
     async def delete_account(request: Request):
@@ -669,12 +661,9 @@ def cloud_auth_router(
             return _cloud_error_response(exc)
 
         await run_in_threadpool(tenant_manager.delete_user_storage, principal.user_id)
-        try:
-            await run_in_threadpool(email_sender.send, account_deleted_receipt(email))
-        except EmailDeliveryError:
-            LOGGER.warning("Account deletion receipt email failed")
+        await _send_email(account_deleted_receipt(email), "Account deletion receipt email failed")
 
-        return JSONResponse({"ok": True, "deleted": True}, headers={"Cache-Control": "no-store"})
+        return _no_store({"ok": True, "deleted": True})
 
     @router.get("/api/cloud/me")
     async def cloud_me(request: Request):
@@ -687,15 +676,14 @@ def cloud_auth_router(
         if profile is None:
             return error_response("AUTH-107", status_code=401, include_message=True)
         db_bytes = await run_in_threadpool(tenant_manager.db_size_bytes, principal.user_id)
-        return JSONResponse(
+        return _no_store(
             {
                 **profile,
                 "dbBytes": db_bytes,
                 "passwordAuthenticated": principal.password_authenticated,
                 "currentSessionId": principal.session_id,
                 "currentMachineId": principal.machine_id,
-            },
-            headers={"Cache-Control": "no-store"},
+            }
         )
 
     return router

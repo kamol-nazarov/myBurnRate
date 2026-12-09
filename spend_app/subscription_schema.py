@@ -89,13 +89,14 @@ def upgrade_database(path: Path, initialize_base):
                 ).fetchone()[0] == len(LOCAL_USAGE_HISTORY_INDEXES)
                 expected_perf_indexes = (
                     *TRAYCER_SOURCE_INDEXES,
+                    "idx_unpriced_usage_session",
                     "idx_quotas_polled_at",
                     "idx_quotas_lane_polled",
                     "idx_ingest_runs_source_status_finished",
                 )
                 inspected_traycer_indexes_ready = source.execute(
                     "SELECT COUNT(*) FROM sqlite_master "
-                    "WHERE type='index' AND name IN (?,?,?,?,?)",
+                    f"WHERE type='index' AND name IN ({','.join('?' for _ in expected_perf_indexes)})",
                     expected_perf_indexes,
                 ).fetchone()[0] == len(expected_perf_indexes)
                 inspected_current = (
