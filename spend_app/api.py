@@ -27,6 +27,7 @@ from spend_app.native_launch import evaluate as evaluate_native_binary
 from spend_app.native_launch import locked_binary
 
 
+from spend_app import db_lifecycle
 from spend_app.db_lifecycle import DatabaseRepairingError, halted as _database_halted
 from spend_app.db import UserFacingError  # re-exported
 GZIP_MINIMUM_SIZE = 1024
@@ -376,6 +377,15 @@ def create_app(
                         pass
                 finally:
                     resource_stack.close()
+                    # uvicorn re-raises the signal that stopped it once this returns, and the
+                    # default action ends the process without running atexit: leave the
+                    # database (and record the clean shutdown) here, while connections are closed.
+                    try:
+                        await _run_daemon_with_timeout(
+                            partial(db_lifecycle.end, settings.database_path), timeout=6.0
+                        )
+                    except Exception:  # noqa: BLE001 - never let this block the shutdown
+                        pass
 
     app = FastAPI(title="BURNRATE", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.history_demand = history_demand

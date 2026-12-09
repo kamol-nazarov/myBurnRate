@@ -603,7 +603,7 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _start_tracker(root: Path) -> tuple[subprocess.Popen, int]:
+def _start_tracker(root: Path, *, console_signals: bool = False) -> tuple[subprocess.Popen, int]:
     """Start a tracker on its own data root; returns the launcher and the serving process id."""
     port = _free_port()
     env = {
@@ -626,7 +626,11 @@ def _start_tracker(root: Path) -> tuple[subprocess.Popen, int]:
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        creationflags=(
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)  # shares our console, so Ctrl+Break reaches it
+            if console_signals
+            else getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        ),
     )
     import urllib.request
 
@@ -665,6 +669,26 @@ def test_a_graceful_stop_request_ends_the_tracker_with_a_clean_record(tmp_path):
         proc.wait(timeout=5)
         assert (root / "spend.db.lifecycle" / "clean.json").is_file()
         assert list((root / "spend.db.lifecycle").glob("*.lease")) == []
+    finally:
+        _stop(proc, pid)
+
+
+def test_a_stop_signal_also_leaves_a_clean_record(tmp_path):
+    """Ctrl+Break (Windows) / SIGTERM: uvicorn re-raises it after shutdown, which skips atexit."""
+    import signal
+
+    root = tmp_path / "data"
+    proc, pid = _start_tracker(root, console_signals=True)
+    try:
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        proc.wait(timeout=30)
+        deadline = time.monotonic() + 10
+        while db_lifecycle.process_stamp(pid) is not None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert (root / "spend.db.lifecycle" / "clean.json").is_file()
     finally:
         _stop(proc, pid)
 
