@@ -22,14 +22,17 @@ from spend_app.pricing import PricingEngine
 from spend_app.providers import (
     ProviderSpec,
     REGISTRY,
-    ingest_muse_local,
     ingest_anthropic_admin,
     ingest_antigravity_local,
     ingest_claude_local,
     ingest_codex_local,
+    ingest_copilot_local,
     ingest_grok_local,
+    ingest_minimax_local,
+    ingest_muse_local,
     ingest_opencode_local,
     ingest_openai_admin,
+    ingest_qoder_local,
     ingest_traycer_local,
     ingest_zcode_local,
     iter_admin_ingest,
@@ -53,7 +56,12 @@ _ = (
 )
 
 
-_ = (ingest_muse_local,)
+_ = (
+    ingest_copilot_local,
+    ingest_minimax_local,
+    ingest_muse_local,
+    ingest_qoder_local,
+)
 
 _SOURCE_TO_QUOTA_PROVIDER: dict[str, str] = {
     "codex_local": "codex",

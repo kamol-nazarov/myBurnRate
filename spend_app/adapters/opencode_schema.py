@@ -14,15 +14,17 @@ from spend_app.adapters.common import UsageRow, stable_id
 from spend_app.adapters.local_common import count, parse_millis, positive_cost, project_name
 from spend_app.opencode_providers import GO_PROVIDER, tool_key_for_provider
 
-PARSER_VERSION = "opencode-message-providers-v2"
+PARSER_VERSION = "opencode-message-providers-v3"
 # OpenCode Go is its own subscription (not the Z.AI plan the "opencode" tool
 # stands for). It bills reasoning on top of the reported output tokens: the
 # recorded cost reproduces exactly from published rates only that way.
 # Providers whose reasoning tokens OpenCode stores apart from output and bills
-# on top of it. For the DeepSeek API, OpenCode's recorded cost reproduces from
-# DeepSeek's published rates only with reasoning added (every step with
-# reasoning on 2026-10-26).
-SEPARATE_REASONING_PROVIDERS = frozenset({GO_PROVIDER, "deepseek"})
+# on top of it:
+# - opencode-go & deepseek: verified against recorded per-step costs.
+# - openrouter: verified against recorded session_message costs for
+#   qwen/qwen4-35b-a3b, xiaomi/mimo-v2.6-flash, deepseek/deepseek-v4.1-flash-1017,
+#   and z-ai/glm-5.3-flash where OpenRouter bills output + reasoning together.
+SEPARATE_REASONING_PROVIDERS = frozenset({GO_PROVIDER, "deepseek", "openrouter"})
 LEGACY_COLUMNS = frozenset(("id", "project_id", "directory", "path", "model", "cost", "tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "time_updated"))
 
 
@@ -48,7 +50,7 @@ def recognize(columns):
 
 def schema_columns(connection):
     return {name: {row[1] for row in connection.execute(f'PRAGMA table_info("{name}")')}
-            for name in ("session_message", "message", "session")}
+            for name in ("session_message", "message", "session", "session_v2")}
 
 
 @dataclass(frozen=True)
@@ -61,7 +63,7 @@ class Message:
     started_at: object = None
 
 
-def parse_message(data, *, row_id=None, session_id=None, role=None, format="json", updated_at=None):
+def parse_message(data, *, row_id=None, session_id=None, role=None, format="json", updated_at=None, fallback_project=None):
     if isinstance(data, str):
         try:
             data = json.loads(data)
@@ -104,7 +106,7 @@ def parse_message(data, *, row_id=None, session_id=None, role=None, format="json
         output += reasoning
     unknown = max(0, (total or 0) - fresh - read - write - output) if not complete else 0
     path = data.get("path")
-    project = project_name(path["root"]) if isinstance(path, dict) and isinstance(path.get("root"), str) else None
+    project = project_name(path["root"]) if isinstance(path, dict) and isinstance(path.get("root"), str) else fallback_project
     tool = tool_key_for_provider(provider)
     model_namespace = GO_PROVIDER if go else "opencode"
     row = UsageRow(source="opencode_local", tool_key=tool, model_key=model_namespace + ":" + model_id.strip().lower(), occurred_at=when,
@@ -165,12 +167,65 @@ def read_session_watermarks(connection, columns):
     return watermarks, total_rows, force_full
 
 
+def _read_session_projects(connection, columns, session_ids=None) -> dict[str, str]:
+    """Load session_id -> project name from session_v2 and session (including subagents)."""
+    raw_meta: dict[str, tuple[str | None, str | None]] = {}
+    for table in ("session", "session_v2"):
+        cols = set(columns.get(table, ()))
+        if "id" not in cols:
+            continue
+        dir_expr = '"directory"' if "directory" in cols else "NULL"
+        path_expr = '"path"' if "path" in cols else "NULL"
+        parent_expr = '"parent_id"' if "parent_id" in cols else "NULL"
+        if dir_expr == "NULL" and path_expr == "NULL":
+            continue
+        try:
+            for sid, directory, path_val, parent_id in connection.execute(
+                f'SELECT "id", {dir_expr}, {path_expr}, {parent_expr} FROM "{table}"'
+            ):
+                if not isinstance(sid, str) or not sid:
+                    continue
+                chosen_path = (
+                    directory
+                    if isinstance(directory, str) and directory.strip()
+                    else (path_val if isinstance(path_val, str) and path_val.strip() else None)
+                )
+                parent = parent_id if isinstance(parent_id, str) and parent_id.strip() else None
+                if table == "session_v2" or sid not in raw_meta:
+                    raw_meta[sid] = (chosen_path, parent)
+        except sqlite3.Error:
+            continue
+
+    if not raw_meta:
+        return {}
+
+    target_ids = session_ids if session_ids is not None else raw_meta.keys()
+    projects: dict[str, str] = {}
+    for sid in target_ids:
+        cur = sid
+        visited: set[str] = set()
+        while cur and cur not in visited and len(visited) < 16:
+            visited.add(cur)
+            entry = raw_meta.get(cur)
+            if entry is None:
+                break
+            path_str, parent_id = entry
+            if path_str:
+                name = project_name(path_str)
+                if name:
+                    projects[sid] = name
+                    break
+            cur = parent_id
+    return projects
+
+
 def read_messages(connection, columns, limit=None, session_ids=None):
     formats = recognize(columns)
     messages, malformed = [], 0
     session_list = sorted(set(session_ids)) if session_ids is not None else None
     if session_list is not None and not session_list:
         return messages, malformed
+    session_projects = _read_session_projects(connection, columns, session_list)
     for format in formats:
         if format == "cumulative":
             continue
@@ -178,7 +233,7 @@ def read_messages(connection, columns, limit=None, session_ids=None):
         role = ('"type"' if "type" in columns[table] else '"role"') if format == "v2" else "NULL"
         # Project only usage metadata, never prompts, message parts or source text.
         projection = "CASE WHEN json_valid(data) THEN json_object(" + ",".join(
-            "'" + field + "',json_extract(data,'$." + field + "')" for field in ("id", "sessionID", "role", "modelID", "providerID", "model", "tokens", "time", "cost")) + ") ELSE NULL END"
+            "'" + field + "',json_extract(data,'$." + field + "')" for field in ("id", "sessionID", "role", "modelID", "providerID", "model", "tokens", "time", "cost", "path")) + ") ELSE NULL END"
         updated = "time_updated" if "time_updated" in columns[table] else "NULL"
         base_sql = f'SELECT id,session_id,{role},{updated},{projection} FROM "{table}"'
         if session_list is not None:
@@ -196,7 +251,15 @@ def read_messages(connection, columns, limit=None, session_ids=None):
                 sql += " LIMIT ?"
                 params = (*params, limit)
             for row_id, session, role_value, updated_at, payload in connection.execute(sql, params):
-                message = parse_message(payload, row_id=row_id, session_id=session, role=role_value, format=format, updated_at=updated_at)
+                message = parse_message(
+                    payload,
+                    row_id=row_id,
+                    session_id=session,
+                    role=role_value,
+                    format=format,
+                    updated_at=updated_at,
+                    fallback_project=session_projects.get(session),
+                )
                 if message:
                     messages.append(message)
                 elif payload is None:

@@ -85,6 +85,27 @@
       "reason": null
     },
     {
+      "source": "copilot_local",
+      "sourceLabel": "GitHub Copilot CLI",
+      "toolKeys": [
+        "copilot"
+      ],
+      "associationKey": "copilot",
+      "relevant": true,
+      "configuredState": "configured",
+      "status": "never",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "freshness": {
+        "state": "unknown",
+        "ageSeconds": null,
+        "asOf": "2026-09-09T04:00:00Z"
+      },
+      "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is derived; pricing limitations are separate from collection failure.",
+      "eventsWritten": 0,
+      "reason": null
+    },
+    {
       "source": "deepseek",
       "sourceLabel": "DeepSeek balance",
       "toolKeys": [],
@@ -123,6 +144,27 @@
       "coverage": "Current attempt was partial; historical capture is unverified. Source usage capability is derived; pricing limitations are separate from collection failure.",
       "eventsWritten": 1,
       "reason": "Some model pricing is unavailable; measured usage remains available."
+    },
+    {
+      "source": "minimax_local",
+      "sourceLabel": "MiniMax Agent",
+      "toolKeys": [
+        "minimax"
+      ],
+      "associationKey": "minimax",
+      "relevant": true,
+      "configuredState": "configured",
+      "status": "never",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "freshness": {
+        "state": "unknown",
+        "ageSeconds": null,
+        "asOf": "2026-09-09T04:00:00Z"
+      },
+      "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is derived; pricing limitations are separate from collection failure.",
+      "eventsWritten": 0,
+      "reason": null
     },
     {
       "source": "muse_local",
@@ -204,6 +246,27 @@
         "asOf": "2026-09-09T04:00:00Z"
       },
       "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is unavailable; pricing limitations are separate from collection failure.",
+      "eventsWritten": 0,
+      "reason": null
+    },
+    {
+      "source": "qoder_local",
+      "sourceLabel": "Qoder",
+      "toolKeys": [
+        "qoder"
+      ],
+      "associationKey": "qoder",
+      "relevant": true,
+      "configuredState": "configured",
+      "status": "never",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "freshness": {
+        "state": "unknown",
+        "ageSeconds": null,
+        "asOf": "2026-09-09T04:00:00Z"
+      },
+      "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is derived; pricing limitations are separate from collection failure.",
       "eventsWritten": 0,
       "reason": null
     },
@@ -339,6 +402,20 @@
       "documentation": "https://github.com/kamol-nazarov/myBurnRate/blob/main/docs/providers.md"
     },
     {
+      "source": "copilot_local",
+      "path": "~/.copilot/session-state",
+      "state": "not_checked",
+      "lastAttempt": null,
+      "lastSuccess": null,
+      "freshnessSeconds": null,
+      "measurements": [],
+      "reason": null,
+      "nextAction": "Complete a supported turn and recheck.",
+      "pricingMissing": [],
+      "experimental": true,
+      "documentation": "https://github.com/kamol-nazarov/myBurnRate/blob/main/docs/providers.md"
+    },
+    {
       "source": "deepseek",
       "path": null,
       "state": "not_checked",
@@ -367,6 +444,20 @@
       "pricingMissing": [
         "synthetic-model"
       ],
+      "experimental": true,
+      "documentation": "https://github.com/kamol-nazarov/myBurnRate/blob/main/docs/providers.md"
+    },
+    {
+      "source": "minimax_local",
+      "path": "~/.minimax/v2/sqlite/runtime-state.sqlite",
+      "state": "not_checked",
+      "lastAttempt": null,
+      "lastSuccess": null,
+      "freshnessSeconds": null,
+      "measurements": [],
+      "reason": null,
+      "nextAction": "Complete a supported turn and recheck.",
+      "pricingMissing": [],
       "experimental": true,
       "documentation": "https://github.com/kamol-nazarov/myBurnRate/blob/main/docs/providers.md"
     },
@@ -424,6 +515,20 @@
       "nextAction": "Complete a supported turn and recheck.",
       "pricingMissing": [],
       "experimental": false,
+      "documentation": "https://github.com/kamol-nazarov/myBurnRate/blob/main/docs/providers.md"
+    },
+    {
+      "source": "qoder_local",
+      "path": "~/.qoder/projects",
+      "state": "not_checked",
+      "lastAttempt": null,
+      "lastSuccess": null,
+      "freshnessSeconds": null,
+      "measurements": [],
+      "reason": null,
+      "nextAction": "Complete a supported turn and recheck.",
+      "pricingMissing": [],
+      "experimental": true,
       "documentation": "https://github.com/kamol-nazarov/myBurnRate/blob/main/docs/providers.md"
     },
     {
@@ -513,6 +618,6 @@
   },
   "queryCounts": [
     3,
-    49
+    61
   ]
 }

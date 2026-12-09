@@ -7,9 +7,9 @@ myBurnRate never invents a dollar amount. Every figure is billed-exact, a publis
 One rule produces every token count and API-equivalent dollar figure (HUD, hero total, burn rate, share card, analytics):
 
 1. **Unit = one model request.** Claude Code and Codex record one request each; OpenCode a step; Grok Build per-call lines in `unified.jsonl` and completed turns in `updates.jsonl` (covered calls fold into the turn; incomplete turns keep their calls).
-2. **Tokens = fresh input + cache reads + cache writes + output.** Reasoning counts once, inside output: Claude, Codex and Grok already include it; OpenCode Go and DeepSeek report it separately, so it is added. Cache reads and 1-hour cache writes are subsets, never added twice.
+2. **Tokens = fresh input + cache reads + cache writes + output.** Reasoning counts once, inside output: Claude, Codex, Grok, Antigravity and Copilot CLI already include it; OpenCode Go, DeepSeek API and OpenRouter in OpenCode report it separately, so it is added. Cache reads and 1-hour cache writes are subsets, never added twice.
 3. **Value = published API list price effective when the request ran,** with every modifier telemetry supports: long-context tiers per request (OpenAI > 272K, xAI ≥ 200K, Meta Muse Ember > 200K, Claude Haiku 5.5 > 100K), 5-minute vs. 1-hour cache-write rates, and weekday UTC peak hours (DeepSeek V4.1 Flash and V4 Pro: 01:00–04:00 and 06:00–10:00 UTC, Mon–Fri).
-4. **An authoritative provider charge wins over the card:** OpenRouter's billed cost via Traycer, OpenAI/Anthropic admin cost reports, and Grok Build's `costUsdTicks` (1 USD = `10^10` ticks, summed per call before turn aggregation).
+4. **An authoritative provider charge wins over the card:** OpenRouter's billed cost via Traycer, OpenAI/Anthropic admin cost reports, Grok Build's `costUsdTicks` (1 USD = `10^10` ticks, summed per call before turn aggregation), and GitHub Copilot CLI's embedded `copilotUsage.totalNanoAiu` (1 USD = `10^11` nano-AIU). Qoder credit-only proxied calls (`qmodel_latest` → Qwen4 Max, `mmodel_latest` → MiniMax M4, `xmodel` → MiMo-V2.6-Pro) have zero token counts and value `original_credits` at Qoder's published credit-pack list rate (`$20 / 1,500 credits = $0.013333.../credit`) as a derived (`≈`) list-value equivalent while keeping `billable` / discounted `credits` distinct from list value.
 5. **A tool's own estimate never outranks a card.** OpenCode's per-step `cost` omits peak hours and is used only when no card exists and token telemetry is complete.
 6. **Missing components are never zero.** Incomplete observations keep measured tokens while value stays unavailable (an unknown cache split is never billed as fresh input). If other events in the window have reliable values the subtotal is a known floor (`≥`); if none do it is `—`. A genuine measured zero stays `$0`.
 7. **Revaluation and boundaries.** Adding a dated card revalues earlier unpriced events automatically. A request belongs to its completion instant; "Today" starts at local midnight (`SPEND_TIMEZONE`); rolling windows use elapsed UTC seconds.
@@ -54,12 +54,13 @@ Each file under `pricing/` declares `provider`, `exactness` and effective-dated 
 | `openai.yaml` | exact | Codex Desktop, OpenAI Admin |
 | `anthropic.yaml` | exact | Claude Code, Anthropic Admin |
 | `openai-auto-review.yaml`, `openai-daybreak.yaml` | derived *(owner-asserted)* | Codex IDs without a published price page |
+| `copilot.yaml` | derived | GitHub Copilot CLI metered rates (e.g. `copilot:mai-code-2-flash`); embedded `totalNanoAiu` takes precedence |
 | `deepseek.yaml` | derived | DeepSeek API (weekday UTC `peak_hours_utc` 2× on V4.1 Flash / V4 Pro) |
-| `google.yaml` | derived | Antigravity Gemini equivalents (`ai.google.dev`) |
+| `google.yaml` | derived | Antigravity IDE & T3 ACP Gemini equivalents (`ai.google.dev`) |
 | `inception.yaml` | derived | Inception Mercury |
-| `meta.yaml` | derived | Muse Code (`dev.meta.ai`, > 200K tier) |
+| `meta.yaml` | derived | Muse Code (`dev.meta.ai`, Ember 1.0 > 200K tier & Ember 1.1 flat list rate) |
 | `opencode-go.yaml` | derived | OpenCode Go & Go Plus (incl. DeepSeek peak hours) |
-| `openrouter.yaml` | derived | OpenRouter models; promo rows close on `effective_to` |
+| `openrouter.yaml` | derived | OpenRouter, MiniMax Agent, and Qoder model list rates (`qwen4-35b-a3b`, `minimax-m4`, etc.); promo rows close on `effective_to` |
 | `xai.yaml` | derived | SuperGrok / Grok Build at xAI API rates |
 | `zai.yaml` | derived | OpenCode / ZCode Z.AI Coding Plan (credits ≠ invoice USD) |
 | `cursor.yaml` | derived | Legacy backup compatibility only |

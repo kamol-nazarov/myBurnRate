@@ -9,6 +9,21 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.23] - 2026-12-09
+
+### Added
+
+- **T3 Code Antigravity ACP ingestion (`spend_app/adapters/antigravity_local.py`):** discovers and reads `~/.t3/userdata/providers/antigravity/<account_hash>/antigravity-acp/conversations/*.db` read-only (`gen_metadata` protobuf blobs paired with `steps.metadata` timestamps, `trajectory_metadata_blob` workspace URIs, and read-only `statev2.sqlite` fallback). Uses non-colliding `antigravity-acp:` event identities so T3 ACP usage never collides with Antigravity IDE logs and still collects when the Antigravity desktop IDE is closed.
+- **GitHub Copilot CLI adapter (`spend_app/adapters/copilot_local.py`):** ingests per-call `session.usage_record` events from `~/.copilot/session-state/<session_uuid>/events.jsonl` (ignoring `session.shutdown` summaries to prevent double-counting), preserving exact `totalNanoAiu` metered USD (`totalNanoAiu / 1e11`) with `tokenDetails` and rate-card fallback.
+- **Qoder CLI / Desktop adapter (`spend_app/adapters/qoder_local.py`):** ingests `~/.qoder/projects/<encoded-cwd>/<session_uuid>.jsonl`, deduplicating repeated streaming entries by `(sessionId, request_id)` / `message.id`, mapping Qoder aliases (`qmodel_latest`, `mmodel_latest`, `xmodel`), and supporting both token-bearing rows and Qoder-proxied zero-token credit-bearing rows valued at Qoder's published credit-pack rate (`$20 / 1,500 credits`), while preserving `billable` vs `original_credits` list-value provenance.
+- **MiniMax Agent adapter (`spend_app/adapters/minimax_local.py`):** reads `~/.minimax/v2/sqlite/runtime-state.sqlite` read-only (`local_runtime_token_usage` joined with `local_runtime_sessions`) for per-call MiniMax Agent token telemetry and project attribution.
+- **New official model pricing cards and cross-harness aliases (`pricing/meta.yaml`, `pricing/openrouter.yaml`, `pricing/copilot.yaml`):** added `muse:muse-ember-1.1`, `openrouter:qwen/qwen4-35b-a3b`, `openrouter:minimax/minimax-m4` (with `minimax:` and `qoder:` aliases), and `copilot:mai-code-2-flash`, plus Qoder/MiniMax aliases for `qwen4-max`, `mimo-v2.6-pro`, and `minimax-m3.1-flash`.
+- **UI & catalog integration:** added brand badges, light/dark color tokens, filters, diagnostics, onboarding, and freshness support for GitHub Copilot, Qoder, and MiniMax Agent (`spend_app/ui/`, rebuilt `spend_app/wealthfront_ui.html`).
+
+### Fixed
+
+- **OpenCode v2 (`session_v2` / `session_message`), `~/.opencode-go-2`, and OpenRouter reasoning tokens (`spend_app/adapters/opencode_schema.py`):** joins `session_v2` (including subagent `parent_id` chains) on databases with or without a legacy `session` table so every default OpenCode and `~/.opencode-go-2` session and subagent receives project attribution; adds `"openrouter"` to `SEPARATE_REASONING_PROVIDERS` so OpenRouter runs include separately stored reasoning tokens in billed output rather than undercounting reasoning spend.
+
 ## [0.6.22] - 2026-12-09
 
 ### Changed

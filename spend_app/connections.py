@@ -291,6 +291,12 @@ def _default_folder_info(spec, settings) -> tuple[bool, Path, str]:
         root = Path.home() / ".zcode"
         exists = _safe_is_file(db_path) or _safe_is_dir(root)
         return exists, root, str(db_path)
+    if key == "minimax_local":
+        from spend_app.providers import default_minimax_database
+        db_path = default_minimax_database()
+        root = Path.home() / ".minimax"
+        exists = _safe_is_file(db_path) or _safe_is_dir(root)
+        return exists, root, str(db_path)
     if key == "grok_local":
         root = default_grok_root()
         return _safe_is_dir(root), root, str(root)

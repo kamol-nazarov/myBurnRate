@@ -249,6 +249,12 @@ def _no_real_opencode_profiles(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_t3_antigravity_acp(monkeypatch):
+    """Real T3 Antigravity ACP DBs in the developer's home must not leak into hermetic tests."""
+    monkeypatch.setattr("spend_app.providers.default_t3_antigravity_acp_glob", lambda: "")
+
+
+@pytest.fixture(autouse=True)
 def _no_real_claude_config_dir(monkeypatch):
     """A CLAUDE_CONFIG_DIR inherited from the shell (Traycer sets one) must not point tests at real Claude state."""
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)

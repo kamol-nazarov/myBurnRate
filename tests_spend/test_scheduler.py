@@ -276,6 +276,9 @@ def test_local_ingest_follows_registry_and_keeps_adapter_signatures() -> None:
         "grok_local",
         "antigravity_local",
         "muse_local",
+        "copilot_local",
+        "qoder_local",
+        "minimax_local",
     ]
     assert [spec.key for spec in REGISTRY.admin_ingest()] == [
         "openai_admin",

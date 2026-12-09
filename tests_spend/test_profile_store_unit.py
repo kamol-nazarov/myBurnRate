@@ -161,9 +161,12 @@ def test_default_tool_keys_and_supports_profiles():
         "grok_local": "grok",
         "antigravity_local": "antigravity",
         "muse_local": "muse",
+        "copilot_local": "copilot",
+        "qoder_local": "qoder",
+        "minimax_local": "minimax",
     }
     assert ps.DEFAULT_TOOL_KEYS == expected
-    assert len(ps.DEFAULT_TOOL_KEYS) == 7
+    assert len(ps.DEFAULT_TOOL_KEYS) == 10
 
     for provider in expected:
         assert ps.supports_profiles(provider) is True

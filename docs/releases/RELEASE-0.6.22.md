@@ -1,7 +1,0 @@
-# BURNRATE 0.6.22
-
-- **Collection is faster, most of all on long histories.** Storing 5,000 new events on a 100,000-event history takes about 4.2 seconds instead of 10.3; on a history ten times that size, about 8.7 seconds instead of nearly 10 minutes. A missing index made the Traycer collector scan the whole history on every pass, and the pricing clean-up after each batch now looks only at what changed.
-- **The dashboard answers faster.** On a 1M-event history, the slowest 5% of the dashboard's requests take under a second instead of about two; the HUD usage, navigation and one-day summary requests are 7 to 80 times faster.
-- **Safer recovery from a damaged database.** When the desktop app and the background tracker both found a damaged database at the same moment, both restored it, and the second restore could drop rows the first had already saved. Recovery is now done by one process at a time, and two processes creating a brand-new database at once no longer make one of them refuse to start. BURNRATE keeps a small `.init.lock` file next to its database for this.
-- **Same numbers.** Every change was replayed against the previous release's accounting (counts, exact costs, cache pricing, attribution, hub sync) with no differences.
-- **Simpler inside:** duplicated code removed across sync, the desktop shell, quotas, plans, pricing, the UI and the database layer with no change in behaviour; about 40% fewer words of documentation; and CI checks a pull request in about 5 minutes instead of 9.

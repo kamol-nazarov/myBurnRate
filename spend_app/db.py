@@ -1021,6 +1021,9 @@ def _clear_database_caches(path: Path) -> None:
         ("spend_app.adapters.codex_local", "clear_cache"),
         ("spend_app.adapters.claude_local", "clear_cache"),
         ("spend_app.adapters.muse_local", "clear_cache"),
+        ("spend_app.adapters.copilot_local", "clear_cache"),
+        ("spend_app.adapters.qoder_local", "clear_cache"),
+        ("spend_app.adapters.antigravity_local", "clear_cache"),
     ):
         try:
             getattr(importlib.import_module(mod_name), fn_name)(path)

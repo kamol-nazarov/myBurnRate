@@ -24,6 +24,12 @@ const BRAND_STYLES = {
   "gemini":       { sym: "gemini",      light: ["#eef2ff", "#4f46e5", "1px solid #e0e7ff"], dark: ["#22244a", "#9aa0ff", "1px solid #33366a"] },
   "openrouter":   { sym: "openrouter",  light: ["#f1f0fb", "#4840bb", "1px solid #e2e0f6"], dark: ["#262846", "#aaa6ff", "1px solid #363968"] },
   "deepseek":     { sym: "deepseek",    light: ["#eef2ff", "#4d6bfe", "1px solid #dbe4ff"], dark: ["#1d2750", "#8ea4ff", "1px solid #2e3a70"] },
+  "copilot":      { sym: "copilot",     light: ["#eef2ff", "#1f2328", "1px solid #d4d8e8"], dark: ["#232736", "#e6edf3", "1px solid #383e54"] },
+  "copilot_local":{ sym: "copilot",     light: ["#eef2ff", "#1f2328", "1px solid #d4d8e8"], dark: ["#232736", "#e6edf3", "1px solid #383e54"] },
+  "qoder":        { sym: "qoder",       light: ["#ecfdf5", "#047857", "1px solid #c6f2e2"], dark: ["#132e27", "#6ee7b7", "1px solid #1f4c40"] },
+  "qoder_local":  { sym: "qoder",       light: ["#ecfdf5", "#047857", "1px solid #c6f2e2"], dark: ["#132e27", "#6ee7b7", "1px solid #1f4c40"] },
+  "minimax":      { sym: "minimax",     light: ["#fff1f2", "#be123c", "1px solid #fecdd3"], dark: ["#381724", "#fda4af", "1px solid #572437"] },
+  "minimax_local":{ sym: "minimax",     light: ["#fff1f2", "#be123c", "1px solid #fecdd3"], dark: ["#381724", "#fda4af", "1px solid #572437"] },
   "custom":       { sym: "custom",      light: ["#f1f1f7", "#68677d", "1px solid #e4e4ee"], dark: ["#262833", "#9b9db2", "1px solid #363948"] }
 };
 
@@ -46,6 +52,9 @@ function resolveBrand(rawKey) {
   if (k.includes("traycer")) return BRAND_STYLES["traycer"];
   if (k.includes("gemini")) return BRAND_STYLES["gemini"];
   if (k.includes("openrouter")) return BRAND_STYLES["openrouter"];
+  if (k.includes("copilot")) return BRAND_STYLES["copilot"];
+  if (k.includes("qoder")) return BRAND_STYLES["qoder"];
+  if (k.includes("minimax")) return BRAND_STYLES["minimax"];
   return BRAND_STYLES["custom"];
 }
 

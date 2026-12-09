@@ -15,7 +15,7 @@ services:
   # Refuse to publish ports on empty, wildcard (0.0.0.0 / ::), public, or
   # hostname targets unless BURNRATE_HUB_ALLOW_PUBLIC=1 is explicitly set.
   publish-check:
-    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.22-rc.59@sha256:a1c200d4a9553b43e2f68b1c47b1f6f0d79f26fc77a523f713666ff6a11e2d46}
+    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.23-rc.61@sha256:8fb9f0bdf380e2dac8f5b17040c887d1619268129f35ab0155ec5e2db64cfa1c}
     restart: "no"
     environment:
       BURNRATE_TAILNET_IP: ${BURNRATE_TAILNET_IP:?Set BURNRATE_TAILNET_IP to this machine's Tailscale IP (e.g. 100.x.y.z)}
@@ -23,8 +23,8 @@ services:
     command: ["sh", "-c", "exec python -m spend_app.exposure check-publish \"$BURNRATE_TAILNET_IP\""]
 
   hub:
-    # The v0.6.22 tag promotes this candidate digest to the 0.6.22 image.
-    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.22-rc.59@sha256:a1c200d4a9553b43e2f68b1c47b1f6f0d79f26fc77a523f713666ff6a11e2d46}
+    # The v0.6.23 tag promotes this candidate digest to the 0.6.23 image.
+    image: ${BURNRATE_HUB_IMAGE:-ghcr.io/kamol-nazarov/myburnrate-hub:0.6.23-rc.61@sha256:8fb9f0bdf380e2dac8f5b17040c887d1619268129f35ab0155ec5e2db64cfa1c}
     restart: unless-stopped
     depends_on:
       publish-check:

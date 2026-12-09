@@ -143,7 +143,7 @@ def test_discovery_bounded_catalog_ambiguity_and_no_secret_reads(service):
     codex = next(row for row in result["connections"] if row["source"] == "codex_local")
     assert len(codex["candidates"]) == 2
     assert all(row["kind"] != "api" for row in result["connections"])
-    assert len(result["connections"]) == 7
+    assert len(result["connections"]) == 10
     service.probe.assert_not_called()
     service.inspector.fail = True
     assert all(candidate["state"] == "needs_attention" for row in service.discover()["connections"] for candidate in row["candidates"])

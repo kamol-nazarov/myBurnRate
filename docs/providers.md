@@ -25,7 +25,10 @@ Auto-detect runs only on request, on the computer running myBurnRate, without sc
 | ZCode | `~/.zcode`, `cli/db/db.sqlite`, or `projects` transcripts | Usage, activity, shared Z.AI quota | Usage only |
 | Grok Build *(experimental)* | `~/.grok`, `unified.jsonl`, or session `updates.jsonl` / `signals.json` | Usage, activity, weekly quota | Usage only |
 | Traycer *(experimental)* | `~/.traycer`, `host/epic-state`, or `chat.db` | Usage, activity | Usage only |
-| Antigravity *(experimental)* | Localhost RPC (default) or a manual Tokscale cache (`antigravity-cache/sessions`) | Usage, activity, quota via RPC | Usage only (cache replaces RPC) |
+| Antigravity *(experimental)* | Localhost RPC + T3 Code ACP (`~/.t3/.../antigravity-acp/conversations/*.db`), or manual cache | Usage, activity, quota via RPC; T3 ACP usage even when desktop IDE is closed | Usage only (cache replaces RPC) |
+| GitHub Copilot CLI *(experimental)* | `~/.copilot`, `session-state`, or `events.jsonl` | Per-call usage + metered nano-AIU cost | Usage only |
+| Qoder *(experimental)* | `~/.qoder`, `projects`, or a `.jsonl` file | Token-bearing & credit-only usage (`$20 / 1,500 credits` list rate) | Usage only |
+| MiniMax Agent *(experimental)* | `~/.minimax`, or `v2/sqlite/runtime-state.sqlite` | Per-call token usage (`local_runtime_token_usage`) | Usage only |
 
 A **custom** or disabled binding suppresses the default-profile quota and activity readers, so another profile's readings are never mixed in.
 
@@ -50,12 +53,15 @@ A **custom** or disabled binding suppresses the default-profile quota and activi
 | --- | --- | --- | --- | --- | --- |
 | **Codex Desktop** | Supported | `~\.codex\sessions\**\*.jsonl`, `state_5.sqlite`, `thread_history_1.sqlite` | None | Per-turn tokens exact; spend `exact` when card is `exact` | Weekly `pct` + reset from verified `limit_id=codex` (6 h freshness) |
 | **Claude Code** | Supported (quota experimental) | `~\.claude\projects\**\*.jsonl`; quota from `.claude.json` cache, Claude Desktop `plan-usage-history.json` or Traycer CLI | None | Per-request tokens exact (incl. 5m/1h cache writes); spend `exact` | 5h + weekly `pct` (resets from cache or Traycer; Desktop history has none) |
-| **OpenCode** | Supported | `~\.local\share\opencode\opencode.db` (v1/v2/legacy JSON) | `api.z.ai` (if Z.AI quota on) | Granular tokens; spend `derived` | Shared Z.AI 5h + weekly `credits` |
+| **OpenCode** | Supported | `~\.local\share\opencode\opencode.db` (v1/v2 `session_v2`+`session_message`, legacy JSON) and extra profiles (`~\.opencode-*`) | `api.z.ai` (if Z.AI quota on) | Granular tokens (project from `session_v2`/`session`; OpenRouter/DeepSeek/Go add separate reasoning); spend `derived` | Shared Z.AI 5h + weekly `credits` |
 | **ZCode** | Supported | `~\.zcode\cli\db\db.sqlite` (`model_usage`, `turn_usage`), `.zcode/projects` | Shares Z.AI quota | Per-request tokens exact; spend `derived` | Shared Z.AI 5h + weekly `credits` |
 | **OpenCode Go** | Experimental (default on) | `opencode.db` (`providerID=opencode-go`) + OpenCode credential store (read-only) | `opencode.ai` (`/zen/go/v1/usage`) | Per-message tokens (reasoning added to output); `derived` | 5h + weekly + monthly `pct` + reset (no card without Go plan) |
 | **Muse Code** | Experimental (default on) | Local Muse files + `~/.config/muse/auth.json` | `api.meta.ai` (`/muse-code/key`) | Local tokens; `derived` (`pricing/meta.yaml`) | 5h + weekly `pct` + reset |
 | **Grok Build CLI** | Experimental (default on) | `~\.grok\logs\unified.jsonl`, session `updates.jsonl`, `active_sessions.json` | None (Traycer CLI fallback) | Per-call / completed-turn tokens exact; `costUsdTicks` or `derived` | Weekly `pct` + reset (15 min local freshness) |
-| **Google Antigravity** | Experimental (default on) | `%APPDATA%\Antigravity\logs\main.log` (port + ephemeral CSRF) | `https://127.0.0.1:<port>/` gRPC-Web | Generator tokens exact; `derived` (`pricing/google.yaml`) | Gemini + 3P 5h & weekly `pct` |
+| **Google Antigravity** | Experimental (default on) | `%APPDATA%\Antigravity\logs\main.log` (port + ephemeral CSRF) and T3 Code ACP `~\.t3\userdata\providers\antigravity\*\antigravity-acp\conversations\*.db` | `https://127.0.0.1:<port>/` gRPC-Web (none for T3 ACP SQLite) | Generator tokens exact; `derived` (`pricing/google.yaml`); T3 ACP uses distinct `antigravity-acp:` IDs | Gemini + 3P 5h & weekly `pct` |
+| **GitHub Copilot CLI** | Experimental (default on) | `~\.copilot\session-state\**\events.jsonl` (`session.start` + `session.usage_record`) | None | Per-call tokens exact; metered `totalNanoAiu / 1e11` USD or `derived` (`pricing/copilot.yaml`) | None |
+| **Qoder** | Experimental (default on) | `~\.qoder\projects\**\*.jsonl` (deduplicated by `sessionId` + `request_id`/`message.id`) | None | Direct tokens (`derived` card) or credit-only rows (`original_credits × $20/1,500` derived list value; `billable` tracked separately) | None |
+| **MiniMax Agent** | Experimental (default on) | `~\.minimax\v2\sqlite\runtime-state.sqlite` (`local_runtime_token_usage` + `local_runtime_sessions`) | None | Per-call tokens exact; `derived` (`pricing/openrouter.yaml` MiniMax list rates) | None |
 | **Traycer** | Experimental (default on) | `~\.traycer\host\epic-state\**\chat\chat.db`, `app-assets.db`, optional `traycer.exe` | None (local CLI spawn) | OpenRouter & historical Grok projections only | Activity + fallback Claude/Grok limits |
 | **OpenRouter** | Opt-in official (balance); usage via Traycer | Traycer `chat.db`; balance via Management key | `openrouter.ai` (`/api/v1/credits`) | Tokens via Traycer; provider cost or `derived` | Prepaid USD (`is_payg=1`, no invented cap) + runway |
 | **DeepSeek** | Opt-in official | Connected API key | `api.deepseek.com` (`/user/balance`) | None | Prepaid USD (`is_payg=1`) + runway |
@@ -92,7 +98,10 @@ A **custom** or disabled binding suppresses the default-profile quota and activi
 | Grok Build vs. Traycer Grok | Native `unified.jsonl` wins from the earlier of the log head and the earliest persisted `grok_local` timestamp; older Traycer rows stay, overlapping newer ones are skipped. |
 | Grok calls vs. completed turns | Calls fold into a completed `updates.jsonl` turn only when timing places them inside it and token components reconcile. |
 | OpenCode vs. ZCode quota | One shared Z.AI Coding Plan card (`provider_key=opencode`). |
-| Reasoning tokens | Detail only when the harness already includes them in output; added to output only when reported separately (OpenCode Go, DeepSeek API). |
+| Reasoning tokens | Detail only when the harness already includes them in output (Claude, Codex, Grok, Antigravity, Copilot CLI); added to output only when reported separately (OpenCode Go, DeepSeek API, OpenRouter in OpenCode). |
+| Antigravity IDE vs. T3 ACP | IDE RPC events use `antigravity-local:` IDs; T3 Code Antigravity ACP conversation DBs use distinct `antigravity-acp:` IDs so neither collides with the other. |
+| Copilot CLI usage vs. shutdown | Per-call `session.usage_record` events are ingested immediately by `(sourceSessionId, sequence)`; `session.shutdown` summaries are skipped to prevent double-counting. |
+| Qoder streaming & credits | Repeated assistant frames deduplicate by `(sessionId, request_id)` / `message.id`. Credit-only proxied calls (`qmodel_latest`, `mmodel_latest`, `xmodel`) are accepted without quarantine and valued at `$20 / 1,500 credits` list rate. |
 | Organization admin streams | Combined across computers only when the organization ID matches; kept apart from personal sessions. If a pass does not confirm the organization, buckets go to the one last confirmed for that key, or the pass is retried; a bucket is never stored twice. |
 
 ## Optional Claude status-line snapshot

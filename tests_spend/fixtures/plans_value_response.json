@@ -36,7 +36,7 @@
       "configuredCostUsd": "80",
       "usageValueUsd": "2400",
       "usageValueStatus": "lower_bound",
-      "usageValueLabel": "\u2265 2400",
+      "usageValueLabel": "≥ 2400",
       "usageValueBasis": "known-subtotal",
       "multiple": 30.0,
       "multipleBasis": "lower_bound",
@@ -129,7 +129,7 @@
             }
           ],
           "formula": "Coding plan=80 = 80",
-          "note": "Configured cost is calendar-prorated plan expense over the same interval as usage \u2014 not verified cash."
+          "note": "Configured cost is calendar-prorated plan expense over the same interval as usage — not verified cash."
         },
         "tools": {
           "toolKeys": [
@@ -193,12 +193,12 @@
         },
         "multiple": {
           "label": "Reference-value multiple",
-          "formula": "\u2265 2400 / 80 = \u2265 30\u00d7 (qualified lower bound)",
+          "formula": "≥ 2400 / 80 = ≥ 30× (qualified lower bound)",
           "value": 30.0,
           "basis": "lower_bound",
           "reasonCode": null,
           "reason": "Qualified lower-bound Reference-value multiple: known priced subtotal over complete positive configured group cost",
-          "note": "Compares reference consumption at API rates with configured cost \u2014 not ROI, money saved, productivity, or a cancellation verdict."
+          "note": "Compares reference consumption at API rates with configured cost — not ROI, money saved, productivity, or a cancellation verdict."
         },
         "limits": {
           "pricingVsCollection": "Pricing coverage is about recorded rows; collection evidence is about whether history was captured. Healthy polls do not prove historical completeness.",
@@ -343,6 +343,27 @@
       "reason": "redacted provider failure"
     },
     {
+      "source": "copilot_local",
+      "sourceLabel": "GitHub Copilot CLI",
+      "toolKeys": [
+        "copilot"
+      ],
+      "associationKey": "copilot",
+      "relevant": true,
+      "configuredState": "configured",
+      "status": "never",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "freshness": {
+        "state": "unknown",
+        "ageSeconds": null,
+        "asOf": "2026-09-09T04:00:00Z"
+      },
+      "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is derived; pricing limitations are separate from collection failure.",
+      "eventsWritten": 0,
+      "reason": null
+    },
+    {
       "source": "deepseek",
       "sourceLabel": "DeepSeek balance",
       "toolKeys": [],
@@ -368,6 +389,27 @@
         "grok"
       ],
       "associationKey": "grok",
+      "relevant": true,
+      "configuredState": "configured",
+      "status": "never",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "freshness": {
+        "state": "unknown",
+        "ageSeconds": null,
+        "asOf": "2026-09-09T04:00:00Z"
+      },
+      "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is derived; pricing limitations are separate from collection failure.",
+      "eventsWritten": 0,
+      "reason": null
+    },
+    {
+      "source": "minimax_local",
+      "sourceLabel": "MiniMax Agent",
+      "toolKeys": [
+        "minimax"
+      ],
+      "associationKey": "minimax",
       "relevant": true,
       "configuredState": "configured",
       "status": "never",
@@ -462,6 +504,27 @@
         "asOf": "2026-09-09T04:00:00Z"
       },
       "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is unavailable; pricing limitations are separate from collection failure.",
+      "eventsWritten": 0,
+      "reason": null
+    },
+    {
+      "source": "qoder_local",
+      "sourceLabel": "Qoder",
+      "toolKeys": [
+        "qoder"
+      ],
+      "associationKey": "qoder",
+      "relevant": true,
+      "configuredState": "configured",
+      "status": "never",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "freshness": {
+        "state": "unknown",
+        "ageSeconds": null,
+        "asOf": "2026-09-09T04:00:00Z"
+      },
+      "coverage": "No collection attempt observed; historical capture is unverified. Source usage capability is derived; pricing limitations are separate from collection failure.",
       "eventsWritten": 0,
       "reason": null
     },
