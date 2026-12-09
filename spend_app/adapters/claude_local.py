@@ -31,6 +31,7 @@ import threading
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from spend_app.adapters.common import failed_result, persist_rows, public_error, stable_id
 from spend_app.adapters.event_identity import Observation
@@ -169,13 +170,63 @@ def _build_tail_state(
     }
 
 
+def _stream_jsonl_into(raw_handle, stem: str, health: SourceHealth, tail: dict | None = None) -> SimpleNamespace:
+    from spend_app.adapters.claude_records import reduce_records_into
+
+    observations = dict(tail["observations"]) if tail is not None else {}
+    known_scope = dict(tail["known_scope"]) if tail is not None else {}
+    session = dict(tail["session"]) if tail is not None else {}
+    offset = tail["offset"] if tail is not None else 0
+    line_num = tail["line_number"] if tail is not None else 0
+    prefix_buf = None if tail is not None else bytearray()
+    touched: set[str] | None = set() if tail is not None else None
+    parsed_lines = 0
+    last_ended_nl = True
+    saw_bytes = False
+    for raw_line in raw_handle:
+        saw_bytes = True
+        if prefix_buf is not None and len(prefix_buf) < 4096:
+            prefix_buf.extend(raw_line[: 4096 - len(prefix_buf)])
+        offset += len(raw_line)
+        last_ended_nl = raw_line.endswith(b"\n")
+        line_num += 1
+        record, _ = parse_jsonl_record(
+            raw_line.decode("utf-8", errors="replace"),
+            line_number=line_num,
+            location="claude",
+            health=health,
+        )
+        if record is not None:
+            parsed_lines += 1
+            keys = reduce_records_into(
+                (record,),
+                health,
+                stem,
+                observations=observations,
+                known_scope=known_scope,
+                session=session,
+            )
+            if touched is not None:
+                touched.update(keys)
+    return SimpleNamespace(
+        observations=observations,
+        known_scope=known_scope,
+        session=session,
+        offset=offset,
+        line_num=line_num,
+        parsed_lines=parsed_lines,
+        last_ended_nl=last_ended_nl,
+        saw_bytes=saw_bytes,
+        prefix_buf=prefix_buf,
+        touched=touched,
+    )
+
+
 def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[Observation], int, int, bool, int, dict | None]:
     """Parse a transcript, reading only newly appended bytes when safe.
 
     Returns ``(session, changed_events, total_events, total_unusable, is_partial, raw_usage_lines, next_tail)``.
     """
-    from spend_app.adapters.claude_records import reduce_records_into
-
     # Respect tests that monkeypatch parse_file_with_health, and keep small files
     # on the simple path so we never retain tail state for tiny transcripts.
     if parse_file_with_health is not _DEFAULT_PARSE_FILE_WITH_HEALTH or (
@@ -201,59 +252,28 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                 if hashlib.blake2b(first, digest_size=16).hexdigest() == tail["prefix_hash"]:
                     raw_handle.seek(tail["offset"])
                     delta_health = SourceHealth()
-                    offset = tail["offset"]
-                    line_num = tail["line_number"]
-                    last_ended_nl = True
-                    saw_bytes = False
-                    observations = dict(tail["observations"])
-                    known_scope = dict(tail["known_scope"])
-                    session = dict(tail["session"])
-                    touched: set[str] = set()
-                    delta_parsed_lines = 0
-                    for raw_line in raw_handle:
-                        saw_bytes = True
-                        offset += len(raw_line)
-                        last_ended_nl = raw_line.endswith(b"\n")
-                        line_num += 1
-                        record, _ = parse_jsonl_record(
-                            raw_line.decode("utf-8", errors="replace"),
-                            line_number=line_num,
-                            location="claude",
-                            health=delta_health,
-                        )
-                        if record is not None:
-                            delta_parsed_lines += 1
-                            touched.update(
-                                reduce_records_into(
-                                    (record,),
-                                    delta_health,
-                                    path.stem,
-                                    observations=observations,
-                                    known_scope=known_scope,
-                                    session=session,
-                                )
-                            )
-                    if saw_bytes and last_ended_nl:
-                        delta_health.parsed = delta_parsed_lines
-                        changed_events = [observations[k] for k in touched]
+                    stream = _stream_jsonl_into(raw_handle, path.stem, delta_health, tail)
+                    if stream.saw_bytes and stream.last_ended_nl:
+                        delta_health.parsed = stream.parsed_lines
+                        changed_events = [stream.observations[k] for k in stream.touched]
                         latest_time = tail["latest_time"]
                         for ev in changed_events:
                             if latest_time is None or ev.occurred_at > latest_time:
                                 latest_time = ev.occurred_at
                         total_unusable = tail["unusable"] + delta_health.quarantined + delta_health.skipped
                         total_partial = tail["partial"] or delta_health.partial
-                        total_parsed_lines = tail["parsed_lines"] + delta_parsed_lines
+                        total_parsed_lines = tail["parsed_lines"] + stream.parsed_lines
                         retired_events = int(tail.get("retired_events", 0))
-                        total_events = retired_events + len(observations)
+                        total_events = retired_events + len(stream.observations)
                         next_tail = _build_tail_state(
                             ino=ino,
                             ctime_ns=ctime_ns,
-                            offset=offset,
+                            offset=stream.offset,
                             prefix_hash=tail["prefix_hash"],
-                            line_number=line_num,
-                            session=session,
-                            observations=observations,
-                            known_scope=known_scope,
+                            line_number=stream.line_num,
+                            session=stream.session,
+                            observations=stream.observations,
+                            known_scope=stream.known_scope,
                             unusable=total_unusable,
                             partial=total_partial,
                             parsed_lines=total_parsed_lines,
@@ -261,12 +281,12 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                             retired_events=retired_events,
                         )
                         return (
-                            session,
+                            stream.session,
                             changed_events,
                             total_events,
                             total_unusable,
                             total_partial,
-                            delta_parsed_lines,
+                            stream.parsed_lines,
                             next_tail,
                         )
         except OSError:
@@ -277,60 +297,31 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
     # Full parse path: stream one JSONL record at a time into the reducer so
     # 100–600 MB transcripts never accumulate full prompt/tool dicts in RAM.
     health = SourceHealth()
-    observations: dict = {}
-    known_scope: dict = {}
-    session: dict = {}
-    prefix_buf = bytearray()
-    offset = 0
-    line_num = 0
-    parsed_lines = 0
-    last_ended_nl = True
     with open_binary_read_only(path) as raw_handle:
-        for raw_line in raw_handle:
-            if len(prefix_buf) < 4096:
-                prefix_buf.extend(raw_line[: 4096 - len(prefix_buf)])
-            offset += len(raw_line)
-            last_ended_nl = raw_line.endswith(b"\n")
-            line_num += 1
-            record, _ = parse_jsonl_record(
-                raw_line.decode("utf-8", errors="replace"),
-                line_number=line_num,
-                location="claude",
-                health=health,
-            )
-            if record is not None:
-                parsed_lines += 1
-                reduce_records_into(
-                    (record,),
-                    health,
-                    path.stem,
-                    observations=observations,
-                    known_scope=known_scope,
-                    session=session,
-                )
-    health.parsed = parsed_lines
-    events = list(observations.values())
+        stream = _stream_jsonl_into(raw_handle, path.stem, health)
+    health.parsed = stream.parsed_lines
+    events = list(stream.observations.values())
     unusable = health.quarantined + health.skipped
     latest_time = max((ev.occurred_at for ev in events), default=None)
     next_tail = (
         _build_tail_state(
             ino=ino,
             ctime_ns=ctime_ns,
-            offset=offset,
-            prefix_hash=hashlib.blake2b(bytes(prefix_buf), digest_size=16).hexdigest(),
-            line_number=line_num,
-            session=session,
-            observations=observations,
-            known_scope=known_scope,
+            offset=stream.offset,
+            prefix_hash=hashlib.blake2b(bytes(stream.prefix_buf), digest_size=16).hexdigest(),
+            line_number=stream.line_num,
+            session=stream.session,
+            observations=stream.observations,
+            known_scope=stream.known_scope,
             unusable=unusable,
             partial=health.partial,
-            parsed_lines=parsed_lines,
+            parsed_lines=stream.parsed_lines,
             latest_time=latest_time,
         )
-        if offset >= _TAIL_MIN_BYTES and last_ended_nl
+        if stream.offset >= _TAIL_MIN_BYTES and stream.last_ended_nl
         else None
     )
-    return session, events, len(events), unusable, health.partial, parsed_lines, next_tail
+    return stream.session, events, len(events), unusable, health.partial, stream.parsed_lines, next_tail
 
 
 def ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -> dict:
