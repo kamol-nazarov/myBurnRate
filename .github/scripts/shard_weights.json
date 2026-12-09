@@ -179,7 +179,7 @@
   "tests_spend/test_staleness_fixes.py": 2.25,
   "tests_spend/test_stream_polling.py": 0.12,
   "tests_spend/test_subscriptions.py": 4.42,
-  "tests_spend/test_sweep_review_regressions.py": 4.0,
+  "tests_spend/test_sweep_review_regressions.py": 8.0,
   "tests_spend/test_sync_backoff.py": 22.24,
   "tests_spend/test_sync_hub_restore.py": 52.64,
   "tests_spend/test_sync_privacy.py": 1.76,

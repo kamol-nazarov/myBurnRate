@@ -333,3 +333,203 @@ def test_recreating_the_last_objects_in_order_is_still_a_lost_continuity(pair):
     pair.persist(label="the sweep must not trust the recreated triggers")
     with closing(sqlite3.connect(pair.inc)) as connection:
         assert connection.execute("SELECT count(*) FROM pricing_gap_events").fetchone()[0] == 0
+
+
+# ---- second review (A1-A5) -------------------------------------------------------------------
+
+
+def _complete_unpriced(raw_id, model, when, **kwargs):
+    return _unpriced_event(raw_id, model_key=model, occurred_at=when, telemetry_complete=True, **kwargs)
+
+
+def test_a_pricing_engine_replaced_mid_pass_is_not_certified_under_the_old_digest(tmp_path):
+    """A1: the engine is pinned for the whole persist, so a swap after the digest cannot make it lie."""
+    from spend_app.pricing import PricingEngine
+
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    live = _engine_expanded()  # covers model-newcard
+    common.persist_rows(database_path=path, pricing=live, source="grok_local", usage_rows=[])  # valid state
+    with db.connect(path) as connection:
+        db.upsert_unpriced_event(
+            connection, _complete_unpriced("refresh-pending", "model-newcard", T_OPEN + timedelta(days=2))
+        )
+    swapped = []
+
+    def prepare(_connection, rows):
+        if not swapped:  # what the pricing refresh does after its own commit
+            live.replace_with(_engine_base())
+            swapped.append(True)
+        return rows
+
+    common.persist_rows(database_path=path, pricing=live, source="grok_local", usage_rows=[], prepare=prepare)
+    # The next pass, with a collector that still holds the old calendar:
+    common.persist_rows(database_path=path, pricing=_engine_expanded(), source="grok_local", usage_rows=[])
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute(
+            "SELECT raw_id FROM usage_events WHERE raw_id='refresh-pending'"
+        ).fetchone() == ("refresh-pending",)
+    assert isinstance(live, PricingEngine)
+
+
+def test_promotion_matches_the_unfiltered_scan_for_rows_with_inconsistent_epochs(tmp_path):
+    """A2: no SQL epoch floor, so every complete row a card covers is promoted, in rowid order."""
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    late = T_LATE + timedelta(days=1)
+    with db.connect(path) as connection:
+        for raw_id in ("late-stale", "late-canonical", "late-very-stale"):
+            db.upsert_unpriced_event(connection, _complete_unpriced(raw_id, "model-late", late))
+        connection.execute(
+            "UPDATE unpriced_usage_events SET occurred_epoch_us=? WHERE raw_id='late-stale'",
+            (epoch_micros(T_LATE - timedelta(days=10)),),
+        )
+        connection.execute(
+            "UPDATE unpriced_usage_events SET occurred_epoch_us=? WHERE raw_id='late-very-stale'",
+            (epoch_micros(T_OPEN - timedelta(days=30)),),
+        )
+    common.persist_rows(database_path=path, pricing=_engine_base(), source="grok_local", usage_rows=[])
+    with closing(sqlite3.connect(path)) as connection:
+        got = connection.execute("SELECT id, raw_id FROM usage_events ORDER BY id").fetchall()
+    assert got == [(1, "late-stale"), (2, "late-canonical"), (3, "late-very-stale")]
+
+
+def test_insert_or_replace_of_a_gap_event_marks_the_model_it_removes(pair):
+    """A3: REPLACE deletes the old row without running its DELETE trigger (recursive_triggers is off)."""
+    pair.persist([_row("gap", "old-model")], label="seed")
+    pair.apply(
+        lambda c: c.execute(
+            "INSERT OR REPLACE INTO pricing_gap_events(raw_id, model_key, source, occurred_at) "
+            "VALUES('gap', 'new-model', 'grok_local', '2026-06-02T00:00:00Z')"
+        )
+    )
+    pair.persist(label="sweep after the replace")
+    pair.persist(label="and the next one")
+    with closing(sqlite3.connect(pair.inc)) as connection:
+        assert [r[0] for r in connection.execute("SELECT model_key FROM pricing_gaps")] == ["new-model"]
+
+
+def test_update_or_replace_that_removes_a_conflicting_gap_event_marks_its_model(pair):
+    pair.persist([_row("g1", "old-model"), _row("g2", "new-model")], label="seed")
+    pair.apply(lambda c: c.execute("UPDATE OR REPLACE pricing_gap_events SET raw_id='g1' WHERE raw_id='g2'"))
+    pair.persist(label="sweep after the conflicting update")
+    with closing(sqlite3.connect(pair.inc)) as connection:
+        assert [r[0] for r in connection.execute("SELECT model_key FROM pricing_gaps")] == ["new-model"]
+
+
+def test_a_dirty_list_longer_than_the_bind_limit_is_still_summarised(tmp_path):
+    """A4: 1,200 dirty models whose events are all gone must not need 1,200 bind variables at once."""
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    common.persist_rows(database_path=path, pricing=PRICE, source="grok_local", usage_rows=[])  # valid state
+    with db.connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        connection.executemany("INSERT INTO pricing_gap_dirty(model_key) VALUES(?)", [(f"m{i}",) for i in range(1200)])
+        common.resolve_pricing_gaps(connection, PRICE, tracked=True)
+        assert connection.execute("SELECT count(*) FROM pricing_gap_dirty").fetchone()[0] == 0
+
+
+def test_the_unpriced_log_forgets_deleted_rows(tmp_path):
+    """A5: a writer that never sweeps (hub, sync) must not make the log grow with every deleted row."""
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    with db.connect(path) as connection:
+        for index in range(100):
+            db.upsert_unpriced_event(connection, _unpriced_event(f"row-{index}"))
+        connection.execute("DELETE FROM unpriced_usage_events")
+        assert connection.execute("SELECT count(*) FROM unpriced_pending").fetchone()[0] == 0
+
+
+def test_a_gap_detail_deleted_by_another_writer_during_the_sweep_is_summarised_next(tmp_path):
+    """The sweep clears its marks in its own transaction; a concurrent delete waits and keeps its mark."""
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    common.persist_rows(
+        database_path=path, pricing=PRICE, source="grok_local",
+        usage_rows=[_row("gap-a1", "unknown-a"), _row("gap-a2", "unknown-a")],
+    )
+    inside, done = threading.Event(), threading.Event()
+
+    def other_writer():
+        inside.wait(10)
+        with db.connect(path) as connection:  # waits for the sweep's write lock
+            connection.execute("DELETE FROM pricing_gap_events WHERE raw_id='gap-a1'")
+        done.set()
+
+    def finalize(_connection):
+        inside.set()
+        threading.Event().wait(0.5)
+
+    thread = threading.Thread(target=other_writer)
+    thread.start()
+    common.persist_rows(database_path=path, pricing=PRICE, source="grok_local", usage_rows=[], finalize=finalize)
+    thread.join(10)
+    assert done.is_set()
+    common.persist_rows(database_path=path, pricing=PRICE, source="grok_local", usage_rows=[])
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute(
+            "SELECT occurrences FROM pricing_gaps WHERE model_key='unknown-a'"
+        ).fetchone() == (1,)
+
+
+def test_promotion_equals_a_real_7c90b0d_checkout_for_rows_with_inconsistent_epochs(tmp_path):
+    """A2, three-way: this build, the checkout the owner's accounting baseline comes from, same rows.
+
+    Runs only when BURNRATE_BASELINE_REPO names a 7c90b0d checkout with its own .venv.
+    """
+    import json
+    import os
+    import subprocess
+    import shutil
+
+    baseline = os.environ.get("BURNRATE_BASELINE_REPO")
+    if not baseline or not (Path(baseline) / ".venv").is_dir():
+        pytest.skip("BURNRATE_BASELINE_REPO is not set")
+    pricing_dir = Path(baseline) / "pricing"
+    from spend_app.pricing import PricingEngine
+
+    engine = PricingEngine.load(pricing_dir)
+    card = next(price for price in engine.prices if price.model_key == "gpt-5.6-sol")
+    when = max(card.effective_from, T_OPEN) + timedelta(days=30)
+    seed = tmp_path / "seed.db"
+    db.initialize(seed)
+    with db.connect(seed) as connection:
+        for raw_id in ("stale", "canonical", "very-stale"):
+            db.upsert_unpriced_event(
+                connection, _complete_unpriced(raw_id, "gpt-5.6-sol", when),
+            )
+        connection.execute(
+            "UPDATE unpriced_usage_events SET occurred_epoch_us=? WHERE raw_id='stale'",
+            (epoch_micros(card.effective_from - timedelta(days=10)),),
+        )
+        connection.execute(
+            "UPDATE unpriced_usage_events SET occurred_epoch_us=? WHERE raw_id='very-stale'",
+            (epoch_micros(card.effective_from - timedelta(days=4000)),),
+        )
+    with closing(sqlite3.connect(seed)) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    ours, theirs = tmp_path / "ours.db", tmp_path / "theirs.db"
+    shutil.copy2(seed, ours)
+    shutil.copy2(seed, theirs)
+    common.persist_rows(database_path=ours, pricing=PricingEngine.load(pricing_dir), source="grok_local", usage_rows=[])
+    script = (
+        "import sys\nfrom pathlib import Path\nfrom spend_app.adapters.common import persist_rows\n"
+        "from spend_app.pricing import PricingEngine\n"
+        "persist_rows(database_path=Path(sys.argv[1]), pricing=PricingEngine.load(Path(sys.argv[2])),"
+        " source='grok_local', usage_rows=[])\n"
+    )
+    result = subprocess.run(
+        [str(Path(baseline) / ".venv" / "Scripts" / "python.exe"), "-c", script, str(theirs), str(pricing_dir)],
+        cwd=baseline, env={**os.environ, "PYTHONPATH": baseline}, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+    def rows(path):
+        with closing(sqlite3.connect(path)) as connection:
+            return connection.execute(
+                "SELECT id, raw_id, computed_cost_usd FROM usage_events ORDER BY id"
+            ).fetchall(), connection.execute("SELECT raw_id FROM unpriced_usage_events ORDER BY id").fetchall()
+
+    assert rows(ours) == rows(theirs)
+    assert [r[1] for r in rows(ours)[0]] == ["stale", "canonical", "very-stale"]

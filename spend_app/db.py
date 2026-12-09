@@ -56,6 +56,19 @@ def _gap_triggers() -> tuple[tuple[str, str, str], ...]:
                     f"{dirty('OLD.model_key')} {dirty('NEW.model_key')} END"))
         out.append(("trigger", f"{table}_dirty_delete",
                     f"CREATE TRIGGER {table}_dirty_delete AFTER DELETE ON {table} BEGIN {dirty('OLD.model_key')} END"))
+    # REPLACE removes the row it conflicts with without running its DELETE trigger (recursive_triggers
+    # is off unless a connection turns it on), so the model that row held is marked before the write.
+    # An INSERT OR IGNORE of an identical event must not mark anything: persist_rows does that every pass.
+    held = "SELECT model_key FROM pricing_gap_events WHERE raw_id = NEW.raw_id"
+    out.append(("trigger", "pricing_gap_events_dirty_replace",
+                "CREATE TRIGGER pricing_gap_events_dirty_replace BEFORE INSERT ON pricing_gap_events "
+                "WHEN EXISTS (SELECT 1 FROM pricing_gap_events WHERE raw_id = NEW.raw_id AND "
+                "(model_key IS NOT NEW.model_key OR source IS NOT NEW.source OR occurred_at IS NOT NEW.occurred_at)) "
+                f"BEGIN {dirty('(' + held + ')')} END"))
+    out.append(("trigger", "pricing_gap_events_dirty_conflict",
+                "CREATE TRIGGER pricing_gap_events_dirty_conflict BEFORE UPDATE OF raw_id ON pricing_gap_events "
+                "WHEN NEW.raw_id IS NOT OLD.raw_id AND EXISTS (SELECT 1 FROM pricing_gap_events WHERE raw_id = NEW.raw_id) "
+                f"BEGIN {dirty('(' + held + ')')} END"))
     # A usage row staged under the raw_id of a gap event makes that gap resolvable. The WHEN clause
     # keeps the body to the rows that can matter: one primary-key probe per inserted event.
     twin = "SELECT model_key FROM pricing_gap_events WHERE raw_id = NEW.raw_id"
@@ -82,6 +95,9 @@ SWEEP_TRACKING = (
     ("trigger", "unpriced_pending_update",
      "CREATE TRIGGER unpriced_pending_update AFTER UPDATE ON unpriced_usage_events "
      f"BEGIN {_mark_dirty('unpriced_pending', 'NEW.id')} END"),
+    ("trigger", "unpriced_pending_delete",
+     "CREATE TRIGGER unpriced_pending_delete AFTER DELETE ON unpriced_usage_events "
+     "BEGIN DELETE FROM unpriced_pending WHERE uid = OLD.id; END"),
     ("table", "pricing_gap_dirty", "CREATE TABLE pricing_gap_dirty (model_key TEXT PRIMARY KEY)"),
     ("index", "idx_pricing_gap_events_model",
      "CREATE INDEX idx_pricing_gap_events_model ON pricing_gap_events(model_key)"),

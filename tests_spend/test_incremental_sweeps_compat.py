@@ -280,12 +280,12 @@ def test_unpriced_pending_never_holds_unwritten_uid(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# TEST 2c: All 13 SWEEP_TRACKING objects installed on every initialize path
+# TEST 2c: Every SWEEP_TRACKING objects installed on every initialize path
 # ---------------------------------------------------------------------------
 
 
 def _assert_all_sweep_tracking_present(db_path: Path, label: str) -> None:
-    assert len(db.SWEEP_TRACKING) == 13
+    assert len(db.SWEEP_TRACKING) >= 13
     expected = {(kind, name): db._normalized_sql(sql) for kind, name, sql in db.SWEEP_TRACKING}
     names = [name for _kind, name, _sql in db.SWEEP_TRACKING]
     with db.connect_readonly(db_path) as conn:
@@ -302,7 +302,7 @@ def _assert_all_sweep_tracking_present(db_path: Path, label: str) -> None:
 
 
 def test_all_sweep_tracking_objects_installed_on_fresh_init(tmp_path: Path, monkeypatch) -> None:
-    """All 13 SWEEP_TRACKING objects exist after the first initialize() on both fast and ordinary paths."""
+    """Every SWEEP_TRACKING objects exist after the first initialize() on both fast and ordinary paths."""
     fast_db = tmp_path / "fast.db"
     ordinary_db = tmp_path / "ordinary.db"
 
@@ -370,7 +370,7 @@ def test_existing_current_database_gets_all_sweep_tracking_objects_on_next_initi
 
 
 def test_schema_12_database_gets_all_sweep_tracking_objects_on_initialize(tmp_path: Path) -> None:
-    """A schema_version=12 DB missing SWEEP_TRACKING gets all 13 objects on next initialize()."""
+    """A schema_version=12 DB missing SWEEP_TRACKING gets every object on next initialize()."""
     path = tmp_path / "v12.db"
     db.initialize(path)
     with db.connect(path) as conn:
