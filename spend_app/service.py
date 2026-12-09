@@ -185,72 +185,24 @@ def _is_link_or_surrogate(path: Path) -> bool:
         return True
 
 
-def write_pid(path: Path | None = None) -> Path:
-    target = Path(path) if path is not None else pid_file()
+def _write_owned_file(payload: bytes, target: Path, label: str) -> Path:
+    """Atomically replace the PID or port file at ``target`` with ``payload``.
+
+    ``label`` is "PID" or "Port". The folder and the file must not be a symlink
+    or reparse point, checked again after the write: a link there could aim the
+    service's own PID or port at another program's file.
+    """
     if _is_link_or_surrogate(target.parent):
         raise PermissionError(
-            "PID file directory must not be a symlink or reparse point."
+            f"{label} file directory must not be a symlink or reparse point."
         )
     target.parent.mkdir(parents=True, exist_ok=True)
     if _is_link_or_surrogate(target.parent) or _is_link_or_surrogate(target):
         raise PermissionError(
-            "PID file path must not be a symlink or reparse point."
+            f"{label} file path must not be a symlink or reparse point."
         )
     descriptor, tmp_name = tempfile.mkstemp(
-        dir=target.parent, prefix=".burnrate-pid-", suffix=".tmp"
-    )
-    pending = Path(tmp_name)
-    try:
-        with os.fdopen(descriptor, "wb", closefd=False) as stream:
-            stream.write(str(os.getpid()).encode("ascii"))
-            stream.flush()
-            try:
-                os.fsync(descriptor)
-            except OSError:
-                pass
-        os.close(descriptor)
-        descriptor = -1
-        try:
-            from spend_app.local_access import protect_file
-
-            protect_file(pending)
-        except OSError:
-            pass
-        if _is_link_or_surrogate(target.parent) or _is_link_or_surrogate(target):
-            raise PermissionError(
-                "PID file path must not be a symlink or reparse point."
-            )
-        pending.replace(target)
-        try:
-            from spend_app.local_access import protect_file
-
-            protect_file(target)
-        except OSError:
-            pass
-    except BaseException:
-        if descriptor != -1:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-        pending.unlink(missing_ok=True)
-        raise
-    return target
-
-
-def _write_port_raw(payload: bytes, path: Path | None = None) -> Path:
-    target = Path(path) if path is not None else port_file()
-    if _is_link_or_surrogate(target.parent):
-        raise PermissionError(
-            "Port file directory must not be a symlink or reparse point."
-        )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if _is_link_or_surrogate(target.parent) or _is_link_or_surrogate(target):
-        raise PermissionError(
-            "Port file path must not be a symlink or reparse point."
-        )
-    descriptor, tmp_name = tempfile.mkstemp(
-        dir=target.parent, prefix=".burnrate-port-", suffix=".tmp"
+        dir=target.parent, prefix=f".burnrate-{label.lower()}-", suffix=".tmp"
     )
     pending = Path(tmp_name)
     try:
@@ -271,7 +223,7 @@ def _write_port_raw(payload: bytes, path: Path | None = None) -> Path:
             pass
         if _is_link_or_surrogate(target.parent) or _is_link_or_surrogate(target):
             raise PermissionError(
-                "Port file path must not be a symlink or reparse point."
+                f"{label} file path must not be a symlink or reparse point."
             )
         pending.replace(target)
         try:
@@ -291,6 +243,16 @@ def _write_port_raw(payload: bytes, path: Path | None = None) -> Path:
     return target
 
 
+def write_pid(path: Path | None = None) -> Path:
+    target = Path(path) if path is not None else pid_file()
+    return _write_owned_file(str(os.getpid()).encode("ascii"), target, "PID")
+
+
+def _write_port_raw(payload: bytes, path: Path | None = None) -> Path:
+    target = Path(path) if path is not None else port_file()
+    return _write_owned_file(payload, target, "Port")
+
+
 def write_port(port: int, path: Path | None = None) -> Path:
     if type(port) is not int or not (1 <= port <= 65535):
         raise ValueError(f"invalid port {port!r}")
@@ -302,8 +264,13 @@ def write_port_sentinel(path: Path | None = None) -> Path:
     return _write_port_raw(b"0\n", path)
 
 
-def _read_port_text(path: Path | None = None) -> str | None:
-    target = Path(path) if path is not None else port_file()
+def _read_owned_file(target: Path, limit: int) -> str | None:
+    """Stripped ASCII text from the regular local file ``target``, or None.
+
+    None when the file or its folder is a symlink or reparse point, when it is
+    missing, when it is not a regular file, or when the first ``limit`` bytes
+    are not ASCII.
+    """
     if _is_link_or_surrogate(target.parent) or _is_link_or_surrogate(target):
         return None
     flags = (
@@ -321,13 +288,17 @@ def _read_port_text(path: Path | None = None) -> str | None:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return None
-            raw = stream.read(32)
+            raw = stream.read(limit)
     except OSError:
         return None
     try:
         return raw.decode("ascii").strip()
     except UnicodeDecodeError:
         return None
+
+
+def _read_port_text(path: Path | None = None) -> str | None:
+    return _read_owned_file(Path(path) if path is not None else port_file(), 32)
 
 
 def read_port(path: Path | None = None) -> int | None:
@@ -343,31 +314,7 @@ def _is_port_sentinel(path: Path | None = None) -> bool:
 
 
 def read_pid(path: Path | None = None) -> int | None:
-    target = Path(path) if path is not None else pid_file()
-    if _is_link_or_surrogate(target.parent) or _is_link_or_surrogate(target):
-        return None
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    try:
-        fd = os.open(target, flags)
-    except OSError:
-        return None
-    try:
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return None
-            raw = stream.read(64)
-    except OSError:
-        return None
-    try:
-        text = raw.decode("ascii").strip()
-    except UnicodeDecodeError:
-        return None
+    text = _read_owned_file(Path(path) if path is not None else pid_file(), 64)
     if not text or not (text.isascii() and text.isdigit()):
         return None
     pid = int(text)
@@ -557,18 +504,6 @@ def bind_listen_sockets(host: str, port: int) -> list[socket.socket]:
             except OSError:
                 pass
         raise
-
-
-def bind_listen_socket(host: str, port: int) -> socket.socket:
-    """Bind and listen on a single TCP socket before publishing ownership files."""
-    sockets = bind_listen_sockets(host, port)
-    primary = sockets[0]
-    for extra in sockets[1:]:
-        try:
-            extra.close()
-        except OSError:
-            pass
-    return primary
 
 
 def sockets_bind_ipv4_loopback(sockets: list[socket.socket]) -> bool:

@@ -101,6 +101,18 @@ def is_allowed_publish_host(host: str) -> bool:
     return ip in _TAILSCALE_IPV6_NETWORK
 
 
+def _warn_public_override(allowed: str, host: str) -> None:
+    """Log the warning that BURNRATE_HUB_ALLOW_PUBLIC=1 let ``host`` through."""
+    _LOGGER.warning(
+        "BURNRATE_HUB_ALLOW_PUBLIC=1 is set: %s %r. "
+        "First-account API registration requires BURNRATE_SETUP_TOKEN or a recovery bearer "
+        "(or use 'burnrate hub create-owner' locally), and release builds may embed "
+        "the hub address; ensure access is restricted at the network layer.",
+        allowed,
+        host,
+    )
+
+
 def validate_publish_host(
     host: str,
     *,
@@ -123,13 +135,7 @@ def validate_publish_host(
         return cleaned
     override = hub_allow_public() if allow_public is None else bool(allow_public)
     if override:
-        _LOGGER.warning(
-            "BURNRATE_HUB_ALLOW_PUBLIC=1 is set: allowing publish address %r. "
-            "First-account API registration requires BURNRATE_SETUP_TOKEN or a recovery bearer "
-            "(or use 'burnrate hub create-owner' locally), and release builds may embed "
-            "the hub address; ensure access is restricted at the network layer.",
-            cleaned,
-        )
+        _warn_public_override("allowing publish address", cleaned)
         return cleaned
     raise ValueError(
         f"refusing to publish on {host!r}: publish only on loopback (127.0.0.1/::1), "
@@ -159,13 +165,7 @@ def validate_bind_host(
         return host
 
     if override:
-        _LOGGER.warning(
-            "BURNRATE_HUB_ALLOW_PUBLIC=1 is set: allowing hub bind to %r. "
-            "First-account API registration requires BURNRATE_SETUP_TOKEN or a recovery bearer "
-            "(or use 'burnrate hub create-owner' locally), and release builds may embed "
-            "the hub address; ensure access is restricted at the network layer.",
-            host,
-        )
+        _warn_public_override("allowing hub bind to", host)
         return host
 
     raise ValueError(
@@ -252,23 +252,6 @@ def _ip_in_trusted(
     return ip in hosts or any(ip in net for net in networks)
 
 
-def is_trusted_proxy(
-    host: str | None,
-    proxies: Iterable[str] | None = None,
-) -> bool:
-    """Return True when ``host`` matches a configured trusted proxy IP or CIDR."""
-    if not host:
-        return False
-    ip = _unwrap_ip(host)
-    if ip is None:
-        return False
-    proxy_list = trusted_proxies() if proxies is None else tuple(proxies)
-    if not proxy_list:
-        return False
-    hosts, networks = _compile_trusted_proxies(proxy_list)
-    return _ip_in_trusted(ip, hosts, networks)
-
-
 def _extract_forwarded_host(token: str) -> str:
     value = (token or "").strip()
     if not value:
@@ -351,24 +334,6 @@ def resolve_client_ip(
         return str(peer_ip)
     safe = peer_raw.strip().replace("|", "_")
     return safe or "local"
-
-
-def resolve_forwarded_proto(
-    headers: object,
-    peer_host: str | None,
-    *,
-    proxies: Iterable[str] | None = None,
-) -> str | None:
-    """Return 'http'/'https'/'ws'/'wss' from X-Forwarded-Proto only if peer is trusted."""
-    if not is_trusted_proxy(peer_host, proxies=proxies):
-        return None
-    values = _header_values(headers, "x-forwarded-proto")
-    if not values:
-        return None
-    proto = values[-1].split(",")[-1].strip().lower()
-    if proto in {"http", "https", "ws", "wss"}:
-        return proto
-    return None
 
 
 class TrustedProxyHeadersMiddleware:

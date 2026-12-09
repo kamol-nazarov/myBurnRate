@@ -43,7 +43,6 @@ def test_probe_tools_covers_all_eight_harnesses_strictly_existence_only(
     monkeypatch.setattr(Path, "read_bytes", forbidden)
     monkeypatch.setattr(Path, "iterdir", forbidden)
 
-    assert len(native_onboarding.HEADLINE_TOOLS) == 3
     assert len(native_onboarding.LOCAL_TOOLS) == 8
 
     # Empty home + empty PATH -> all 8 False

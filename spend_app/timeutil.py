@@ -18,7 +18,6 @@ from zoneinfo import ZoneInfo
 UTC = timezone.utc
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-MICROSECOND = 1_000_000
 
 
 def parse_utc(value: object) -> datetime | None:
@@ -119,14 +118,6 @@ def next_month_start(moment: datetime, zone: ZoneInfo) -> datetime:
     else:
         first = local.replace(month=local.month + 1, day=1)
     return datetime.combine(first.date(), time.min, tzinfo=zone).astimezone(UTC)
-
-
-def days_in_month(local_date: date) -> int:
-    if local_date.month == 12:
-        following = local_date.replace(year=local_date.year + 1, month=1, day=1)
-    else:
-        following = local_date.replace(month=local_date.month + 1, day=1)
-    return (following - local_date.replace(day=1)).days
 
 
 @dataclass(frozen=True)
