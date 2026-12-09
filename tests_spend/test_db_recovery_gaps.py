@@ -268,6 +268,7 @@ def _damaged_with_backup(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move an open file")
 @pytest.mark.xfail(reason=GAP, strict=True)
 def test_a_reader_released_while_the_restore_waits_lets_it_finish(tmp_path):
     path = _damaged_with_backup(tmp_path)
