@@ -1,8 +1,6 @@
 # Architecture
 
-myBurnRate is a local-first desktop and API stack: a FastAPI service (`127.0.0.1:17331`), a SQLite WAL database, an in-process scheduler + lightweight collector worker, and a frameless desktop window (`spend_app/wealthfront_window.py` + `spend_app/wealthfront/` loading `spend_app/wealthfront_ui.html`, built from `spend_app/ui/{css,html,js}/` via `python -m spend_app.ui.build`). It is not an inference proxy or a Grafana/Prometheus stack.
-
-The Python package is `spend_app`; the CLI command is `burnrate`.
+myBurnRate is a local-first desktop and API stack: a FastAPI service (`127.0.0.1:17331`), a SQLite WAL database, an in-process scheduler with a lightweight collector worker, and a frameless desktop window (`spend_app/wealthfront/` loading `spend_app/wealthfront_ui.html`, built from `spend_app/ui/` by `python -m spend_app.ui.build`). It is not an inference proxy. The package is `spend_app`; the CLI is `burnrate`.
 
 ## Runtime data flow
 
@@ -30,7 +28,7 @@ The Python package is `spend_app`; the CLI command is `burnrate`.
   Native desktop window & floating corner pill  (wealthfront_window.py + tab_window.py)
 ```
 
-`burnrate serve` launches only this service. Default data lives in `%LOCALAPPDATA%\BURNRATE`; `BURNRATE_DEV=1` uses a repo-relative path in a checkout.
+`burnrate serve` launches only the service.
 
 ## HTTP surface
 
@@ -49,7 +47,7 @@ The Python package is `spend_app`; the CLI command is `burnrate`.
 | `GET /api/attention` | Persisted source-health and unpriced-coverage attention items |
 | `/api/connections*`, `/api/auth*`, `/api/sync*`, `/api/machines*` | Source bindings, hub/cloud auth, spoke sync, and machine management |
 
-Non-API paths return `404` JSON (`REQ-404`); no HTML pages are served over HTTP. All API responses set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'`.
+Non-API paths return `404` JSON (`REQ-404`); no HTML is served over HTTP. Responses set `Cache-Control: no-store`, `nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a `default-src 'none'` CSP.
 
 On a paired spoke, HUD reads serve the cached hub snapshot immediately (up to `HUD_HUB_STALE_SECONDS = 300 s`) and renew in the background so a slow or offline hub never stalls rendering.
 
@@ -68,7 +66,7 @@ On a paired spoke, HUD reads serve the cached hub snapshot immediately (up to `H
 | `subscriptions` / `subscription_daily_costs` | Effective-dated plans and materialized `Decimal` daily cache |
 | `pricing_gaps` / `coverage_gap_events` | Named unpriced/incomplete coverage gaps |
 
-`spend_app.db.backup_database()` uses SQLite's online backup API (`sqlite3.Connection.backup()`). See [troubleshooting.md](troubleshooting.md#backup-and-restore) for backup/restore steps.
+Backups use SQLite's online backup API (`spend_app.db.backup_database()`); see [troubleshooting.md](troubleshooting.md#backup-and-restore).
 
 ## Scheduler & provider boundary
 
@@ -78,4 +76,4 @@ On a paired spoke, HUD reads serve the cached hub snapshot immediately (up to `H
 - **Activity (every 4 s):** In-progress turn detection only.
 - **Provider contract (`spend_app/adapters/`):** Adapters read local files read-only (`mode=ro`), allowlist HTTPS hosts with `trust_env=False`, redact errors before persistence, and report `exact` | `derived` | `partial` | `unavailable` without per-provider branching in core aggregation. See [providers.md](providers.md).
 
-Optional Windows scheduled-task/watchdog scripts live in `scripts/` (see [CONTRIBUTING.md](../CONTRIBUTING.md)). Optional remote tailnet access uses [Tailscale Serve](self-hosting.md#with-tailscale-serve-instead-of-caddy); multi-tenant Cloud mode lives in `spend_app/cloud/` ([cloud-deployment.md](cloud-deployment.md)).
+Windows scheduled-task and watchdog scripts live in `scripts/` ([CONTRIBUTING.md](../CONTRIBUTING.md)); remote tailnet access uses [Tailscale Serve](self-hosting.md#with-tailscale-serve-instead-of-caddy); Cloud mode is in `spend_app/cloud/` ([cloud-deployment.md](cloud-deployment.md)).

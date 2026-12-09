@@ -212,7 +212,7 @@ def test_desktop_bridge_public_method_allowlist_and_removed_setup_routes(
         "cloud_login", "cloud_password_reset_confirm", "cloud_password_reset_request",
         "cloud_redeem_pairing_code", "cloud_register_start", "cloud_register_verify",
         "complete_onboarding", "confirm_suggested_plan", "connect_all_detected",
-        "connect_hub_account", "connect_source", "copy_image_to_clipboard",
+        "connect_source", "copy_image_to_clipboard",
         "create_account", "defer_onboarding", "disconnect_source", "dismiss_candidate",
         "dismiss_email_prompt", "export_support_bundle", "fetch_analytics_summary",
         "fetch_entity_detail", "fetch_usage", "get_diagnostics_data",
@@ -379,11 +379,12 @@ def test_desktop_bridge_owner_session_status_clears_expired_session(
     assert "ownerSessionExpiresAt" not in sc
 
 
-def test_desktop_bridge_connect_hub_account_syncs_owner_session_to_vault(
+def test_desktop_bridge_sign_in_syncs_owner_session_to_vault(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, hub_client, spoke_settings, spoke_app = _create_paired_hub_and_spoke(tmp_path, monkeypatch)
     _patch_native_to_local(monkeypatch, spoke_app, port=17331)
+    monkeypatch.setattr(sync, "sync_once", lambda *_a, **_kw: {"ok": True})
 
     from spend_app.connection_secrets import get_vault
 
@@ -392,11 +393,10 @@ def test_desktop_bridge_connect_hub_account_syncs_owner_session_to_vault(
             NativeClient(spoke_settings, port=17331),
             preferences=tmp_path / "prefs.json",
         )
-        res = bridge.connect_hub_account(
+        res = bridge.sign_in(
             "owner@example.com",
             PASSWORD,
             computer_name="Paired Desktop",
-            mode="login",
         )
         assert res["ok"] is True, res
         with connect(spoke_settings.database_path) as conn:
