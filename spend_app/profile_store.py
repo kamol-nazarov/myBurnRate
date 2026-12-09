@@ -429,6 +429,30 @@ def _location_matches(a: str | None, b: str | None) -> bool:
         return False
 
 
+def _detected_profile_record(
+    provider: str, key: str, name: str, location: str, digest: str | None, detail: str
+) -> dict:
+    """A discovered Claude Code or OpenCode profile as a new v2 record."""
+    return {
+        "source": provider,
+        "bindingId": f"{provider}:{key}",
+        "name": name,
+        "location": location,
+        "origin": "detected",
+        "mode": "detected",
+        "enabled": True,
+        "revision": 1,
+        "state": "awaiting_ingest",
+        "detail": detail,
+        "lastVerification": None,
+        "lastImport": None,
+        "importRevision": None,
+        "capabilities": ["usage"],
+        "accountDigest": digest,
+        "toolKey": key,
+    }
+
+
 def migrate_v1_to_v2(
     v1_state: dict | None,
     legacy_sources: Iterable[str] = (),
@@ -518,24 +542,10 @@ def migrate_v1_to_v2(
                 key = profile_key_for_folder(
                     "claude_local", account.config_dir, existing=claude_profiles.keys()
                 )
-            claude_profiles[key] = {
-                "source": "claude_local",
-                "bindingId": f"claude_local:{key}",
-                "name": account.label,
-                "location": acc_location,
-                "origin": "detected",
-                "mode": "detected",
-                "enabled": True,
-                "revision": 1,
-                "state": "awaiting_ingest",
-                "detail": "Detected Claude Code profile.",
-                "lastVerification": None,
-                "lastImport": None,
-                "importRevision": None,
-                "capabilities": ["usage"],
-                "accountDigest": digest,
-                "toolKey": key,
-            }
+            claude_profiles[key] = _detected_profile_record(
+                "claude_local", key, account.label, acc_location, digest,
+                "Detected Claude Code profile.",
+            )
 
         for prof in opencode_profiles.extra_profiles():
             if not allow_all_discovered and prof.key not in known_keys:
@@ -553,24 +563,10 @@ def migrate_v1_to_v2(
                 key = profile_key_for_folder(
                     "opencode_local", prof.data_dir, existing=oc_profiles.keys()
                 )
-            oc_profiles[key] = {
-                "source": "opencode_local",
-                "bindingId": f"opencode_local:{key}",
-                "name": prof.label,
-                "location": prof_location,
-                "origin": "detected",
-                "mode": "detected",
-                "enabled": True,
-                "revision": 1,
-                "state": "awaiting_ingest",
-                "detail": "Detected OpenCode profile.",
-                "lastVerification": None,
-                "lastImport": None,
-                "importRevision": None,
-                "capabilities": ["usage"],
-                "accountDigest": None,
-                "toolKey": key,
-            }
+            oc_profiles[key] = _detected_profile_record(
+                "opencode_local", key, prof.label, prof_location, None,
+                "Detected OpenCode profile.",
+            )
 
     return state
 

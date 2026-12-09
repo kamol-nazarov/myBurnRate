@@ -1331,6 +1331,33 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             return None, {"ok": False, "error": fallback_error}
 
+    def _mutate_profile(
+        self,
+        source: str,
+        profile: str,
+        operation: str,
+        revision: int,
+        *,
+        extra: dict | None = None,
+        fallback_error: str,
+    ) -> tuple[dict | None, dict | None]:
+        target_profile = str(profile or "default")
+        body = {
+            "source": source,
+            "profile": target_profile,
+            "operation": operation,
+            "revision": int(revision or 0),
+            **(extra or {}),
+        }
+        return self._run_connection_mutation(
+            source,
+            f"{source}:{target_profile}",
+            body,
+            profile=target_profile,
+            retry_409=True,
+            fallback_error=fallback_error,
+        )
+
     def connect_source(
         self,
         source: str,
@@ -1339,21 +1366,15 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         revision: int = 0,
         profile: str = "default",
     ) -> dict:
-        target_profile = str(profile or "default")
-        body = {
-            "source": source,
-            "profile": target_profile,
-            "operation": "connect",
-            "revision": int(revision or 0),
-            "mode": "api" if is_api else "manual",
-            ("secret" if is_api else "location"): value,
-        }
-        _res, err = self._run_connection_mutation(
+        _res, err = self._mutate_profile(
             source,
-            f"{source}:{target_profile}",
-            body,
-            profile=target_profile,
-            retry_409=True,
+            profile,
+            "connect",
+            revision,
+            extra={
+                "mode": "api" if is_api else "manual",
+                ("secret" if is_api else "location"): value,
+            },
             fallback_error="Could not connect source.",
         )
         return err if err is not None else {"ok": True}
@@ -1361,19 +1382,11 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
     def disconnect_source(
         self, source: str, revision: int = 0, profile: str = "default"
     ) -> dict:
-        target_profile = str(profile or "default")
-        body = {
-            "source": source,
-            "profile": target_profile,
-            "operation": "disable",
-            "revision": int(revision or 0),
-        }
-        _res, err = self._run_connection_mutation(
+        _res, err = self._mutate_profile(
             source,
-            f"{source}:{target_profile}",
-            body,
-            profile=target_profile,
-            retry_409=True,
+            profile,
+            "disable",
+            revision,
             fallback_error="Could not disconnect source.",
         )
         return err if err is not None else {"ok": True}
@@ -1409,20 +1422,12 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
     def rename_profile(
         self, source: str, profile: str, name: str, revision: int = 0
     ) -> dict:
-        target_profile = str(profile or "default")
-        body = {
-            "source": source,
-            "profile": target_profile,
-            "operation": "rename_profile",
-            "name": str(name or "").strip(),
-            "revision": int(revision or 0),
-        }
-        res, err = self._run_connection_mutation(
+        res, err = self._mutate_profile(
             source,
-            f"{source}:{target_profile}",
-            body,
-            profile=target_profile,
-            retry_409=True,
+            profile,
+            "rename_profile",
+            revision,
+            extra={"name": str(name or "").strip()},
             fallback_error="Could not rename profile.",
         )
         if err is not None:
@@ -1432,19 +1437,11 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
     def remove_profile(
         self, source: str, profile: str, revision: int = 0
     ) -> dict:
-        target_profile = str(profile or "default")
-        body = {
-            "source": source,
-            "profile": target_profile,
-            "operation": "remove_profile",
-            "revision": int(revision or 0),
-        }
-        res, err = self._run_connection_mutation(
+        res, err = self._mutate_profile(
             source,
-            f"{source}:{target_profile}",
-            body,
-            profile=target_profile,
-            retry_409=True,
+            profile,
+            "remove_profile",
+            revision,
             fallback_error="Could not remove profile.",
         )
         if err is not None:

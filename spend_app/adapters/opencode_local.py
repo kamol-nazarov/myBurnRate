@@ -156,20 +156,23 @@ def read_session_snapshots(path: Path) -> list[SessionSnapshot]:
     return snapshots
 
 
-def parse_database(path: Path) -> list[UsageRow]:
-    """Raw cumulative snapshot reader (compatibility): one row per session.
-
-    Rows carry the store's own cumulative totals at its update time. Ingest
-    no longer persists these directly; it derives baseline/delta rows from
-    them. Mirrored providers stay excluded.
-    """
-    return [
-        _snapshot_row(snapshot)
-        for snapshot in read_session_snapshots(path)
-    ]
+def _counts(snapshot: SessionSnapshot) -> tuple[int, int, int, int]:
+    return (
+        snapshot.input_tokens,
+        snapshot.cached_input_tokens,
+        snapshot.cache_write_tokens,
+        snapshot.output_tokens,
+    )
 
 
-def _snapshot_row(snapshot: SessionSnapshot) -> UsageRow:
+def _cumulative_row(
+    snapshot: SessionSnapshot,
+    raw_id: str,
+    counts: tuple[int, int, int, int],
+    reasoning_tokens: int | None,
+    cost_usd: float | None,
+) -> UsageRow:
+    input_tokens, cached_input_tokens, cache_write_tokens, output_tokens = counts
     return UsageRow(
         source=SOURCE,
         tool_key=tool_key_for_provider(snapshot.provider_id),
@@ -177,23 +180,15 @@ def _snapshot_row(snapshot: SessionSnapshot) -> UsageRow:
         occurred_at=snapshot.observed_at,
         session_id=snapshot.session_id,
         project=snapshot.project,
-        input_tokens=snapshot.input_tokens + snapshot.cached_input_tokens,
-        cached_input_tokens=snapshot.cached_input_tokens,
-        cache_write_tokens=snapshot.cache_write_tokens,
+        # Normalized storage: input includes fresh + cached reads.
+        input_tokens=input_tokens + cached_input_tokens,
+        cached_input_tokens=cached_input_tokens,
+        cache_write_tokens=cache_write_tokens,
         cache_write_1h_tokens=0,
-        output_tokens=snapshot.output_tokens,
-        reasoning_tokens=snapshot.reasoning_tokens,
-        cost_usd=snapshot.cost_usd,
-        raw_id=stable_id("opencode-local", snapshot.session_id, snapshot.provider_id),
-    )
-
-
-def _counts(snapshot: SessionSnapshot) -> tuple[int, int, int, int]:
-    return (
-        snapshot.input_tokens,
-        snapshot.cached_input_tokens,
-        snapshot.cache_write_tokens,
-        snapshot.output_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        cost_usd=cost_usd,
+        raw_id=raw_id,
     )
 
 
@@ -222,26 +217,9 @@ def plan_rows(
             continue
         if prev is None:
             # Initial unattributed baseline: count once, label the coarseness.
-            rows.append(
-                UsageRow(
-                    source=SOURCE,
-                    tool_key=tool_key_for_provider(snapshot.provider_id),
-                    model_key=canonical_model(snapshot.model_id),
-                    occurred_at=snapshot.observed_at,
-                    session_id=snapshot.session_id,
-                    project=snapshot.project,
-                    # Normalized storage: input includes fresh + cached reads.
-                    input_tokens=snapshot.input_tokens + snapshot.cached_input_tokens,
-                    cached_input_tokens=snapshot.cached_input_tokens,
-                    cache_write_tokens=snapshot.cache_write_tokens,
-                    cache_write_1h_tokens=0,
-                    output_tokens=snapshot.output_tokens,
-                    reasoning_tokens=snapshot.reasoning_tokens,
-                    cost_usd=snapshot.cost_usd,
-                    raw_id=cumulative_id("baseline", snapshot, totals, scope),
-                )
-            )
-            labels.append((rows[-1].raw_id, BASELINE_ISSUE))
+            raw_id = cumulative_id("baseline", snapshot, totals, scope)
+            rows.append(_cumulative_row(snapshot, raw_id, totals, snapshot.reasoning_tokens, snapshot.cost_usd))
+            labels.append((raw_id, BASELINE_ISSUE))
         else:
             prev_totals = tuple(prev[column] for column in COUNTER_COLUMNS)
             if any(now < was for now, was in zip(totals, prev_totals)):
@@ -250,32 +228,12 @@ def plan_rows(
                 labels.append(("", "opencode_cumulative_decrease_requires_granular_evidence"))
                 continue
             elif totals != prev_totals:
-                delta_input = max(0, snapshot.input_tokens - prev["input_tokens"])
-                delta_cached = max(0, snapshot.cached_input_tokens - prev["cached_input_tokens"])
-                delta_write = max(0, snapshot.cache_write_tokens - prev["cache_write_tokens"])
-                delta_output = max(0, snapshot.output_tokens - prev["output_tokens"])
-                if delta_input + delta_cached + delta_write + delta_output > 0:
-                    rows.append(
-                        UsageRow(
-                            source=SOURCE,
-                            tool_key=tool_key_for_provider(snapshot.provider_id),
-                            model_key=canonical_model(snapshot.model_id),
-                            occurred_at=snapshot.observed_at,
-                            session_id=snapshot.session_id,
-                            project=snapshot.project,
-                            input_tokens=delta_input + delta_cached,
-                            cached_input_tokens=delta_cached,
-                            cache_write_tokens=delta_write,
-                            cache_write_1h_tokens=0,
-                            output_tokens=delta_output,
-                            reasoning_tokens=optional_delta(
-                                snapshot.reasoning_tokens, prev.get("reasoning_tokens")
-                            ) if delta_output else None,
-                            cost_usd=cost_delta(snapshot.cost_usd, prev.get("cost_usd")),
-                            raw_id=cumulative_id("delta", snapshot, totals, scope),
-                        )
-                    )
-                    labels.append((rows[-1].raw_id, DELTA_ISSUE))
+                deltas = tuple(max(0, now - was) for now, was in zip(totals, prev_totals))
+                if sum(deltas) > 0:
+                    raw_id = cumulative_id("delta", snapshot, totals, scope)
+                    reasoning = optional_delta(snapshot.reasoning_tokens, prev.get("reasoning_tokens")) if deltas[3] else None
+                    rows.append(_cumulative_row(snapshot, raw_id, deltas, reasoning, cost_delta(snapshot.cost_usd, prev.get("cost_usd"))))
+                    labels.append((raw_id, DELTA_ISSUE))
         planned[snapshot.session_id] = next_state[key] = {
             "input_tokens": snapshot.input_tokens,
             "cached_input_tokens": snapshot.cached_input_tokens,
@@ -404,9 +362,14 @@ def _ingest_cumulative(*, database_path: Path, pricing: PricingEngine, source_da
     scope = location
 
     def prepare(connection, _):
-        from spend_app.adapters.opencode_granular import reconcile_cumulative, reattribute_cumulative
+        from spend_app.adapters.opencode_granular import (
+            apply_retained_repairs,
+            reattribute_cumulative,
+            reconcile_cumulative,
+        )
         from spend_app.adapters.opencode_cumulative_repair import (
-            history_key, repair_provider_switch, repair_retained_provider_switches,
+            history_key,
+            repair_provider_switch,
         )
         from spend_app.adapters.usage_repair import read_meta, write_meta
 
@@ -435,14 +398,7 @@ def _ingest_cumulative(*, database_path: Path, pricing: PricingEngine, source_da
                 if status == "unresolved":
                     issues.append("opencode_prior_provider_switch_could_not_be_verified")
                     history["historicalUnresolved"] += 1
-        corrected, repaired, unresolved, pending = repair_retained_provider_switches(connection, pricing)
-        repaired_sessions.update(repaired)
-        history["historicalCorrections"] += corrected
-        if unresolved:
-            issues.append("opencode_retained_provider_switches_could_not_be_verified")
-            history["retainedHistoricalUnresolved"] = unresolved
-        if pending:
-            history["historicalRepairPending"] = True
+        apply_retained_repairs(connection, pricing, issues, repaired_sessions, history)
         reattribute_cumulative(connection, snapshots)
         rows, planned, found = plan_rows(snapshots, previous, scope=scope)
         next_state.update(planned)
@@ -458,32 +414,20 @@ def _ingest_cumulative(*, database_path: Path, pricing: PricingEngine, source_da
             session_id, provider_id = key.split("\x1f", 1)
             if (session_id, provider_id) in deferred:
                 continue
-            write_opencode_progress(
-                connection,
-                session_id=session_id,
-                provider_id=provider_id,
-                input_tokens=state["input_tokens"],
-                cached_input_tokens=state["cached_input_tokens"],
-                cache_write_tokens=state["cache_write_tokens"],
-                output_tokens=state["output_tokens"],
-                reasoning_tokens=state["reasoning_tokens"],
-                cost_usd=state["cost_usd"],
-                model_id=state["model_id"],
-                observed_at=state["observed_at"],
-            )
-            write_opencode_progress(
-                connection,
-                session_id=scope + ":" + session_id,
-                provider_id=provider_id,
-                input_tokens=state["input_tokens"],
-                cached_input_tokens=state["cached_input_tokens"],
-                cache_write_tokens=state["cache_write_tokens"],
-                output_tokens=state["output_tokens"],
-                reasoning_tokens=state["reasoning_tokens"],
-                cost_usd=state["cost_usd"],
-                model_id=state["model_id"],
-                observed_at=state["observed_at"],
-            )
+            for target_session in (session_id, scope + ":" + session_id):
+                write_opencode_progress(
+                    connection,
+                    session_id=target_session,
+                    provider_id=provider_id,
+                    input_tokens=state["input_tokens"],
+                    cached_input_tokens=state["cached_input_tokens"],
+                    cache_write_tokens=state["cache_write_tokens"],
+                    output_tokens=state["output_tokens"],
+                    reasoning_tokens=state["reasoning_tokens"],
+                    cost_usd=state["cost_usd"],
+                    model_id=state["model_id"],
+                    observed_at=state["observed_at"],
+                )
         for raw_id, issue in labels:
             row = rows_by_id.get(raw_id)
             if row is None:

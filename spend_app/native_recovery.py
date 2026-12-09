@@ -192,11 +192,6 @@ class WebViewCrashGuard:
         self._failed_handler = self._handle_failed
 
     @property
-    def recovery_count(self) -> int:
-        with self._lock:
-            return self._recovery_count
-
-    @property
     def exhausted(self) -> bool:
         with self._lock:
             return self._exhausted

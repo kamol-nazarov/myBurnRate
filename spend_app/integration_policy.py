@@ -182,7 +182,3 @@ def assert_allowed_host(lane_key: str, host: str) -> None:
 def identity_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Headers that identify BURNRATE on every permitted outbound call."""
     return {"User-Agent": f"{APP_IDENTITY}/quota", **(extra or {})}
-
-
-def enabled_lane_keys(*, environ: dict[str, str] | None = None) -> list[str]:
-    return [key for key in LANES if authorize(key, environ=environ)[0]]

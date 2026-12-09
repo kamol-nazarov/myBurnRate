@@ -14,6 +14,9 @@ from spend_app.opencode_providers import GO_PROVIDER, UNSCOPED_GO_TOOL, tool_key
 
 
 CUMULATIVE_PROVIDER_RETAG = "opencode.providers.retag:v1"
+_CACHE_UPSERT_SQL = (
+    "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)"
+)
 
 
 def row_from_record(record):
@@ -313,6 +316,23 @@ def _load_cache_records(database_path, source: str, *, include_events: bool = Fa
     return records
 
 
+def _legacy_wrote(legacy_results: list[dict]) -> bool:
+    return any((r.get("eventsWritten") or 0) + (r.get("unpricedEventsWritten") or 0) for r in legacy_results)
+
+
+def apply_retained_repairs(connection, pricing, issues: list[str], repaired_sessions: set, history: dict) -> None:
+    from spend_app.adapters.opencode_cumulative_repair import repair_retained_provider_switches
+
+    corrected, repaired, unresolved, pending = repair_retained_provider_switches(connection, pricing)
+    repaired_sessions.update(repaired)
+    history["historicalCorrections"] = history.get("historicalCorrections", 0) + corrected
+    if unresolved:
+        issues.append("opencode_retained_provider_switches_could_not_be_verified")
+        history["retainedHistoricalUnresolved"] = unresolved
+    if pending:
+        history["historicalRepairPending"] = True
+
+
 def _collect_cumulative(*, database_path, pricing, cumulative, issues: list[str]) -> tuple[list[dict], dict | None]:
     from spend_app.adapters.common import failed_result
     from spend_app.adapters.opencode_local import _ingest_cumulative, read_session_snapshots
@@ -366,12 +386,8 @@ def _persist_granular_sessions(
 ) -> dict:
     fingerprints = _session_fingerprints(messages, pricing, snapshots, scope=scope) if messages else {}
     records = _load_cache_records(database_path, SESSION_RECORD) if fingerprints else {}
-    if invalidate_on_unknown_cumulative and snapshots is None:
-        legacy_wrote = any(
-            (r.get("eventsWritten") or 0) + (r.get("unpricedEventsWritten") or 0) for r in legacy_results
-        )
-        if legacy_wrote:
-            records = {}
+    if invalidate_on_unknown_cumulative and snapshots is None and _legacy_wrote(legacy_results):
+        records = {}
     unchanged_fp = {
         sid
         for sid, (fp, _cnt) in fingerprints.items()
@@ -386,19 +402,10 @@ def _persist_granular_sessions(
     repaired_sessions: set = set()
 
     def prepare(connection, rows):
-        from spend_app.adapters.opencode_cumulative_repair import repair_retained_provider_switches
-
         # A source can now be granular-only even though this database still
         # has pre-upgrade cumulative history recorded for closed sessions.
         if not cumulative:
-            corrected, repaired, unresolved, pending = repair_retained_provider_switches(connection, pricing)
-            repaired_sessions.update(repaired)
-            historical["historicalCorrections"] = corrected
-            if unresolved:
-                issues.append("opencode_retained_provider_switches_could_not_be_verified")
-                historical["retainedHistoricalUnresolved"] = unresolved
-            if pending:
-                historical["historicalRepairPending"] = True
+            apply_retained_repairs(connection, pricing, issues, repaired_sessions, historical)
         outputs = []
         by_session = {}
         for message in changed:
@@ -417,7 +424,7 @@ def _persist_granular_sessions(
         sessions_written = {m.row.session_id for m in changed}
         if sessions_written:
             connection.executemany(
-                "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)",
+                _CACHE_UPSERT_SQL,
                 [
                     (
                         SESSION_RECORD,
@@ -486,10 +493,7 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
         legacy_results, snapshots = _collect_cumulative(
             database_path=database_path, pricing=pricing, cumulative=cumulative, issues=issues
         )
-        legacy_wrote = any(
-            (r.get("eventsWritten") or 0) + (r.get("unpricedEventsWritten") or 0) for r in legacy_results
-        )
-        if snapshots is None and legacy_wrote:
+        if snapshots is None and _legacy_wrote(legacy_results):
             return None
         file_ident = str(cache_identity(database_path, db_file, "opencode-wm-v1"))
         scope = _session_scope(database_path, path)
@@ -545,10 +549,7 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
             if sid not in force_full
         ]
         if wm_rows:
-            connection.executemany(
-                "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)",
-                wm_rows,
-            )
+            connection.executemany(_CACHE_UPSERT_SQL, wm_rows)
 
     return _persist_granular_sessions(
         database_path=database_path,

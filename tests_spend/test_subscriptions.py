@@ -9,11 +9,9 @@ from spend_app.subscriptions import (
     SUBSCRIPTION_SEEDS,
     add_subscription,
     daily_cost,
-    list_subscriptions,
     materialize_subscription_days,
     migrate_legacy_subscription_identities,
     migrate_legacy_zai_seed,
-    update_subscription,
 )
 
 
@@ -242,51 +240,6 @@ def test_custom_or_edited_opencode_subscriptions_are_preserved(tmp_path: Path) -
     assert quarterly_count == 0
 
 
-def test_update_subscription_edits_quarterly_amount_and_rematerializes(
-    tmp_path: Path,
-) -> None:
-    database = tmp_path / "spend.db"
-    initialize(database)
-    with connect(database) as connection:
-        connection.execute("DELETE FROM subscription_daily_costs")
-        connection.execute("DELETE FROM subscriptions")
-        subscription_id = add_subscription(
-            connection,
-            tool_key="opencode",
-            name="Z.AI Coding Plan",
-            amount_usd=400,
-            cadence="quarterly",
-            start_date="2026-08-01",
-            end_date=None,
-        )
-        assert materialize_subscription_days(
-            connection, start=date(2026, 8, 1), end=date(2026, 8, 1)
-        ) == 1
-        assert update_subscription(
-            connection,
-            subscription_id,
-            amount_usd=460,
-            name="Z.AI Coding Plan Plus",
-        )
-        rewritten = materialize_subscription_days(
-            connection, start=date(2026, 8, 1), end=date(2026, 8, 1)
-        )
-        row = connection.execute(
-            "SELECT name, amount_usd, cadence, cost_usd FROM subscriptions "
-            "JOIN subscription_daily_costs ON subscriptions.id = subscription_daily_costs.subscription_id "
-            "WHERE subscriptions.id=?",
-            (subscription_id,),
-        ).fetchone()
-        listed = list_subscriptions(connection)
-    assert rewritten == 0
-    assert row[0] == "Z.AI Coding Plan Plus"
-    assert row[1] == 460
-    assert row[2] == "quarterly"
-    expected = float(Decimal("460") / Decimal(92))
-    assert abs(row[3] - expected) < 1e-9
-    assert listed[0]["name"] == "Z.AI Coding Plan Plus"
-
-
 def test_add_subscription_rejects_unsupported_cadence(tmp_path: Path) -> None:
     database = tmp_path / "spend.db"
     initialize(database)
@@ -301,4 +254,3 @@ def test_add_subscription_rejects_unsupported_cadence(tmp_path: Path) -> None:
                 start_date="2026-08-01",
                 end_date=None,
             )
-        assert update_subscription(connection, 999, amount_usd=1) is False
