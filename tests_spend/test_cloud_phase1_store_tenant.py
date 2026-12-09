@@ -19,10 +19,10 @@ from spend_app.cloud.auth_store import (
 from spend_app.cloud.email_sender import (
     RESEND_API_URL,
     EmailDeliveryError,
-    MemoryEmailSender,
     ResendEmailSender,
     verification_email,
 )
+from tests_spend.memory_email_sender import MemoryEmailSender
 from spend_app.cloud.tenant import StorageQuotaExceeded, TenantManager, validate_user_id
 
 

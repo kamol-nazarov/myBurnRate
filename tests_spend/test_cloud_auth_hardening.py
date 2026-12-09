@@ -30,7 +30,7 @@ from spend_app.cloud.auth_store import (
     CloudAuthError,
     CloudAuthStore,
 )
-from spend_app.cloud.email_sender import MemoryEmailSender
+from tests_spend.memory_email_sender import MemoryEmailSender
 from spend_app.cloud.router import LOGIN_ATTEMPTS_PER_ADDRESS
 from spend_app.cloud.tenant import TenantManager
 from spend_app.config import ROOT, Settings
