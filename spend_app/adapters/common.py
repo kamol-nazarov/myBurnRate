@@ -189,6 +189,9 @@ def promote_priced_unpriced_events(
     trigger, a database without the objects) scans everything, as every sweep once did.
     The digest recorded with the scan is that of the engine the scan used, never a caller's.
     """
+    # A direct caller may hold the live, replaceable engine: pin it here so the digest and the scan
+    # are of one calendar (a view of an already pinned engine is itself).
+    pricing = snapshot_pricing(pricing)
     if not only_pending:
         return _promote_scan(connection, pricing, pending_only=False)
     digest = _promotion_digest(pricing)
@@ -358,6 +361,13 @@ def _write_sweep_state(connection, key: str, fields: list) -> None:
 
 def resolve_pricing_gaps(connection, pricing: PricingEngine, *, tracked: bool = False) -> None:
     """Keep ``pricing_gap_events`` and the ``pricing_gaps`` summary exact.
+
+    Contract of the tracked sweep: it covers every product writer and ordinary DML by natural key
+    (``raw_id`` for events, ``model_key`` for summaries), including REPLACE and conflicting UPDATEs.
+    It does not cover a direct write that assigns the hidden ``rowid`` of either table (that could
+    displace a row without any trigger running); no product code does, and a static test keeps it so.
+    Dead ids in ``unpriced_pending`` after an implicit REPLACE or a rekey are storage only: the next
+    tracked sweep clears them.
 
     A price is not resolution. A gap event is cleared only after its raw_id has been staged into
     ``usage_events``; unstaged historical observations stay.

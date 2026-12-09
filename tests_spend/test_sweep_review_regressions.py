@@ -533,3 +533,49 @@ def test_promotion_equals_a_real_7c90b0d_checkout_for_rows_with_inconsistent_epo
 
     assert rows(ours) == rows(theirs)
     assert [r[1] for r in rows(ours)[0]] == ["stale", "canonical", "very-stale"]
+
+
+def test_a_direct_promotion_call_pins_the_engine_it_is_given(tmp_path, monkeypatch):
+    """R3: the helper itself must not let a replaceable engine change between its digest and its scan."""
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    live = _engine_expanded()
+    with db.connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        common.promote_priced_unpriced_events(connection, live, only_pending=True)  # a valid state
+        db.upsert_unpriced_event(
+            connection, _complete_unpriced("refresh-pending", "model-newcard", T_OPEN + timedelta(days=2))
+        )
+        real_scan = common._promote_scan
+        swapped = []
+
+        def swapping(conn, pricing, **kwargs):
+            if not swapped:
+                live.replace_with(_engine_base())  # what a pricing refresh does on another thread
+                swapped.append(True)
+            return real_scan(conn, pricing, **kwargs)
+
+        monkeypatch.setattr(common, "_promote_scan", swapping)
+        promoted = common.promote_priced_unpriced_events(connection, live, only_pending=True)
+        assert promoted == 1  # scanned under the calendar it was given
+        state = common._read_sweep_state(connection, common.PROMOTE_STATE_KEY)
+        assert state[0] == common._promotion_digest(_engine_expanded())  # and certified under it
+
+
+def test_no_product_code_assigns_the_hidden_rowid_of_the_tracked_gap_tables():
+    """R1: the incremental gap sweep covers writes by natural key (raw_id / model_key), which is every
+    product writer. A write that assigns a rowid could displace a row without any trigger running."""
+    import re
+
+    root = Path(__file__).resolve().parents[1] / "spend_app"
+    pattern = re.compile(
+        r"(INSERT\s+(?:OR\s+\w+\s+)?INTO\s+pricing_gap(?:_events|s)\s*\(\s*rowid|"
+        r"UPDATE\s+(?:OR\s+\w+\s+)?pricing_gap(?:_events|s)\s+SET[^;]*\browid\s*=)",
+        re.IGNORECASE,
+    )
+    hits = [
+        f"{path.relative_to(root)}"
+        for path in root.rglob("*.py")
+        if pattern.search(path.read_text(encoding="utf-8", errors="ignore"))
+    ]
+    assert hits == [], f"product code writes a hidden rowid of a tracked table: {hits}"
