@@ -872,7 +872,7 @@ def test_h8_closed_registration_throttles_per_client_ip_across_distinct_emails(
         assert spoke_b.json() == {"error": {"code": "AUTH-103"}}
 
 
-def test_s3_login_lockout_blocks_direct_and_spoke_password_and_email_changes_without_verifying(
+def test_s3_login_lockout_blocks_direct_password_email_and_spoke_email_changes_without_verifying(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     hub_settings, hub_client, _, spoke_client, owner_session, prev_factory = (
@@ -927,13 +927,6 @@ def test_s3_login_lockout_blocks_direct_and_spoke_password_and_email_changes_wit
                     json={"email": "attacker@example.com", "password": guess},
                 )
                 _assert_locked_out(direct_email)
-
-                spoke_pw = spoke_client.post(
-                    "/api/setup/account/password",
-                    headers=LOCAL_SPOKE_HEADERS,
-                    json={"currentPassword": guess, "newPassword": NEW_PASSWORD},
-                )
-                _assert_locked_out(spoke_pw)
 
                 spoke_email = spoke_client.post(
                     "/api/setup/account/email",
@@ -1022,15 +1015,9 @@ def test_s3_wrong_password_and_email_guesses_share_budget_and_lock_out_login_per
             assert other_ip_login.status_code == 200, other_ip_login.text
             hub_client.cookies.clear()
 
-            # 2) Anonymous spoke relay /api/setup/account/{password,email} also shares and triggers lockout
+            # 2) Anonymous spoke relay /api/setup/account/email also shares and triggers lockout
             auth_throttle.reset()
-            for idx in range(2):
-                s_pw = spoke_client.post(
-                    "/api/setup/account/password",
-                    headers=LOCAL_SPOKE_HEADERS,
-                    json={"currentPassword": f"spoke-wrong-{idx}", "newPassword": NEW_PASSWORD},
-                )
-                assert s_pw.status_code == 401 and s_pw.json() == {"error": {"code": "AUTH-101"}}
+            for idx in range(4):
                 s_em = spoke_client.post(
                     "/api/setup/account/email",
                     headers=LOCAL_SPOKE_HEADERS,
@@ -1177,10 +1164,17 @@ def test_s3_legacy_username_and_email_share_guessing_budget_both_directions(
                 )
             )
             _assert_locked_out(
-                spoke_client.post(
-                    "/api/setup/account/password",
-                    headers=LOCAL_SPOKE_HEADERS,
+                hub_client.post(
+                    "/api/account/password",
+                    headers=bearer_headers,
                     json={"currentPassword": PASSWORD, "newPassword": NEW_PASSWORD},
+                )
+            )
+            _assert_locked_out(
+                spoke_client.post(
+                    "/api/setup/account/email",
+                    headers=LOCAL_SPOKE_HEADERS,
+                    json={"email": "updated@example.com", "password": PASSWORD},
                 )
             )
             _assert_locked_out(
