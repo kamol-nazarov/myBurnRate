@@ -296,13 +296,13 @@ def test_net_001_transport_and_invalid_url_paths(tmp_path: Path, monkeypatch) ->
     local_client = authenticated_local_client(local_app, local_settings.database_path, base_url="http://testserver")
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
 
-    # 1a. Missing / invalid BURNRATE_HUB_URL on DesktopBridge.connect_hub_account
+    # 1a. Missing / invalid BURNRATE_HUB_URL on DesktopBridge.sign_in
     for bad_url in ("", "   ", "ftp://hub.test", "://missing", "https://:8443"):
         monkeypatch.setenv("BURNRATE_HUB_URL", bad_url)
-        res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+        res = bridge.sign_in("owner@example.com", PASSWORD)
         assert res["ok"] is False
         assert res["code"] == "NET-001"
-        assert res["error"] == format_error("NET-001")
+        assert res["message"] == error_message("NET-001")
 
     # 1b. Missing / invalid BURNRATE_HUB_URL on /api/setup/account
     monkeypatch.delenv("BURNRATE_HUB_URL", raising=False)
@@ -338,10 +338,10 @@ def test_net_001_transport_and_invalid_url_paths(tmp_path: Path, monkeypatch) ->
     assert setup_res.status_code == 503
     assert setup_res.json() == {"error": {"code": "NET-001"}}
 
-    bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+    bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "NET-001"
-    assert "Error NET-001" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("NET-001")
 
 
 def test_net_002_host_and_origin_rejection(tmp_path: Path, monkeypatch) -> None:
@@ -393,10 +393,10 @@ def test_net_002_host_and_origin_rejection(tmp_path: Path, monkeypatch) -> None:
     assert setup_res.json() == {"error": {"code": "NET-002"}}
 
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
-    bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+    bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "NET-002"
-    assert "Error NET-002" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("NET-002")
 
 
 def test_net_003_tls_ssl_error_and_plain_http_rejection(tmp_path: Path, monkeypatch) -> None:
@@ -429,10 +429,10 @@ def test_net_003_tls_ssl_error_and_plain_http_rejection(tmp_path: Path, monkeypa
     assert setup_res.status_code == 502
     assert setup_res.json() == {"error": {"code": "NET-003"}}
 
-    bridge_tls = bridge.connect_hub_account("owner@example.com", PASSWORD)
+    bridge_tls = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_tls["ok"] is False
     assert bridge_tls["code"] == "NET-003"
-    assert "Error NET-003" in bridge_tls["error"]
+    assert bridge_tls["message"] == error_message("NET-003")
 
     # 3b. Plain http:// non-loopback URL rejection
     with pytest.raises(CodedError) as exc_http:
@@ -448,10 +448,10 @@ def test_net_003_tls_ssl_error_and_plain_http_rejection(tmp_path: Path, monkeypa
     assert http_setup.status_code == 422
     assert http_setup.json() == {"error": {"code": "NET-003"}}
 
-    bridge_http = bridge.connect_hub_account("owner@example.com", PASSWORD)
+    bridge_http = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_http["ok"] is False
     assert bridge_http["code"] == "NET-003"
-    assert "Error NET-003" in bridge_http["error"]
+    assert bridge_http["message"] == error_message("NET-003")
 
 
 def test_auth_101_wrong_password_and_unknown_user(tmp_path: Path, monkeypatch) -> None:
@@ -476,15 +476,15 @@ def test_auth_101_wrong_password_and_unknown_user(tmp_path: Path, monkeypatch) -
     assert unknown_user.json() == {"error": {"code": "AUTH-101"}}
 
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
-    res_wrong = bridge.connect_hub_account("owner@example.com", "wrong-password-123")
+    res_wrong = bridge.sign_in("owner@example.com", "wrong-password-123")
     assert res_wrong["ok"] is False
     assert res_wrong["code"] == "AUTH-101"
-    assert "Error AUTH-101" in res_wrong["error"]
+    assert res_wrong["message"] == error_message("AUTH-101")
 
-    res_unknown = bridge.connect_hub_account("other@example.com", PASSWORD)
+    res_unknown = bridge.sign_in("other@example.com", PASSWORD)
     assert res_unknown["ok"] is False
     assert res_unknown["code"] == "AUTH-101"
-    assert "Error AUTH-101" in res_unknown["error"]
+    assert res_unknown["message"] == error_message("AUTH-101")
 
 
 def test_auth_102_throttling_and_minute_pluralization(tmp_path: Path, monkeypatch) -> None:
@@ -531,12 +531,31 @@ def test_auth_102_throttling_and_minute_pluralization(tmp_path: Path, monkeypatc
         assert expected_unit in str(exc_info.value)
         assert "Error AUTH-102" in str(exc_info.value)
 
+        class _ThrottledHub:
+            def __init__(self, retry_secs: int) -> None:
+                self._retry_secs = retry_secs
+
+            def get(self, path, **_kwargs):
+                if path == "/api/hub/info":
+                    return _FakeResponse(
+                        200,
+                        {"service": "burnrate", "protocolVersion": HUB_PROTOCOL_VERSION},
+                    )
+                return _FakeResponse(404, {})
+
+            def post(self, _path, **_kwargs):
+                return _FakeResponse(
+                    429,
+                    {"error": {"code": "AUTH-102", "retryAfter": self._retry_secs}},
+                    headers={"Retry-After": str(self._retry_secs)},
+                )
+
+        monkeypatch.setitem(sync._HUB_TEST_CLIENTS, HUB_URL, _ThrottledHub(secs))
         bridge = DesktopBridge(native, preferences=tmp_path / "prefs.json")
-        bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+        bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
         assert bridge_res["ok"] is False
         assert bridge_res["code"] == "AUTH-102"
-        assert expected_unit in bridge_res["error"]
-        assert "Error AUTH-102" in bridge_res["error"]
+        assert expected_unit in bridge_res["message"]
 
 
 def test_auth_103_hub_already_has_account(tmp_path: Path, monkeypatch) -> None:
@@ -565,12 +584,10 @@ def test_auth_103_hub_already_has_account(tmp_path: Path, monkeypatch) -> None:
     assert setup_reg.json() == {"error": {"code": "AUTH-103"}}
 
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
-    bridge_res = bridge.connect_hub_account(
-        "second@example.com", PASSWORD, mode="register"
-    )
+    bridge_res = bridge.create_account("second@example.com", PASSWORD)
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "AUTH-103"
-    assert "Error AUTH-103" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("AUTH-103")
 
 
 def test_auth_104_no_accounts_yet_on_hub(tmp_path: Path, monkeypatch) -> None:
@@ -599,10 +616,10 @@ def test_auth_104_no_accounts_yet_on_hub(tmp_path: Path, monkeypatch) -> None:
     assert setup_login.json() == {"error": {"code": "AUTH-104"}}
 
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
-    bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD, mode="login")
+    bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "AUTH-104"
-    assert "Error AUTH-104" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("AUTH-104")
 
 
 def test_auth_105_short_password(tmp_path: Path, monkeypatch) -> None:
@@ -631,12 +648,10 @@ def test_auth_105_short_password(tmp_path: Path, monkeypatch) -> None:
     assert setup_short.json() == {"error": {"code": "AUTH-105"}}
 
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
-    bridge_res = bridge.connect_hub_account(
-        "owner@example.com", "short-11-ch", mode="register"
-    )
+    bridge_res = bridge.create_account("owner@example.com", "short-11-ch")
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "AUTH-105"
-    assert "Error AUTH-105" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("AUTH-105")
 
 
 def test_auth_106_invalid_or_empty_username(tmp_path: Path, monkeypatch) -> None:
@@ -670,10 +685,10 @@ def test_auth_106_invalid_or_empty_username(tmp_path: Path, monkeypatch) -> None
     assert setup_empty.json() == {"error": {"code": "AUTH-106"}}
 
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
-    bridge_res = bridge.connect_hub_account("   ", PASSWORD)
+    bridge_res = bridge.sign_in("   ", PASSWORD)
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "AUTH-106"
-    assert "Error AUTH-106" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("AUTH-106")
 
 
 def test_auth_107_expired_revoked_session_relay_and_b2_native_client_mapping(
@@ -861,7 +876,7 @@ def test_dev_302_duplicate_machine_name_propagation(tmp_path: Path, monkeypatch)
     assert rename_dup.status_code == 422
     assert rename_dup.json() == {"error": {"code": "DEV-302"}}
 
-    # Propagated via /api/setup/account and DesktopBridge.connect_hub_account (clash with active Alpha)
+    # Propagated via /api/setup/account and DesktopBridge.sign_in (clash with active Alpha)
     setup_dup = local_client.post(
         "/api/setup/account",
         headers=LOCAL_HEADERS,
@@ -877,12 +892,12 @@ def test_dev_302_duplicate_machine_name_propagation(tmp_path: Path, monkeypatch)
     assert setup_dup.json() == {"error": {"code": "DEV-302"}}
 
     bridge, _native, _tc = _make_bridge(local_settings, monkeypatch, local_app)
-    bridge_res = bridge.connect_hub_account(
+    bridge_res = bridge.sign_in(
         "owner@example.com", PASSWORD, computer_name="Alpha"
     )
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "DEV-302"
-    assert "Error DEV-302" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("DEV-302")
 
 
 def test_sync_201_initial_sync_failure_warning(tmp_path: Path, monkeypatch) -> None:
@@ -914,15 +929,27 @@ def test_sync_201_initial_sync_failure_warning(tmp_path: Path, monkeypatch) -> N
     assert payload["syncResult"]["error"] == format_error("SYNC-201")
 
     # Separate local DB for DesktopBridge test
+    import time
+
+    monkeypatch.setattr(sync, "sync_once", _boom)
     local_settings_2 = _make_settings(tmp_path / "local2.db")
     local_app_2 = create_app(local_settings_2, enable_scheduler=False)
     bridge, _native, _tc = _make_bridge(local_settings_2, monkeypatch, local_app_2)
-    bridge_res = bridge.connect_hub_account(
+    bridge_res = bridge.sign_in(
         "owner@example.com", PASSWORD, computer_name="SpokeSyncFail2"
     )
     assert bridge_res["ok"] is True
-    assert bridge_res["warningCode"] == "SYNC-201"
-    assert bridge_res["warning"].endswith("Error SYNC-201")
+    assert bridge_res["syncStarted"] is True
+    deadline = time.monotonic() + 5.0
+    sync_state = bridge_res["syncState"]
+    while time.monotonic() < deadline:
+        sync_state = bridge.get_settings_data()["syncState"]
+        if sync_state["status"] != "syncing":
+            break
+        time.sleep(0.02)
+    assert sync_state["status"] == "error"
+    assert sync_state["code"] == "SYNC-201"
+    assert sync_state["message"] == error_message("SYNC-201")
 
 
 def test_hub_501_server_error_and_invalid_json(tmp_path: Path, monkeypatch) -> None:
@@ -966,10 +993,10 @@ def test_hub_501_server_error_and_invalid_json(tmp_path: Path, monkeypatch) -> N
         assert setup_res.status_code == 502
         assert setup_res.json() == {"error": {"code": "HUB-501"}}
 
-        bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+        bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
         assert bridge_res["ok"] is False
         assert bridge_res["code"] == "HUB-501"
-        assert "Error HUB-501" in bridge_res["error"]
+        assert bridge_res["message"] == error_message("HUB-501")
 
 
 def test_hub_502_b3_version_handshake_and_protocol_header(tmp_path: Path, monkeypatch) -> None:
@@ -1029,10 +1056,10 @@ def test_hub_502_b3_version_handshake_and_protocol_header(tmp_path: Path, monkey
         assert setup_res.status_code == 426
         assert setup_res.json() == {"error": {"code": "HUB-502"}}
 
-        bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+        bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
         assert bridge_res["ok"] is False
         assert bridge_res["code"] == "HUB-502"
-        assert "Error HUB-502" in bridge_res["error"]
+        assert bridge_res["message"] == error_message("HUB-502")
 
 
 def test_app_901_native_client_and_oversized_json(tmp_path: Path, monkeypatch) -> None:
@@ -1125,10 +1152,10 @@ def test_app_902_b3_version_handshake_and_old_client_header(tmp_path: Path, monk
     assert setup_res.status_code == 426
     assert setup_res.json() == {"error": {"code": "APP-902"}}
 
-    bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+    bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_res["ok"] is False
     assert bridge_res["code"] == "APP-902"
-    assert "Error APP-902" in bridge_res["error"]
+    assert bridge_res["message"] == error_message("APP-902")
 
     # 17c. Hub rejects incoming X-BURNRATE-Protocol: 2 with 426 client-upgrade response -> APP-902
     class _RequireV3Hub:
@@ -1145,7 +1172,7 @@ def test_app_902_b3_version_handshake_and_old_client_header(tmp_path: Path, monk
         _call_central_server_account(HUB_URL, "/api/account/login", {"username": "a", "password": "b"})
     assert exc_post.value.code == "APP-902"
 
-    bridge_post = bridge.connect_hub_account("owner@example.com", PASSWORD)
+    bridge_post = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_post["ok"] is False
     assert bridge_post["code"] == "APP-902"
 
@@ -1202,7 +1229,7 @@ def test_never_leak_raw_hub_text(
     )
     assert SENTINEL not in setup_res.text
 
-    bridge_res = bridge.connect_hub_account("owner@example.com", PASSWORD)
+    bridge_res = bridge.sign_in("owner@example.com", PASSWORD)
     assert bridge_res["ok"] is False
     assert SENTINEL not in json.dumps(bridge_res)
 
@@ -1225,10 +1252,6 @@ def test_never_leak_raw_local_tracker_503_text(tmp_path: Path, monkeypatch) -> N
 
         bridge = DesktopBridge(native, preferences=tmp_path / "prefs.json")
         monkeypatch.setattr(native, "ensure_service", lambda: None)
-
-        res_connect = bridge.connect_hub_account("owner@example.com", PASSWORD)
-        assert res_connect["ok"] is False
-        assert SENTINEL not in json.dumps(res_connect)
 
         res_settings = bridge.get_settings_data()
         assert res_settings["ok"] is False

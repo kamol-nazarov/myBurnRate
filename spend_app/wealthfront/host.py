@@ -33,7 +33,7 @@ from spend_app.tab_window import (
     TabHost,
     load_tab_html,
 )
-from spend_app.wealthfront import _wf_attr
+from spend_app.wealthfront import _wf_attr, win32_user32
 from spend_app.wealthfront.clipboard import _find_icon
 from spend_app.wealthfront.fade import FadeTarget, WindowOpacityController
 from spend_app.wealthfront.theme import (
@@ -61,42 +61,18 @@ TAB_DARK_BACKGROUND = "#131823"
 
 def _win32_user32():
     """Return a private ``user32`` WinDLL handle with explicit 64-bit HWND prototypes."""
-    import ctypes
-    from ctypes import wintypes
-    from spend_app.wealthfront import _win32_dll
-
-    user32, is_private = _win32_dll("user32")
-    if not is_private:
-        return user32
-    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-    user32.FindWindowW.restype = wintypes.HWND
-    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetClassNameW.restype = ctypes.c_int
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.ShowWindow.restype = wintypes.BOOL
-    user32.IsWindowVisible.argtypes = [wintypes.HWND]
-    user32.IsWindowVisible.restype = wintypes.BOOL
-    user32.IsIconic.argtypes = [wintypes.HWND]
-    user32.IsIconic.restype = wintypes.BOOL
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.SetForegroundWindow.restype = wintypes.BOOL
-    user32.GetForegroundWindow.argtypes = []
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongW.restype = wintypes.LONG
-    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
-    user32.SetWindowLongW.restype = wintypes.LONG
-    user32.SetWindowPos.argtypes = [
-        wintypes.HWND,
-        wintypes.HWND,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        wintypes.UINT,
-    ]
-    user32.SetWindowPos.restype = wintypes.BOOL
-    return user32
+    return win32_user32(
+        "FindWindowW",
+        "GetClassNameW",
+        "ShowWindow",
+        "IsWindowVisible",
+        "IsIconic",
+        "SetForegroundWindow",
+        "GetForegroundWindow",
+        "GetWindowLongW",
+        "SetWindowLongW",
+        "SetWindowPos",
+    )
 
 
 def _win32_kernel32():
