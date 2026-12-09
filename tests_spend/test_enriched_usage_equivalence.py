@@ -19,6 +19,7 @@ from spend_app.db import (
     UnpricedUsageEvent,
     UsageEvent,
     connect,
+    connect_readonly,
     initialize,
     upsert_quota,
     upsert_unpriced_event,
@@ -29,7 +30,14 @@ from spend_app.pricing import PricingEngine
 from spend_app.timeutil import epoch_micros, iso_utc
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE_ROOT = Path(r"C:\Dev\_work\worktrees\simplify-baseline")
+# A checkout of 7c90b0d (the milestone baseline): BURNRATE_BASELINE_ROOT, or a sibling worktree
+# named simplify-baseline. Without one, the whole-endpoint comparison is skipped, never run
+# against the current code by mistake.
+BASELINE_ROOT = Path(os.environ.get("BURNRATE_BASELINE_ROOT") or ROOT.parent / "simplify-baseline")
+requires_baseline = pytest.mark.skipif(
+    not (BASELINE_ROOT / "spend_app" / "aggregate.py").is_file(),
+    reason="needs a 7c90b0d checkout; set BURNRATE_BASELINE_ROOT",
+)
 
 BASE_TIME = datetime(2026, 11, 10, 0, 0, 0, tzinfo=UTC)
 TOOLS = ("codex", "claude-code", "opencode", "grok", "antigravity")
@@ -780,11 +788,16 @@ import json, sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, r"C:\\Dev\\_work\\worktrees\\simplify-baseline")
+baseline = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(baseline))
 from spend_app import aggregate
 from spend_app.pricing import PricingEngine
 
-pricing = PricingEngine.load(Path(r"C:\\Dev\\_work\\worktrees\\simplify-baseline") / "pricing").snapshot_engine()
+# Refuse to compare against anything but the baseline: the import must come from that checkout,
+# and it must predate _enriched_usage.
+assert Path(aggregate.__file__).resolve().is_relative_to(baseline), aggregate.__file__
+assert not hasattr(aggregate, "_enriched_usage"), "baseline checkout already has _enriched_usage"
+pricing = PricingEngine.load(baseline / "pricing").snapshot_engine()
 
 for line in sys.stdin:
     req = json.loads(line)
@@ -829,7 +842,7 @@ for line in sys.stdin:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     return subprocess.Popen(
-        [sys.executable, "-c", worker_code],
+        [sys.executable, "-c", worker_code, str(BASELINE_ROOT)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -849,6 +862,7 @@ def _call_baseline(proc: subprocess.Popen, req: dict) -> str:
     return line.rstrip("\r\n")
 
 
+@requires_baseline
 def test_whole_endpoints_match_baseline_interleaved_with_writes(
     tmp_path: Path,
     pricing_engine: PricingEngine,
@@ -1033,3 +1047,101 @@ def test_whole_endpoints_match_baseline_interleaved_with_writes(
         if proc.stdin is not None:
             proc.stdin.close()
         proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("direction", ["later", "earlier"])
+def test_a_write_committed_during_the_read_is_seen_whole_or_not_at_all(
+    tmp_path: Path, pricing_engine: PricingEngine, monkeypatch, direction: str
+) -> None:
+    # Hours are read one statement at a time. A timestamp correction committed on another
+    # connection between two of those reads must not show a row in two hours (moved later) or in
+    # none (moved earlier): the result equals one read of the state before the write.
+    db_path = tmp_path / "snapshot.db"
+    _seed_three_day_db(db_path)
+    with connect(db_path) as conn:
+        epochs = [
+            row[0]
+            for row in conn.execute(
+                "SELECT occurred_epoch_us FROM usage_events WHERE occurred_epoch_us IS NOT NULL "
+                "ORDER BY occurred_epoch_us"
+            )
+        ]
+    hour_us = 3_600_000_000
+    # The first whole hour read is one that holds a priced row; the window spans eight hours.
+    first_hour_us = (epochs[len(epochs) // 3] // hour_us) * hour_us
+    first_hour = BASE_TIME + timedelta(microseconds=first_hour_us - epoch_micros(BASE_TIME))
+    start, end = first_hour - timedelta(minutes=40), first_hour + timedelta(hours=7)
+    in_first = [e for e in epochs if first_hour_us <= e < first_hour_us + hour_us]
+    later_rows = [e for e in epochs if first_hour_us + 2 * hour_us <= e < first_hour_us + 6 * hour_us]
+    assert in_first and later_rows, "the seed has no rows where this test needs them"
+    if direction == "later":  # already read in the first hour, then moved into an hour not yet read
+        moved_epoch, target_hour = in_first[0], first_hour + timedelta(hours=5)
+    else:  # not yet read, then moved into the first hour, which has been read
+        moved_epoch, target_hour = later_rows[0], first_hour
+    with connect(db_path) as conn:
+        moved = conn.execute(
+            "SELECT raw_id FROM usage_events WHERE occurred_epoch_us = ? LIMIT 1", (moved_epoch,)
+        ).fetchone()[0]
+    aggregate.reset_memo()
+    with connect_readonly(db_path) as conn:
+        expected = _one_read(conn, pricing_engine, start, end)
+
+    real_load = aggregate._load_enriched
+    reads = {"count": 0}
+
+    def load_then_move(connection, pricing, a, b, tool, machine):
+        result = real_load(connection, pricing, a, b, tool, machine)
+        reads["count"] += 1
+        if reads["count"] == 2:  # the head slice and the first whole hour have been read
+            new_time = target_hour + timedelta(minutes=30)
+            with connect(db_path) as writer:
+                writer.execute(
+                    "UPDATE usage_events SET occurred_at=?, occurred_epoch_us=? WHERE raw_id=?",
+                    (iso_utc(new_time), epoch_micros(new_time), moved),
+                )
+        return result
+
+    monkeypatch.setattr(aggregate, "_load_enriched", load_then_move)
+    with connect_readonly(db_path) as conn:
+        actual = aggregate._enriched_usage(conn, pricing_engine, start, end, "all", "all")
+    raw_ids = [event["raw_id"] for event in actual[0]]
+    assert len(raw_ids) == len(set(raw_ids)), "a moved row was counted twice"
+    assert actual == expected
+
+
+def test_a_rolled_back_write_never_reaches_other_readers(
+    tmp_path: Path, pricing_engine: PricingEngine
+) -> None:
+    # A caller reads usage inside its own write transaction, then rolls back. A different write is
+    # committed that leaves the same activity stamp. A fresh reader must see the committed value,
+    # not the rolled-back one kept from the first read.
+    db_path = tmp_path / "rollback.db"
+    initialize(db_path)
+    at = BASE_TIME + timedelta(minutes=20)
+    start, end = BASE_TIME, BASE_TIME + timedelta(hours=2)
+    with connect(db_path) as conn:
+        _insert_priced_row(
+            conn, raw_id="rb-1", tool_key="codex", model_key="gpt-5.6-sol",
+            occurred_at=iso_utc(at), occurred_epoch_us=epoch_micros(at), cost_usd=1.0,
+        )
+    aggregate.reset_memo()
+
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    writer.row_factory = sqlite3.Row
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE usage_events SET cost_usd=2.0 WHERE raw_id='rb-1'")
+        inside = aggregate.usage_projection(writer, pricing_engine, start, end)
+        assert writer.in_transaction, "the caller's transaction must stay open"
+        assert [event["cost_usd"] for event in inside] == [2.0]
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+    with connect(db_path) as conn:
+        conn.execute("UPDATE usage_events SET cost_usd=3.0 WHERE raw_id='rb-1'")
+
+    with connect_readonly(db_path) as conn:
+        stored = conn.execute("SELECT cost_usd FROM usage_events WHERE raw_id='rb-1'").fetchone()[0]
+        seen = aggregate.usage_projection(conn, pricing_engine, start, end)
+    assert stored == 3.0
+    assert [event["cost_usd"] for event in seen] == [3.0]

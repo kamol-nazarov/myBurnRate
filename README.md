@@ -12,10 +12,7 @@ myBurnRate reads the usage your tools already record on your computer, prices it
 
 > **Current release:** `v0.6.21` · [Release notes](docs/releases/RELEASE-0.6.21.md) · [Changelog](CHANGELOG.md)
 
-**Start here:**
-- **Connect a provider or API key:** [Providers & Sources](docs/providers.md#connecting-sources)
-- **Where a displayed number came from:** [Pricing, Plans & Value](docs/pricing.md#methodology)
-- **Diagnose stale or missing data:** [Troubleshooting & Diagnostics](docs/troubleshooting.md)
+**Start here:** [connect a provider](docs/providers.md#connecting-sources) · [where a number came from](docs/pricing.md#methodology) · [stale or missing data](docs/troubleshooting.md)
 
 <p align="center">
   <img src="docs/images/native-desktop.png" width="760" alt="The myBurnRate desktop window in Light and Dark themes: daily-spend header with Limits, Spend and Plans tabs, urgency-sorted pace timelines, two-column provider cards, an expanded Claude Code breakdown, and a docked bottom utility bar">
@@ -25,11 +22,11 @@ myBurnRate reads the usage your tools already record on your computer, prices it
 
 ## Why myBurnRate
 
-- **One window — or a `40 px` corner pill — for every tool.** Claude Code, Codex, OpenCode, ZCode, Grok Build, Antigravity, Muse Code, and prepaid balances sit side by side, each isolated so one experimental outage never breaks the rest.
-- **Published API value, not just tokens.** Recorded tokens are valued at effective-dated official list prices (including cache reads, 5m/1h cache writes, long-context tiers, and peak hours) alongside your configured subscriptions.
-- **Plan headroom & run-dry alerts.** Every 5-hour, weekly, and monthly window shows remaining share, reset countdown, and pace timelines, with desktop alerts before a window runs dry.
-- **Defensible numbers.** Exact, derived (`≈`), partial (`≥`), and unavailable (`—`) stay strictly separated — missing data never renders as `$0.00`.
-- **Local-first privacy.** Loopback-only listener (`127.0.0.1:17331`), read-only harness readers (`mode=ro`), OS keychain for optional keys, offline-bundled **Inter** and **JetBrains Mono** fonts, and zero telemetry.
+- **One window, or a `40 px` corner pill, for every tool**, each isolated so one experimental outage never breaks the rest.
+- **Published API value, not just tokens:** effective-dated official list prices (cache reads, 5m/1h cache writes, long-context tiers, peak hours) beside your configured subscriptions.
+- **Plan headroom and run-dry alerts** for every 5-hour, weekly and monthly window.
+- **Defensible numbers:** exact, derived (`≈`), partial (`≥`) and unavailable (`—`) stay separate; missing data never renders as `$0.00`.
+- **Local-first:** loopback-only listener (`127.0.0.1:17331`), read-only harness readers, OS keychain for optional keys, offline fonts, zero telemetry.
 
 <p align="center">
   <img src="docs/images/corner-pill.png" width="740" alt="The myBurnRate floating corner pill in Light and Dark themes: a compact 40 px capsule showing today's spend and most urgent limit, unfurling a hover-to-peek card with burn rate, cache hit share, at-risk limits, and calm providers">
@@ -85,38 +82,17 @@ Full file paths, network hosts, multi-account setup, and double-count rules live
 
 ## How the numbers work
 
-| Label | Meaning | Display |
-| --- | --- | --- |
-| **Exact** | Invoice-authoritative source *and* `exactness: exact` YAML rate card | Plain currency |
-| **Derived** | Published API-rate attribution of plan usage (not a bill) | `≈` (or `≥` when partial) |
-| **Unavailable** | Missing file, skipped key, incomplete telemetry, or unpriced model | `—` (never `$0`) |
-| **Partial** | Window contains both priced and unpriced/incomplete events | Named partial + unpriced models |
-
-Configured subscriptions are prorated separately and compared in Plans & Value without ever mixing into API-equivalent totals. See [docs/pricing.md](docs/pricing.md#plans-and-value) for the full methodology, cache counterfactuals, and proration rules.
+**Exact** (plain currency) needs an invoice-authoritative source *and* an exact rate card. **Derived** (`≈`) is published API-rate attribution of plan usage, not a bill; **partial** is `≥`; **unavailable** is `—`, never `$0`. Subscriptions are prorated separately in Plans & Value and never mixed into API-equivalent totals. Full methodology: [docs/pricing.md](docs/pricing.md).
 
 ## Privacy, security & multi-computer sync
 
-- **Loopback & read-only:** Binds `127.0.0.1:17331` by default; opens harness SQLite stores with `mode=ro` + `PRAGMA query_only=ON`; never stores prompts, responses, diffs, code, or credentials in SQLite; stores optional keys in your OS credential store. See [docs/privacy.md](docs/privacy.md) and [SECURITY.md](SECURITY.md).
-- **Verified updates:** Signed with a pinned Ed25519 minisign key (`BURNRATE_NO_UPDATE_CHECK=1` disables update checks completely).
-- **Multi-computer hubs:** Sync laptops and desktops to your own tailnet hub (`ghcr.io/kamol-nazarov/myburnrate-hub` or systemd — see [docs/self-hosting.md](docs/self-hosting.md)) or deploy multi-tenant Cloud mode ([docs/cloud-deployment.md](docs/cloud-deployment.md)). Spokes fall back transparently to a labeled **Local copy** when a hub is offline.
+- **Loopback and read-only:** binds `127.0.0.1:17331`, opens harness stores read-only, never stores prompts, responses, diffs, code or credentials in SQLite. See [docs/privacy.md](docs/privacy.md) and [SECURITY.md](SECURITY.md).
+- **Verified updates:** signed with a pinned Ed25519 minisign key; `BURNRATE_NO_UPDATE_CHECK=1` disables update checks.
+- **Multi-computer hubs:** sync computers to your own tailnet hub (`ghcr.io/kamol-nazarov/myburnrate-hub` or systemd; [docs/self-hosting.md](docs/self-hosting.md)) or run multi-tenant Cloud mode ([docs/cloud-deployment.md](docs/cloud-deployment.md)). A spoke falls back to a labeled **Local copy** when its hub is offline.
 
 ## Command line
 
-```text
-burnrate desktop [--demo] [--port PORT]       Native desktop window
-burnrate serve [--host H] [--port P]          Local API & collection service
-burnrate demo                                 Synthetic API service in a temp folder
-burnrate init | doctor                        Initialize DB / read-only health check
-burnrate sync --token-file PATH               Push local usage to configured hub
-burnrate machines list|revoke|delete-data     Manage connected computers on a hub
-burnrate subscription add|list|apply          Effective-dated plans
-burnrate backfill <source>                    Advanced historical import (CLI-only)
-burnrate pricing-refresh | pricing-audit      Review rate cards and unpriced models
-burnrate hub update --ssh HOST --tag vX.Y.Z   Update a self-hosted hub to a signed tag
-burnrate wipe --credentials --data --yes      Erase local credentials, DB & caches
-```
-
-See [docs/configuration.md](docs/configuration.md) for all environment variables and CLI flags.
+`burnrate desktop [--demo]` opens the window, `burnrate serve` runs the API and collector, `burnrate doctor` checks health, and `burnrate wipe --credentials --data --yes` erases local credentials, database and caches. Every command and environment variable is in [docs/configuration.md](docs/configuration.md).
 
 ## Upgrade, uninstall & build from source
 
@@ -136,18 +112,7 @@ For Windows background service scripts, UI building (`python -m spend_app.ui.bui
 
 ## Documentation
 
-| Document | What it covers |
-| --- | --- |
-| [Providers & sources](docs/providers.md) | Connecting local sources & API keys, multi-account setup, stability matrix & double-count rules |
-| [Pricing, plans & value](docs/pricing.md) | Methodology, exact vs. derived vs. unpriced, 13 rate cards, subscriptions & value multiples |
-| [Troubleshooting & diagnostics](docs/troubleshooting.md) | Freshness pills, `burnrate doctor`, status legend, backfill & backup/restore |
-| [Native desktop app](docs/native-app.md) | Everyday HUD, corner pill, pace forecasts, notifications, verified updates & packaging |
-| [Privacy](docs/privacy.md) · [Security](SECURITY.md) | Column/host disclosure, data wipe & vulnerability reporting |
-| [Configuration & CLI](docs/configuration.md) | CLI commands and environment variables |
-| [Self-hosting](docs/self-hosting.md) · [Cloud deployment](docs/cloud-deployment.md) | Tailnet hubs, Tailscale Serve, Docker backups & multi-tenant Cloud mode |
-| [Architecture](docs/architecture.md) | Runtime flow, HTTP API surface, persistence & scheduler |
-| [Contributing](CONTRIBUTING.md) · [Releasing](docs/releasing.md) | Dev setup, Windows scripts, test/UI gates & release workflow |
-| [Code signing](docs/code-signing.md) · [Changelog](CHANGELOG.md) | Supply-chain signing policy and full version history |
+[Providers & sources](docs/providers.md) · [Pricing, plans & value](docs/pricing.md) · [Troubleshooting](docs/troubleshooting.md) · [Native desktop app](docs/native-app.md) · [Privacy](docs/privacy.md) · [Configuration & CLI](docs/configuration.md) · [Self-hosting](docs/self-hosting.md) · [Cloud deployment](docs/cloud-deployment.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Releasing](docs/releasing.md) · [Code signing](docs/code-signing.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Support, supply chain & license
 

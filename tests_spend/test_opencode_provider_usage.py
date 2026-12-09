@@ -9,7 +9,7 @@ import pytest
 
 from spend_app.adapters import opencode_schema as schema, unchanged
 from spend_app.adapters.common import stable_id
-from spend_app.adapters.opencode_local import ingest, parse_database
+from spend_app.adapters.opencode_local import ingest, plan_rows, read_session_snapshots
 from spend_app.db import connect, initialize
 from spend_app.native_usage import usage_report
 from spend_app.pricing import PricingEngine
@@ -123,7 +123,7 @@ def test_cumulative_provider_and_unchanged_progress_reassignment(tmp_path, ambig
     with sqlite3.connect(source) as db:
         db.execute("CREATE TABLE session(id TEXT,project_id TEXT,directory TEXT,path TEXT,model TEXT,cost REAL,tokens_input INTEGER,tokens_output INTEGER,tokens_reasoning INTEGER,tokens_cache_read INTEGER,tokens_cache_write INTEGER,time_updated INTEGER)")
         db.execute("INSERT INTO session VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", ("s", None, None, None, json.dumps({"id":"unlisted-synthetic", "providerID":"isoquant"}), None, 10, 5, 2, 3, 1, 1760000001000))
-    assert parse_database(source)[0].tool_key == "opencode-provider:isoquant"
+    assert plan_rows(read_session_snapshots(source), {})[0][0].tool_key == "opencode-provider:isoquant"
     initialize(dest)
     pricing = PricingEngine.load(ROOT / "pricing")
     ingest(database_path=dest, pricing=pricing, source_database=source)
