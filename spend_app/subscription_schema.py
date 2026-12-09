@@ -23,7 +23,8 @@ def upgrade_database(path: Path, initialize_base):
         ensure_local_usage_history_indexes,
         ensure_quota_pace_table,
         ensure_traycer_source_indexes,
-        ensure_unpriced_pending,
+        ensure_sweep_tracking,
+        sweep_tracking_ready,
         migrate_release_a,
     )
 
@@ -102,11 +103,7 @@ def upgrade_database(path: Path, initialize_base):
                     f"WHERE type='index' AND name IN ({','.join('?' for _ in expected_perf_indexes)})",
                     expected_perf_indexes,
                 ).fetchone()[0] == len(expected_perf_indexes)
-                inspected_pending_ready = source.execute(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE name IN "
-                    "('unpriced_pending', 'unpriced_pending_insert', 'unpriced_pending_update', "
-                    "'idx_pricing_gap_events_model')"
-                ).fetchone()[0] == 4
+                inspected_pending_ready = sweep_tracking_ready(source)
                 inspected_current = (
                     inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns
@@ -192,7 +189,7 @@ def upgrade_database(path: Path, initialize_base):
                     if not traycer_indexes_ready:
                         ensure_traycer_source_indexes(connection)
                     if not pending_ready:
-                        ensure_unpriced_pending(connection)
+                        ensure_sweep_tracking(connection)
             return
         if existing:
             target = (
@@ -286,6 +283,7 @@ def upgrade_database(path: Path, initialize_base):
         # verified old database survives.
         migrate_release_a(connection)
         backfill_event_epochs(connection)
+        ensure_sweep_tracking(connection)
         connection.execute(
             "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

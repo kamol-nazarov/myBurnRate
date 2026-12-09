@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from spend_app import db, db_lifecycle
+from spend_app import db
 from spend_app.adapters import common
 from spend_app.adapters.common import (
     UNKNOWN_REQUEST_TIER_ISSUE,
@@ -56,11 +56,8 @@ from spend_app.timeutil import iso_utc
 def _baseline_promote(
     connection,
     pricing: PricingEngine,
-    *,
-    only_pending: bool = False,
-    gap_models: set[str] | None = None,
+    **_new_arguments,
 ) -> int:
-    del only_pending, gap_models
     promoted = 0
     earliest: dict[str, datetime] = {}
     indexed_models = getattr(pricing, "_index", None)
@@ -157,12 +154,9 @@ def _baseline_promote(
 def _baseline_resolve_pricing_gaps(
     connection,
     pricing: PricingEngine,
-    *,
-    snapshot: list | None = None,
-    touched_models: set[str] | None = None,
-    touched_raw_ids: set[str] | None = None,
+    **_new_arguments,
 ) -> None:
-    del pricing, snapshot, touched_models, touched_raw_ids
+    del pricing
     connection.execute(
         """
         DELETE FROM pricing_gap_events
@@ -1052,7 +1046,6 @@ def _run_differential_sequence(
 
         elif op == "restore_backup" and backup_taken and not backup_restored:
             def _restore(db_path: Path, bak_path: Path) -> None:
-                db_lifecycle.end(db_path)
                 _remove_database_file(db_path)
                 backup_database(bak_path, db_path)
                 db._clear_database_caches(db_path)

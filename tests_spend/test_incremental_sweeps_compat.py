@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from spend_app import db, db_lifecycle
+from spend_app import db
 from spend_app.adapters.common import UsageRow, persist_rows, promote_priced_unpriced_events
 from spend_app.db import UnpricedUsageEvent, connect, initialize, upsert_unpriced_event
 from spend_app.pricing import Price, PricingEngine
@@ -603,7 +603,6 @@ def test_baseline_build_interoperates_with_new_database(tmp_path: Path) -> None:
         source="codex_local",
         usage_rows=_to_usage_rows(batch_1),
     )
-    db_lifecycle.end(mixed_db)
     db._clear_database_caches(mixed_db)
 
     # Phase 2: baseline build initializes & persists batch_2 on mixed_db.

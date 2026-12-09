@@ -384,7 +384,10 @@ def prune_wait_seconds(database_path, *, now: float | None = None) -> float:
     try:
         with connect_readonly(database_path) as connection:
             row = connection.execute("SELECT value FROM app_meta WHERE key=?", (PRUNE_KEY,)).fetchone()
-        age = current - float(row[0])
+        stored = float(row[0])
+        if not math.isfinite(stored) or not math.isfinite(current):
+            return 0.0
+        age = current - stored
     except (TypeError, ValueError, IndexError, OSError, sqlite3.Error):
         return 0.0
     if age < 0 or age >= PRUNE_INTERVAL_SECONDS:
