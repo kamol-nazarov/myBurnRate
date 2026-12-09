@@ -363,8 +363,28 @@ def _is_symlink_or_surrogate(path: Path) -> bool:
     return connection_paths.is_name_surrogate(path)
 
 
+_RESOLVED_PATHS: dict[str, str] = {}
+
+
+def _initialized_here(db_path: Path) -> bool:
+    """True once this process has run ``initialize`` on the path (and not since been told it changed)."""
+    text = str(db_path)
+    resolved = _RESOLVED_PATHS.get(text)
+    if resolved is None:
+        resolved = _RESOLVED_PATHS[text] = str(db_path.resolve())
+    with _RECOVERY_CHECKED_LOCK:
+        return resolved in _RECOVERY_CHECKED
+
+
 @contextmanager
-def connect(path: Path) -> Iterator[sqlite3.Connection]:
+def connect(path: Path, *, wait_for_restore: float = 60.0) -> Iterator[sqlite3.Connection]:
+    """Open a read-write connection.
+
+    Once this process has initialized the path, the file must already exist: a missing file means a
+    restore is moving it (wait for it) or it was removed (an error), and SQLite must never create a
+    fresh database in that gap, because the restore would then overwrite whatever was committed to it.
+    Creating the file is ``initialize``'s job, under the start-up lock.
+    """
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
     lock = None if is_memory else _recovery_lock(db_path)
@@ -373,7 +393,16 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
     try:
         if not is_memory:
             db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(path, timeout=30)
+        if not is_memory and _initialized_here(db_path):
+            uri = db_path.resolve().as_uri() + "?mode=rw"
+            try:
+                connection = sqlite3.connect(uri, uri=True, timeout=30)
+            except sqlite3.OperationalError:
+                if db_path.exists() or not _release_and_wait(lock, db_path, wait_for_restore):
+                    raise
+                connection = sqlite3.connect(uri, uri=True, timeout=30)
+        else:
+            connection = sqlite3.connect(path, timeout=30)
         if os.name != "nt" and not is_memory:
             try:
                 os.chmod(path, 0o600)
@@ -400,6 +429,15 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
             raise
     finally:
         connection.close()
+
+
+def _release_and_wait(lock, db_path: Path, seconds: float) -> bool:
+    """Wait for a restore while NOT holding the in-process leaf lock (the restorer needs it)."""
+    lock.release()
+    try:
+        return _wait_for_restore(db_path, seconds)
+    finally:
+        lock.acquire()
 
 
 @contextmanager
@@ -652,8 +690,8 @@ def prune_automatic_backups(backups_dir: Path, *, keep: int | None = None) -> in
     for entry in entries:
         if not entry.name.startswith(_AUTOMATIC_BACKUP_PREFIXES):
             continue
-        if entry.name.endswith(("-wal", "-shm")):
-            continue
+        if entry.name.endswith(("-wal", "-shm")) or entry.name.endswith(db_lock.OWN_SIDECAR_SUFFIXES):
+            continue  # SQLite's and BURNRATE's own sidecars of a database kept here are not entries
         try:
             if _is_symlink_or_surrogate(entry):
                 continue
@@ -983,6 +1021,106 @@ def _find_verified_backup_candidate(backups_dir: Path) -> Path | None:
     return None
 
 
+RESTORE_MARKER_SUFFIX = ".restoring"
+# Windows refuses to move a file another connection holds open; a restore waits this long for it.
+SWAP_WAIT_SECONDS = 15.0
+
+
+def _replace_waiting(source: Path, dest: Path) -> None:
+    """``source.replace(dest)``, waiting a bounded time for a process that still has the file open."""
+    deadline = time.monotonic() + SWAP_WAIT_SECONDS
+    while True:
+        try:
+            source.replace(dest)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+
+def _restore_marker(db_path: Path) -> Path:
+    return Path(f"{db_path}{RESTORE_MARKER_SUFFIX}")
+
+
+def _write_restore_marker(db_path: Path, qdir: Path, staging: Path) -> None:
+    """Record that a restore is about to move the live files, before it moves any."""
+    marker = _restore_marker(db_path)
+    temp = Path(f"{marker}.tmp")
+    temp.write_text(json.dumps({"quarantine": str(qdir), "staging": str(staging)}), encoding="utf-8")
+    os.replace(temp, marker)  # whole or absent, never partial
+
+
+def _clear_restore_marker(db_path: Path) -> None:
+    try:
+        _restore_marker(db_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _reconcile_interrupted_restore(db_path: Path) -> bool:
+    """Undo or acknowledge a restore whose process died. Call with the start-up lock held.
+
+    The live files are put back from the quarantine folder unless the restored database was already
+    installed, and the staged copy is dropped; the next probe then restores again. A process that
+    died mid-swap can therefore never leave an empty history where the real one was. True when a
+    marker was found.
+    """
+    marker = _restore_marker(db_path)
+    if not marker.exists():
+        return False
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        qdir = Path(record["quarantine"])
+        staging = Path(record["staging"])
+    except (OSError, ValueError, KeyError, TypeError):
+        _clear_restore_marker(db_path)
+        return True
+    installed = db_path.exists() and not staging.exists()
+    if not installed:
+        for name in (db_path.name, f"{db_path.name}-wal", f"{db_path.name}-shm", f"{db_path.name}-journal"):
+            original, kept = db_path.parent / name, qdir / name
+            if kept.exists() and not original.exists():
+                try:
+                    os.replace(kept, original)
+                except OSError:
+                    shutil.move(str(kept), str(original))
+        _remove_database_file(staging)
+        try:
+            qdir.rmdir()
+        except OSError:
+            pass
+    _clear_restore_marker(db_path)
+    return True
+
+
+def _wait_for_restore(db_path: Path, seconds: float) -> bool:
+    """A process that is not initializing found the database missing: is a restore under way?
+
+    True once the file is back. A restore whose process died is undone here (the start-up lock tells
+    a dead holder from a live one); waiting is bounded, and a missing file nobody is restoring is
+    an error, never a new database.
+    """
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if db_path.exists():
+            return True
+        if _restore_marker(db_path).exists():
+            try:
+                with db_lock.exclusive(db_path, timeout=0):
+                    _reconcile_interrupted_restore(db_path)
+            except TimeoutError:
+                pass  # alive: it is installing the restored database right now
+            if db_path.exists():
+                return True
+        elif not db_path.exists():
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
 def recover_corrupt_database(
     path: Path,
     *,
@@ -1016,6 +1154,7 @@ def recover_corrupt_database(
     with db_lock.exclusive(db_path), _recovery_lock(db_path):
         if _is_symlink_or_surrogate(db_path):
             raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
+        _reconcile_interrupted_restore(db_path)  # a recoverer that died mid-swap: put the files back first
         if not db_path.exists():
             return None
         if not db_path.is_file():
@@ -1077,6 +1216,8 @@ def recover_corrupt_database(
                     except OSError:
                         pass
 
+            _write_restore_marker(db_path, qdir, staging_path)
+
             # Quarantine sidecars BEFORE moving db_path so a concurrent connect()
             # can never create a fresh DB file next to a still-present corrupt -wal.
             for artifact in (wal_path, shm_path, journal_path, db_path):
@@ -1086,7 +1227,9 @@ def recover_corrupt_database(
                     continue
                 dest = qdir / artifact.name
                 try:
-                    artifact.replace(dest)
+                    _replace_waiting(artifact, dest)
+                except FileNotFoundError:
+                    continue  # the process that held it open closed it, and SQLite removed the sidecar
                 except OSError as exc:
                     if exc.errno != errno.EXDEV:
                         raise
@@ -1112,6 +1255,7 @@ def recover_corrupt_database(
                             os.chmod(db_path, 0o600)
                         except OSError:
                             pass
+            _clear_restore_marker(db_path)
         except Exception:
             # Roll back ALL moved artifacts regardless of allow_fresh_reinit.
             for orig, qdest in reversed(moved_artifacts):
@@ -1144,6 +1288,8 @@ def recover_corrupt_database(
                     qdir.rmdir()
                 except OSError:
                     pass
+            if not any(qdest.exists() and not orig.exists() for orig, qdest in moved_artifacts):
+                _clear_restore_marker(db_path)  # everything is back where it was
             raise
         finally:
             if staging_path is not None:
@@ -2740,6 +2886,10 @@ def initialize(path: Path) -> None:
     already_checked = False
     if resolved is not None:
         with _RECOVERY_CHECKED_LOCK:
+            if not db_path.exists():
+                # Gone (wiped, restored by hand): this path is no longer an initialized one, and
+                # creating it again is exactly what the full, locked initialize is for.
+                _RECOVERY_CHECKED.discard(resolved)
             already_checked = resolved in _RECOVERY_CHECKED
 
     # The first initialize of a process holds the file's start-up lock from the corruption probe to

@@ -353,6 +353,20 @@ def _cmd_serve(host: str, port: int) -> int:
     return 0
 
 
+def database_files(db_path: Path) -> tuple[Path, ...]:
+    """The database and every file BURNRATE keeps beside it: SQLite's sidecars, its start-up lock and
+    the marker of a restore in progress. The lock may be held by a process that is still running; the
+    caller removes what the operating system lets it and leaves the rest."""
+    from spend_app.db_lock import OWN_SIDECAR_SUFFIXES
+
+    return (
+        Path(db_path),
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+        *(Path(f"{db_path}{suffix}") for suffix in OWN_SIDECAR_SUFFIXES),
+    )
+
+
 def main() -> int:
     from spend_app.config import load_user_env
     from spend_app.plan_service import PlanError
@@ -633,9 +647,7 @@ def _main() -> int:
             data_dir = db_path.parent
             removed_paths: list[str] = []
             for target_file in (
-                db_path,
-                Path(str(db_path) + "-wal"),
-                Path(str(db_path) + "-shm"),
+                *database_files(db_path),
                 data_dir / ".env",
                 data_dir / "native-window.json",
             ):

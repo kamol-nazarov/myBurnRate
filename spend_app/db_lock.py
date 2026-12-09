@@ -18,6 +18,7 @@ exits or is killed, so a crash cannot leave it held. Within a process it is re-e
 
 from __future__ import annotations
 
+import errno
 import os
 import threading
 import time
@@ -25,7 +26,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SUFFIX = ".init.lock"
+# The files BURNRATE keeps beside a database that are not part of it (the lock, and the marker of a
+# restore in progress); anything that lists or removes a database's files has to know them.
+OWN_SIDECAR_SUFFIXES = (SUFFIX, ".restoring", ".restoring.tmp")
 TIMEOUT_SECONDS = 600.0
+FIRST_CREATE_SECONDS = 30.0
 
 _GUARD = threading.Lock()
 _STATES: dict[str, "_State"] = {}
@@ -44,7 +49,11 @@ def _key(db_path: Path) -> str:
     return os.path.normcase(str(Path(db_path).resolve()))
 
 
+_CONTENTION = {errno.EACCES, errno.EAGAIN, errno.EDEADLK, 36, 33}  # 36: EDEADLOCK, 33: ERROR_LOCK_VIOLATION
+
+
 def _try_lock(handle) -> bool:
+    """True when the lock was taken, False when another process holds it; any other failure raises."""
     handle.seek(0)
     try:
         if os.name == "nt":
@@ -55,8 +64,12 @@ def _try_lock(handle) -> bool:
             import fcntl
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except BlockingIOError:
         return False
+    except OSError as exc:
+        if exc.errno in _CONTENTION or getattr(exc, "winerror", None) in _CONTENTION:
+            return False
+        raise OSError(exc.errno, f"cannot take the start-up lock {handle.name}: {exc.strerror or exc}") from exc
     return True
 
 
@@ -108,7 +121,13 @@ def exclusive(db_path: Path, *, timeout: float | None = None):
 
 def _take(path: Path, limit: float):
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(f"{path}{SUFFIX}", "a+b")  # noqa: SIM115 - closed by the caller, or here on failure
+    lock_path = f"{path}{SUFFIX}"
+    try:
+        handle = open(lock_path, "a+b")  # noqa: SIM115 - closed by the caller, or here on failure
+    except OSError as exc:
+        raise OSError(
+            exc.errno, f"cannot create or open the start-up lock file {lock_path}: {exc.strerror or exc}"
+        ) from exc
     try:
         if os.fstat(handle.fileno()).st_size == 0:
             handle.write(b"\0")
@@ -122,3 +141,30 @@ def _take(path: Path, limit: float):
         handle.close()
         raise
     return handle
+
+
+_FIRST_CREATE: dict[str, threading.Lock] = {}
+
+
+@contextmanager
+def first_create(db_path: Path, *, timeout: float = FIRST_CREATE_SECONDS):
+    """The threads of this process take turns creating or migrating one database.
+
+    Taken only when a database is not yet current, so ordinary calls never meet it. A thread that
+    waits here re-inspects the file afterwards (it is usually done by then). Unlike the start-up
+    lock this one is exclusive between threads, which is safe only because it is held for the
+    schema work alone and a waiter gives up after ``timeout`` instead of waiting for ever.
+    """
+    path = Path(db_path)
+    if str(path) == ":memory:":
+        yield
+        return
+    key = _key(path)
+    with _GUARD:
+        lock = _FIRST_CREATE.setdefault(key, threading.Lock())
+    if not lock.acquire(timeout=timeout):
+        raise TimeoutError(f"another thread has been creating or migrating {path.name} for {timeout:.0f} s")
+    try:
+        yield
+    finally:
+        lock.release()

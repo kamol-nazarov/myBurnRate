@@ -8,7 +8,29 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
+class _NeedsCreation(Exception):
+    """The database is not current: the schema work must be done under the first-create lock."""
+
+
 def upgrade_database(path: Path, initialize_base):
+    """Bring the database to the current schema, creating it if need be.
+
+    A current database is recognised without any lock. Anything else is done by one thread at a
+    time (see ``db_lock.first_create``), after looking at the file again: the thread that waited
+    usually finds it finished, and a file with no schema at all that nobody in this process is
+    creating is what a creator killed mid-create left behind.
+    """
+    from spend_app import db_lock
+
+    path = Path(path)
+    try:
+        return _upgrade(path, initialize_base, may_create=False)
+    except _NeedsCreation:
+        with db_lock.first_create(path):
+            return _upgrade(path, initialize_base, may_create=True)
+
+
+def _upgrade(path: Path, initialize_base, *, may_create: bool):
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
@@ -181,6 +203,12 @@ def upgrade_database(path: Path, initialize_base):
                     if not traycer_indexes_ready:
                         ensure_traycer_source_indexes(connection)
             return
+        if not may_create:
+            raise _NeedsCreation
+        if unknown_version and not _has_tables(path):
+            # No table at all: a creator died (or is not this thread) before installing the schema.
+            unknown_version = False
+            existing = False
         if existing:
             target = (
                 path.parent
@@ -206,6 +234,8 @@ def upgrade_database(path: Path, initialize_base):
             raise RuntimeError(
                 "Existing database schema could not be identified; backup created and upgrade stopped safely"
             )
+    if not may_create:
+        raise _NeedsCreation
     if version < 9:
         initialize_base(path)
     with connect(path) as connection:
@@ -278,3 +308,15 @@ def upgrade_database(path: Path, initialize_base):
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
         )
+
+
+def _has_tables(path: Path) -> bool:
+    from spend_app.db import connect_readonly
+
+    try:
+        with connect_readonly(path) as connection:
+            return connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' LIMIT 1"
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return True  # cannot tell: treat it as a database with content

@@ -68,6 +68,7 @@
   "tests_spend/test_connections_unit.py": 0.51,
   "tests_spend/test_d2_full_window.py": 0.0,
   "tests_spend/test_db.py": 12.94,
+  "tests_spend/test_db_restore_crash.py": 90.0,
   "tests_spend/test_db_rw_wal_recovery.py": 57.47,
   "tests_spend/test_db_simplification_equivalence.py": 149.63,
   "tests_spend/test_db_start_race.py": 20.0,
