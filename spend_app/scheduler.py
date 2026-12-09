@@ -4,9 +4,11 @@ import logging
 import math
 import os
 import queue
+import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from apscheduler.executors.base import BaseExecutor, run_job
 from apscheduler.schedulers import SchedulerNotRunningError
@@ -368,6 +370,78 @@ class CollectionScheduler(BackgroundScheduler):
             self._shutdown_done.set()
 
 
+PRUNE_INTERVAL_SECONDS = 300.0
+PRUNE_KEY = "maintenance.last_prune.v1"
+
+
+def prune_wait_seconds(database_path, *, now: float | None = None) -> float:
+    """Seconds until the maintenance prunes are due; 0 when they are overdue.
+
+    The time of the last prune is stored in the database, so a service that restarts
+    more often than the interval still prunes. A missing, unreadable or future time counts as overdue.
+    """
+    current = time.time() if now is None else now
+    try:
+        with connect_readonly(database_path) as connection:
+            row = connection.execute("SELECT value FROM app_meta WHERE key=?", (PRUNE_KEY,)).fetchone()
+        age = current - float(row[0])
+    except (TypeError, ValueError, IndexError, OSError, sqlite3.Error):
+        return 0.0
+    if age < 0 or age >= PRUNE_INTERVAL_SECONDS:
+        return 0.0
+    return PRUNE_INTERVAL_SECONDS - age
+
+
+def run_maintenance_prunes(database_path, *, now: float | None = None) -> None:
+    from spend_app.db import (
+        prune_automatic_backups,
+        prune_quotas,
+        prune_retention_tables,
+        prune_usage_changes,
+    )
+
+    with connect(database_path) as connection:
+        prune_ingest_runs(connection)
+        prune_quotas(connection)
+        prune_usage_changes(connection)
+        prune_retention_tables(connection)
+        connection.execute(
+            "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (PRUNE_KEY, repr(time.time() if now is None else now)),
+        )
+    prune_automatic_backups(Path(database_path).parent / "backups")
+
+
+class PruneClock:
+    """When a service session runs the maintenance prunes: never on its first pass.
+
+    From the second pass on, a prune runs if the stored time of the last one is overdue, and the
+    clock then waits for the interval. A restart does not reset it, so a service restarted every
+    few minutes still prunes.
+    """
+
+    def __init__(self) -> None:
+        self.passes = 0
+        self.next_check_mono = 0.0
+
+    def after_pass(self, database_path, now_mono: float, *, now_wall: float | None = None) -> bool:
+        """Call once per finished pass; True when the prunes ran."""
+        self.passes += 1
+        if self.passes < 2 or now_mono < self.next_check_mono:
+            return False
+        try:
+            wait = prune_wait_seconds(database_path, now=now_wall)
+            ran = wait <= 0
+            if ran:
+                run_maintenance_prunes(database_path, now=now_wall)
+                wait = PRUNE_INTERVAL_SECONDS
+        except Exception:
+            self.next_check_mono = now_mono + PRUNE_INTERVAL_SECONDS
+            raise
+        self.next_check_mono = now_mono + wait
+        return ran
+
+
 def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_active=None) -> BackgroundScheduler:
     # ``history_active`` is accepted for compatibility; collection no longer
     # waits on viewers (see HistoryDemand).
@@ -377,9 +451,12 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     worker = collector.CollectorWorker(settings) if collector.enabled() else None
     scheduler = CollectionScheduler(worker=worker, database_path=settings.database_path)
     last_maintenance_mono = float("-inf")
-    last_prune_mono = float("-inf")
     in_process_passes = 0
-    prune_interval_seconds = 300.0
+    # Maintenance prunes scan whole tables (the usage_changes journal alone is 0.6 s at 1M events),
+    # so they stay off the first pass after a start: the earliest is the second pass. When the
+    # last one is older than the interval (it is stored, so frequent restarts do not forget it)
+    # it runs then, and on the interval after that.
+    prune_clock = PruneClock()
 
     local_ingest_interval = {
         "seconds": settings.local_ingest_interval_seconds,
@@ -389,7 +466,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     }
 
     def local_ingest_jobs() -> None:
-        nonlocal last_maintenance_mono, last_prune_mono, in_process_passes
+        nonlocal last_maintenance_mono, in_process_passes
         if scheduler.collection_stopping.is_set():
             return
         # Collection is not gated on viewers: an unwatched machine keeps its
@@ -452,24 +529,10 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
 
             db_lifecycle.start_background_check(settings.database_path, _probe_database_corrupt)
         now_mono = time.monotonic()
-        if now_mono - last_prune_mono >= prune_interval_seconds:
-            last_prune_mono = now_mono
-            try:
-                from spend_app.db import (
-                    prune_automatic_backups,
-                    prune_quotas,
-                    prune_retention_tables,
-                    prune_usage_changes,
-                )
-
-                with connect(settings.database_path) as connection:
-                    prune_ingest_runs(connection)
-                    prune_quotas(connection)
-                    prune_usage_changes(connection)
-                    prune_retention_tables(connection)
-                prune_automatic_backups(settings.database_path.parent / "backups")
-            except Exception as exc:
-                errors.append(exc)
+        try:
+            prune_clock.after_pass(settings.database_path, now_mono)
+        except Exception as exc:
+            errors.append(exc)
         if not is_central and worker is None:
             in_process_passes += 1
             if in_process_passes == 1 or in_process_passes % collector._WORKER_TRIM_PASS_INTERVAL == 0:
