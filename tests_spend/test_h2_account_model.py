@@ -413,12 +413,12 @@ def test_h2_email_change_requires_owner_session_and_bridge_validates_register_lo
         assert standalone_res.status_code == 409
         assert standalone_res.json() == {"error": {"code": "AUTH-107"}}
 
-        # DesktopBridge.connect_hub_account(mode="register") validates email & password length locally
+        # DesktopBridge.create_account(...) validates email & password length locally
         bridge, _tc = _make_bridge(ss, monkeypatch, spoke_app)
-        bad_reg_email = bridge.connect_hub_account("not-an-email", PASSWORD, mode="register")
+        bad_reg_email = bridge.create_account("not-an-email", PASSWORD)
         assert bad_reg_email["ok"] is False and bad_reg_email["code"] == "AUTH-106"
 
-        bad_reg_pw = bridge.connect_hub_account("Owner@Example.com", "short", mode="register")
+        bad_reg_pw = bridge.create_account("Owner@Example.com", "short")
         assert bad_reg_pw["ok"] is False and bad_reg_pw["code"] == "AUTH-105"
 
 
@@ -755,20 +755,12 @@ def test_h2_password_change_validates_rotates_and_revokes_other_sessions(
         )
         assert short_new.status_code == 422 and short_new.json() == {"error": {"code": "AUTH-105"}}
 
-        # Spoke relays /api/setup/account/password with s3_token: wrong password -> 401 AUTH-101
-        spoke_wrong = spoke_client.post(
-            "/api/setup/account/password",
-            headers=_local_headers(ss),
-            json={"currentPassword": "wrong-current-password", "newPassword": NEW_PASSWORD},
-        )
-        assert spoke_wrong.status_code == 401 and spoke_wrong.json() == {"error": {"code": "AUTH-101"}}
-
-        # Change password via spoke (keeps s3 valid, revokes s1 and s2!)
+        # Change password with the spoke's session (keeps s3 valid, revokes s1 and s2!)
         with connect(hs.database_path) as conn:
             before_rec = dict(setup_wizard._read_accounts(conn)["users"]["owner@example.com"])
-        ok_spoke = spoke_client.post(
-            "/api/setup/account/password",
-            headers=_local_headers(ss),
+        ok_spoke = hub_client.post(
+            "/api/account/password",
+            headers={**HUB_HEADERS, "Authorization": f"Bearer {s3_token}"},
             json={"currentPassword": PASSWORD, "newPassword": NEW_PASSWORD},
         )
         assert ok_spoke.status_code == 200 and ok_spoke.json() == {"ok": True}

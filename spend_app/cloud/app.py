@@ -4,11 +4,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import os
 import re
 import sqlite3
-import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -16,7 +14,6 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -25,14 +22,20 @@ from starlette.middleware.gzip import GZipMiddleware
 from spend_app import __version__
 from spend_app import aggregate as aggregate_mod
 from spend_app.aggregate import (
-    WINDOW_SPECS,
     aggregate_entity,
     aggregate_nav,
     aggregate_summary_cached,
-    canonicalize_window,
     evict_database_memo,
 )
-from spend_app.api import CONTENT_SECURITY_POLICY, _env_nonneg_float, _run_daemon_with_timeout
+from spend_app.api import (
+    _env_nonneg_float,
+    _run_daemon_with_timeout,
+    apply_security_headers,
+    hub_info_response,
+    not_found_handler,
+    resolve_spend_window,
+    security_header_map,
+)
 from spend_app.auth_throttle import Throttle
 from spend_app.bounded_reads import BoundedReadExecutor, ReadCapacityExceeded
 from spend_app.cloud import cloud_auth_db_path, cloud_data_root
@@ -47,7 +50,9 @@ from spend_app.cloud.email_sender import EmailSender, default_email_sender
 from spend_app.cloud.router import (
     _cloud_error_response,
     _mirror_machine_to_tenant_db,
+    _no_store,
     _parse_cloud_json,
+    _too_many_attempts,
     cloud_auth_router,
 )
 from spend_app.cloud.tenant import StorageQuotaExceeded, TenantManager
@@ -55,7 +60,6 @@ from spend_app.config import Settings, load_settings
 from spend_app.connection_api import _MACHINE_READ_PATHS, csrf_mutation_allowed, host_allowed
 from spend_app.db import connect
 from spend_app.error_codes import (
-    HUB_PROTOCOL_VERSION,
     check_protocol_version,
     error_payload,
     error_response,
@@ -76,7 +80,6 @@ from spend_app.sync import _read_state, apply_sync_push
 from spend_app.sync_validation import reject_json_constant
 
 LOGGER = logging.getLogger("burnrate.cloud")
-SPEND_WINDOWS = set(WINDOW_SPECS) | {"7d", "30d", "MTD", "YTD", "All"}
 MAX_SYNC_PUSH_BYTES = 16 * 1024 * 1024  # 16 MB
 _PUBLIC_CLOUD_POST_PATHS = frozenset(
     {
@@ -156,10 +159,16 @@ def create_cloud_app(
         db_path = tenants.existing_user_db(user_id)
         return replace(base_settings, database_path=db_path)
 
-    def _window_or_400(window: str) -> str:
-        if window not in SPEND_WINDOWS:
-            raise HTTPException(status_code=400, detail="unsupported spend window")
-        return canonicalize_window(window)
+    async def _read_for_tenant(request: Request, read, *, bounded: bool = False):
+        """Call ``read(user_id)`` for the signed-in tenant, on the bounded read pool or the default one."""
+        uid = request.state.principal.user_id
+        assert uid is not None
+        run = _run_bounded_read if bounded else run_in_threadpool
+        return await run(read, uid)
+
+    async def _read_with_settings(request: Request, read, *, bounded: bool = False):
+        """Like ``_read_for_tenant``, but ``read`` gets the tenant's own ``Settings``."""
+        return await _read_for_tenant(request, lambda uid: read(_user_settings(uid)), bounded=bounded)
 
     def _checkpoint_auth_db() -> None:
         db_path = getattr(store, "path", None) or getattr(store, "db_path", None)
@@ -273,17 +282,6 @@ def create_cloud_app(
 
     app.add_middleware(GZipMiddleware, minimum_size=1024)
 
-    def _security_headers(*, include_no_store: bool = False) -> dict[str, str]:
-        headers = {
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
-            "Content-Security-Policy": CONTENT_SECURITY_POLICY,
-        }
-        if include_no_store:
-            headers["Cache-Control"] = "no-store"
-        return headers
-
     def _boundary_error(
         status: int,
         message: str,
@@ -291,7 +289,7 @@ def create_cloud_app(
         code: str | None = None,
         retry_after: int | None = None,
     ) -> JSONResponse:
-        headers = _security_headers(include_no_store=True)
+        headers = security_header_map(include_no_store=True)
         if retry_after is not None:
             headers["Retry-After"] = str(max(1, int(retry_after)))
         if code is not None:
@@ -301,14 +299,7 @@ def create_cloud_app(
             payload = {"error": message}
         return JSONResponse(payload, status_code=status, headers=headers)
 
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        response = await call_next(request)
-        for name, value in _security_headers().items():
-            response.headers[name] = value
-        if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
-            response.headers["Cache-Control"] = "no-store"
-        return response
+    app.middleware("http")(apply_security_headers)
 
     @app.middleware("http")
     async def cloud_access_boundary(request: Request, call_next):
@@ -322,14 +313,7 @@ def create_cloud_app(
             return JSONResponse(
                 {"status": "draining", "mode": "cloud"},
                 status_code=503,
-                headers={
-                    "Retry-After": "5",
-                    "Cache-Control": "no-store",
-                    "X-Content-Type-Options": "nosniff",
-                    "Referrer-Policy": "no-referrer",
-                    "X-Frame-Options": "DENY",
-                    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
-                },
+                headers={**security_header_map(include_no_store=True), "Retry-After": "5"},
             )
         if track_in_flight:
             in_flight += 1
@@ -404,7 +388,7 @@ def create_cloud_app(
                         return report
 
                     data = await run_in_threadpool(_scoped_read)
-                    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+                    return _no_store(data)
                 return _boundary_error(403, "Machine credential is not permitted for this route.", code="DEV-301")
 
             # Owner principal: proceed to tenant-isolated handler
@@ -418,11 +402,7 @@ def create_cloud_app(
     # Outermost proxy header normalization (must wrap HTTP middleware)
     app.add_middleware(TrustedProxyHeadersMiddleware)
 
-    @app.exception_handler(StarletteHTTPException)
-    async def http_not_found_handler(request: Request, exc: StarletteHTTPException):
-        if exc.status_code == 404 and not request.url.path.startswith("/api/"):
-            return error_response("REQ-404", status_code=404, include_message=True)
-        return await http_exception_handler(request, exc)
+    app.exception_handler(StarletteHTTPException)(not_found_handler)
 
     @app.exception_handler(FileNotFoundError)
     async def missing_tenant_handler(_request: Request, _exc: FileNotFoundError):
@@ -473,45 +453,18 @@ def create_cloud_app(
 
     @app.api_route("/readyz", methods=["GET", "HEAD"])
     async def readyz() -> JSONResponse:
-        no_store = {"Cache-Control": "no-store"}
         if getattr(app.state, "draining", False):
-            return JSONResponse(
-                {"status": "draining", "mode": "cloud"},
-                status_code=503,
-                headers=no_store,
-            )
+            return _no_store({"status": "draining", "mode": "cloud"}, 503)
         if getattr(bounded_reads, "_closed", False):
-            return JSONResponse(
-                {"status": "not_ready", "mode": "cloud", "checks": {"executor": "closed"}},
-                status_code=503,
-                headers=no_store,
-            )
+            return _no_store({"status": "not_ready", "mode": "cloud", "checks": {"executor": "closed"}}, 503)
         checks = await run_in_threadpool(_probe_readiness)
         if all(value == "ok" for value in checks.values()):
-            return JSONResponse(
-                {"status": "ready", "mode": "cloud", "checks": checks},
-                status_code=200,
-                headers=no_store,
-            )
-        return JSONResponse(
-            {"status": "not_ready", "mode": "cloud", "checks": checks},
-            status_code=503,
-            headers=no_store,
-        )
+            return _no_store({"status": "ready", "mode": "cloud", "checks": checks})
+        return _no_store({"status": "not_ready", "mode": "cloud", "checks": checks}, 503)
 
     @app.get("/api/hub/info")
     async def hub_info() -> JSONResponse:
-        return JSONResponse(
-            {
-                "service": "burnrate",
-                "protocolVersion": HUB_PROTOCOL_VERSION,
-                "mode": "cloud",
-            },
-            headers={
-                "Cache-Control": "no-store",
-                "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
-            },
-        )
+        return hub_info_response(mode="cloud")
 
     # -- Sync Push (Machine Bearer, Quota Checked) ------------------------------
 
@@ -529,9 +482,9 @@ def create_cloud_app(
         mid = principal.machine_id
         push_key = f"{uid}:{mid}"
         if wait := sync_push_throttle.retry_after(push_key):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
         if wait := sync_push_throttle.fail(push_key):
-            return error_response("AUTH-102", status_code=429, retry_after=wait, include_message=True)
+            return _too_many_attempts(wait)
 
         buf = bytearray()
         async for chunk in request.stream():
@@ -565,8 +518,8 @@ def create_cloud_app(
         except StorageQuotaExceeded:
             return error_response("CLOUD-413", status_code=413, include_message=True)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=422, headers={"Cache-Control": "no-store"})
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            return _no_store({"error": str(exc)}, 422)
+        return _no_store(result)
 
     # -- Tenant-Scoped Spend, HUD & Analytics Routes ----------------------------
 
@@ -577,12 +530,9 @@ def create_cloud_app(
         tool: str = Query(default="all"),
         machine: str = Query(default="all"),
     ) -> dict:
-        resolved = _window_or_400(window)
-        uid = request.state.principal.user_id
-        assert uid is not None
+        resolved = resolve_spend_window(window)
 
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             return aggregate_summary_cached(
                 database_path=us.database_path,
                 pricing=pricing,
@@ -595,15 +545,11 @@ def create_cloud_app(
                 machine=machine,
             )
 
-        return await _run_bounded_read(_read)
+        return await _read_with_settings(request, _read, bounded=True)
 
     @app.get("/api/spend/nav")
     async def spend_nav(request: Request) -> dict:
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             return aggregate_nav(
                 database_path=us.database_path,
                 pricing=pricing,
@@ -612,7 +558,7 @@ def create_cloud_app(
                 now=current_now(),
             )
 
-        return await run_in_threadpool(_read)
+        return await _read_with_settings(request, _read)
 
     @app.get("/api/spend/usage")
     async def native_usage(
@@ -620,14 +566,10 @@ def create_cloud_app(
         period: str = Query(default="today", pattern="^(today|week|month|all)$"),
         machine: str = Query(default="all"),
     ) -> dict:
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             return usage_report(us, pricing, now=slot_now(), period=period, machine=machine)
 
-        return await _run_bounded_read(_read)
+        return await _read_with_settings(request, _read, bounded=True)
 
     @app.get("/api/spend/entity")
     async def spend_entity(
@@ -638,13 +580,10 @@ def create_cloud_app(
         machine: str = Query(default="all"),
         tool: str | None = Query(default=None, min_length=1),
     ) -> dict:
-        resolved = _window_or_400(window)
+        resolved = resolve_spend_window(window)
         selected_tool = tool if kind == "model" and tool != "all" else None
-        uid = request.state.principal.user_id
-        assert uid is not None
 
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             return aggregate_entity(
                 database_path=us.database_path,
                 pricing=pricing,
@@ -658,57 +597,39 @@ def create_cloud_app(
                 tool=selected_tool,
             )
 
-        return await run_in_threadpool(_read)
+        return await _read_with_settings(request, _read)
 
     @app.get("/api/spend/hud")
     async def spend_hud(request: Request, machine: str = Query(default="all")) -> dict:
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             return live_snapshot(us, now=current_now(), machine=machine)
 
-        return await run_in_threadpool(_read)
+        return await _read_with_settings(request, _read)
 
     @app.get("/api/spend/hud/usage")
     async def spend_hud_usage(request: Request, machine: str = Query(default="all")) -> dict:
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             return recorded_usage(us, pricing, now=current_now(), machine=machine)
 
-        return await run_in_threadpool(_read)
+        return await _read_with_settings(request, _read)
 
     @app.get("/api/spend/limits")
     async def spend_limits(request: Request) -> dict:
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
+        def _read(uid: str):
             return snapshot_limits(tenants.existing_user_db(uid))
 
-        return await run_in_threadpool(_read)
+        return await _read_for_tenant(request, _read)
 
     @app.get("/api/spend/share/week")
     async def spend_share_week(request: Request, machine: str = Query(default="all")) -> dict:
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             return week_card(us, pricing, now=current_now(), machine=machine)
 
-        return await run_in_threadpool(_read)
+        return await _read_with_settings(request, _read)
 
     @app.get("/api/onboarding")
     async def cloud_onboarding(request: Request) -> dict:
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
+        def _read(uid: str):
             db_path = tenants.existing_user_db(uid)
             with connect(db_path) as conn:
                 has_history = bool(
@@ -724,7 +645,7 @@ def create_cloud_app(
                 "mode": "cloud",
             }
 
-        return await run_in_threadpool(_read)
+        return await _read_for_tenant(request, _read)
 
     # -- Machine Registry & Per-Machine Data Deletion ---------------------------
 
@@ -761,7 +682,7 @@ def create_cloud_app(
         machines = await run_in_threadpool(_combined_machines, principal.user_id)
         if principal.kind == "machine":
             machines = [m for m in machines if m["id"] == principal.machine_id]
-        return JSONResponse({"machines": machines}, headers={"Cache-Control": "no-store"})
+        return _no_store({"machines": machines})
 
     @app.post("/api/machines")
     async def mutate_machines(request: Request):
@@ -794,7 +715,7 @@ def create_cloud_app(
                 db_path = await run_in_threadpool(tenants.existing_user_db, uid)
                 await run_in_threadpool(_mirror_machine_to_tenant_db, db_path, res["machine"])
                 machines = await run_in_threadpool(_combined_machines, uid)
-                return JSONResponse({**res, "machines": machines}, headers={"Cache-Control": "no-store"})
+                return _no_store({**res, "machines": machines})
 
             if action == "rename":
                 mid = str(body.get("machineId") or body.get("id") or "")
@@ -814,7 +735,7 @@ def create_cloud_app(
                     _mirror_machine_to_tenant_db, db_path, {"id": mid, "name": res["name"]}
                 )
                 machines = await run_in_threadpool(_combined_machines, uid)
-                return JSONResponse({**res, "machines": machines}, headers={"Cache-Control": "no-store"})
+                return _no_store({**res, "machines": machines})
 
             if action == "revoke":
                 mid = str(body.get("machineId") or body.get("id") or "")
@@ -841,7 +762,7 @@ def create_cloud_app(
                 db_path = await run_in_threadpool(tenants.existing_user_db, uid)
                 await run_in_threadpool(_mirror_machine_to_tenant_db, db_path, {"id": mid}, revoked=True)
                 machines = await run_in_threadpool(_combined_machines, uid)
-                return JSONResponse({"ok": True, "machines": machines}, headers={"Cache-Control": "no-store"})
+                return _no_store({"ok": True, "machines": machines})
 
             return JSONResponse({"error": "Unsupported machine action."}, status_code=422)
         except CloudAuthError as exc:
@@ -868,7 +789,7 @@ def create_cloud_app(
         await run_in_threadpool(
             _mirror_machine_to_tenant_db, db_path, {"id": principal.machine_id}, revoked=True
         )
-        return JSONResponse({"ok": True, "revoked": True}, headers={"Cache-Control": "no-store"})
+        return _no_store({"ok": True, "revoked": True})
 
     @app.post("/api/machines/{machine_id}/data/delete")
     async def cloud_delete_machine_data(
@@ -916,7 +837,7 @@ def create_cloud_app(
             result = await run_in_threadpool(_delete)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        return _no_store(result)
 
     # -- Sessions & Token Rotation ----------------------------------------------
 
@@ -927,10 +848,7 @@ def create_cloud_app(
         rows = await run_in_threadpool(store.list_sessions, principal.user_id)
         for r in rows:
             r["machine_binding"] = "bound" if r.get("machine_id") else "not tied to a computer"
-        return JSONResponse(
-            {"sessions": rows, "currentSessionId": principal.session_id},
-            headers={"Cache-Control": "no-store"},
-        )
+        return _no_store({"sessions": rows, "currentSessionId": principal.session_id})
 
     @app.post("/api/auth/sessions/revoke")
     async def revoke_session(request: Request):
@@ -950,7 +868,7 @@ def create_cloud_app(
         )
         if not changed:
             return JSONResponse({"error": "Session not found or already revoked."}, status_code=404)
-        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        return _no_store({"ok": True})
 
     @app.post("/api/auth/logout")
     async def logout(request: Request):
@@ -963,7 +881,7 @@ def create_cloud_app(
                 client_ip=resolve_client_ip(request),
                 now=current_now(),
             )
-        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        return _no_store({"ok": True})
 
     @app.post("/api/auth/session/rotate")
     async def rotate_session(request: Request):
@@ -976,14 +894,13 @@ def create_cloud_app(
         )
         if data is None:
             return error_response("AUTH-107", status_code=401, include_message=True)
-        return JSONResponse(
+        return _no_store(
             {
                 "ok": True,
                 "sessionToken": data["sessionToken"],
                 "sessionId": data["sessionId"],
                 "expiresAt": data["expiresAt"],
-            },
-            headers={"Cache-Control": "no-store"},
+            }
         )
 
     @app.post("/api/auth/machine/rotate")
@@ -999,22 +916,19 @@ def create_cloud_app(
         )
         if data is None:
             return error_response("DEV-301", status_code=401, include_message=True)
-        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+        return _no_store(data)
 
     # -- Tenant-Scoped Subscriptions --------------------------------------------
 
     @app.get("/api/subscriptions")
     async def get_subscriptions(request: Request):
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
+        def _read(uid: str):
             db_path = tenants.existing_user_db(uid)
             today = current_now().astimezone(ZoneInfo(base_settings.timezone)).date()
             with connect(db_path) as conn:
                 return {**list_plans(conn, today), "timezone": base_settings.timezone}
 
-        return await run_in_threadpool(_read)
+        return await _read_for_tenant(request, _read)
 
     @app.get("/api/subscriptions/value")
     async def get_subscriptions_value(request: Request, period: str = "this_month"):
@@ -1023,11 +937,7 @@ def create_cloud_app(
                 {"error": f"Invalid period '{period}'. Use 'this_month', 'last_month', or 'this_cycle'."},
                 status_code=422,
             )
-        uid = request.state.principal.user_id
-        assert uid is not None
-
-        def _read():
-            us = _user_settings(uid)
+        def _read(us: Settings):
             with connect(us.database_path) as conn:
                 return fetch_plans_value_report(
                     connection=conn,
@@ -1037,7 +947,7 @@ def create_cloud_app(
                     as_of=current_now(),
                 )
 
-        return JSONResponse(await run_in_threadpool(_read), headers={"Cache-Control": "no-store"})
+        return _no_store(await _read_with_settings(request, _read))
 
     @app.post("/api/account/subscriptions")
     async def mutate_subscriptions(request: Request):
@@ -1085,7 +995,7 @@ def create_cloud_app(
 
         try:
             res = await run_in_threadpool(_apply)
-            return JSONResponse(res, headers={"Cache-Control": "no-store"})
+            return _no_store(res)
         except PlanConflict as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
         except (PlanError, ValueError) as exc:

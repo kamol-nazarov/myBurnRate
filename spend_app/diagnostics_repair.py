@@ -478,6 +478,10 @@ def _check_pricing(
     )
 
 
+def _service_result(status: str, detail) -> dict:
+    return {"id": "service", "name": "Local service", "status": status, "detail": detail}
+
+
 def _check_service(*, port: int | None, client) -> dict:
     request_fn = getattr(client, "request", None) if client is not None else None
     if callable(request_fn):
@@ -488,31 +492,13 @@ def _check_service(*, port: int | None, client) -> dict:
                 stalled = bool(ingest.get("stalled"))
                 fresh_status = str(fresh.get("status") or "ok")
                 if stalled:
-                    return {
-                        "id": "service",
-                        "name": "Local service",
-                        "status": "warn",
-                        "detail": "Local service is running, but collection appears stalled.",
-                    }
-                return {
-                    "id": "service",
-                    "name": "Local service",
-                    "status": "ok",
-                    "detail": f"Local service responding ({fresh_status}).",
-                }
+                    return _service_result(
+                        "warn", "Local service is running, but collection appears stalled."
+                    )
+                return _service_result("ok", f"Local service responding ({fresh_status}).")
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return {
-                "id": "service",
-                "name": "Local service",
-                "status": "warn",
-                "detail": "Local service is not responding.",
-            }
-        return {
-            "id": "service",
-            "name": "Local service",
-            "status": "warn",
-            "detail": "Local service returned an unexpected response.",
-        }
+            return _service_result("warn", "Local service is not responding.")
+        return _service_result("warn", "Local service returned an unexpected response.")
 
     if port is not None:
         import httpx
@@ -523,27 +509,12 @@ def _check_service(*, port: int | None, client) -> dict:
             ) as http:
                 resp = http.get(f"http://127.0.0.1:{int(port)}/healthz")
                 if resp.status_code == 200:
-                    return {
-                        "id": "service",
-                        "name": "Local service",
-                        "status": "ok",
-                        "detail": "Local service health endpoint responded OK.",
-                    }
+                    return _service_result("ok", "Local service health endpoint responded OK.")
         except (httpx.HTTPError, OSError, RuntimeError, ValueError):
             LOGGER.debug("Local service healthz probe failed", exc_info=True)
-        return {
-            "id": "service",
-            "name": "Local service",
-            "status": "warn",
-            "detail": "Local service is not responding.",
-        }
+        return _service_result("warn", "Local service is not responding.")
 
-    return {
-        "id": "service",
-        "name": "Local service",
-        "status": "ok",
-        "detail": "Service probe skipped (offline check).",
-    }
+    return _service_result("ok", "Service probe skipped (offline check).")
 
 
 def _check_backups(db_path: Path) -> dict:

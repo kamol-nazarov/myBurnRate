@@ -22,6 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -143,6 +144,84 @@ def _assert_allowed_https_host(url: str, allowed_hosts: frozenset[str]) -> None:
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or host not in allowed_hosts:
         raise RuntimeError("refusing request to a non-allowlisted host")
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _pct_window(
+    key: str,
+    label: str,
+    used: float,
+    reset_at: str | None = None,
+    *,
+    cap_100: bool = True,
+    with_remaining: bool = True,
+) -> dict:
+    pct = max(0.0, min(100.0, float(used)) if cap_100 else float(used))
+    window: dict = {"key": key, "label": label, "usedPct": pct}
+    if with_remaining:
+        window["remainingPct"] = max(0.0, 100.0 - pct)
+    window["resetAt"] = reset_at
+    return window
+
+
+def _limit_result(
+    key: str,
+    name: str,
+    status: str,
+    detail: str,
+    *,
+    plan: str | None = None,
+    windows: list[dict] | None = None,
+    observed_at: str | None = None,
+    exc: BaseException | None = None,
+    **extra,
+) -> dict:
+    result: dict = {"key": key, "name": name}
+    if plan is not None:
+        result["plan"] = plan
+    result.update({"status": status, "windows": windows if windows is not None else [], "detail": detail})
+    if observed_at is not None:
+        result["observedAt"] = observed_at
+    result.update(extra)
+    if exc is not None:
+        result.update(_throttle_fields(exc))
+    return result
+
+
+def _request_provider(
+    url: str,
+    allowed_hosts: frozenset[str],
+    *,
+    headers: dict[str, str],
+    method: str = "GET",
+    json_body: dict | None = None,
+    timeout: float = 10,
+) -> httpx.Response:
+    _assert_allowed_https_host(url, allowed_hosts)
+    if method == "POST":
+        return httpx.post(
+            url, headers=headers, json=json_body, timeout=timeout, trust_env=False, follow_redirects=False
+        )
+    return httpx.get(url, headers=headers, timeout=timeout, trust_env=False, follow_redirects=False)
+
+
+def _fetch_provider_json(
+    url: str,
+    allowed_hosts: frozenset[str],
+    *,
+    headers: dict[str, str],
+    method: str = "GET",
+    json_body: dict | None = None,
+    timeout: float = 10,
+):
+    response = _request_provider(
+        url, allowed_hosts, headers=headers, method=method, json_body=json_body, timeout=timeout
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 def _iso_from_seconds(value: int | float | None) -> str | None:
@@ -350,44 +429,21 @@ def _openrouter_credits_uncached(api_key: str | None = None) -> dict:
     """
     key = api_key or os.getenv("OPENROUTER_MANAGEMENT_KEY")
     if not key:
-        return {
-            "key": "openrouter",
-            "name": "OpenRouter",
-            "plan": "PAYG",
-            "status": "unavailable",
-            "windows": [],
-            "detail": "OPENROUTER_MANAGEMENT_KEY is not configured.",
-        }
+        return _limit_result("openrouter", "OpenRouter", "unavailable", "OPENROUTER_MANAGEMENT_KEY is not configured.", plan="PAYG")
     try:
-        _assert_allowed_https_host(OPENROUTER_CREDITS_URL, OPENROUTER_ALLOWED_HOSTS)
-        response = httpx.get(
-            OPENROUTER_CREDITS_URL,
-            headers={"Authorization": f"Bearer {key}"},
-            timeout=10,
-            trust_env=False,
-            follow_redirects=False,
+        payload = _fetch_provider_json(
+            OPENROUTER_CREDITS_URL, OPENROUTER_ALLOWED_HOSTS, headers={"Authorization": f"Bearer {key}"}
         )
-        response.raise_for_status()
-        data = response.json().get("data") or {}
+        data = payload.get("data") or {}
         total = float(data["total_credits"])
         usage = float(data["total_usage"])
-        remaining = max(0.0, total - usage)
-        return {
-            "key": "openrouter",
-            "name": "OpenRouter",
-            "plan": "PAYG",
-            "status": "exact",
-            "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "windows": [
-                {
-                    "key": "balance",
-                    "remainingUsd": remaining,
-                    "totalCreditsUsd": total,
-                    "totalUsageUsd": usage,
-                }
-            ],
-            "detail": "OpenRouter account credits from the read-only management endpoint.",
-        }
+        return _limit_result(
+            "openrouter", "OpenRouter", "exact",
+            "OpenRouter account credits from the read-only management endpoint.",
+            plan="PAYG", observed_at=_now_iso(),
+            windows=[{"key": "balance", "remainingUsd": max(0.0, total - usage),
+                      "totalCreditsUsd": total, "totalUsageUsd": usage}],
+        )
     except (httpx.HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
         detail = (
             "OpenRouter rejected the key. The credits endpoint takes a management key "
@@ -395,15 +451,7 @@ def _openrouter_credits_uncached(api_key: str | None = None) -> dict:
             if _rejected(exc)
             else f"OpenRouter credits lookup failed ({type(exc).__name__})."
         )
-        return {
-            "key": "openrouter",
-            "name": "OpenRouter",
-            "plan": "PAYG",
-            "status": "error",
-            "windows": [],
-            "detail": detail,
-            **_throttle_fields(exc),
-        }
+        return _limit_result("openrouter", "OpenRouter", "error", detail, plan="PAYG", exc=exc)
 
 
 def _rejected(exc: BaseException) -> bool:
@@ -418,50 +466,35 @@ def _deepseek_balance_uncached(api_key: str | None = None) -> dict:
     only the key connected for this purpose (or ``DEEPSEEK_BALANCE_KEY``),
     never one another tool stores. One GET to an allowlisted host, no inference.
     """
-    base = {"key": "deepseek", "name": "DeepSeek", "plan": "PAYG", "windows": []}
     key = api_key or os.getenv("DEEPSEEK_BALANCE_KEY")
     if not key:
-        return {**base, "status": "absent", "detail": "No DeepSeek key is connected."}
+        return _limit_result("deepseek", "DeepSeek", "absent", "No DeepSeek key is connected.", plan="PAYG")
     try:
-        _assert_allowed_https_host(DEEPSEEK_BALANCE_URL, DEEPSEEK_ALLOWED_HOSTS)
-        response = httpx.get(
-            DEEPSEEK_BALANCE_URL,
+        payload = _fetch_provider_json(
+            DEEPSEEK_BALANCE_URL, DEEPSEEK_ALLOWED_HOSTS,
             headers={"Authorization": f"Bearer {key}", "Accept": "application/json", **identity_headers()},
-            timeout=10,
-            trust_env=False,
-            follow_redirects=False,
         )
-        response.raise_for_status()
-        infos = (response.json() or {}).get("balance_infos") or []
+        infos = (payload or {}).get("balance_infos") or []
         by_currency = {str(info.get("currency") or "").upper(): info for info in infos if isinstance(info, dict)}
         info = by_currency.get("USD")
         if info is None:
             detail = ("DeepSeek reported a CNY balance only; BURNRATE shows USD balances."
                       if "CNY" in by_currency else "DeepSeek returned no balance.")
-            return {**base, "status": "unavailable", "detail": detail}
+            return _limit_result("deepseek", "DeepSeek", "unavailable", detail, plan="PAYG")
         total = _amount(info.get("total_balance"))
         if total is None:
-            return {**base, "status": "unavailable", "detail": "DeepSeek returned no USD balance amount."}
-        granted = _amount(info.get("granted_balance"))
-        topped_up = _amount(info.get("topped_up_balance"))
-        return {
-            **base,
-            "status": "exact",
-            "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "windows": [
-                {
-                    "key": "balance",
-                    "remainingUsd": max(0.0, total),
-                    "grantedUsd": granted,
-                    "toppedUpUsd": topped_up,
-                }
-            ],
-            "detail": "DeepSeek account balance from the official balance endpoint.",
-        }
+            return _limit_result("deepseek", "DeepSeek", "unavailable", "DeepSeek returned no USD balance amount.", plan="PAYG")
+        return _limit_result(
+            "deepseek", "DeepSeek", "exact", "DeepSeek account balance from the official balance endpoint.",
+            plan="PAYG", observed_at=_now_iso(),
+            windows=[{"key": "balance", "remainingUsd": max(0.0, total),
+                      "grantedUsd": _amount(info.get("granted_balance")),
+                      "toppedUpUsd": _amount(info.get("topped_up_balance"))}],
+        )
     except (httpx.HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
         detail = ("DeepSeek rejected the key. Replace it in Connections." if _rejected(exc)
                   else f"DeepSeek balance lookup failed ({type(exc).__name__}).")
-        return {**base, "status": "error", "detail": detail, **_throttle_fields(exc)}
+        return _limit_result("deepseek", "DeepSeek", "error", detail, plan="PAYG", exc=exc)
 
 
 def _throttle_fields(exc: BaseException) -> dict:
@@ -684,38 +717,19 @@ def _claude_desktop_limits_uncached(
     if observed is None or moment - observed > timedelta(seconds=CLAUDE_DESKTOP_HISTORY_MAX_AGE_SECONDS):
         raise RuntimeError("Claude Desktop usage history is stale")
     usage = sample["u"]
-    windows = []
-    for key, label, field in (
-        ("5h", "5-hour window", "fh"),
-        ("weekly", "Weekly · all models", "sd"),
-    ):
-        used = _finite_number(usage.get(field))
-        if used is None:
-            continue
-        used = min(100.0, max(0.0, used))
-        windows.append(
-            {
-                "key": key,
-                "label": label,
-                "usedPct": used,
-                "remainingPct": 100 - used,
-                "resetAt": None,
-            }
-        )
+    windows = [
+        _pct_window(key, label, used)
+        for key, label, field in (("5h", "5-hour window", "fh"), ("weekly", "Weekly · all models", "sd"))
+        if (used := _finite_number(usage.get(field))) is not None
+    ]
     if not windows:
         raise RuntimeError("Claude Desktop usage history omitted utilization")
-    return {
-        "key": "claude-code",
-        "name": "Claude Code",
-        "plan": "Claude Max",
-        "status": "exact",
-        "observedAt": observed_at,
-        "windows": windows,
-        "detail": (
-            "Claude Desktop local provider usage history; exact account percentages "
-            "sampled every 15 minutes. Reset timestamps are not present in this source."
-        ),
-    }
+    return _limit_result(
+        "claude-code", "Claude Code", "exact",
+        "Claude Desktop local provider usage history; exact account percentages "
+        "sampled every 15 minutes. Reset timestamps are not present in this source.",
+        plan="Claude Max", observed_at=observed_at, windows=windows,
+    )
 
 
 def _claude_scoped_key(display_name: str, fallback: str) -> str:
@@ -727,59 +741,25 @@ def _claude_usage_windows(usage: dict) -> list[dict]:
     """5-hour, weekly, and model-scoped weekly windows (e.g. Fable) from Claude Code's cached plan usage."""
     windows: list[dict] = []
     seen_keys: set[str] = set()
-    for key, label in (("five_hour", "5-hour window"), ("seven_day", "Weekly window")):
-        window = usage.get(key)
-        if not isinstance(window, dict):
-            continue
-        used = _finite_number(window.get("utilization"))
-        if used is None:
-            continue
-        used = min(100.0, max(0.0, used))
-        win_key = "5h" if key == "five_hour" else "weekly"
-        seen_keys.add(win_key)
-        windows.append(
-            {
-                "key": win_key,
-                "label": label,
-                "usedPct": used,
-                "remainingPct": max(0.0, 100.0 - used),
-                "resetAt": window.get("resets_at"),
-            }
-        )
+    for src_key, win_key, label in (("five_hour", "5h", "5-hour window"), ("seven_day", "weekly", "Weekly window")):
+        window = usage.get(src_key)
+        used = _finite_number(window.get("utilization")) if isinstance(window, dict) else None
+        if used is not None:
+            seen_keys.add(win_key)
+            windows.append(_pct_window(win_key, label, used, window.get("resets_at")))
 
     raw_limits = usage.get("limits")
     if isinstance(raw_limits, list):
+        kind_specs = {"session": ("5h", "5-hour window"), "weekly_all": ("weekly", "Weekly window")}
         for index, item in enumerate(raw_limits):
-            if not isinstance(item, dict):
-                continue
-            used = _finite_number(item.get("percent"))
+            used = _finite_number(item.get("percent")) if isinstance(item, dict) else None
             if used is None:
                 continue
-            used = min(100.0, max(0.0, used))
             kind = str(item.get("kind") or "").strip().lower()
             group = str(item.get("group") or "").strip().lower()
-            if kind == "session" and "5h" not in seen_keys:
-                seen_keys.add("5h")
-                windows.append(
-                    {
-                        "key": "5h",
-                        "label": "5-hour window",
-                        "usedPct": used,
-                        "remainingPct": max(0.0, 100.0 - used),
-                        "resetAt": item.get("resets_at"),
-                    }
-                )
-            elif kind == "weekly_all" and "weekly" not in seen_keys:
-                seen_keys.add("weekly")
-                windows.append(
-                    {
-                        "key": "weekly",
-                        "label": "Weekly window",
-                        "usedPct": used,
-                        "remainingPct": max(0.0, 100.0 - used),
-                        "resetAt": item.get("resets_at"),
-                    }
-                )
+            spec = kind_specs.get(kind)
+            if spec is not None and spec[0] not in seen_keys:
+                win_key, label = spec
             elif kind == "weekly_scoped" or (group == "weekly" and isinstance(item.get("scope"), dict)):
                 scope = item.get("scope") if isinstance(item.get("scope"), dict) else {}
                 model_scope = scope.get("model") if isinstance(scope.get("model"), dict) else {}
@@ -789,16 +769,11 @@ def _claude_usage_windows(usage: dict) -> list[dict]:
                 win_key = _claude_scoped_key(display_name, f"weekly-model-{index}")
                 if win_key in seen_keys:
                     continue
-                seen_keys.add(win_key)
-                windows.append(
-                    {
-                        "key": win_key,
-                        "label": f"Weekly · {display_name}",
-                        "usedPct": used,
-                        "remainingPct": max(0.0, 100.0 - used),
-                        "resetAt": item.get("resets_at"),
-                    }
-                )
+                label = f"Weekly · {display_name}"
+            else:
+                continue
+            seen_keys.add(win_key)
+            windows.append(_pct_window(win_key, label, used, item.get("resets_at")))
     return windows
 
 
@@ -931,7 +906,7 @@ MUSE_IDLE_DETAIL = ("Muse Code reports usage only for a few hours after you use 
 def _muse_limits_uncached() -> dict:
     allowed, reason = authorize("muse_quota_endpoint")
     if not allowed:
-        return {"key": "muse", "name": "Muse Code", "status": "unavailable", "windows": [], "detail": reason}
+        return _limit_result("muse", "Muse Code", "unavailable", reason)
     auth_override = os.environ.get("MUSE_AUTH_PATH", "").strip()
     auth_path = Path(auth_override) if auth_override else (Path.home() / ".config" / "muse" / "auth.json")
     token = None
@@ -943,11 +918,14 @@ def _muse_limits_uncached() -> dict:
     except (OSError, json.JSONDecodeError, AttributeError):
         token = None
     if not token:
-        return {"key": "muse", "name": "Muse Code", "status": "unavailable", "windows": [], "detail": "No Muse Code Meta access token was found."}
+        return _limit_result("muse", "Muse Code", "unavailable", "No Muse Code Meta access token was found.")
     try:
-        _assert_allowed_https_host(MUSE_QUOTA_URL, MUSE_QUOTA_ALLOWED_HOSTS)
-        response = httpx.post(
+        payload = _fetch_provider_json(
             MUSE_QUOTA_URL,
+            MUSE_QUOTA_ALLOWED_HOSTS,
+            method="POST",
+            json_body={},
+            timeout=15,
             headers={
                 "Authorization": f"Bearer {token}",
                 "x-api-version": "1.0.0",
@@ -955,22 +933,9 @@ def _muse_limits_uncached() -> dict:
                 "Accept": "application/json",
                 **identity_headers(),
             },
-            json={},
-            timeout=15,
-            trust_env=False,
-            follow_redirects=False,
         )
-        response.raise_for_status()
-        payload = response.json()
     except Exception as exc:
-        return {
-            "key": "muse",
-            "name": "Muse Code",
-            "status": "error",
-            "windows": [],
-            "detail": f"Muse Code quota lookup failed ({type(exc).__name__}).",
-            **_throttle_fields(exc),
-        }
+        return _limit_result("muse", "Muse Code", "error", f"Muse Code quota lookup failed ({type(exc).__name__}).", exc=exc)
     # The key mint answers account/subscription fields on every call but
     # carries subs_usage only while a 5-hour window is open, i.e. within a few
     # hours of using Muse Code (observed 2026-10-23: the last reading came 3
@@ -982,37 +947,18 @@ def _muse_limits_uncached() -> dict:
         subs_usage = {}
     tier_raw = str((payload.get("subs_tier_name") if isinstance(payload, dict) else "") or "Muse Code Power Usage").strip()
     plan = tier_raw[len("Muse Code "):].strip() if tier_raw.lower().startswith("muse code ") else (tier_raw or "Power Usage")
-    windows = []
-    for out_key, label, src_key in (("5h", "5-hour window", "window"), ("weekly", "Weekly window", "weekly")):
-        win = subs_usage.get(src_key)
-        if not isinstance(win, dict):
-            continue
-        used = _finite_number(win.get("used_percent"))
-        if used is None:
-            continue
-        used_clamped = max(0.0, min(100.0, used))
-        windows.append(
-            {
-                "key": out_key,
-                "label": label,
-                "usedPct": used_clamped,
-                "remainingPct": max(0.0, 100.0 - used_clamped),
-                "resetAt": _iso_from_seconds(_finite_number(win.get("resets_at"))),
-            }
-        )
-    return {
-        "key": "muse",
-        "name": "Muse Code",
-        "plan": plan,
-        "status": "exact" if windows else "unavailable",
-        "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "windows": windows,
-        "detail": (
-            "Meta Muse Code quota endpoint; 5-hour and weekly subscription windows."
-            if windows
-            else MUSE_IDLE_DETAIL
-        ),
-    }
+    windows = [
+        _pct_window(out_key, label, used, _iso_from_seconds(_finite_number(win.get("resets_at"))))
+        for out_key, label, src_key in (("5h", "5-hour window", "window"), ("weekly", "Weekly window", "weekly"))
+        if isinstance((win := subs_usage.get(src_key)), dict)
+        and (used := _finite_number(win.get("used_percent"))) is not None
+    ]
+    return _limit_result(
+        "muse", "Muse Code",
+        "exact" if windows else "unavailable",
+        "Meta Muse Code quota endpoint; 5-hour and weekly subscription windows." if windows else MUSE_IDLE_DETAIL,
+        plan=plan, observed_at=_now_iso(), windows=windows,
+    )
 
 
 def _zai_coding_plan_keys() -> list[str]:
@@ -1059,20 +1005,16 @@ def _zai_rejected(response: httpx.Response, payload) -> bool:
 def _zai_limits_uncached() -> dict:
     allowed, reason = authorize("zai_quota_endpoint")
     if not allowed:
-        return {"key": "opencode", "name": "Z.AI Coding Plan", "status": "unavailable", "windows": [], "detail": reason}
+        return _limit_result("opencode", "Z.AI Coding Plan", "unavailable", reason)
     keys = _zai_coding_plan_keys()
     if not keys:
-        return {"key": "opencode", "name": "Z.AI Coding Plan", "status": "unavailable", "windows": [], "detail": "No OpenCode or ZCode Coding Plan key was found."}
+        return _limit_result("opencode", "Z.AI Coding Plan", "unavailable", "No OpenCode or ZCode Coding Plan key was found.")
     payload = None
     try:
-        _assert_allowed_https_host(ZAI_QUOTA_URL, ZAI_QUOTA_ALLOWED_HOSTS)
         for token in keys:
-            response = httpx.get(
-                ZAI_QUOTA_URL,
+            response = _request_provider(
+                ZAI_QUOTA_URL, ZAI_QUOTA_ALLOWED_HOSTS, timeout=15,
                 headers={"Authorization": token, "Accept-Language": "en-US,en", "Content-Type": "application/json", **identity_headers()},
-                timeout=15,
-                trust_env=False,
-                follow_redirects=False,
             )
             try:
                 body = response.json()
@@ -1086,57 +1028,41 @@ def _zai_limits_uncached() -> dict:
                 _ZAI_ACCEPTED_KEY["key"] = token
             break
     except Exception as exc:
-        return {"key": "opencode", "name": "Z.AI Coding Plan", "status": "error", "windows": [], "detail": f"Z.AI quota lookup failed ({type(exc).__name__}).", **_throttle_fields(exc)}
+        return _limit_result("opencode", "Z.AI Coding Plan", "error", f"Z.AI quota lookup failed ({type(exc).__name__}).", exc=exc)
     if payload is None:
-        return {"key": "opencode", "name": "Z.AI Coding Plan", "status": "error", "windows": [],
-                "detail": "Z.AI rejected every stored Coding Plan key (Authentication Failed). Update the key in OpenCode, ZCode or glm-acp-agent."}
+        return _limit_result(
+            "opencode", "Z.AI Coding Plan", "error",
+            "Z.AI rejected every stored Coding Plan key (Authentication Failed). Update the key in OpenCode, ZCode or glm-acp-agent.",
+        )
     limits = (payload.get("data") or {}).get("limits") or []
     windows = []
     for index, limit in enumerate(limits):
         number = int(limit.get("number") or 0)
+        win_key = "5h" if number == 5 else "weekly" if number == 1 else str(index)
         label = "5-hour credits" if number == 5 else "Weekly credits" if number == 1 else f"Quota {index + 1}"
         maximum = int(limit.get("usage") or 0)
         has_current = limit.get("currentValue") is not None
         used_pct = _finite_number(limit.get("percentage"))
         if not has_current and used_pct is None:
-            windows.append(
-                {
-                    "key": "5h" if number == 5 else "weekly" if number == 1 else str(index),
-                    "label": label,
-                    "usedPct": None,
-                    "used": None,
-                    "limit": maximum or None,
-                    "remaining": None,
-                    "resetAt": _iso_from_millis(limit.get("nextResetTime")),
-                }
-            )
-            continue
-        used = int(limit.get("currentValue") or 0)
-        if used_pct is None and maximum:
-            used_pct = used / maximum * 100
-        windows.append(
-            {
-                "key": "5h" if number == 5 else "weekly" if number == 1 else str(index),
-                "label": label,
-                "usedPct": used_pct,
-                "used": used,
-                "limit": maximum,
-                "remaining": int(limit.get("remaining") or max(0, maximum - used)),
-                "resetAt": _iso_from_millis(limit.get("nextResetTime")),
-            }
-        )
+            used, limit_val, remaining = None, maximum or None, None
+        else:
+            used = int(limit.get("currentValue") or 0)
+            if used_pct is None and maximum:
+                used_pct = used / maximum * 100
+            limit_val = maximum
+            remaining = int(limit.get("remaining") or max(0, maximum - used))
+        windows.append({
+            "key": win_key, "label": label, "usedPct": used_pct, "used": used,
+            "limit": limit_val, "remaining": remaining, "resetAt": _iso_from_millis(limit.get("nextResetTime")),
+        })
     weekly_limit = next((window.get("limit") for window in windows if window["key"] == "weekly"), None)
     plan = {140000: "Max", 60000: "Pro", 10000: "Lite"}.get(weekly_limit, "Coding Plan")
     measured = any(window.get("usedPct") is not None or window.get("used") is not None for window in windows)
-    return {
-        "key": "opencode",
-        "name": "Z.AI Coding Plan",
-        "plan": plan,
-        "status": "exact" if measured else "unavailable",
-        "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "windows": windows,
-        "detail": "Official Z.AI Coding Plan quota endpoint shared by OpenCode and ZCode.",
-    }
+    return _limit_result(
+        "opencode", "Z.AI Coding Plan", "exact" if measured else "unavailable",
+        "Official Z.AI Coding Plan quota endpoint shared by OpenCode and ZCode.",
+        plan=plan, observed_at=_now_iso(), windows=windows,
+    )
 
 
 def _opencode_credential(integration_id: str, database: Path | None = None) -> str | None:
@@ -1204,132 +1130,75 @@ def _opencode_go_keys(database: Path | None = None) -> list[str]:
 
 
 def _opencode_go_limits_uncached(database: Path | None = None, *, provider_key: str = "opencode-go") -> dict:
-    base = {"key": provider_key, "name": "OpenCode Go", "plan": "Go", "windows": []}
     allowed, reason = authorize("opencode_go_quota")
     if not allowed:
-        return {**base, "status": "unavailable", "detail": reason}
+        return _limit_result(provider_key, "OpenCode Go", "unavailable", reason, plan="Go")
     keys = _opencode_go_keys(database) if database is not None else _opencode_go_keys()
     if not keys:
-        return {**base, "status": "absent", "detail": "No OpenCode Console or Go key was found."}
+        return _limit_result(provider_key, "OpenCode Go", "absent", "No OpenCode Console or Go key was found.", plan="Go")
     try:
-        _assert_allowed_https_host(OPENCODE_GO_USAGE_URL, OPENCODE_GO_ALLOWED_HOSTS)
         response = None
         for key in keys:
-            response = httpx.get(
-                OPENCODE_GO_USAGE_URL,
+            response = _request_provider(
+                OPENCODE_GO_USAGE_URL, OPENCODE_GO_ALLOWED_HOSTS,
                 headers={"Authorization": f"Bearer {key}", "Accept": "application/json", **identity_headers()},
-                timeout=10,
-                trust_env=False,
-                follow_redirects=False,
             )
             # A Console key without Go answers 401/403; a separate Go key may still work.
             if response.status_code not in {401, 403}:
                 break
-        if response.status_code in {401, 403}:
-            return {**base, "status": "absent", "detail": "This OpenCode account has no Go subscription."}
+        if response is None or response.status_code in {401, 403}:
+            return _limit_result(provider_key, "OpenCode Go", "absent", "This OpenCode account has no Go subscription.", plan="Go")
         response.raise_for_status()
         usage = (response.json() or {}).get("usage") or {}
     except Exception as exc:
-        return {**base, "status": "error", "detail": f"OpenCode Go usage lookup failed ({type(exc).__name__}).", **_throttle_fields(exc)}
-    windows = []
-    for out_key, label, source_key in (("5h", "5-hour window", "rolling"), ("weekly", "Weekly window", "weekly"),
-                                       ("monthly", "Monthly window", "monthly")):
-        window = usage.get(source_key) if isinstance(usage, dict) else None
-        used = _finite_number(window.get("percent")) if isinstance(window, dict) else None
-        if used is None:
-            continue
-        windows.append({"key": out_key, "label": label, "usedPct": max(0.0, min(100.0, used)),
-                        "resetAt": window.get("resetsAt") if isinstance(window.get("resetsAt"), str) else None})
-    return {
-        **base,
-        "status": "exact" if windows else "unavailable",
-        "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "windows": windows,
-        "detail": "OpenCode Go usage endpoint (undocumented); dollar limits per 5 hours, week and month."
+        return _limit_result(provider_key, "OpenCode Go", "error", f"OpenCode Go usage lookup failed ({type(exc).__name__}).", plan="Go", exc=exc)
+    windows = [
+        _pct_window(out_key, label, used, window.get("resetsAt") if isinstance(window.get("resetsAt"), str) else None, with_remaining=False)
+        for out_key, label, source_key in (("5h", "5-hour window", "rolling"), ("weekly", "Weekly window", "weekly"), ("monthly", "Monthly window", "monthly"))
+        if isinstance((window := usage.get(source_key) if isinstance(usage, dict) else None), dict)
+        and (used := _finite_number(window.get("percent"))) is not None
+    ]
+    return _limit_result(
+        provider_key, "OpenCode Go",
+        "exact" if windows else "unavailable",
+        "OpenCode Go usage endpoint (undocumented); dollar limits per 5 hours, week and month."
         if windows else "The OpenCode Go usage endpoint returned no usage windows.",
-    }
+        plan="Go", observed_at=_now_iso(), windows=windows,
+    )
 
 
 def _grok_from_traycer_result(data: dict, *, now: datetime | None = None) -> dict:
     rate_limits = data.get("rateLimits") if isinstance(data, dict) else None
     if not isinstance(rate_limits, dict) or not rate_limits.get("available"):
-        return {
-            "key": "grok",
-            "name": "Grok Build",
-            "status": "unavailable",
-            "windows": [],
-            "detail": "Experimental Traycer CLI profile-rate-limits did not expose a Grok Build provider quota.",
-        }
+        return _grok_unavailable("Experimental Traycer CLI profile-rate-limits did not expose a Grok Build provider quota.")
+    plan = rate_limits.get("subscriptionTier") or "SuperGrok"
     period = rate_limits.get("period") or {}
     used = _finite_number(period.get("usedPercent"))
     if used is None:
-        return {
-            "key": "grok",
-            "name": "Grok Build",
-            "plan": rate_limits.get("subscriptionTier") or "SuperGrok",
-            "status": "unavailable",
-            "windows": [],
-            "detail": "Experimental Traycer CLI profile-rate-limits omitted the Grok Build weekly percentage.",
-        }
+        return _grok_unavailable("Experimental Traycer CLI profile-rate-limits omitted the Grok Build weekly percentage.", plan)
     observed_at = _iso_from_millis(data.get("usageUpdatedAt"))
     if observed_at is None:
-        return {
-            "key": "grok",
-            "name": "Grok Build",
-            "plan": rate_limits.get("subscriptionTier") or "SuperGrok",
-            "status": "unavailable",
-            "windows": [],
-            "detail": "Experimental Traycer CLI profile-rate-limits omitted when its Grok Build percentage was observed.",
-        }
+        return _grok_unavailable("Experimental Traycer CLI profile-rate-limits omitted when its Grok Build percentage was observed.", plan)
     try:
         observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
     except ValueError:
         observed = None
     if observed is None or observed.tzinfo is None:
-        return {
-            "key": "grok",
-            "name": "Grok Build",
-            "plan": rate_limits.get("subscriptionTier") or "SuperGrok",
-            "status": "unavailable",
-            "windows": [],
-            "detail": "Experimental Traycer CLI profile-rate-limits did not contain a usable Grok Build observation time.",
-        }
+        return _grok_unavailable("Experimental Traycer CLI profile-rate-limits did not contain a usable Grok Build observation time.", plan)
     if now is not None and now.astimezone(UTC) - observed.astimezone(UTC) > timedelta(seconds=GROK_QUOTA_MAX_AGE_SECONDS):
-        return {
-            "key": "grok",
-            "name": "Grok Build",
-            "plan": rate_limits.get("subscriptionTier") or "SuperGrok",
-            "status": "unavailable",
-            "windows": [],
-            "detail": "Experimental Traycer CLI Grok Build percentage is older than 15 minutes and is not reused.",
-        }
+        return _grok_unavailable("Experimental Traycer CLI Grok Build percentage is older than 15 minutes and is not reused.", plan)
     on_demand_cap = _finite_number(rate_limits.get("onDemandCap")) or 0.0
-    on_demand_used = _finite_number(rate_limits.get("onDemandUsed")) or 0.0
-    prepaid_balance = _finite_number(rate_limits.get("prepaidBalance")) or 0.0
-    used = max(0.0, used)
-    return {
-        "key": "grok",
-        "name": "Grok Build",
-        "plan": rate_limits.get("subscriptionTier") or "SuperGrok",
-        "status": "exact",
-        "observedAt": observed_at,
-        "windows": [
-            {
-                "key": "weekly",
-                "label": "Weekly Grok Build",
-                "usedPct": used,
-                "remainingPct": max(0.0, 100 - used),
-                "resetAt": _iso_from_millis(period.get("resetsAt") or rate_limits.get("periodEnd")),
-            }
-        ],
-        "onDemand": {
-            "enabled": on_demand_cap > 0,
-            "usedUsd": on_demand_used,
-            "limitUsd": on_demand_cap if on_demand_cap > 0 else None,
-        },
-        "prepaidBalanceUsd": prepaid_balance,
-        "detail": "Experimental Traycer CLI profile-rate-limits; read-only Grok Build provider quota.",
-    }
+    return _limit_result(
+        "grok", "Grok Build", "exact",
+        "Experimental Traycer CLI profile-rate-limits; read-only Grok Build provider quota.",
+        plan=plan, observed_at=observed_at,
+        windows=[_pct_window("weekly", "Weekly Grok Build", used,
+                             _iso_from_millis(period.get("resetsAt") or rate_limits.get("periodEnd")), cap_100=False)],
+        onDemand={"enabled": on_demand_cap > 0,
+                  "usedUsd": _finite_number(rate_limits.get("onDemandUsed")) or 0.0,
+                  "limitUsd": on_demand_cap if on_demand_cap > 0 else None},
+        prepaidBalanceUsd=_finite_number(rate_limits.get("prepaidBalance")) or 0.0,
+    )
 
 
 def _claude_from_traycer_result(data: dict, *, now: datetime | None = None) -> dict:
@@ -1353,55 +1222,31 @@ def _claude_from_traycer_result(data: dict, *, now: datetime | None = None) -> d
         moment = (now or datetime.now(UTC)).astimezone(UTC)
         if moment - observed > timedelta(seconds=CLAUDE_CACHED_USAGE_MAX_AGE_SECONDS):
             raise RuntimeError("Experimental Traycer CLI profile-rate-limits returned a Claude reading over a week old")
-    windows = []
-    for key, label, source_key in (
-        ("5h", "5-hour window", "fiveHour"),
-        ("weekly", "Weekly · all models", "sevenDay"),
-    ):
-        source = rate_limits.get(source_key)
-        used_num = _finite_number(source.get("usedPercent")) if isinstance(source, dict) else None
-        if used_num is None:
-            continue
-        used = max(0.0, used_num)
-        windows.append(
-            {
-                "key": key,
-                "label": label,
-                "usedPct": used,
-                "remainingPct": max(0.0, 100 - used),
-                "resetAt": _iso_from_millis(source.get("resetsAt")),
-            }
-        )
+    windows = [
+        _pct_window(key, label, used_num, _iso_from_millis(source.get("resetsAt")), cap_100=False)
+        for key, label, source_key in (("5h", "5-hour window", "fiveHour"), ("weekly", "Weekly · all models", "sevenDay"))
+        if isinstance((source := rate_limits.get(source_key)), dict)
+        and (used_num := _finite_number(source.get("usedPercent"))) is not None
+    ]
     for index, source in enumerate(rate_limits.get("modelScoped") or []):
         used_num = _finite_number(source.get("usedPercent")) if isinstance(source, dict) else None
-        if used_num is None:
-            continue
-        used = max(0.0, used_num)
-        display_name = str(source.get("displayName") or "").strip()
-        windows.append(
-            {
-                "key": _claude_scoped_key(display_name, f"model_{index}"),
-                "label": f"Weekly · {display_name or 'model'}",
-                "usedPct": used,
-                "remainingPct": max(0.0, 100 - used),
-                "resetAt": _iso_from_millis(source.get("resetsAt")),
-            }
-        )
+        if used_num is not None:
+            display_name = str(source.get("displayName") or "").strip()
+            windows.append(_pct_window(
+                _claude_scoped_key(display_name, f"model_{index}"),
+                f"Weekly · {display_name or 'model'}",
+                used_num, _iso_from_millis(source.get("resetsAt")), cap_100=False,
+            ))
     extra = rate_limits.get("extraUsage") or {}
-    return {
-        "key": "claude-code",
-        "name": "Claude Code",
-        "plan": f"Claude {str(rate_limits.get('subscriptionType') or 'Max').title()}",
-        "status": "exact",
-        "observedAt": observed_at,
-        "windows": windows,
-        "extraUsage": {
-            "enabled": bool(extra.get("isEnabled")),
-            "monthlyLimit": extra.get("monthlyLimit"),
-            "usedCredits": extra.get("usedCredits"),
-        },
-        "detail": "Experimental Traycer CLI profile-rate-limits; read-only Claude provider quota.",
-    }
+    return _limit_result(
+        "claude-code", "Claude Code", "exact",
+        "Experimental Traycer CLI profile-rate-limits; read-only Claude provider quota.",
+        plan=f"Claude {str(rate_limits.get('subscriptionType') or 'Max').title()}",
+        observedAt=observed_at, windows=windows,
+        extraUsage={"enabled": bool(extra.get("isEnabled")),
+                    "monthlyLimit": extra.get("monthlyLimit"),
+                    "usedCredits": extra.get("usedCredits")},
+    )
 
 
 def _traycer_sender() -> tuple[str, str] | None:
@@ -1580,30 +1425,6 @@ def _traycer_profile_rate_limits_uncached(harness: str) -> dict:
     )
 
 
-def _claude_limits_via_traycer() -> dict:
-    try:
-        return _claude_desktop_limits_uncached()
-    except Exception:
-        pass
-    try:
-        return _claude_from_traycer_result(_traycer_profile_rate_limits("claude"))
-    except TimeoutError as exc:
-        cached = _claude_limits_uncached()
-        if cached.get("status") == "exact":
-            return cached
-        return {
-            **cached,
-            "status": "error",
-            "timedOut": True,
-            "detail": (
-                "Experimental Traycer CLI profile-rate-limits Claude quota lookup "
-                f"timed out ({type(exc).__name__}); it will retry after backoff."
-            ),
-        }
-    except Exception:
-        return _claude_limits_uncached()
-
-
 GROK_HOME = Path.home() / ".grok"
 GROK_LOG_PATH = GROK_HOME / "logs" / "unified.jsonl"
 GROK_ACTIVE_SESSIONS_PATH = GROK_HOME / "active_sessions.json"
@@ -1704,33 +1525,17 @@ def _grok_limits_from_log(path: Path = GROK_LOG_PATH, *, now: datetime | None = 
             plan,
         )
     on_demand_cap = _finite_number((config.get("onDemandCap") or {}).get("val")) or 0.0
-    on_demand_used = _finite_number((config.get("onDemandUsed") or {}).get("val")) or 0.0
-    prepaid = _finite_number((config.get("prepaidBalance") or {}).get("val")) or 0.0
-    used = max(0.0, float(used))
-    return {
-        "key": "grok",
-        "name": "Grok Build",
-        "plan": plan,
-        "status": "exact",
-        "source": GROK_LOCAL_BILLING_SOURCE,
-        "observedAt": observed or None,
-        "windows": [
-            {
-                "key": "weekly",
-                "label": "Weekly Grok Build",
-                "usedPct": used,
-                "remainingPct": max(0.0, 100 - used),
-                "resetAt": reset_at.isoformat().replace("+00:00", "Z") if reset_at else None,
-            }
-        ],
-        "onDemand": {
-            "enabled": on_demand_cap > 0,
-            "usedUsd": on_demand_used,
-            "limitUsd": on_demand_cap if on_demand_cap > 0 else None,
-        },
-        "prepaidBalanceUsd": prepaid,
-        "detail": f"Grok Build CLI billing snapshot read from the local log (as of {observed}); no network call.",
-    }
+    return _limit_result(
+        "grok", "Grok Build", "exact",
+        f"Grok Build CLI billing snapshot read from the local log (as of {observed}); no network call.",
+        plan=plan, source=GROK_LOCAL_BILLING_SOURCE, observed_at=observed or None,
+        windows=[_pct_window("weekly", "Weekly Grok Build", float(used),
+                             reset_at.isoformat().replace("+00:00", "Z") if reset_at else None, cap_100=False)],
+        onDemand={"enabled": on_demand_cap > 0,
+                  "usedUsd": _finite_number((config.get("onDemandUsed") or {}).get("val")) or 0.0,
+                  "limitUsd": on_demand_cap if on_demand_cap > 0 else None},
+        prepaidBalanceUsd=_finite_number((config.get("prepaidBalance") or {}).get("val")) or 0.0,
+    )
 
 
 def _grok_limits_uncached(log_path: Path | None = None, *, now: datetime | None = None) -> dict:
@@ -1745,30 +1550,16 @@ def _grok_limits_uncached(log_path: Path | None = None, *, now: datetime | None 
             payload["detail"] = f"{local.get('detail')} {payload.get('detail')}"
         return payload
     except TimeoutError as exc:
-        return {
-            "key": "grok",
-            "name": "Grok Build",
-            "status": "error",
-            "timedOut": True,
-            "windows": [],
-            "detail": (
-                f"{local.get('detail')} Experimental Traycer CLI profile-rate-limits "
-                f"Grok Build quota lookup timed out ({type(exc).__name__}); "
-                "it will retry after backoff."
-            ),
-        }
+        return _limit_result(
+            "grok", "Grok Build", "error",
+            f"{local.get('detail')} Experimental Traycer CLI profile-rate-limits Grok Build quota lookup timed out ({type(exc).__name__}); it will retry after backoff.",
+            timedOut=True,
+        )
     except Exception as exc:
-        return {
-            "key": "grok",
-            "name": "Grok Build",
-            "status": "error",
-            "windows": [],
-            "detail": (
-                f"{local.get('detail')} Experimental Traycer CLI profile-rate-limits "
-                f"Grok Build quota lookup failed ({type(exc).__name__}); "
-                "retried every 15 minutes while Traycer is unavailable."
-            ),
-        }
+        return _limit_result(
+            "grok", "Grok Build", "error",
+            f"{local.get('detail')} Experimental Traycer CLI profile-rate-limits Grok Build quota lookup failed ({type(exc).__name__}); retried every 15 minutes while Traycer is unavailable.",
+        )
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1880,14 +1671,46 @@ def _grok_active_sessions(
             except (OSError, ValueError):
                 pass
         sessions.append(
-            {
-                "sessionId": session_id,
-                "title": str(title or f"Grok Build · {folder_name(cwd) or 'session'}"),
-                "model": f"supergrok:{model.strip().lower()}" if model else None,
-                "startedAt": str(opened_at),
-            }
+            _session_record(
+                session_id,
+                str(title or f"Grok Build · {folder_name(cwd) or 'session'}"),
+                f"supergrok:{model.strip().lower()}" if model else None,
+                str(opened_at),
+            )
         )
     return sessions
+
+
+def _session_record(
+    session_id: str,
+    title: str,
+    model: str | None,
+    started_at: str,
+    last_seen_at: str | None = None,
+) -> dict:
+    row: dict = {"sessionId": session_id, "title": title, "model": model, "startedAt": started_at}
+    if last_seen_at is not None:
+        row["lastSeenAt"] = last_seen_at
+    return row
+
+
+def _sort_sessions(sessions: list[dict]) -> list[dict]:
+    return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
+
+
+def _cached_sqlite_rows(cache: OrderedDict, cache_key, sig, loader: Callable[[], list[tuple]]) -> list[tuple] | None:
+    with _ACTIVITY_CACHE_LOCK:
+        cached = cache.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            cache.move_to_end(cache_key)
+            return cached[1]
+    try:
+        rows = loader()
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    with _ACTIVITY_CACHE_LOCK:
+        _lru_put(cache, cache_key, (sig, rows), 8)
+    return rows
 
 
 def _codex_active_sessions(
@@ -1901,19 +1724,12 @@ def _codex_active_sessions(
     history_sig = _sqlite_file_sig(history_path)
     if state_sig is None or history_sig is None:
         return []
-    current = (now or datetime.now(UTC)).astimezone(UTC)
-    cutoff = int(current.timestamp()) - CODEX_ACTIVITY_MAX_AGE_SECONDS
-    cache_key = (str(state_path), str(history_path))
-    combined_sig = (state_sig, history_sig)
-    with _ACTIVITY_CACHE_LOCK:
-        cached = _CODEX_ACTIVITY_CACHE.get(cache_key)
-        raw_rows = cached[1] if cached is not None and cached[0] == combined_sig else None
-    if raw_rows is None:
-        history = None
-        state = None
-        try:
-            history = sqlite_read_only(history_path)
-            state = sqlite_read_only(state_path)
+    cutoff = int((now or datetime.now(UTC)).astimezone(UTC).timestamp()) - CODEX_ACTIVITY_MAX_AGE_SECONDS
+
+    def load() -> list[tuple]:
+        with ExitStack() as stack:
+            history = stack.enter_context(closing(sqlite_read_only(history_path)))
+            state = stack.enter_context(closing(sqlite_read_only(state_path)))
             turns = history.execute(
                 """
                 SELECT thread_id, MAX(started_at) AS started_at
@@ -1929,54 +1745,28 @@ def _codex_active_sessions(
                 GROUP BY thread_id
                 """
             ).fetchall()
-            raw_rows = []
+            rows = []
             for turn in turns:
-                turn_started = int(turn[1] or 0)
                 thread = state.execute(
-                    """
-                    SELECT id,name,title,model,updated_at,archived
-                    FROM threads WHERE id=?
-                    """,
+                    "SELECT id,name,title,model,updated_at,archived FROM threads WHERE id=?",
                     (turn[0],),
                 ).fetchone()
-                if thread is None or thread[5]:
-                    continue
-                raw_rows.append(
-                    (
-                        turn_started,
-                        int(thread[4] or 0),
-                        str(thread[0]),
-                        str(thread[1] or thread[2] or "Codex task"),
-                        str(thread[3] or "codex"),
-                    )
-                )
-        except (OSError, ValueError, sqlite3.Error):
-            return []
-        finally:
-            if history is not None:
-                history.close()
-            if state is not None:
-                state.close()
-        with _ACTIVITY_CACHE_LOCK:
-            _lru_put(_CODEX_ACTIVITY_CACHE, cache_key, (combined_sig, raw_rows), 8)
+                if thread is not None and not thread[5]:
+                    rows.append((int(turn[1] or 0), int(thread[4] or 0), str(thread[0]),
+                                 str(thread[1] or thread[2] or "Codex task"), str(thread[3] or "codex")))
+            return rows
+
+    raw_rows = _cached_sqlite_rows(_CODEX_ACTIVITY_CACHE, (str(state_path), str(history_path)), (state_sig, history_sig), load)
+    if raw_rows is None:
+        return []
     sessions = []
     for turn_started, updated_at, thread_id, title, model in raw_rows:
         if turn_started < cutoff or updated_at < cutoff:
             continue
-        started_at = _iso_from_seconds(turn_started)
-        last_seen_at = _iso_from_seconds(updated_at)
-        if not started_at or not last_seen_at:
-            continue
-        sessions.append(
-            {
-                "sessionId": thread_id,
-                "title": title,
-                "model": model,
-                "startedAt": started_at,
-                "lastSeenAt": last_seen_at,
-            }
-        )
-    return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
+        started_at, last_seen_at = _iso_from_seconds(turn_started), _iso_from_seconds(updated_at)
+        if started_at and last_seen_at:
+            sessions.append(_session_record(thread_id, title, model, started_at, last_seen_at))
+    return _sort_sessions(sessions)
 
 
 def _zcode_active_sessions(
@@ -1988,16 +1778,11 @@ def _zcode_active_sessions(
     sig = _sqlite_file_sig(path)
     if sig is None:
         return []
-    current = (now or datetime.now(UTC)).astimezone(UTC)
-    cutoff_ms = int(current.timestamp() * 1000) - LOCAL_ACTIVITY_MAX_AGE_SECONDS * 1000
-    cache_key = str(path)
-    with _ACTIVITY_CACHE_LOCK:
-        cached = _ZCODE_ACTIVITY_CACHE.get(cache_key)
-        raw_rows = cached[1] if cached is not None and cached[0] == sig else None
-    if raw_rows is None:
-        connection = None
+    cutoff_ms = int((now or datetime.now(UTC)).astimezone(UTC).timestamp() * 1000) - LOCAL_ACTIVITY_MAX_AGE_SECONDS * 1000
+
+    def load() -> list[tuple]:
+        connection = sqlite_read_only(path)
         try:
-            connection = sqlite_read_only(path)
             rows = connection.execute(
                 """
                 SELECT t.session_id,t.turn_id,t.started_at,s.time_updated,s.title,
@@ -2011,42 +1796,25 @@ def _zcode_active_sessions(
                   AND s.time_archived IS NULL
                 """
             ).fetchall()
-            raw_rows = [
-                (
-                    str(session_id),
-                    str(turn_id),
-                    started_at,
-                    int(updated_at or 0),
-                    str(title or "ZCode session"),
-                    "zcode:" + (str(model or "unknown").strip().lower() or "unknown"),
-                )
+            return [
+                (str(session_id), str(turn_id), started_at, int(updated_at or 0),
+                 str(title or "ZCode session"), "zcode:" + (str(model or "unknown").strip().lower() or "unknown"))
                 for session_id, turn_id, started_at, updated_at, title, model in rows
             ]
-        except (OSError, ValueError, sqlite3.Error):
-            return []
         finally:
-            if connection is not None:
-                connection.close()
-        with _ACTIVITY_CACHE_LOCK:
-            _lru_put(_ZCODE_ACTIVITY_CACHE, cache_key, (sig, raw_rows), 8)
+            connection.close()
+
+    raw_rows = _cached_sqlite_rows(_ZCODE_ACTIVITY_CACHE, str(path), sig, load)
+    if raw_rows is None:
+        return []
     sessions = []
     for session_id, turn_id, started_at, updated_at, title, model_key in raw_rows:
         if updated_at < cutoff_ms:
             continue
-        started = _iso_from_millis(started_at)
-        last_seen = _iso_from_millis(updated_at)
-        if not started or not last_seen:
-            continue
-        sessions.append(
-            {
-                "sessionId": f"{session_id}:{turn_id}",
-                "title": title,
-                "model": model_key,
-                "startedAt": started,
-                "lastSeenAt": last_seen,
-            }
-        )
-    return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
+        started, last_seen = _iso_from_millis(started_at), _iso_from_millis(updated_at)
+        if started and last_seen:
+            sessions.append(_session_record(f"{session_id}:{turn_id}", title, model_key, started, last_seen))
+    return _sort_sessions(sessions)
 
 
 def _antigravity_active_sessions(*, now: datetime | None = None) -> list[dict]:
@@ -2095,15 +1863,15 @@ def _antigravity_active_sessions(*, now: datetime | None = None) -> list[dict]:
             except (OSError, ValueError, httpx.HTTPError, RuntimeError):
                 pass
             sessions.append(
-                {
-                    "sessionId": str(trajectory_id),
-                    "title": str(title if isinstance(title, str) and title.strip() else "Antigravity session"),
-                    "model": model_key,
-                    "startedAt": started,
-                    "lastSeenAt": last_seen,
-                }
+                _session_record(
+                    str(trajectory_id),
+                    str(title if isinstance(title, str) and title.strip() else "Antigravity session"),
+                    model_key,
+                    started,
+                    last_seen,
+                )
             )
-        return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
+        return _sort_sessions(sessions)
     except (OSError, ValueError, httpx.HTTPError, RuntimeError):
         return []
 
@@ -2298,16 +2066,8 @@ def _claude_active_sessions(
         last_seen_epoch, session_id, title, model, active_started, last_seen = parsed
         if last_seen_epoch < cutoff:
             continue
-        sessions.append(
-            {
-                "sessionId": session_id,
-                "title": title,
-                "model": model,
-                "startedAt": active_started,
-                "lastSeenAt": last_seen,
-            }
-        )
-    return sorted(sessions, key=lambda row: row["lastSeenAt"], reverse=True)
+        sessions.append(_session_record(session_id, title, model, active_started, last_seen))
+    return _sort_sessions(sessions)
 
 
 def _traycer_active_agents_uncached(epic_id: str, sender_agent_id: str) -> dict:
@@ -2419,26 +2179,6 @@ def _projection_lifecycle(projection: dict) -> dict | None:
         "lastStartedMs": last_started_ms,
         "lastUsageMs": last_usage_ms,
     }
-
-
-def _traycer_projection_activity(
-    *,
-    chat_id: str,
-    projection: dict,
-    updated_at_ms: int,
-    active_ids: set[str] | None,
-    now_ms: int,
-) -> tuple[dict | None, dict | None]:
-    summary = _projection_lifecycle(projection)
-    if summary is None:
-        return None, None
-    return _activity_from_lifecycle(
-        chat_id=chat_id,
-        summary=summary,
-        updated_at_ms=updated_at_ms,
-        active_ids=active_ids,
-        now_ms=now_ms,
-    )
 
 
 def _activity_from_lifecycle(
@@ -2644,10 +2384,6 @@ def _traycer_activity() -> dict:
         "activeAgents": sorted(active, key=lambda row: row.get("startedAt") or "", reverse=True),
         "unmeteredTurns": sorted(unmetered, key=lambda row: row.get("stoppedAt") or "", reverse=True),
     }
-
-
-def collect_limits(database_path: Path | None = None) -> dict:
-    return snapshot_limits(database_path)
 
 
 def snapshot_limits(database_path: Path | None = None, *, now: datetime | None = None) -> dict:

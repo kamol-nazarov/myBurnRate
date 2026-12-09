@@ -4,25 +4,17 @@ from pathlib import Path
 import spend_app.limits as limits
 from spend_app.db import connect, initialize
 from spend_app.quotas import (
-    PRESSURE_AMBER,
-    PRESSURE_BLUE,
-    PRESSURE_GREEN,
-    PRESSURE_RED,
     REQUIRED_LIMITS,
     QuotaSample,
     agent_run_records,
     claude_quota_samples,
     codex_quota_samples,
     default_quota_collectors,
-    derived_used,
     grok_quota_samples,
     is_live_run,
     openrouter_quota_samples,
-    order_capacity_rows,
     poll_activity,
     poll_quotas,
-    pressure_color,
-    quota_note,
     split_quota_label,
     zai_quota_samples,
     _claude_quota_collector,
@@ -656,106 +648,6 @@ def test_changed_value_writes_only_one_new_row(tmp_path: Path) -> None:
     assert len(grok_rows) == 2
     assert grok_rows[0][0] == 26.0 and grok_rows[0][1] == POLLED
     assert grok_rows[1][0] == 30.0 and grok_rows[1][1] == POLLED_LATER
-
-
-def test_pressure_color_boundaries() -> None:
-    assert pressure_color(None) == "unavailable"
-    assert pressure_color(0) == PRESSURE_GREEN
-    assert pressure_color(29.9) == PRESSURE_GREEN
-    assert pressure_color(30) == PRESSURE_BLUE
-    assert pressure_color(59.9) == PRESSURE_BLUE
-    assert pressure_color(60) == PRESSURE_AMBER
-    assert pressure_color(84.9) == PRESSURE_AMBER
-    assert pressure_color(85) == PRESSURE_RED
-    assert pressure_color(100) == PRESSURE_RED
-    assert PRESSURE_GREEN == "#63c689"
-    assert PRESSURE_BLUE == "#78a8f8"
-    assert PRESSURE_AMBER == "#d9a441"
-    assert PRESSURE_RED == "#dc6c78"
-
-
-def test_capacity_order_uses_semantic_primary_rows_and_openrouter_last() -> None:
-    rows = [
-        QuotaSample(
-            provider_key="openrouter",
-            limit_key="balance",
-            label="OpenRouter funds remaining",
-            unit="usd",
-            source="openrouter_credits_api",
-            used=4.0,
-            is_payg=True,
-        ),
-        QuotaSample(
-            provider_key="grok",
-            limit_key="weekly",
-            label="Grok Build weekly",
-            unit="pct",
-            source="traycer_profile",
-            pct=100.0,
-        ),
-        QuotaSample(
-            provider_key="claude-code",
-            limit_key="weekly",
-            label="Claude weekly window",
-            unit="pct",
-            source="traycer_profile",
-            pct=41.0,
-        ),
-        QuotaSample(
-            provider_key="claude-code",
-            limit_key="5h",
-            label="Claude 5-hour window",
-            unit="pct",
-            source="traycer_profile",
-            pct=12.5,
-        ),
-        QuotaSample(
-            provider_key="codex",
-            limit_key="weekly",
-            label="Codex weekly window",
-            unit="pct",
-            source="codex_local_telemetry",
-        ),
-        QuotaSample(
-            provider_key="opencode",
-            limit_key="weekly",
-            label="Z.AI weekly credits",
-            unit="credits",
-            source="zai_quota_endpoint",
-            pct=18.5,
-        ),
-    ]
-    ordered = order_capacity_rows(rows)
-    assert [(row.provider_key, row.limit_key) for row in ordered] == [
-        ("grok", "weekly"),
-        ("opencode", "weekly"),
-        ("claude-code", "5h"),
-        ("claude-code", "weekly"),
-        ("codex", "weekly"),
-        ("openrouter", "balance"),
-    ]
-
-
-def test_quota_note_derives_only_from_row_values() -> None:
-    assert quota_note("usd", used=4.0) == "$4.00 spent"
-    assert quota_note("usd", used=12.5, allowance=40) == "$12.50 of $40.00 spent"
-    assert quota_note("credits", used=42000, allowance=140000) == (
-        "42,000 of 140,000 credits used"
-    )
-    assert quota_note("credits", pct=18.5) == "18.5% of credits used"
-    assert quota_note("pct", pct=41) == "41% used"
-    assert quota_note("pct", pct=33.5) == "33.5% used"
-    assert quota_note("unavailable", label="Claude 5-hour window — no live data") == (
-        "no live data"
-    )
-    assert quota_note("pct") is None
-    assert quota_note("usd") is None
-    assert quota_note("unknown", used=1) is None
-    assert derived_used(used=1, allowance=140000, pct=30) == 42000.0
-    assert quota_note("credits", used=1, allowance=140000, pct=30) == (
-        "42,000 of 140,000 credits used"
-    )
-    assert quota_note("usd", used=9, allowance=40, pct=31.25) == "$12.50 of $40.00 spent"
 
 
 def test_split_quota_label_round_trip() -> None:

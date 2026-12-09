@@ -187,8 +187,50 @@ from spend_app.scheduler import HistoryDemand, create_scheduler
 SPEND_WINDOWS = set(WINDOW_SPECS) | {"7d", "30d", "MTD", "YTD", "All"}
 
 
-def _content_security_policy() -> str:
-    return CONTENT_SECURITY_POLICY
+def security_header_map(*, include_no_store: bool = False) -> dict[str, str]:
+    """The headers every local and cloud response carries."""
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    }
+    if include_no_store:
+        headers["Cache-Control"] = "no-store"
+    return headers
+
+
+async def apply_security_headers(request, call_next):
+    """HTTP middleware shared by the local and cloud apps: security headers, no-store on /api/."""
+    response = await call_next(request)
+    for name, value in security_header_map().items():
+        response.headers[name] = value
+    if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def not_found_handler(request: Request, exc: StarletteHTTPException):
+    """A missing page gets the coded 404; every other HTTP error keeps FastAPI's default."""
+    if exc.status_code == 404 and not request.url.path.startswith("/api/"):
+        return error_response("REQ-404", status_code=404, include_message=True)
+    return await http_exception_handler(request, exc)
+
+
+def resolve_spend_window(window: str) -> str:
+    if window not in SPEND_WINDOWS:
+        raise HTTPException(status_code=400, detail="unsupported spend window")
+    return canonicalize_window(window)
+
+
+def hub_info_response(**extra: str) -> JSONResponse:
+    return JSONResponse(
+        {"service": "burnrate", "protocolVersion": HUB_PROTOCOL_VERSION, **extra},
+        headers={
+            "Cache-Control": "no-store",
+            "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
+        },
+    )
 
 
 def create_app(
@@ -361,25 +403,7 @@ def create_app(
     # Compress JSON payloads for clients that accept it.
     app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
 
-    def _security_header_map(*, include_no_store: bool = False) -> dict[str, str]:
-        headers = {
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
-            "Content-Security-Policy": _content_security_policy(),
-        }
-        if include_no_store:
-            headers["Cache-Control"] = "no-store"
-        return headers
-
-    @app.middleware("http")
-    async def security_headers(request, call_next):
-        response = await call_next(request)
-        for name, value in _security_header_map().items():
-            response.headers[name] = value
-        if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
-            response.headers["Cache-Control"] = "no-store"
-        return response
+    app.middleware("http")(apply_security_headers)
 
     def boundary_error(
         status: int,
@@ -389,7 +413,7 @@ def create_app(
         code: str | None = None,
     ) -> JSONResponse:
         """Boundary rejections still carry the security headers."""
-        headers = _security_header_map(include_no_store=True)
+        headers = security_header_map(include_no_store=True)
         if retry_after is not None:
             headers["Retry-After"] = retry_after
         payload = error_payload(code) if code is not None else {"error": message}
@@ -530,15 +554,11 @@ def create_app(
             ))
         if principal.kind == "machine" and request.method in {"GET", "HEAD"} and request.url.path in _MACHINE_READ_PATHS:
             data = await asyncio.to_thread(scoped_machine_read, settings, pricing, principal, request)
-            return JSONResponse(data, headers=_security_header_map(include_no_store=True))
+            return JSONResponse(data, headers=security_header_map(include_no_store=True))
         response = await call_next(request)
         return await recorded(response, routed=True)
 
-    @app.exception_handler(StarletteHTTPException)
-    async def http_not_found_handler(request: Request, exc: StarletteHTTPException):
-        if exc.status_code == 404 and not request.url.path.startswith("/api/"):
-            return error_response("REQ-404", status_code=404, include_message=True)
-        return await http_exception_handler(request, exc)
+    app.exception_handler(StarletteHTTPException)(not_found_handler)
 
     @app.exception_handler(ValueError)
     async def value_error_handler(_request, exc: ValueError):
@@ -546,11 +566,6 @@ def create_app(
             return JSONResponse(status_code=400, content={"error": str(exc)})
         logging.getLogger("burnrate.api").exception("Unhandled ValueError in request handler")
         return JSONResponse(status_code=400, content={"error": "invalid_request"})
-
-    def _window_or_400(window: str) -> str:
-        if window not in SPEND_WINDOWS:
-            raise HTTPException(status_code=400, detail="unsupported spend window")
-        return canonicalize_window(window)
 
     def _spend_summary_sync(
         resolved: str,
@@ -596,7 +611,7 @@ def create_app(
         tool: str = Query(default="all"),
         machine: str = Query(default="all"),
     ) -> dict:
-        resolved = _window_or_400(window)
+        resolved = resolve_spend_window(window)
         request_history(request)
         record_summary_request(resolved, tool)
         from spend_app.sync import fetch_from_configured_hub
@@ -669,7 +684,7 @@ def create_app(
         machine: str = Query(default="all"),
         tool: str | None = Query(default=None, min_length=1),
     ) -> dict:
-        resolved = _window_or_400(window)
+        resolved = resolve_spend_window(window)
         request_history(request)
         from spend_app.sync import fetch_from_configured_hub
         selected_tool = tool if kind == "model" and tool != "all" else None
@@ -1034,16 +1049,7 @@ def create_app(
 
     @app.get("/api/hub/info")
     async def hub_info(request: Request) -> JSONResponse:
-        return JSONResponse(
-            {
-                "service": "burnrate",
-                "protocolVersion": HUB_PROTOCOL_VERSION,
-            },
-            headers={
-                "Cache-Control": "no-store",
-                "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
-            },
-        )
+        return hub_info_response()
 
     @app.get("/healthz")
     async def healthz(request: Request, supervisor: bool = False) -> dict:

@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -169,6 +169,7 @@ def _unpriced_from_row(row: UsageRow) -> UnpricedUsageEvent:
 
 def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
     promoted = 0
+    earliest: dict[str, datetime] = {}
     indexed_models = getattr(pricing, "_index", None)
     if isinstance(indexed_models, dict) and indexed_models:
         distinct_models = [
@@ -180,10 +181,35 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
         promotable_models = [m for m in distinct_models if m in indexed_models]
         if not promotable_models:
             return 0
+        # PricingEngine.resolve() needs a card with effective_from <= occurred_at, so a row dated
+        # before the earliest card for its model can never be priced. Most unpriced rows stay
+        # unpriced for exactly that reason, and every collection pass used to re-price them all.
+        # They are now skipped before any pricing work; every other row is tried as before.
+        for model in promotable_models:
+            starts = [getattr(price, "effective_from", None) for price in indexed_models[model]]
+            if starts and all(isinstance(start, datetime) for start in starts):
+                earliest[model] = min(starts)
+        floor_sql, floor_args = "", []
+        if len(earliest) == len(promotable_models):
+            # Narrow the read too. Two days of slack keeps any row whose stored epoch and
+            # parsed time could disagree; the exact check below decides. A card dated within two
+            # days of the calendar's start has no floor to subtract from, so nothing is narrowed.
+            try:
+                floor = min(earliest.values()) - timedelta(days=2)
+            except OverflowError:
+                floor = None
+            if floor is not None:
+                floor_sql, floor_args = (
+                    " AND (occurred_epoch_us IS NULL OR occurred_epoch_us >= ?)",
+                    [int(floor.timestamp() * 1_000_000)],
+                )
         placeholders = ",".join("?" for _ in promotable_models)
+        # rowid order is the order the unfiltered scan always produced, so rows are promoted,
+        # and usage_events ids assigned, exactly as before.
         rows = connection.execute(
-            f"SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0 AND model_key IN ({placeholders})",
-            promotable_models,
+            f"SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0 "
+            f"AND model_key IN ({placeholders}){floor_sql} ORDER BY rowid",
+            [*promotable_models, *floor_args],
         ).fetchall()
     else:
         rows = connection.execute(
@@ -193,6 +219,9 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
         if not row["telemetry_complete"]:
             continue
         occurred = _parse_occurred(row["occurred_at"])
+        first_card = earliest.get(row["model_key"])
+        if first_card is not None and occurred < first_card:
+            continue
         try:
             computed = pricing.compute(
                 model_key=row["model_key"],

@@ -20,7 +20,6 @@ from spend_app.limits import (
     _tail_rate_limit,
     _traycer_active_agent_ids,
     _traycer_active_agents_uncached,
-    _traycer_projection_activity,
     _zai_limits_uncached,
 )
 
@@ -223,6 +222,26 @@ def test_traycer_activity_does_not_launch_cli_while_idle(monkeypatch) -> None:
     result = _traycer_active_agent_ids("idle-epic", "sender", potential_activity=False)
     assert result == set()
     assert called is False
+
+
+def _traycer_projection_activity(
+    *,
+    chat_id: str,
+    projection: dict,
+    updated_at_ms: int,
+    active_ids: set[str] | None,
+    now_ms: int,
+) -> tuple[dict | None, dict | None]:
+    summary = limits._projection_lifecycle(projection)
+    if summary is None:
+        return None, None
+    return limits._activity_from_lifecycle(
+        chat_id=chat_id,
+        summary=summary,
+        updated_at_ms=updated_at_ms,
+        active_ids=active_ids,
+        now_ms=now_ms,
+    )
 
 
 def test_traycer_projection_does_not_treat_unmatched_turn_start_as_live() -> None:
@@ -710,3 +729,82 @@ def test_traycer_sender_falls_back_to_active_chat_projection_head(tmp_path: Path
                 (chat_id, updated_at, state),
             )
     assert _traycer_sender() == ("epic-active", "chat-active")
+
+
+def test_claude_cached_windows_keep_model_scope_fallback_when_weekly_all_repeats_weekly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fetched = datetime(2026, 8, 31, 12, 0, tzinfo=UTC)
+    (tmp_path / ".claude.json").write_text(
+        json.dumps(
+            {
+                "oauthAccount": {"accountUuid": "account-1", "organizationRateLimitTier": "default_claude_max_20x"},
+                "cachedUsageUtilization": {
+                    "fetchedAtMs": int(fetched.timestamp() * 1000),
+                    "accountUuid": "account-1",
+                    "utilization": {
+                        "seven_day": {"utilization": 41, "resets_at": "2026-09-04T23:59:59Z"},
+                        "limits": [
+                            {
+                                "kind": "weekly_all",
+                                "group": "weekly",
+                                "percent": 17,
+                                "resets_at": "2026-09-05T00:00:00Z",
+                                "scope": {"model": {"displayName": "Sonnet"}},
+                            }
+                        ],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("spend_app.limits.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _no_network(monkeypatch)
+    result = _claude_limits_uncached(now=datetime(2026, 8, 31, 12, 5, tzinfo=UTC))
+    assert result["windows"] == [
+        {
+            "key": "weekly",
+            "label": "Weekly window",
+            "usedPct": 41.0,
+            "remainingPct": 59.0,
+            "resetAt": "2026-09-04T23:59:59Z",
+        },
+        {
+            "key": "weekly-sonnet",
+            "label": "Weekly · Sonnet",
+            "usedPct": 17.0,
+            "remainingPct": 83.0,
+            "resetAt": "2026-09-05T00:00:00Z",
+        },
+    ]
+
+
+def test_codex_active_sessions_closes_history_when_second_open_fails(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+    from spend_app.limits import _codex_active_sessions, reset_activity_cache
+
+    state_path = tmp_path / "state.sqlite"
+    history_path = tmp_path / "history.sqlite"
+    state_path.write_bytes(b"")
+    history_path.write_bytes(b"")
+
+    closed = {"history": 0}
+
+    class FakeConn:
+        def close(self) -> None:
+            closed["history"] += 1
+
+    def fake_open(path: Path):
+        if path == history_path:
+            return FakeConn()
+        raise sqlite3.OperationalError("unable to open state database")
+
+    reset_activity_cache()
+    monkeypatch.setattr("spend_app.limits.sqlite_read_only", fake_open)
+    try:
+        assert _codex_active_sessions(state_path, history_path) == []
+        assert closed["history"] == 1
+    finally:
+        reset_activity_cache()

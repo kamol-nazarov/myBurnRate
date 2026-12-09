@@ -184,7 +184,7 @@ def test_pricing_compute_table(
     )
     assert cost == expected_usd, case_id
     if expected_parts is not None:
-        parts = pricing_engine.components(
+        _, parts, _ = pricing_engine.price_and_components(
             model_key=model_key,
             occurred_at=when,
             input_tokens=in_tok,

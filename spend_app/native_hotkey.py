@@ -15,6 +15,7 @@ from collections.abc import Callable
 
 from spend_app.native_prefs import PreferenceStore
 from spend_app.native_tray import run_on_ui
+from spend_app.wealthfront import bind_comctl32_subclass, bind_user32_prototypes
 
 LOGGER = logging.getLogger(__name__)
 
@@ -98,48 +99,8 @@ class _Win32:
         self.wintypes = wintypes
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.comctl32 = ctypes.WinDLL("comctl32", use_last_error=True)
-
-        self.SubclassProc = ctypes.WINFUNCTYPE(
-            ctypes.c_ssize_t,
-            wintypes.HWND,
-            ctypes.c_uint,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-            ctypes.c_size_t,
-            ctypes.c_size_t,
-        )
-
-        self.user32.RegisterHotKey.argtypes = [
-            wintypes.HWND,
-            ctypes.c_int,
-            wintypes.UINT,
-            wintypes.UINT,
-        ]
-        self.user32.RegisterHotKey.restype = wintypes.BOOL
-        self.user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
-        self.user32.UnregisterHotKey.restype = wintypes.BOOL
-
-        cc = self.comctl32
-        cc.SetWindowSubclass.argtypes = [
-            wintypes.HWND,
-            self.SubclassProc,
-            ctypes.c_size_t,
-            ctypes.c_size_t,
-        ]
-        cc.SetWindowSubclass.restype = wintypes.BOOL
-        cc.RemoveWindowSubclass.argtypes = [
-            wintypes.HWND,
-            self.SubclassProc,
-            ctypes.c_size_t,
-        ]
-        cc.RemoveWindowSubclass.restype = wintypes.BOOL
-        cc.DefSubclassProc.argtypes = [
-            wintypes.HWND,
-            ctypes.c_uint,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        ]
-        cc.DefSubclassProc.restype = ctypes.c_ssize_t
+        bind_user32_prototypes(self.user32, "RegisterHotKey", "UnregisterHotKey")
+        self.SubclassProc = bind_comctl32_subclass(self.comctl32)
 
     def set_last_error(self, code: int) -> None:
         self.ctypes.set_last_error(int(code))

@@ -610,25 +610,6 @@ def _flag(value) -> bool:
     return bool(value)
 
 
-def parse_preferences(body: dict) -> dict:
-    overrides = {}
-    raw_overrides = body.get("overrides") or {}
-    if not isinstance(raw_overrides, dict):
-        raise UserFacingError("Overrides must be provider thresholds")
-    for key, value in raw_overrides.items():
-        name = str(key).strip()
-        if not name or value in (None, ""):
-            continue
-        overrides[name] = _threshold(value)
-    return {
-        "threshold": _threshold(body.get("threshold", 90)),
-        "escalate": _flag(body.get("escalate", False)),
-        "quietStart": _clock(body.get("quietStart", "22:00")),
-        "quietEnd": _clock(body.get("quietEnd", "07:00")),
-        "overrides": overrides,
-    }
-
-
 def _load_preferences(raw) -> dict:
     base = default_preferences()
     if not isinstance(raw, dict):
@@ -1017,16 +998,6 @@ def evaluate_alerts(database_path, *, timezone: str, now: datetime | None = None
         return state
 
 
-def save_preferences(database_path, body: dict) -> dict:
-    preferences = parse_preferences(body)
-    initialize(database_path)
-    with connect(database_path) as connection:
-        state = load_state(connection)
-        state["preferences"] = preferences
-        save_state(connection, state)
-        return read_forecast_view(connection)
-
-
 def dismiss_alert(database_path, alert_id: str) -> dict:
     initialize(database_path)
     with connect(database_path) as connection:
@@ -1074,11 +1045,6 @@ def forecast_router(settings):
             raise UserFacingError("Request too large.") from None
         except ValueError:
             raise UserFacingError("Expected a JSON object") from None
-
-    @router.post("/api/capacity/forecast-preferences")
-    async def update_preferences(request: Request):
-        body = await bounded_body(request)
-        return save_preferences(settings.database_path, body)
 
     @router.post("/api/capacity/forecast-alerts/dismiss")
     async def dismiss(request: Request):
