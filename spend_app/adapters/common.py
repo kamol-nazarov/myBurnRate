@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable
 
+from spend_app import db_lifecycle
 from spend_app.db import (
     EXACT_USAGE_SOURCES,
     ProviderCostBucket,
@@ -167,8 +168,55 @@ def _unpriced_from_row(row: UsageRow) -> UnpricedUsageEvent:
     )
 
 
-def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
+def promote_priced_unpriced_events(
+    connection,
+    pricing: PricingEngine,
+    *,
+    only_pending: bool = False,
+    gap_models: set[str] | None = None,
+) -> int:
+    """Move unpriced rows that a price card now covers into ``usage_events``.
+
+    ``only_pending`` is for a caller that holds the write lock for the whole
+    sweep (``persist_rows``). While the stored pricing digest still matches, the
+    only rows that can have become promotable are those written to
+    ``unpriced_usage_events`` since the last sweep, which the table's triggers
+    list in ``unpriced_pending``. Any other state (first sweep, new prices, an
+    older database) scans everything, as every sweep once did. ``gap_models``
+    collects the models whose gap events a promotion deleted.
+    """
+    if not only_pending:
+        return _promote_scan(connection, pricing, pending_only=False, gap_models=gap_models)
+    digest = _promotion_digest(pricing)
+    try:
+        state = _read_sweep_state(connection, PROMOTE_STATE_KEY)
+        incremental = digest is not None and state == [digest]
+        promoted = _promote_scan(connection, pricing, pending_only=incremental, gap_models=gap_models)
+        if digest is not None:
+            connection.execute("DELETE FROM unpriced_pending")
+            _write_sweep_state(connection, PROMOTE_STATE_KEY, [digest])
+        return promoted
+    except sqlite3.OperationalError as exc:
+        if "unpriced_pending" not in str(exc) and "app_meta" not in str(exc):
+            raise
+        # No pending table (a connection that skipped initialize): scan everything.
+        return _promote_scan(connection, pricing, pending_only=False, gap_models=gap_models)
+
+
+def _promotion_digest(pricing) -> str | None:
+    from spend_app.pricing import pricing_digest
+
+    prices = getattr(pricing, "prices", None)
+    if not isinstance(prices, tuple) or not prices or not isinstance(getattr(pricing, "_index", None), dict):
+        return None
+    return pricing_digest(pricing)
+
+
+def _promote_scan(
+    connection, pricing: PricingEngine, *, pending_only: bool, gap_models: set[str] | None = None
+) -> int:
     promoted = 0
+    pending_sql = " AND id IN (SELECT uid FROM unpriced_pending)" if pending_only else ""
     earliest: dict[str, datetime] = {}
     indexed_models = getattr(pricing, "_index", None)
     if isinstance(indexed_models, dict) and indexed_models:
@@ -176,6 +224,7 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
             row[0]
             for row in connection.execute(
                 "SELECT DISTINCT model_key FROM unpriced_usage_events WHERE telemetry_complete != 0"
+                + pending_sql
             ).fetchall()
         ]
         promotable_models = [m for m in distinct_models if m in indexed_models]
@@ -208,7 +257,7 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
         # and usage_events ids assigned, exactly as before.
         rows = connection.execute(
             f"SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0 "
-            f"AND model_key IN ({placeholders}){floor_sql} ORDER BY rowid",
+            f"AND model_key IN ({placeholders}){floor_sql}{pending_sql} ORDER BY rowid",
             [*promotable_models, *floor_args],
         ).fetchall()
     else:
@@ -264,44 +313,178 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
             "DELETE FROM coverage_gap_events WHERE raw_id=? AND issue=?",
             (row["raw_id"], UNKNOWN_REQUEST_TIER_ISSUE),
         )
+        if gap_models is not None:
+            gap_models.update(
+                m[0]
+                for m in connection.execute(
+                    "SELECT model_key FROM pricing_gap_events WHERE raw_id=?", (row["raw_id"],)
+                )
+            )
         connection.execute("DELETE FROM pricing_gap_events WHERE raw_id=?", (row["raw_id"],))
         if written:
             promoted += 1
     return promoted
 
 
-def resolve_pricing_gaps(connection, pricing: PricingEngine) -> None:
-    del pricing
-    # A price is not resolution. Clear a gap event only after that raw_id has
-    # been staged into usage_events. Unstaged historical observations stay.
+GAP_STATE_KEY = "sweep.gaps.v1"
+PROMOTE_STATE_KEY = "sweep.promote.v1"
+
+
+def _read_sweep_state(connection, key: str) -> list[str] | None:
+    """The fields stored by ``_write_sweep_state``, or None when absent or from another build.
+
+    A plain ``|`` list, not JSON: this runs on every collection pass.
+    """
+    from spend_app import __version__
+    from spend_app.db import SCHEMA_VERSION
+
+    row = connection.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+    if row is None or not isinstance(row[0], str):
+        return None
+    fields = row[0].split("|")
+    if len(fields) < 2 or fields[0] != str(SCHEMA_VERSION) or fields[1] != __version__:
+        return None
+    return fields[2:]
+
+
+def _write_sweep_state(connection, key: str, fields: list) -> None:
+    from spend_app import __version__
+    from spend_app.db import SCHEMA_VERSION
+
+    value = "|".join([str(SCHEMA_VERSION), __version__, *("-" if f is None else str(f) for f in fields)])
     connection.execute(
-        """
-        DELETE FROM pricing_gap_events
-        WHERE EXISTS (
-            SELECT 1 FROM usage_events WHERE usage_events.raw_id = pricing_gap_events.raw_id
-        )
-        """
+        "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
     )
+
+
+def _parse_gap_state(fields: list[str] | None) -> tuple[int, list] | None:
+    """(usage_events sequence, gap-table snapshot) from stored fields; None if unusable."""
+    if fields is None or len(fields) != 5:
+        return None
+    try:
+        return int(fields[0]), [None if f == "-" else int(f) for f in fields[1:]]
+    except ValueError:
+        return None
+
+
+def pricing_gap_snapshot(connection) -> list | None:
+    """What the gap tables look like now, to tell a later sweep that someone else changed them.
+
+    Read once the write lock is held and before this call's own gap inserts.
+    """
+    try:
+        events = connection.execute(
+            "SELECT count(*), min(rowid), max(rowid) FROM pricing_gap_events"
+        ).fetchone()
+        gaps = connection.execute("SELECT count(*) FROM pricing_gaps").fetchone()
+        return [events[0], events[1], events[2], gaps[0]]
+    except sqlite3.OperationalError:
+        return None
+
+
+def _usage_sequence(connection) -> int:
+    row = connection.execute("SELECT seq FROM sqlite_sequence WHERE name='usage_events'").fetchone()
+    return int(row[0]) if row else 0
+
+
+def resolve_pricing_gaps(
+    connection,
+    pricing: PricingEngine,
+    *,
+    snapshot: list | None = None,
+    touched_models: set[str] | None = None,
+    touched_raw_ids: set[str] | None = None,
+) -> None:
+    """Keep ``pricing_gap_events`` and the ``pricing_gaps`` summary exact.
+
+    A price is not resolution. A gap event is cleared only after its raw_id has
+    been staged into ``usage_events``; unstaged historical observations stay.
+
+    Without ``snapshot`` every gap event is checked against ``usage_events``.
+    With the snapshot ``persist_rows`` took when it got the write lock, only
+    rows staged since the last sweep are checked (``usage_events.id`` only
+    grows: it is AUTOINCREMENT and no writer sets it), and only the models
+    whose events changed are summarised again. If the stored sweep state is
+    missing, from another build, or the gap tables differ from the snapshot
+    (a repair or another writer changed them), everything is redone.
+    """
+    del pricing
+    state = None
+    if snapshot is not None:
+        try:
+            state = _parse_gap_state(_read_sweep_state(connection, GAP_STATE_KEY))
+            sequence = _usage_sequence(connection)
+        except sqlite3.OperationalError:
+            state = None
+        if state is not None and (state[1] != snapshot or state[0] > sequence):
+            state = None
+    if state is None:
+        affected = None
+        connection.execute(
+            """
+            DELETE FROM pricing_gap_events
+            WHERE EXISTS (
+                SELECT 1 FROM usage_events WHERE usage_events.raw_id = pricing_gap_events.raw_id
+            )
+            """
+        )
+    else:
+        affected = {str(model) for model in (touched_models or ())}
+        watermark = state[0]
+        staged = "raw_id IN (SELECT raw_id FROM usage_events WHERE id > ?)"
+        affected.update(
+            row[0]
+            for row in connection.execute(
+                f"SELECT DISTINCT model_key FROM pricing_gap_events WHERE {staged}", (watermark,)
+            )
+        )
+        connection.execute(f"DELETE FROM pricing_gap_events WHERE {staged}", (watermark,))
+        recorded = sorted(touched_raw_ids or ())
+        for index in range(0, len(recorded), 500):
+            chunk = recorded[index : index + 500]
+            marks = ",".join("?" for _ in chunk)
+            twin = (
+                f"raw_id IN ({marks}) AND EXISTS "
+                "(SELECT 1 FROM usage_events WHERE usage_events.raw_id = pricing_gap_events.raw_id)"
+            )
+            affected.update(
+                row[0]
+                for row in connection.execute(f"SELECT DISTINCT model_key FROM pricing_gap_events WHERE {twin}", chunk)
+            )
+            connection.execute(f"DELETE FROM pricing_gap_events WHERE {twin}", chunk)
+    scope, scope_args = "", ()
+    if affected is not None:
+        if not affected:
+            _store_gap_state(connection, snapshot is not None)
+            return
+        marks = ",".join("?" for _ in affected)
+        scope, scope_args = f"WHERE model_key IN ({marks}) ", tuple(sorted(affected))
     remaining = connection.execute(
-        """
+        f"""
         SELECT model_key, source,
                MIN(occurred_at) AS first_seen_at,
                MAX(occurred_at) AS last_seen_at,
                COUNT(*) AS occurrences,
                MIN(raw_id) AS sample_raw_id
         FROM pricing_gap_events
-        GROUP BY model_key
-        """
+        {scope}GROUP BY model_key
+        """,
+        scope_args,
     ).fetchall()
     keep = {row["model_key"] for row in remaining}
-    if keep:
-        placeholders = ",".join("?" for _ in keep)
-        connection.execute(
-            f"DELETE FROM pricing_gaps WHERE model_key NOT IN ({placeholders})",
-            tuple(keep),
-        )
+    if affected is None:
+        if keep:
+            placeholders = ",".join("?" for _ in keep)
+            connection.execute(
+                f"DELETE FROM pricing_gaps WHERE model_key NOT IN ({placeholders})",
+                tuple(keep),
+            )
+        else:
+            connection.execute("DELETE FROM pricing_gaps")
     else:
-        connection.execute("DELETE FROM pricing_gaps")
+        for model in sorted(affected - keep):
+            connection.execute("DELETE FROM pricing_gaps WHERE model_key=?", (model,))
     for row in remaining:
         connection.execute(
             """
@@ -323,7 +506,20 @@ def resolve_pricing_gaps(connection, pricing: PricingEngine) -> None:
                 row["sample_raw_id"],
             ),
         )
+    _store_gap_state(connection, snapshot is not None)
 
+
+def _store_gap_state(connection, enabled: bool) -> None:
+    if not enabled:
+        return
+    try:
+        _write_sweep_state(
+            connection,
+            GAP_STATE_KEY,
+            [_usage_sequence(connection), *(pricing_gap_snapshot(connection) or [None] * 4)],
+        )
+    except sqlite3.OperationalError:
+        pass
 
 
 def _preserve_existing_tool_keys(
@@ -370,6 +566,7 @@ def persist_rows(
     delta baseline — can never commit without its rows or vice versa.
     """
     initialize(database_path)
+    db_lifecycle.require_writable(database_path)
     usage_rows = tuple(usage_rows)
     observed_rows = len(usage_rows)
     cost_rows = tuple(cost_rows)
@@ -383,6 +580,10 @@ def persist_rows(
     with connect(database_path) as connection:
         sync_model_prices(connection, pricing)
         run = IngestRun.start(connection, source)
+        # The write lock is held now: what the gap tables hold here is what this call starts from.
+        gap_snapshot = pricing_gap_snapshot(connection)
+        gap_models: set[str] = set()
+        gap_raw_ids: set[str] = set()
         try:
             if prepare is not None:
                 usage_rows = tuple(prepare(connection, usage_rows))
@@ -406,6 +607,8 @@ def persist_rows(
                             occurred_at=iso_utc(row.occurred_at),
                             raw_id=row.raw_id,
                         )
+                        gap_models.add(row.model_key)
+                        gap_raw_ids.add(row.raw_id)
                         if upsert_unpriced_event(connection, _unpriced_from_row(row)):
                             unpriced_written += 1
                         record_coverage_gap(
@@ -466,6 +669,8 @@ def persist_rows(
                         occurred_at=iso_utc(row.occurred_at),
                         raw_id=row.raw_id,
                     )
+                    gap_models.add(row.model_key)
+                    gap_raw_ids.add(row.raw_id)
                     if upsert_unpriced_event(connection, _unpriced_from_row(row)):
                         unpriced_written += 1
                     continue
@@ -530,9 +735,17 @@ def persist_rows(
                     ),
                 ):
                     cost_buckets_written += 1
-            promoted = promote_priced_unpriced_events(connection, pricing)
+            promoted = promote_priced_unpriced_events(
+                connection, pricing, only_pending=True, gap_models=gap_models
+            )
             run.events_written += promoted
-            resolve_pricing_gaps(connection, pricing)
+            resolve_pricing_gaps(
+                connection,
+                pricing,
+                snapshot=gap_snapshot,
+                touched_models=gap_models,
+                touched_raw_ids=gap_raw_ids,
+            )
             if finalize is not None:
                 finalize(connection)
             error = f"Unpriced models: {', '.join(sorted(unpriced))}" if unpriced else None

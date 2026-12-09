@@ -117,6 +117,15 @@ def _table_pk_columns(conn: sqlite3.Connection, table: str) -> list[str]:
     return [row[1] for row in pk_cols]
 
 
+# Added after the recorded base module: the change list the collection sweep reads (additive,
+# read by nothing else). Everything else must still match.
+_ADDED_OBJECTS = frozenset({"unpriced_pending", "unpriced_pending_insert", "unpriced_pending_update"})
+
+
+def _without_added_sql(trace: list[str]) -> list[str]:
+    return [statement for statement in trace if "unpriced_pending" not in statement]
+
+
 def _snapshot_db(db_path: Path, *, check_integrity: bool = True) -> dict:
     """Capture full schema (unnormalised sql), PRAGMAs, app_meta, and all rows."""
     conn = sqlite3.connect(db_path)
@@ -131,6 +140,7 @@ def _snapshot_db(db_path: Path, *, check_integrity: bool = True) -> dict:
             for row in conn.execute(
                 "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
             ).fetchall()
+            if row[1] not in _ADDED_OBJECTS
         ]
         tables: dict[str, list[dict]] = {}
         for _typ, name, _tbl, sql in master_rows:
@@ -171,11 +181,13 @@ def _snapshot_db(db_path: Path, *, check_integrity: bool = True) -> dict:
         conn.close()
 
 
-def _snapshot_tree(root: Path) -> dict[str, tuple[str, bytes | None]]:
+def _snapshot_tree(root: Path, *, skip: tuple[str, ...] = ()) -> dict[str, tuple[str, bytes | None]]:
     """Capture exact files and directories under root (including -wal/-shm sidecars)."""
     out: dict[str, tuple[str, bytes | None]] = {}
     for entry in sorted(root.rglob("*")):
         rel = entry.relative_to(root).as_posix()
+        if rel in skip:
+            continue
         if entry.is_dir():
             out[rel] = ("dir", None)
         else:
@@ -1668,7 +1680,9 @@ def test_recover_corrupt_database_paths_equivalence(
             norm_new = {**res_new, "quarantineDir": Path(res_new["quarantineDir"]).name}
             assert norm_old == norm_new
             assert _snapshot_db(old_dir / "spend.db") == _snapshot_db(new_dir / "spend.db")
-            assert _snapshot_tree(old_dir) == _snapshot_tree(new_dir)
+            # The seeded database's bytes differ by the added change-list table; its contents were
+            # compared above.
+            assert _snapshot_tree(old_dir, skip=("spend.db",)) == _snapshot_tree(new_dir, skip=("spend.db",))
             assert not (new_dir / "spend.db-wal").exists()
             assert not (new_dir / "spend.db-shm").exists()
 
@@ -1745,17 +1759,17 @@ def test_statement_level_sql_equivalence_path_functions(
 
     _, sql_init_old = _run_with_sql_trace(monkeypatch, lambda: old_db._initialize_steps(old_v8))
     _, sql_init_new = _run_with_sql_trace(monkeypatch, lambda: new_db._initialize_steps(new_v8))
-    assert sql_init_old == sql_init_new
+    assert _without_added_sql(sql_init_old) == _without_added_sql(sql_init_new)
 
     _, sql_noop_old = _run_with_sql_trace(monkeypatch, lambda: old_db._initialize_steps(old_v8))
     _, sql_noop_new = _run_with_sql_trace(monkeypatch, lambda: new_db._initialize_steps(new_v8))
-    assert sql_noop_old == sql_noop_new
+    assert _without_added_sql(sql_noop_old) == _without_added_sql(sql_noop_new)
 
     # 2. _present_init_markers
     markers_old, sql_m_old = _run_with_sql_trace(monkeypatch, lambda: old_db._present_init_markers(old_v8))
     markers_new, sql_m_new = _run_with_sql_trace(monkeypatch, lambda: new_db._present_init_markers(new_v8))
     assert markers_old == markers_new
-    assert sql_m_old == sql_m_new
+    assert _without_added_sql(sql_m_old) == _without_added_sql(sql_m_new)
 
     # 3. migrate_usage_keys_step
     uk_seed = tmp_path / "uk_seed.db"
@@ -1773,13 +1787,13 @@ def test_statement_level_sql_equivalence_path_functions(
     r_uk_old, sql_uk_old = _run_with_sql_trace(monkeypatch, lambda: old_db.migrate_usage_keys_step(old_uk, limit=10))
     r_uk_new, sql_uk_new = _run_with_sql_trace(monkeypatch, lambda: new_db.migrate_usage_keys_step(new_uk, limit=10))
     assert r_uk_old == r_uk_new
-    assert sql_uk_old == sql_uk_new
+    assert _without_added_sql(sql_uk_old) == _without_added_sql(sql_uk_new)
 
     # 4. _is_verified_restore_candidate
     vc_old, sql_vc_old = _run_with_sql_trace(monkeypatch, lambda: old_db._is_verified_restore_candidate(old_uk))
     vc_new, sql_vc_new = _run_with_sql_trace(monkeypatch, lambda: new_db._is_verified_restore_candidate(new_uk))
     assert vc_old == vc_new is True
-    assert sql_vc_old == sql_vc_new
+    assert _without_added_sql(sql_vc_old) == _without_added_sql(sql_vc_new)
 
     # 5. backup_database
     _, sql_bk_old = _run_with_sql_trace(
@@ -1788,7 +1802,7 @@ def test_statement_level_sql_equivalence_path_functions(
     _, sql_bk_new = _run_with_sql_trace(
         monkeypatch, lambda: new_db.backup_database(new_uk, tmp_path / "bk_n" / "b.db")
     )
-    assert sql_bk_old == sql_bk_new
+    assert _without_added_sql(sql_bk_old) == _without_added_sql(sql_bk_new)
 
     # 6. recover_corrupt_database (fresh reinit)
     for side in ("old", "new"):
@@ -1803,7 +1817,7 @@ def test_statement_level_sql_equivalence_path_functions(
     _, sql_rec_new = _run_with_sql_trace(
         monkeypatch, lambda: new_db.recover_corrupt_database(tmp_path / "rec_new" / "spend.db", allow_fresh_reinit=True)
     )
-    assert sql_rec_old == sql_rec_new
+    assert _without_added_sql(sql_rec_old) == _without_added_sql(sql_rec_new)
 
     # 7. maybe_create_verified_backup SQL trace
     monkeypatch.setattr(old_db.uuid, "uuid4", _make_deterministic_uuid_fn())
@@ -1814,7 +1828,7 @@ def test_statement_level_sql_equivalence_path_functions(
     _, sql_mv_new = _run_with_sql_trace(
         monkeypatch, lambda: new_db.maybe_create_verified_backup(new_uk)
     )
-    assert sql_mv_old == sql_mv_new
+    assert _without_added_sql(sql_mv_old) == _without_added_sql(sql_mv_new)
 
 
 def test_statement_level_sql_equivalence_connection_functions(
