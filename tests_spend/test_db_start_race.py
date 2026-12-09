@@ -186,6 +186,16 @@ def test_without_the_lock_the_second_process_refuses_to_start_on_a_half_created_
     assert code_two != 0 and "could not be identified" in out_two
 
 
+TAKER = textwrap.dedent(
+    """
+    import sys
+    from pathlib import Path
+    from spend_app import db_lock
+    with db_lock.exclusive(Path(sys.argv[1]), timeout=5):
+        print("ok")
+    """
+)
+
 HOLDER = textwrap.dedent(
     """
     import sys, time
@@ -221,23 +231,27 @@ def test_the_lock_is_released_when_its_holder_is_killed(tmp_path):
     assert time.monotonic() - started < 5
 
 
-def test_the_lock_is_reentrant_in_a_process_and_excludes_other_threads(tmp_path):
+def test_the_lock_is_shared_by_the_threads_of_one_process(tmp_path):
+    """A thread that arrives while another holds it goes straight in: no thread ever waits for a thread."""
     import threading
 
     path = tmp_path / "spend.db"
-    order: list[str] = []
+    entered = threading.Event()
     with db_lock.exclusive(path):
         with db_lock.exclusive(path):  # nested: no deadlock
-            order.append("inner")
+            pass
 
         def other():
-            with db_lock.exclusive(path):
-                order.append("other")
+            with db_lock.exclusive(path, timeout=0.5):
+                entered.set()
 
         thread = threading.Thread(target=other)
         thread.start()
-        time.sleep(0.3)
-        assert order == ["inner"]  # still waiting
-        order.append("outer done")
-    thread.join(10)
-    assert order == ["inner", "outer done", "other"]
+        thread.join(5)
+        assert entered.is_set()
+    # and once every holder is out, another process may take it
+    holder_free = subprocess.run(
+        [sys.executable, "-c", TAKER, str(path)],
+        cwd=str(REPO), env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True, timeout=60,
+    )
+    assert holder_free.stdout.strip() == "ok", holder_free.stderr

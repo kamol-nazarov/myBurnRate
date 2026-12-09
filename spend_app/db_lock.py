@@ -28,8 +28,16 @@ SUFFIX = ".init.lock"
 TIMEOUT_SECONDS = 600.0
 
 _GUARD = threading.Lock()
-_THREAD_LOCKS: dict[str, threading.RLock] = {}
-_HELD: dict[str, list] = {}  # key -> [depth, file handle]
+_STATES: dict[str, "_State"] = {}
+
+
+class _State:
+    """The lock as one process holds it: shared by its threads, so a thread never waits for a thread."""
+
+    def __init__(self) -> None:
+        self.mutex = threading.Lock()  # held only while the operating-system lock is taken or dropped
+        self.depth = 0
+        self.handle = None
 
 
 def _key(db_path: Path) -> str:
@@ -69,42 +77,48 @@ def _unlock(handle) -> None:
 
 @contextmanager
 def exclusive(db_path: Path, *, timeout: float | None = None):
-    """Hold the database's start-up lock. Waits for another process; raises ``TimeoutError`` if it never frees."""
+    """Hold the database's start-up lock. Waits for another process; raises ``TimeoutError`` if it never frees.
+
+    Threads of one process share it (a thread that arrives while another holds it goes straight
+    in): the in-process steps already have their own locks, and a thread that holds some other
+    lock of this application while it calls ``initialize`` must never be made to wait for a thread
+    that needs that lock to finish (see the lock-order test in test_db_rw_wal_recovery).
+    """
     path = Path(db_path)
     if str(path) == ":memory:":
         yield
         return
     key = _key(path)
     with _GUARD:
-        thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
-    with thread_lock:
-        held = _HELD.get(key)
-        if held is not None:  # this thread already holds it
-            held[0] += 1
-            try:
-                yield
-            finally:
-                held[0] -= 1
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(f"{path}{SUFFIX}", "a+b")  # noqa: SIM115 - closed in the finally below
-        try:
-            if os.fstat(handle.fileno()).st_size == 0:
-                handle.write(b"\0")
-                handle.flush()
-            limit = TIMEOUT_SECONDS if timeout is None else timeout
-            deadline = time.monotonic() + limit
-            while not _try_lock(handle):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"another process has held the start-up lock of {path.name} for {limit:.0f} s"
-                    )
-                time.sleep(0.02)
-            _HELD[key] = [1, handle]
-            try:
-                yield
-            finally:
-                _HELD.pop(key, None)
+        state = _STATES.setdefault(key, _State())
+    with state.mutex:
+        if state.depth == 0:
+            state.handle = _take(path, TIMEOUT_SECONDS if timeout is None else timeout)
+        state.depth += 1
+    try:
+        yield
+    finally:
+        with state.mutex:
+            state.depth -= 1
+            if state.depth == 0:
+                handle, state.handle = state.handle, None
                 _unlock(handle)
-        finally:
-            handle.close()
+                handle.close()
+
+
+def _take(path: Path, limit: float):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(f"{path}{SUFFIX}", "a+b")  # noqa: SIM115 - closed by the caller, or here on failure
+    try:
+        if os.fstat(handle.fileno()).st_size == 0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.monotonic() + limit
+        while not _try_lock(handle):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"another process has held the start-up lock of {path.name} for {limit:.0f} s")
+            time.sleep(0.02)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
