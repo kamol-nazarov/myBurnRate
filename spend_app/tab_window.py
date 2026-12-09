@@ -1226,41 +1226,17 @@ class TabHost:
 
     @staticmethod
     def _win32_user32():
-        import ctypes
-        from ctypes import wintypes
-        from spend_app.wealthfront import _win32_dll
+        from spend_app.wealthfront import win32_user32
 
-        user32, is_private = _win32_dll("user32")
-        if not is_private:
-            return user32
-        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.GetWindowLongW.restype = wintypes.LONG
-        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
-        user32.SetWindowLongW.restype = wintypes.LONG
-        user32.SetLayeredWindowAttributes.argtypes = [
-            wintypes.HWND,
-            wintypes.COLORREF,
-            ctypes.c_ubyte,
-            wintypes.DWORD,
-        ]
-        user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
-        user32.SetWindowPos.argtypes = [
-            wintypes.HWND,
-            wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.UINT,
-        ]
-        user32.SetWindowPos.restype = wintypes.BOOL
-        user32.SetWindowRgn.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
-        user32.SetWindowRgn.restype = ctypes.c_int
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = wintypes.BOOL
-        return user32
+        return win32_user32(
+            "GetWindowLongW",
+            "SetWindowLongW",
+            "SetLayeredWindowAttributes",
+            "SetWindowPos",
+            "SetWindowRgn",
+            "IsWindowVisible",
+            "ShowWindow",
+        )
 
     @staticmethod
     def _win32_gdi32():
@@ -1638,47 +1614,37 @@ class TabHost:
                                 self._apply(x, y, new_w, new_h)
                                 self._apply_shape()
 
-                        threading.Thread(
-                            target=self._run_region_anim,
-                            args=(gen,),
-                            kwargs={
-                                "size": (old_w, old_h),
-                                "scale": scale,
-                                "card_x": card[0],
-                                "card_w": card[1],
-                                "start_h": start_h,
-                                "end_h": target_h,
-                                "up": self._up,
-                                "strip": strip,
-                                "duration": duration,
-                                "ease_in": False,
-                                "on_done": finalize_shrink,
-                            },
-                            name="burnrate-tab-anim",
-                            daemon=True,
-                        ).start()
+                        self._start_region_anim(
+                            gen,
+                            size=(old_w, old_h),
+                            scale=scale,
+                            card_x=card[0],
+                            card_w=card[1],
+                            start_h=start_h,
+                            end_h=target_h,
+                            up=self._up,
+                            strip=strip,
+                            duration=duration,
+                            ease_in=False,
+                            on_done=finalize_shrink,
+                        )
                     else:
                         self._anim_card_h = start_h
                         self._apply(x, y, new_w, new_h)
                         self._set_region(shape_rects((new_w, new_h), scale, (card[0], card[1], start_h), self._up, strip))
-                        threading.Thread(
-                            target=self._run_region_anim,
-                            args=(gen,),
-                            kwargs={
-                                "size": (new_w, new_h),
-                                "scale": scale,
-                                "card_x": card[0],
-                                "card_w": card[1],
-                                "start_h": start_h,
-                                "end_h": target_h,
-                                "up": self._up,
-                                "strip": strip,
-                                "duration": duration,
-                                "ease_in": False,
-                            },
-                            name="burnrate-tab-anim",
-                            daemon=True,
-                        ).start()
+                        self._start_region_anim(
+                            gen,
+                            size=(new_w, new_h),
+                            scale=scale,
+                            card_x=card[0],
+                            card_w=card[1],
+                            start_h=start_h,
+                            end_h=target_h,
+                            up=self._up,
+                            strip=strip,
+                            duration=duration,
+                            ease_in=False,
+                        )
                     result: dict = {"up": self._up}
                     if self._strip_x:
                         result["stripX"] = self._strip_x
@@ -1710,27 +1676,31 @@ class TabHost:
                 start_h = self._anim_card_h
                 up = self._up
                 strip = self._strip_spec()
-                threading.Thread(
-                    target=self._run_region_anim,
-                    args=(gen,),
-                    kwargs={
-                        "size": size,
-                        "scale": scale,
-                        "card_x": card_x,
-                        "card_w": card_w,
-                        "start_h": start_h,
-                        "end_h": 0.0,
-                        "up": up,
-                        "strip": strip,
-                        "duration": self.CLOSE_ANIM_DURATION,
-                        "ease_in": True,
-                        "on_done": self._finish_collapse,
-                    },
-                    name="burnrate-tab-anim",
-                    daemon=True,
-                ).start()
+                self._start_region_anim(
+                    gen,
+                    size=size,
+                    scale=scale,
+                    card_x=card_x,
+                    card_w=card_w,
+                    start_h=start_h,
+                    end_h=0.0,
+                    up=up,
+                    strip=strip,
+                    duration=self.CLOSE_ANIM_DURATION,
+                    ease_in=True,
+                    on_done=self._finish_collapse,
+                )
                 return
             self._finish_collapse(gen)
+
+    def _start_region_anim(self, gen: int, **kwargs) -> None:
+        threading.Thread(
+            target=self._run_region_anim,
+            args=(gen,),
+            kwargs=kwargs,
+            name="burnrate-tab-anim",
+            daemon=True,
+        ).start()
 
     def drop_dwm_frame(self) -> None:
         """No DWM border or corner rounding: the window region draws the shape.

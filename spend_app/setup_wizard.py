@@ -34,7 +34,7 @@ from spend_app.error_codes import (
 from spend_app.diagnostics import detect_local_sources
 from spend_app.plan_service import PlanConflict, PlanError, apply_mutation, effective_terms, list_plans
 from spend_app.pricing import PricingEngine
-from spend_app.setup_checks import collection_progress, consent_state, lane_rows, plan_issues, plan_suggestions, write_consent
+from spend_app.setup_checks import collection_progress, consent_state, lane_rows, plan_suggestions, write_consent
 from spend_app.subscription_transfer import (
     attach_sign_in_history,
     deferred_uploads,
@@ -61,7 +61,6 @@ ACCOUNTS_META_KEY = "accounts.v1"
 SETUP_TOKEN_ENV = "BURNRATE_SETUP_TOKEN"
 PBKDF2_ITERATIONS = 600_000
 LEGACY_PBKDF2_ITERATIONS = 120_000
-_PLAN_ISSUE_KEY = secrets.token_bytes(32)
 PLAN_HISTORY_PENDING = "Some subscription history is still on this computer. Reconnect to an updated hub to finish transferring it."
 
 # A hub that already has an account accepts no new ones (one owner, many
@@ -418,6 +417,20 @@ def _account_throttle_keys(
     return [_client_key(request, name, database_path) for name in names]
 
 
+def _owner_record(users: dict, actor) -> tuple[str | None, dict | None]:
+    """The owner account ``actor`` acts for: the one carrying its id, else the first owner.
+
+    Returns that account's key and record, both ``None`` when there is no owner.
+    """
+    for key, user in users.items():
+        if isinstance(user, dict) and user.get("id") == actor.id:
+            return key, user
+    for key, user in users.items():
+        if isinstance(user, dict) and user.get("role", "owner") == "owner":
+            return key, user
+    return None, None
+
+
 def _throttled(retry_after: int) -> JSONResponse:
     return error_response("AUTH-102", status_code=429, retry_after=retry_after)
 
@@ -450,6 +463,24 @@ async def _bounded_json(request: Request, limit: int = 65536, *, require_mutatio
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object.")
     return value
+
+
+async def _account_request_body(request: Request) -> dict | JSONResponse:
+    """Read an account request's JSON body, or the error response for a bad one."""
+    try:
+        body = await _bounded_json(request)
+    except RequestTooLargeError:
+        return error_response("REQ-401", status_code=422)
+    except HTTPException as exc:
+        return error_response(
+            "NET-002" if exc.status_code == 403 else "APP-901",
+            status_code=exc.status_code,
+        )
+    except ValueError:
+        return error_response("APP-901", status_code=422)
+    if not isinstance(body, dict):
+        return error_response("APP-901", status_code=422)
+    return body
 
 
 _EMAIL_LOCAL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$")
@@ -502,20 +533,6 @@ def deprecated_account_env_warnings() -> list[str]:
             "permanently after the first account is created. Remove it from the environment."
         )
     return warnings
-
-
-def setup_token_warning(connection) -> str | None:
-    """Warn when the one-time setup token outlives the account it protects."""
-    if not os.getenv(SETUP_TOKEN_ENV, "").strip():
-        return None
-    if not central_server_for_accounts():
-        return None
-    if not _read_accounts(connection).get("users"):
-        return None
-    return (
-        f"{SETUP_TOKEN_ENV} is still set, but this hub already has an owner account, "
-        "so the token is ignored. Remove it from the environment."
-    )
 
 
 def _apply_subscription_presets_and_custom(
@@ -645,6 +662,38 @@ def _sign_in_subscriptions(connection, timezone_name: str, body: dict) -> tuple[
         response["subscriptionHistory"] = export_history(connection, today)
     return added, response
 
+
+def _sign_in_reply(tx_out: dict, request: Request, account: dict | None) -> JSONResponse:
+    """The reply to a register or login, with its session cookie set.
+
+    ``account`` is ``None`` for a session-only sign-in. That reply carries the
+    session and, when the computer brought history, the plans that came with it.
+    A session-only sign-in without history gets the session and nothing else:
+    desktops up to 0.6.3 copy every plan in such a reply into their own database.
+    A full sign-in also describes the owner, adds the register transaction's
+    ``addedPlans``, and clears the dashboard's cached totals.
+    """
+    session = tx_out["session"]
+    from spend_app.auth_model import set_session_cookie
+
+    request.state.principal = tx_out["actor"]
+    request.state.audit_recorded = True
+    reply = {
+        "ok": True,
+        "sessionId": session["sessionId"],
+        "expiresAt": session["expiresAt"],
+    }
+    with_history = "subscriptionHistory" in tx_out
+    if account is not None or with_history:
+        reply["subscriptions"] = tx_out["subscriptions"]
+    if with_history:
+        reply["subscriptionHistory"] = tx_out["subscriptionHistory"]
+    if account is not None:
+        aggregate.reset_memo()
+        reply["account"] = account
+        if "addedPlans" in tx_out:
+            reply["addedPlans"] = tx_out["addedPlans"]
+    return set_session_cookie(JSONResponse(reply, headers={"Cache-Control": "no-store"}), request, session)
 
 
 def _should_auto_rotate_token(
@@ -1353,138 +1402,6 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             headers={"Cache-Control": "no-store"},
         )
 
-    def plan_authority(state: dict):
-        from spend_app.hub_origin import hub_origin
-        from spend_app.sync import hub_write_scope
-
-        spoke = state["spokeConfig"]
-        paired = state.get("role") == "spoke" and bool(spoke.get("enabled"))
-        url = _safe_resolve_hub_url() or str(spoke.get("hubUrl") or "")
-        try:
-            origin = hub_origin(url) if paired and url else ""
-        except ValueError:
-            origin = ""
-        return ("hub" if paired else "local"), hub_write_scope(state, origin)
-
-    def plans_payload():
-        from spend_app.sync import fetch_from_configured_hub
-
-        with connect(settings.database_path) as connection:
-            authority = plan_authority(read_setup_state(connection))
-            if authority[0] == "local":
-                today = datetime.now(UTC).astimezone(ZoneInfo(settings.timezone)).date()
-                return list_plans(connection, today), authority
-
-        hub = fetch_from_configured_hub(settings, "/api/subscriptions", ttl_seconds=20)
-        with connect(settings.database_path) as connection:
-            if plan_authority(read_setup_state(connection)) != authority:
-                return None, authority
-        if isinstance(hub, dict) and isinstance(hub.get("plans"), list):
-            return hub, authority
-        return None, authority
-
-    def issue_confirmation(issue: dict, authority: tuple) -> str:
-        data = json.dumps(
-            [str(settings.database_path.resolve()), authority, issue],
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        return hmac.new(_PLAN_ISSUE_KEY, data, hashlib.sha256).hexdigest()
-
-    @router.get("/api/setup/plan-issues")
-    def setup_plan_issues():
-        initialize(settings.database_path)
-        payload, authority = plans_payload()
-        issues = [
-            {**issue, "confirmation": issue_confirmation(issue, authority)}
-            for issue in plan_issues(payload)
-        ]
-        return JSONResponse(
-            {"issues": issues, "where": authority[0], "available": payload is not None},
-            headers={"Cache-Control": "no-store"},
-        )
-
-    @router.post("/api/setup/plans/fix")
-    async def setup_fix_plan(request: Request):
-        refused = _setup_request_refused(request)
-        if refused:
-            return refused
-        import uuid as _uuid
-
-        try:
-            body = await _bounded_json(request)
-            plan_id, version, fix = body.get("planId"), body.get("version"), body.get("fix")
-            term_id = body.get("termId")
-            confirmation = body.get("confirmation")
-            if (
-                type(plan_id) is not int
-                or type(version) is not int
-                or type(term_id) is not int
-                or fix not in ("end", "link")
-                or not isinstance(confirmation, str)
-                or not re.fullmatch(r"[a-f0-9]{64}", confirmation)
-            ):
-                raise ValueError("Choose a plan and a fix.")
-            payload, authority = plans_payload()
-            if payload is None:
-                raise PlanConflict("The selected hub is unavailable. Reconnect and reload setup.")
-            issue = next(
-                (
-                    item for item in plan_issues(payload)
-                    if (item["planId"], item["version"], item["termId"], item["fix"])
-                    == (plan_id, version, term_id, fix)
-                ),
-                None,
-            )
-            if issue is None or not hmac.compare_digest(confirmation, issue_confirmation(issue, authority)):
-                raise PlanConflict("The plan or its connection changed. Reload setup before applying a fix.")
-            today = datetime.now(UTC).astimezone(ZoneInfo(settings.timezone)).date().isoformat()
-            request_id = lambda: "setup-" + _uuid.uuid4().hex  # noqa: E731
-            if fix == "end":
-                steps = [{"operation": "end", "request_id": request_id(), "plan_id": plan_id,
-                          "expected_version": version, "end_date": today}]
-            else:
-                plan = next(item for item in payload["plans"] if item["id"] == plan_id)
-                term = next(item for item in plan["terms"] if item.get("id") == issue["termId"])
-                values = {key: term[key] for key in ("name", "amount_usd", "cadence", "start_date", "end_date")}
-                values["tool_key"] = issue["toolKeyFix"]
-                steps = [{"operation": "correct", "request_id": request_id(), "plan_id": plan_id, "expected_version": version,
-                          "term_id": issue["termId"], "values": values, "preview": True}]
-
-            def apply(step: dict) -> dict:
-                if authority[0] == "hub":
-                    from spend_app.sync import post_to_configured_hub
-
-                    result = post_to_configured_hub(
-                        settings, "/api/account/subscriptions", {"action": "plan", **step},
-                        strict=True, expected_scope=authority[1],
-                    )
-                    if not isinstance(result, dict):
-                        raise PlanConflict("The hub connection changed. Reload setup before changing plans.")
-                    return result
-                with connect(settings.database_path) as connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    if plan_authority(read_setup_state(connection)) != authority:
-                        raise PlanConflict("The plan connection changed. Reload setup.")
-                    return apply_mutation(connection, step, datetime.now(UTC).astimezone(ZoneInfo(settings.timezone)).date())
-
-            result = apply(steps[0])
-            if fix == "link":
-                # The button states the change; preview, then confirm it.
-                token = result.get("preview_token")
-                if not token:
-                    raise ValueError("The plan could not be previewed for correction.")
-                confirm = {**steps[0], "request_id": request_id(), "preview": False, "confirmed": True, "preview_token": token}
-                result = apply(confirm)
-            aggregate.reset_memo()
-            return JSONResponse({"ok": True, "result": result}, headers={"Cache-Control": "no-store"})
-        except HubMutationError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
-        except PlanConflict as exc:
-            return JSONResponse({"error": str(exc)}, status_code=409)
-        except (PlanError, ValueError, KeyError, StopIteration) as exc:
-            return JSONResponse({"error": str(exc) or "The plan could not be changed."}, status_code=422)
-
     @router.get("/api/setup/progress")
     def setup_progress():
         initialize(settings.database_path)
@@ -1579,19 +1496,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
         if proto_err is not None:
             return error_response(proto_err, status_code=426)
         try:
-            try:
-                body = await _bounded_json(request)
-            except RequestTooLargeError:
-                return error_response("REQ-401", status_code=422)
-            except HTTPException as exc:
-                return error_response(
-                    "NET-002" if exc.status_code == 403 else "APP-901",
-                    status_code=exc.status_code,
-                )
-            except ValueError:
-                return error_response("APP-901", status_code=422)
+            body = await _account_request_body(request)
             if not isinstance(body, dict):
-                return error_response("APP-901", status_code=422)
+                return body
             username = normalize_email(body.get("username"))
             password = str(body.get("password") or "")
             computer_name = str(body.get("computerName") or "").strip() or "Connected Computer"
@@ -1612,6 +1519,13 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             existing_principal = request.state.principal
             device_label = str(body.get("deviceLabel") or computer_name)
 
+            def _refuse_registration(code: str):
+                """Count a refused registration against both throttle keys and answer ``code``."""
+                retry_after = max(auth_throttle.fail(reg_ip_key), auth_throttle.fail(key))
+                if retry_after:
+                    return None, _throttled(retry_after)
+                return None, error_response(code, status_code=403)
+
             def _register_tx():
                 from spend_app.auth_model import Principal, audit, create_session
 
@@ -1620,30 +1534,19 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
                     connection.execute("BEGIN IMMEDIATE")
                     local_setup = read_setup_state(connection)
                     if local_setup.get("role") == "spoke" and local_setup["spokeConfig"].get("enabled"):
-                        reg_retry = auth_throttle.fail(reg_ip_key)
-                        retry_after = auth_throttle.fail(key)
-                        if reg_retry or retry_after:
-                            return None, _throttled(max(reg_retry, retry_after))
-                        return None, error_response("AUTH-103", status_code=403)
+                        return _refuse_registration("AUTH-103")
                     try:
                         accounts = _read_accounts(connection, strict=True)
                     except ValueError:
                         return None, error_response("AUTH-110", status_code=403)
                     if accounts["users"]:
-                        reg_retry = auth_throttle.fail(reg_ip_key)
-                        retry_after = auth_throttle.fail(key)
-                        if reg_retry or retry_after:
-                            return None, _throttled(max(reg_retry, retry_after))
-                        return None, error_response("AUTH-103", status_code=403)
+                        return _refuse_registration("AUTH-103")
                     if central_accounts:
                         presented = body.get("setupToken")
                         setup_matches = bool(setup_credential and isinstance(presented, str)
                                              and hmac.compare_digest(setup_credential, presented.encode()))
                         if existing_principal.via != "break-glass" and not setup_matches:
-                            retry_after = max(auth_throttle.fail(reg_ip_key), auth_throttle.fail(key))
-                            if retry_after:
-                                return None, _throttled(retry_after)
-                            return None, error_response("AUTH-110", status_code=403)
+                            return _refuse_registration("AUTH-110")
                     else:
                         protected = bool(
                             os.getenv("BURNRATE_ACCESS_TOKEN", "").strip()
@@ -1652,11 +1555,7 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
                             ).fetchone()
                         )
                         if protected and not existing_principal.permits("credentials.manage"):
-                            reg_retry = auth_throttle.fail(reg_ip_key)
-                            retry_after = auth_throttle.fail(key)
-                            if reg_retry or retry_after:
-                                return None, _throttled(max(reg_retry, retry_after))
-                            return None, error_response("AUTH-103", status_code=403)
+                            return _refuse_registration("AUTH-103")
                     record = _new_owner_record(username, password)
                     account_id = record["id"]
                     accounts["users"][username] = record
@@ -1682,34 +1581,13 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             tx_out, err_resp = await run_in_threadpool(_register_tx)
             if err_resp is not None:
                 return err_resp
-            request.state.principal = tx_out["actor"]
-            request.state.audit_recorded = True
-            session = tx_out["session"]
-            from spend_app.auth_model import set_session_cookie
-
-            public_session = {"sessionId": session["sessionId"], "expiresAt": session["expiresAt"]}
             if body.get("sessionOnly"):
-                plan_response = (
-                    {"subscriptionHistory": tx_out["subscriptionHistory"], "subscriptions": tx_out["subscriptions"]}
-                    if "subscriptionHistory" in tx_out else {}
-                )
-                return set_session_cookie(
-                    JSONResponse({"ok": True, **public_session, **plan_response}, headers={"Cache-Control": "no-store"}),
-                    request,
-                    session,
-                )
-            aggregate.reset_memo()
-            return set_session_cookie(JSONResponse(
-                {
-                    "ok": True,
-                    **public_session,
-                    "account": {"username": username, "email": username, "needsEmail": False},
-                    "addedPlans": tx_out["addedPlans"],
-                    "subscriptions": tx_out["subscriptions"],
-                    **({"subscriptionHistory": tx_out["subscriptionHistory"]} if "subscriptionHistory" in tx_out else {}),
-                },
-                headers={"Cache-Control": "no-store"},
-            ), request, session)
+                return _sign_in_reply(tx_out, request, account=None)
+            return _sign_in_reply(
+                tx_out,
+                request,
+                account={"username": username, "email": username, "needsEmail": False},
+            )
         except ValueError:
             return error_response("HUB-501", status_code=422)
 
@@ -1721,19 +1599,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
         if proto_err is not None:
             return error_response(proto_err, status_code=426)
         try:
-            try:
-                body = await _bounded_json(request)
-            except RequestTooLargeError:
-                return error_response("REQ-401", status_code=422)
-            except HTTPException as exc:
-                return error_response(
-                    "NET-002" if exc.status_code == 403 else "APP-901",
-                    status_code=exc.status_code,
-                )
-            except ValueError:
-                return error_response("APP-901", status_code=422)
+            body = await _account_request_body(request)
             if not isinstance(body, dict):
-                return error_response("APP-901", status_code=422)
+                return body
             username = str(body.get("username") or "").strip()
             password = str(body.get("password") or "")
             computer_name = str(body.get("computerName") or "").strip() or "Connected Computer"
@@ -1822,33 +1690,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             tx_out, err_resp = await run_in_threadpool(_login_tx)
             if err_resp is not None:
                 return err_resp
-            request.state.principal = tx_out["actor"]
-            request.state.audit_recorded = True
-            session = tx_out["session"]
-            from spend_app.auth_model import set_session_cookie
-
-            public_session = {"sessionId": session["sessionId"], "expiresAt": session["expiresAt"]}
             if body.get("sessionOnly"):
-                plan_response = (
-                    {"subscriptionHistory": tx_out["subscriptionHistory"], "subscriptions": tx_out["subscriptions"]}
-                    if "subscriptionHistory" in tx_out else {}
-                )
-                return set_session_cookie(
-                    JSONResponse({"ok": True, **public_session, **plan_response}, headers={"Cache-Control": "no-store"}),
-                    request,
-                    session,
-                )
-            aggregate.reset_memo()
-            return set_session_cookie(JSONResponse(
-                {
-                    "ok": True,
-                    **public_session,
-                    "account": tx_out["account"],
-                    "subscriptions": tx_out["subscriptions"],
-                    **({"subscriptionHistory": tx_out["subscriptionHistory"]} if "subscriptionHistory" in tx_out else {}),
-                },
-                headers={"Cache-Control": "no-store"},
-            ), request, session)
+                return _sign_in_reply(tx_out, request, account=None)
+            return _sign_in_reply(tx_out, request, account=tx_out["account"])
         except ValueError:
             return error_response("HUB-501", status_code=422)
 
@@ -1863,17 +1707,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
         if actor.kind != "owner" or not actor.permits("credentials.manage"):
             return error_response("AUTH-107", status_code=401 if actor.kind == "unauthenticated" else 403)
         try:
-            try:
-                body = await _bounded_json(request)
-            except RequestTooLargeError:
-                return error_response("REQ-401", status_code=422)
-            except HTTPException as exc:
-                return error_response(
-                    "NET-002" if exc.status_code == 403 else "APP-901",
-                    status_code=exc.status_code,
-                )
-            except ValueError:
-                return error_response("APP-901", status_code=422)
+            body = await _account_request_body(request)
+            if not isinstance(body, dict):
+                return body
             current_password = str(body.get("currentPassword") or "")
             new_password = str(body.get("newPassword") or "")
 
@@ -1886,19 +1722,8 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
                 with connect(settings.database_path) as connection:
                     connection.execute("BEGIN IMMEDIATE")
                     accounts = _read_accounts(connection)
-                    users = accounts["users"]
-                    matched_key = None
-                    rec = None
-                    for k, u in users.items():
-                        if isinstance(u, dict) and u.get("id") == actor.id:
-                            matched_key, rec = k, u
-                            break
+                    matched_key, rec = _owner_record(accounts["users"], actor)
                     if rec is None:
-                        for k, u in users.items():
-                            if isinstance(u, dict) and u.get("role", "owner") == "owner":
-                                matched_key, rec = k, u
-                                break
-                    if not isinstance(rec, dict):
                         return error_response("AUTH-104", status_code=401), False
                     rec.setdefault("id", secrets.token_hex(16))
                     account_keys = _account_throttle_keys(
@@ -1968,17 +1793,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
         if actor.kind != "owner" or not actor.permits("credentials.manage"):
             return error_response("AUTH-107", status_code=401 if actor.kind == "unauthenticated" else 403)
         try:
-            try:
-                body = await _bounded_json(request)
-            except RequestTooLargeError:
-                return error_response("REQ-401", status_code=422)
-            except HTTPException as exc:
-                return error_response(
-                    "NET-002" if exc.status_code == 403 else "APP-901",
-                    status_code=exc.status_code,
-                )
-            except ValueError:
-                return error_response("APP-901", status_code=422)
+            body = await _account_request_body(request)
+            if not isinstance(body, dict):
+                return body
             email = normalize_email(body.get("email"))
             password = str(body.get("password") or "")
             if email is None:
@@ -1994,18 +1811,8 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
                     connection.execute("BEGIN IMMEDIATE")
                     accounts = _read_accounts(connection)
                     users = accounts["users"]
-                    matched_key = None
-                    rec = None
-                    for k, u in users.items():
-                        if isinstance(u, dict) and u.get("id") == actor.id:
-                            matched_key, rec = k, u
-                            break
+                    matched_key, rec = _owner_record(users, actor)
                     if rec is None:
-                        for k, u in users.items():
-                            if isinstance(u, dict) and u.get("role", "owner") == "owner":
-                                matched_key, rec = k, u
-                                break
-                    if not isinstance(rec, dict) or matched_key is None:
                         return error_response("AUTH-104", status_code=401), False
                     rec.setdefault("id", secrets.token_hex(16))
                     account_keys = _account_throttle_keys(
@@ -2116,19 +1923,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
         if refused:
             return refused
         try:
-            try:
-                body = await _bounded_json(request)
-            except RequestTooLargeError:
-                return error_response("REQ-401", status_code=422)
-            except HTTPException as exc:
-                return error_response(
-                    "NET-002" if exc.status_code == 403 else "APP-901",
-                    status_code=exc.status_code,
-                )
-            except ValueError:
-                return error_response("APP-901", status_code=422)
+            body = await _account_request_body(request)
             if not isinstance(body, dict):
-                return error_response("APP-901", status_code=422)
+                return body
             mode = str(body.get("mode") or "login").strip().lower()
             if mode not in {"login", "register"}:
                 return error_response("APP-901", status_code=422)
@@ -2463,17 +2260,9 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
         if refused:
             return refused
         try:
-            try:
-                body = await _bounded_json(request)
-            except RequestTooLargeError:
-                return error_response("REQ-401", status_code=422)
-            except HTTPException as exc:
-                return error_response(
-                    "NET-002" if exc.status_code == 403 else "APP-901",
-                    status_code=exc.status_code,
-                )
-            except ValueError:
-                return error_response("APP-901", status_code=422)
+            body = await _account_request_body(request)
+            if not isinstance(body, dict):
+                return body
             email = normalize_email(body.get("email"))
             password = str(body.get("password") or "")
             if email is None:
@@ -2545,62 +2334,6 @@ def setup_router(settings, pricing: PricingEngine, *, collect_now=None) -> APIRo
             {"ok": True, "setup": public_setup_state(saved, database_path=settings.database_path)},
             headers={"Cache-Control": "no-store"},
         )
-
-    @router.post("/api/setup/account/password")
-    async def spoke_change_account_password(request: Request):
-        refused = _setup_request_refused(request)
-        if refused:
-            return refused
-        try:
-            try:
-                body = await _bounded_json(request)
-            except RequestTooLargeError:
-                return error_response("REQ-401", status_code=422)
-            except HTTPException as exc:
-                return error_response(
-                    "NET-002" if exc.status_code == 403 else "APP-901",
-                    status_code=exc.status_code,
-                )
-            except ValueError:
-                return error_response("APP-901", status_code=422)
-            with connect(settings.database_path) as connection:
-                state = read_setup_state(connection)
-            spoke = state.get("spokeConfig") or {}
-            if state.get("role") != "spoke" or not spoke.get("enabled"):
-                return error_response("AUTH-107", status_code=409)
-            from spend_app.connection_secrets import read_vault_secret
-            from spend_app.sync import HubMutationError
-
-            if not (
-                str(spoke.get("ownerSession") or "").strip()
-                or (read_vault_secret(settings.database_path, "burnrate-owner-session") or "").strip()
-            ):
-                return error_response("AUTH-107", status_code=401)
-            from starlette.concurrency import run_in_threadpool
-
-            try:
-                remote = await run_in_threadpool(
-                    post_to_configured_hub,
-                    settings,
-                    "/api/account/password",
-                    {
-                        "currentPassword": str(body.get("currentPassword") or ""),
-                        "newPassword": str(body.get("newPassword") or ""),
-                    },
-                    strict=True,
-                )
-            except HubMutationError as exc:
-                return error_response(
-                    exc.code or "HUB-501",
-                    status_code=exc.status_code,
-                    retry_after=exc.retry_after,
-                )
-            if not isinstance(remote, dict) or not remote.get("ok"):
-                return error_response("HUB-501", status_code=502)
-            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
-        except Exception as exc:
-            err_code, err_status = map_transport_error(exc)
-            return error_response(err_code, status_code=err_status)
 
     @router.post("/api/setup/scan")
     async def scan_and_import(request: Request):

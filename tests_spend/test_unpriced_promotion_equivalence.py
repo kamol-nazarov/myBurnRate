@@ -639,6 +639,23 @@ def test_only_unpromotable_models_or_empty_equivalence(tmp_path: Path) -> None:
     assert len(snap["unpriced_usage_events"]) == 2
 
 
+def test_card_dated_at_the_calendar_start_equivalence(tmp_path: Path) -> None:
+    # The read is narrowed to two days before the earliest card. A card from 0001-01-01 has no
+    # date two days earlier; promotion must still run (baseline promotes the row) instead of
+    # aborting with OverflowError.
+    pricing = PricingEngine([_card("model-ancient", datetime(1, 1, 1, tzinfo=UTC))])
+
+    def seed(conn) -> None:
+        _insert_unpriced_row(
+            conn, raw_id="ancient-1", model_key="model-ancient", occurred_at="2026-09-05T00:00:00Z"
+        )
+
+    promoted, snap = _assert_promote_equivalent(tmp_path / "ancient", seed, pricing)
+    assert promoted == 1
+    assert [row["raw_id"] for row in snap["usage_events"]] == ["ancient-1"]
+    assert snap["unpriced_usage_events"] == []
+
+
 @pytest.mark.parametrize("seed", [1, 7, 42, 99, 2026])
 def test_randomized_equivalence(tmp_path: Path, seed: int) -> None:
     rng = random.Random(seed)

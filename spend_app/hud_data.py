@@ -230,29 +230,6 @@ def live_snapshot(settings, *, now: datetime, machine: str = "all") -> dict:
             "stale": is_stale}
 
 
-
-def local_usage_machine(settings, machine: str) -> str:
-    """Machine id to use when a spoke has to answer usage from its own database.
-
-    Rows collected here are unprefixed, so they belong to ``local``. The hub
-    knows this computer by its paired id. Asking this database for that id
-    would match nothing and the HUD would show an empty day.
-    """
-    if machine in {"", "all", "local"}:
-        return machine or "all"
-    try:
-        from spend_app.setup_wizard import read_setup_state
-
-        with connect_readonly(settings.database_path) as connection:
-            state = read_setup_state(connection)
-    except Exception:
-        return machine
-    if state.get("role") != "spoke":
-        return machine
-    own = str((state.get("account") or {}).get("machineId") or "")
-    return "local" if own and machine == own else machine
-
-
 def recorded_usage(settings, pricing, *, now: datetime, machine: str = "all") -> dict:
     pricing = snapshot_pricing(pricing)
     zone = ZoneInfo(settings.timezone)

@@ -3,7 +3,6 @@
 @media (max-width: 350px) {
 
 
-  .balance-value { font-size: 24px; }
   .provider-list {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -35,15 +34,7 @@ html.is-diagnostics #scrollBody { display: none !important; }
   color: var(--ink);
   border-color: var(--border-input);
 }
-.ops-pill.active,
-.ops-pill[aria-pressed="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: var(--accent-border);
-}
 .ops-dot {
-  width: 6px;
-  height: 6px;
   border-radius: 50%;
   background: var(--mint);
   display: none;
@@ -55,10 +46,6 @@ html.is-diagnostics #scrollBody { display: none !important; }
 .running-section { display: grid; gap: 5px; min-width: 0; }
 .running-section[hidden] { display: none !important; }
 .running-list {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 13px;
-  box-shadow: var(--shadow-card);
   overflow: hidden;
   display: grid;
 }
@@ -67,10 +54,8 @@ html.is-diagnostics #scrollBody { display: none !important; }
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
   min-width: 0;
 }
-.running-row + .running-row { border-top: 1px solid var(--divider); }
 .running-main { min-width: 0; display: grid; gap: 3px; }
 .running-title {
   font-size: 12px;
@@ -143,11 +128,6 @@ html.is-diagnostics #scrollBody { display: none !important; }
 }
 .ops-dismiss-btn:hover { color: var(--ink); background: var(--surface-raised); }
 
-html.is-comfortable .ops-pill { min-height: 32px; }
-html.is-comfortable .provider-item { padding: 12px 0 13px; }
-html.is-comfortable .running-row { padding: 11px 12px; gap: 10px; }
-html.is-comfortable .quick-plan-banner { padding: 11px 12px; }
-
 .diagnostics-view {
   flex: 1;
   overflow-y: auto;
@@ -159,10 +139,7 @@ html.is-comfortable .quick-plan-banner { padding: 11px 12px; }
 }
 .diagnostics-view[hidden] { display: none !important; }
 @media (max-width: 340px) {
-  .topbar { padding: 8px 8px 5px 10px; gap: 4px; }
   .brand-group { gap: 4px; }
-  .brand-title { font-size: 11px; }
-  .status-pill { padding: 1.5px 5px; }
 }
 .topbar .brand-group { overflow: hidden; }
 .topbar .status-pill { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
@@ -196,8 +173,6 @@ html.is-comfortable .quick-plan-banner { padding: 11px 12px; }
 .diag-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 13px;
-  box-shadow: var(--shadow-card);
   padding: 10px 12px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);

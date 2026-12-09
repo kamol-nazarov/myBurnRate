@@ -23,13 +23,13 @@ from spend_app.quotas import (
     _DATABASE_LANES,
     _codex_quota_collector,
     _is_codex_profile_key,
-    _limit_order,
     codex_quota_samples,
     default_quota_collectors,
-    lane_is_active,
+    _provider_active_from_snapshot,
+    _recent_active_tools_and_runs,
+    _resolve_profile_lanes,
     nudge_quota_lanes,
     poll_quotas,
-    shared_limit_lanes,
 )
 
 NOW = datetime(2026, 10, 26, 12, 0, tzinfo=UTC)
@@ -743,7 +743,7 @@ def test_default_and_extra_sharing_account_digest_produces_single_lane(tmp_path:
     assert "codex" in collectors and "codex-work" not in collectors
     assert "opencode-go" in collectors and "opencode-go-work" not in collectors
 
-    shared = shared_limit_lanes(db_path)
+    _, shared = _resolve_profile_lanes(db_path)
     assert shared == {
         "claude-code-work": {
             "ownerKey": "claude-code",
@@ -887,7 +887,7 @@ def test_two_extra_profiles_sharing_digest_without_default_match(
     assert "codex-team-a" in collectors and "codex-team-b" not in collectors
     assert "opencode-go-team-a" in collectors and "opencode-go-team-b" not in collectors
 
-    shared = shared_limit_lanes(db_path)
+    _, shared = _resolve_profile_lanes(db_path)
     assert shared == {
         "claude-code-team-b": {
             "ownerKey": "claude-code-team-a",
@@ -1151,12 +1151,26 @@ def test_custom_non_prefix_store_keys_and_provider_meta(tmp_path: Path, monkeypa
 
     # With SPEND_DATABASE_PATH pointing to db_path, order & cadence helpers resolve custom keys too.
     monkeypatch.setenv("SPEND_DATABASE_PATH", str(db_path))
-    assert _limit_order("studio-claude") == ("5h", "weekly", "weekly-fable")
-    assert _limit_order("studio-oc") == ("5h", "weekly", "monthly")
     scheduler = QuotaLaneScheduler()
     assert scheduler.lane_cadence("studio-claude") == LANE_CADENCE["claude-code"]
     assert scheduler.lane_cadence("studio-oc") == LANE_CADENCE["opencode-go"]
     assert scheduler.lane_cadence("studio-codex") == LANE_CADENCE["codex"]
+
+
+def lane_is_active(database_path: Path | str, provider_key: str, *, now: datetime | None = None) -> bool:
+    moment = now or datetime.now(UTC)
+    active_tools, live_run_ids, extra_opencode_keys, extra_claude_keys = _recent_active_tools_and_runs(
+        Path(database_path), moment
+    )
+    return _provider_active_from_snapshot(
+        database_path,
+        provider_key,
+        moment=moment,
+        active_tools=active_tools,
+        live_run_ids=live_run_ids,
+        extra_opencode_keys=extra_opencode_keys,
+        extra_claude_keys=extra_claude_keys,
+    )
 
 
 def test_lane_is_active_for_store_backed_keys(tmp_path: Path) -> None:

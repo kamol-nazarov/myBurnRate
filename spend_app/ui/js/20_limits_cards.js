@@ -174,14 +174,14 @@ function cardSummary(prov, windows) {
   if (head) {
     const tone = (URGENCY_TONE[level] !== undefined ? URGENCY_TONE[level] : head.tone) || "is-ok";
     /* A provider that also reports a dollar balance keeps it visible, in the quiet line. */
-    const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd), true, true)} left` : "";
+    const extra = balWin ? `${fmtMoney(Number(balWin.remainingUsd))} left` : "";
     return { head: `${Math.round(head.rem)}% left`, tone, sub: head.dry || head.reset, bars, note: "", extra, age: cardReadingAge(infos) };
   }
   if (balWin) {
     const bal = Number(balWin.remainingUsd);
     const t = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
     const runway = fundsRunwayText(prov, balWin).replace(/^runway (?=~)/, "");
-    return { head: `${fmtMoney(bal, true, true)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars, note: "" };
+    return { head: `${fmtMoney(bal)} left`, tone: BALANCE_TONE[t], sub: runway || "balance", bars, note: "" };
   }
   if (infos.length) {
     return { head: "—", tone: "is-muted", sub: infos[0].why, bars, note: "" };
@@ -346,7 +346,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
                   ${hasApiValue ? `
                     <div class="api-equivalent${chips.length ? " has-sep" : ""}">
                       <span>API equivalent (${esc(periodLabel)})</span>
-                      <strong>${esc(fmtMoney(prov.valueUsd, prov.complete !== false, true))}</strong>
+                      <strong>${esc(fmtMoney(prov.valueUsd))}</strong>
                     </div>
                   ` : ""}
                 </div>
@@ -358,7 +358,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
                       <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
                       <span class="model-metrics">
                         <span class="model-tok">${fmtTokens(m.tokens || 0)}</span>
-                        <span class="model-val">${esc(fmtMoney(m.valueUsd, m.complete !== false, true))}</span>
+                        <span class="model-val">${esc(fmtMoney(m.valueUsd))}</span>
                       </span>
                     </div>
                   `).join("")}
@@ -434,7 +434,7 @@ function renderWindowItem(w) {
 
   if (w.unit === "usd" && w.remainingUsd !== null && w.remainingUsd !== undefined) {
     const bal = Number(w.remainingUsd);
-    rightHtml = `${esc(fmtMoney(bal, true, true))} left`;
+    rightHtml = `${esc(fmtMoney(bal))} left`;
     barPct = bal >= 25 ? 100 : Math.max(8, (bal / 25) * 100);
     barTone = bal < 1 ? "danger" : bal < 5 ? "warn" : "mint";
   } else if (!w.unavailable && w.remainingPct !== null && w.remainingPct !== undefined) {
@@ -493,7 +493,7 @@ function paintSummary(data) {
   const rate = data.rate || null;
   const perVal = rate ? (hourly ? rate.perHourUsd : rate.perDayUsd) : null;
   const rateKnown = perVal !== null && perVal !== undefined && Number.isFinite(Number(perVal));
-  set("metricRate", rateKnown ? fmtMoney(Number(perVal), true, true) + (rate.complete === false ? "+" : "") : "—");
+  set("metricRate", rateKnown ? fmtMoney(Number(perVal)) + (rate.complete === false ? "+" : "") : "—");
   set("metricRateNote", hourly ? "per hour" : "per day");
 
   let cached = 0, fresh = 0, writes = 0;
@@ -582,13 +582,13 @@ function planRoiHtml(toolKey, periodCost, providers, maxVal) {
     const good = mult >= 1;
     const cls = good ? "is-good" : "is-warn";
     const label = val > 0
-      ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)} value`
+      ? `${fmtMultiple(mult)} · ${fmtMoney(val)} value`
       : "0× · unused";
     return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
   }
   if (val > 0 && maxVal > 0) {
     const pct = Math.max(8, Math.min(100, (val / maxVal) * 100));
-    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge">${esc(fmtMoney(val, true, true))} API value</span></div>`;
+    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge">${esc(fmtMoney(val))} API value</span></div>`;
   }
   return "";
 }
@@ -632,9 +632,9 @@ function renderPlans(data, providers) {
   const accrued = plans && plans.accruedUsd !== null && plans.accruedUsd !== undefined ? Number(plans.accruedUsd) : NaN;
   const hasAccrued = Number.isFinite(accrued) && accrued > 0;
   document.getElementById("plansSub").textContent = hasAccrued
-    ? `${fmtMoney(accrued, true, true)} accrued this period` : "";
+    ? `${fmtMoney(accrued)} accrued this period` : "";
   const plansMeta = document.getElementById("glancePlansMeta");
-  if (plansMeta) plansMeta.textContent = hasAccrued ? `· ${fmtMoney(accrued, true, true)}` : "";
+  if (plansMeta) plansMeta.textContent = hasAccrued ? `· ${fmtMoney(accrued)}` : "";
   card.classList.toggle("has-rows", rows.length > 0);
 }
 
@@ -661,7 +661,7 @@ function setActiveViewTab(view, animate = false) {
   });
 }
 
-function updateGlanceBar(data, providers) {
+function updateGlanceBar(providers) {
   const badgeEl = document.getElementById("glanceUrgentBadge");
   if (!badgeEl) return;
   const urgent = (providers || []).filter(p => {
@@ -737,7 +737,7 @@ function renderNoticeBanner(data, providers = null) {
       diagSyncChanged = true;
     }
   }
-  if (diagSyncChanged && state.diagnosticsOpen && typeof renderDiagnosticsView === "function") {
+  if (diagSyncChanged && state.diagnosticsOpen) {
     renderDiagnosticsView();
   }
   const spokeFallback = state.settingsData && state.settingsData.setup && state.settingsData.setup.spokeConfig;
@@ -763,7 +763,7 @@ function renderNoticeBanner(data, providers = null) {
   } else if (isHubUnreachable && !(data && data.warning)) {
     notices.push("Could not reach the hub. Usage stays saved locally.");
   }
-  const badgesHtml = (isHubUnreachable && syncMeta && typeof syncBackoffBadgeHtml === "function")
+  const badgesHtml = (isHubUnreachable && syncMeta)
     ? syncBackoffBadgeHtml(syncMeta)
     : "";
   const actionBtn = isHubRejected
@@ -790,7 +790,7 @@ function renderReport(data, animateChart = false) {
   const ordinary = providers.filter(p => !p.organization);
   const machines = data.machines || [];
   paintSummary(data);
-  if (typeof renderHudOps === "function") renderHudOps(data);
+  renderHudOps(data);
 
   renderNoticeBanner(data, providers);
 
@@ -810,8 +810,8 @@ function renderReport(data, animateChart = false) {
 
   setOnboardingChrome(!providers.length);
   renderPlans(data, ordinary);
-  updateGlanceBar(data, providers);
-  if (typeof h9SyncHeroFromFilter === "function" && ((state.tool && state.tool !== "all") || (typeof isMoreWindowActive === "function" && isMoreWindowActive()))) h9SyncHeroFromFilter();
+  updateGlanceBar(providers);
+  if ((state.tool && state.tool !== "all") || isMoreWindowActive()) h9SyncHeroFromFilter();
   if (!providers.length) {
     renderOnboarding();
     return;
