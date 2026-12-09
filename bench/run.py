@@ -1294,48 +1294,6 @@ def _wait_for_token(
     raise TimeoutError(f"Timed out waiting for local auth key at {key_file}")
 
 
-def _warm_up_clean_restart(
-    repo: Path,
-    py_exe: Path,
-    home_dir: Path,
-    data_dir: Path,
-    tmp: Path,
-    *,
-    stage: str,
-    budget_deadline: float | None,
-    monotonic_fn,
-    timeout_s: float = 900.0,
-) -> None:
-    """Run the build once on the copied database, wait for its first pass, and stop it cleanly (untimed)."""
-    key_file = data_dir / ".burnrate-auth" / "access.key"
-    proc, port, _cmd = _start_serve(repo, py_exe, home_dir, data_dir, tmp / "warmup.log")
-    clean = False
-    try:
-        token = _wait_for_token(key_file, proc, stage=stage, budget_deadline=budget_deadline, monotonic_fn=monotonic_fn)
-        deadline = monotonic_fn() + timeout_s
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=60.0) as client:
-            while monotonic_fn() < deadline:
-                if budget_deadline is not None and monotonic_fn() >= budget_deadline:
-                    raise BudgetExceededError(stage)
-                if proc.poll() is not None:
-                    raise RuntimeError(f"warm-up serve exited early ({proc.returncode})")
-                try:
-                    resp = client.get(
-                        "/healthz?supervisor=true", headers={"Authorization": f"Bearer {token}"}, timeout=60.0
-                    )
-                    if resp.status_code == 200 and int((resp.json().get("ingest") or {}).get("passes") or 0) >= 1:
-                        clean = True
-                        break
-                except httpx.HTTPError:
-                    pass
-                time.sleep(0.25)
-            else:
-                raise TimeoutError("warm-up serve never finished a pass")
-    finally:
-        _stop_serve(proc, force=not clean)
-        _close_serve_logs(proc)
-
-
 def run_collection_once(
     repo: Path,
     py_exe: Path,
@@ -1348,16 +1306,8 @@ def run_collection_once(
     monotonic_fn=time.monotonic,
     tmp_dir: Path | None = None,
     ag_stage_dir: Path | None = None,
-    clean_restart: bool = False,
 ) -> dict:
-    """Measure one isolated serve collection pass over the 5,000-event batch.
-
-    With ``clean_restart`` the build under test is first run once, untimed, on the
-    copied database and stopped cleanly, so the timed start finds whatever shutdown
-    record that build leaves. Nothing is written for it: a build without such
-    records simply gets none. The default is the frozen protocol, where the timed
-    start finds a copied database that no run has just closed.
-    """
+    """Measure one isolated serve collection pass over the 5,000-event batch."""
     if budget_deadline is not None and monotonic_fn() >= budget_deadline:
         raise BudgetExceededError(stage)
 
@@ -1375,17 +1325,10 @@ def run_collection_once(
         prepare_data_dir_markers(data_dir)
         db_path = data_dir / "spend.db"
         shutil.copy2(cached_db, db_path)
-        clear_dir(stage_dir)
-        if clean_restart:
-            _warm_up_clean_restart(
-                repo, py_exe, home_dir, data_dir, tmp,
-                stage=stage, budget_deadline=budget_deadline, monotonic_fn=monotonic_fn,
-            )
         prev_max_ingest_id = _read_sqlite_with_retry(
             db_path,
             lambda c: int(c.execute("SELECT COALESCE(MAX(id), 0) FROM ingest_runs").fetchone()[0]),
         )
-        clean_record_before = (data_dir / "spend.db.lifecycle" / "clean.json").is_file()
         clear_dir(stage_dir)
         write_new_batch(home_dir, stage_dir)
 
@@ -1472,11 +1415,6 @@ def run_collection_once(
             "storedTotal": verified["total"],
             "storedPriced": verified["priced"],
             "storedUnpriced": verified["unpriced"],
-            **(
-                {"cleanRestart": True, "cleanShutdownRecordedBeforeTimedStart": clean_record_before}
-                if clean_restart
-                else {}
-            ),
         }
     finally:
         clear_dir(stage_dir)
@@ -1978,7 +1916,6 @@ def run_single(
     cap_10h_seconds: float = DEFAULT_10H_CAP_SECONDS,
     skip_collection_10h: bool = True,
     skip_dashboard: bool = False,
-    clean_restart: bool = False,
     time_budget_minutes: float | None = DEFAULT_TIME_BUDGET_MINUTES,
     tmp_dir: Path | None = None,
     cache_dir: Path | None = None,
@@ -1993,7 +1930,6 @@ def run_single(
     h100_path = Path((manifest.get("history_100k") or {}).get("path") or (resolved_cache / "history_100k.db"))
     h1m_path = Path((manifest.get("history_1m") or {}).get("path") or (resolved_cache / "history_1m.db"))
     stage_kwargs = {"ag_stage_dir": resolved_cache / "ag_stage"} if cache_dir is not None else {}
-    collection_kwargs = {**stage_kwargs, **({"clean_restart": True} if clean_restart else {})}
     guard = load_guard or LoadGuard()
 
     run_start = guard._monotonic()
@@ -2021,7 +1957,7 @@ def run_single(
                 stage = f"H_collection_{idx + 1}"
                 res = guard.run_rep(
                     stage,
-                    lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=collection_kwargs: run_collection_once(
+                    lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                         repo,
                         py_exe,
                         h100_path,
@@ -2041,7 +1977,7 @@ def run_single(
                     stage = f"10H_collection_{idx + 1}"
                     res = guard.run_rep(
                         stage,
-                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=collection_kwargs: run_collection_once(
+                        lambda s=stage, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                             repo,
                             py_exe,
                             h1m_path,
@@ -2095,7 +2031,6 @@ def run_single(
                     cache_dir=cache_dir,
                 ),
                 "mode": "single",
-                "collectionStartMode": "clean-restart" if clean_restart else "frozen-default",
                 "label": resolved_label,
                 "git": git_meta,
                 "status": "contended",
@@ -2123,7 +2058,6 @@ def run_single(
                     cache_dir=cache_dir,
                 ),
                 "mode": "single",
-                "collectionStartMode": "clean-restart" if clean_restart else "frozen-default",
                 "label": resolved_label,
                 "git": git_meta,
                 "status": "truncated",
@@ -2150,7 +2084,6 @@ def run_single(
             cache_dir=cache_dir,
         ),
         "mode": "single",
-        "collectionStartMode": "clean-restart" if clean_restart else "frozen-default",
         "label": resolved_label,
         "git": git_meta,
         "status": "ok",
@@ -2176,7 +2109,6 @@ def run_ab(
     cap_10h_seconds: float = DEFAULT_10H_CAP_SECONDS,
     skip_collection_10h: bool = True,
     skip_dashboard: bool = False,
-    clean_restart: bool = False,
     time_budget_minutes: float | None = DEFAULT_TIME_BUDGET_MINUTES,
     tmp_dir: Path | None = None,
     cache_dir: Path | None = None,
@@ -2193,7 +2125,6 @@ def run_ab(
     h100_path = Path((manifest.get("history_100k") or {}).get("path") or (resolved_cache / "history_100k.db"))
     h1m_path = Path((manifest.get("history_1m") or {}).get("path") or (resolved_cache / "history_1m.db"))
     stage_kwargs = {"ag_stage_dir": resolved_cache / "ag_stage"} if cache_dir is not None else {}
-    collection_kwargs = {**stage_kwargs, **({"clean_restart": True} if clean_restart else {})}
     guard = load_guard or LoadGuard()
     resolved_label = label or f"ab-{base_git['shortSha']}-vs-{cand_git['shortSha']}"
 
@@ -2226,7 +2157,7 @@ def run_ab(
                 st_a = f"AB_H_A_{idx + 1}"
                 ra = guard.run_rep(
                     st_a,
-                    lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=collection_kwargs: run_collection_once(
+                    lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                         base_repo, base_py, h100_path, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                     ),
                 )
@@ -2234,7 +2165,7 @@ def run_ab(
                 st_b = f"AB_H_B_{idx + 1}"
                 rb = guard.run_rep(
                     st_b,
-                    lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=collection_kwargs: run_collection_once(
+                    lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                         cand_repo, cand_py, h100_path, expected_total_after=105_000, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                     ),
                 )
@@ -2246,7 +2177,7 @@ def run_ab(
                     st_a = f"AB_10H_A_{idx + 1}"
                     ra = guard.run_rep(
                         st_a,
-                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=collection_kwargs: run_collection_once(
+                        lambda s=st_a, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                             base_repo, base_py, h1m_path, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                         ),
                     )
@@ -2254,7 +2185,7 @@ def run_ab(
                     st_b = f"AB_10H_B_{idx + 1}"
                     rb = guard.run_rep(
                         st_b,
-                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=collection_kwargs: run_collection_once(
+                        lambda s=st_b, bd=budget_deadline, mf=guard._monotonic, td=tmp_dir, sk=stage_kwargs: run_collection_once(
                             cand_repo, cand_py, h1m_path, expected_total_after=1_005_000, cap_seconds=cap_10h_seconds, stage=s, budget_deadline=bd, monotonic_fn=mf, tmp_dir=td, **sk
                         ),
                     )
@@ -2296,7 +2227,6 @@ def run_ab(
                     cache_dir=cache_dir,
                 ),
                 "mode": "ab",
-                "collectionStartMode": "clean-restart" if clean_restart else "frozen-default",
                 "label": resolved_label,
                 "status": "contended",
                 "truncated": False,
@@ -2335,7 +2265,6 @@ def run_ab(
                     cache_dir=cache_dir,
                 ),
                 "mode": "ab",
-                "collectionStartMode": "clean-restart" if clean_restart else "frozen-default",
                 "label": resolved_label,
                 "status": "truncated",
                 "truncated": True,
@@ -2400,7 +2329,6 @@ def run_ab(
             cache_dir=cache_dir,
         ),
         "mode": "ab",
-        "collectionStartMode": "clean-restart" if clean_restart else "frozen-default",
         "label": resolved_label,
         "status": "ok",
         "truncated": False,
@@ -2466,14 +2394,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Cap seconds per 10H collection pass (default: 600.0 = 10 minutes)",
     )
     parser.add_argument("--skip-collection-10h", action="store_true", help="Force-skip 10H collection benchmark")
-    parser.add_argument(
-        "--clean-restart",
-        action="store_true",
-        help=(
-            "Before each timed collection rep, run the build once on the copied database and stop it "
-            "cleanly, so the timed start follows a real clean shutdown (default: frozen protocol, off)"
-        ),
-    )
     parser.add_argument("--skip-dashboard", action="store_true", help="Skip 10H dashboard benchmark")
     parser.add_argument(
         "--time-budget-minutes",
@@ -2523,7 +2443,6 @@ def main(argv: list[str] | None = None) -> int:
             cap_10h_seconds=args.collection_10h_cap_seconds,
             skip_collection_10h=skip_10h,
             skip_dashboard=args.skip_dashboard,
-            clean_restart=args.clean_restart,
             time_budget_minutes=args.time_budget_minutes,
             tmp_dir=args.tmp_dir,
             cache_dir=args.cache_dir,
@@ -2540,7 +2459,6 @@ def main(argv: list[str] | None = None) -> int:
             cap_10h_seconds=args.collection_10h_cap_seconds,
             skip_collection_10h=skip_10h,
             skip_dashboard=args.skip_dashboard,
-            clean_restart=args.clean_restart,
             time_budget_minutes=args.time_budget_minutes,
             tmp_dir=args.tmp_dir,
             cache_dir=args.cache_dir,

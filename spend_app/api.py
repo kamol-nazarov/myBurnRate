@@ -27,8 +27,6 @@ from spend_app.native_launch import evaluate as evaluate_native_binary
 from spend_app.native_launch import locked_binary
 
 
-from spend_app import db_lifecycle
-from spend_app.db_lifecycle import DatabaseRepairingError, halted as _database_halted
 from spend_app.db import UserFacingError  # re-exported
 GZIP_MINIMUM_SIZE = 1024
 # How long a paired Spoke's HUD may show its last Hub copy while renewing it.
@@ -377,15 +375,6 @@ def create_app(
                         pass
                 finally:
                     resource_stack.close()
-                    # uvicorn re-raises the signal that stopped it once this returns, and the
-                    # default action ends the process without running atexit: leave the
-                    # database (and record the clean shutdown) here, while connections are closed.
-                    try:
-                        await _run_daemon_with_timeout(
-                            partial(db_lifecycle.end, settings.database_path), timeout=6.0
-                        )
-                    except Exception:  # noqa: BLE001 - never let this block the shutdown
-                        pass
 
     app = FastAPI(title="BURNRATE", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.history_demand = history_demand
@@ -570,14 +559,6 @@ def create_app(
         return await recorded(response, routed=True)
 
     app.exception_handler(StarletteHTTPException)(not_found_handler)
-
-    @app.exception_handler(DatabaseRepairingError)
-    async def database_repairing_handler(_request, exc: DatabaseRepairingError):
-        return JSONResponse(
-            status_code=503,
-            content={"error": "database_repairing", "message": str(exc)},
-            headers={"Retry-After": "15", "Cache-Control": "no-store"},
-        )
 
     @app.exception_handler(ValueError)
     async def value_error_handler(_request, exc: ValueError):
@@ -1080,7 +1061,6 @@ def create_app(
         from spend_app.freshness import heartbeat
 
         return {"status": "ok", "application": "burnrate", "pid": os.getpid(),
-                "databaseRepairing": _database_halted(settings.database_path),
                 "protocolVersion": HUB_PROTOCOL_VERSION,
                 "collectorEnabled": scheduler is not None,
                 "ingest": heartbeat(current_now(), cadence_seconds=settings.local_ingest_interval_seconds)

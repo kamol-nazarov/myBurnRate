@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from spend_app import connection_paths, db_lifecycle
+from spend_app import connection_paths
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -418,10 +418,6 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA cache_size=-2000")
-        if not is_memory and db_lifecycle.halted(db_path):
-            # The background check found damage: reads still work, any write fails
-            # until the database is repaired (see db_lifecycle).
-            connection.execute("PRAGMA query_only=ON")
         try:
             yield connection
             connection.commit()
@@ -1013,19 +1009,6 @@ def _find_verified_backup_candidate(backups_dir: Path) -> Path | None:
     return None
 
 
-def _replace_waiting(source: Path, dest: Path, seconds: float = 10.0) -> None:
-    """``source.replace(dest)``, waiting out a process that still has the file open (Windows refuses)."""
-    deadline = time.monotonic() + seconds
-    while True:
-        try:
-            source.replace(dest)
-            return
-        except PermissionError:
-            if os.name != "nt" or time.monotonic() >= deadline:
-                raise
-            time.sleep(0.2)
-
-
 def recover_corrupt_database(
     path: Path,
     *,
@@ -1128,9 +1111,7 @@ def recover_corrupt_database(
                     continue
                 dest = qdir / artifact.name
                 try:
-                    _replace_waiting(artifact, dest)
-                except FileNotFoundError:
-                    continue  # a process that held it open closed it, and SQLite removed the sidecar
+                    artifact.replace(dest)
                 except OSError as exc:
                     if exc.errno != errno.EXDEV:
                         raise
@@ -2795,16 +2776,10 @@ def initialize(path: Path) -> None:
 
     recovery: dict | None = None
     if not already_checked:
-        # After a verified clean shutdown the whole-file check is left to a background
-        # pass (see db_lifecycle); any doubt keeps it here, before anything else runs.
-        decision = None if is_memory else db_lifecycle.begin(db_path)
-        if decision is None or decision.blocking:
-            # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
-            # around the corruption probe + filesystem swap/fresh-seed and releases
-            # it before clearing caches or running _initialize_steps().
-            recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
-            if decision is not None:
-                db_lifecycle.checked(db_path, decision, repaired=True)
+        # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
+        # around the corruption probe + filesystem swap/fresh-seed and releases
+        # it before clearing caches or running _initialize_steps().
+        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
 
     try:
         _initialize_steps(path)

@@ -522,12 +522,6 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         if scheduler.collection_stopping.is_set():
             return
         pass_finished(timings, _failed_sources(settings.database_path, timings), time.perf_counter() - began)
-        if not is_central:
-            # A start that skipped the blocking integrity check does it now, off the first pass's disk.
-            from spend_app import db_lifecycle
-            from spend_app.db import _probe_database_corrupt
-
-            db_lifecycle.start_background_check(settings.database_path, _probe_database_corrupt)
         now_mono = time.monotonic()
         try:
             if prune_clock is None:

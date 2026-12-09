@@ -9,7 +9,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable
 
-from spend_app import db_lifecycle
 from spend_app.db import (
     EXACT_USAGE_SOURCES,
     ProviderCostBucket,
@@ -566,7 +565,6 @@ def persist_rows(
     delta baseline — can never commit without its rows or vice versa.
     """
     initialize(database_path)
-    db_lifecycle.require_writable(database_path)
     usage_rows = tuple(usage_rows)
     observed_rows = len(usage_rows)
     cost_rows = tuple(cost_rows)
