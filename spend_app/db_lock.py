@@ -88,6 +88,13 @@ def _unlock(handle) -> None:
         pass
 
 
+def held(db_path: Path) -> bool:
+    """True when this process holds the database's start-up lock (some thread of it is inside ``exclusive``)."""
+    with _GUARD:
+        state = _STATES.get(_key(Path(db_path)))
+    return state is not None and state.depth > 0
+
+
 @contextmanager
 def exclusive(db_path: Path, *, timeout: float | None = None):
     """Hold the database's start-up lock. Waits for another process; raises ``TimeoutError`` if it never frees.

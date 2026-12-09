@@ -31,6 +31,8 @@ def upgrade_database(path: Path, initialize_base):
 
 
 def _upgrade(path: Path, initialize_base, *, may_create: bool):
+    from spend_app import db_lock
+
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
@@ -205,8 +207,9 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
             return
         if not may_create:
             raise _NeedsCreation
-        if unknown_version and not _has_tables(path):
-            # No table at all: a creator died (or is not this thread) before installing the schema.
+        if unknown_version and db_lock.held(path) and not _has_tables(path):
+            # No table at all, and this process holds the start-up lock while no thread of it is
+            # creating (we hold the first-create lock): a creator died before installing the schema.
             unknown_version = False
             existing = False
         if existing:
