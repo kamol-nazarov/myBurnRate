@@ -8,7 +8,28 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
+class _NeedsCreation(Exception):
+    """The database is not current: the schema work must be done under the first-create lock."""
+
+
 def upgrade_database(path: Path, initialize_base):
+    """Bring the database to the current schema, creating it if need be.
+
+    A current database is recognised without any lock. Anything else is done by one thread at a
+    time (see ``db_lock.first_create``), after looking at the file again: the thread that waited
+    usually finds it finished.
+    """
+    from spend_app import db_lock
+
+    path = Path(path)
+    try:
+        return _upgrade(path, initialize_base, may_create=False)
+    except _NeedsCreation:
+        with db_lock.first_create(path):
+            return _upgrade(path, initialize_base, may_create=True)
+
+
+def _upgrade(path: Path, initialize_base, *, may_create: bool):
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
@@ -22,8 +43,10 @@ def upgrade_database(path: Path, initialize_base):
         connect_readonly,
         ensure_local_usage_history_indexes,
         ensure_quota_pace_table,
+        ensure_sweep_tracking,
         ensure_traycer_source_indexes,
         migrate_release_a,
+        sweep_tracking_ready,
     )
 
     path = Path(path)
@@ -33,18 +56,20 @@ def upgrade_database(path: Path, initialize_base):
     pace_ready = False
     local_history_ready = False
     traycer_indexes_ready = False
+    pending_ready = False
     existing = path.is_file() and path.stat().st_size > 0
     if path.is_file():
 
         def _inspect_source(
             source: sqlite3.Connection, *, allow_rw_fallback: bool
-        ) -> tuple[int, bool, bool, bool, bool, bool]:
+        ) -> tuple[int, bool, bool, bool, bool, bool, bool]:
             inspected_version = 0
             inspected_unknown = False
             inspected_current = False
             inspected_pace_ready = False
             inspected_local_history_ready = False
             inspected_traycer_indexes_ready = False
+            inspected_pending_ready = False
             try:
                 inspected_version = int(
                     source.execute(
@@ -99,6 +124,7 @@ def upgrade_database(path: Path, initialize_base):
                     f"WHERE type='index' AND name IN ({','.join('?' for _ in expected_perf_indexes)})",
                     expected_perf_indexes,
                 ).fetchone()[0] == len(expected_perf_indexes)
+                inspected_pending_ready = sweep_tracking_ready(source)
                 inspected_current = (
                     inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns
@@ -138,6 +164,7 @@ def upgrade_database(path: Path, initialize_base):
                 inspected_pace_ready,
                 inspected_local_history_ready,
                 inspected_traycer_indexes_ready,
+                inspected_pending_ready,
             )
 
         try:
@@ -149,6 +176,7 @@ def upgrade_database(path: Path, initialize_base):
                     pace_ready,
                     local_history_ready,
                     traycer_indexes_ready,
+                    pending_ready,
                 ) = _inspect_source(source, allow_rw_fallback=True)
         except sqlite3.OperationalError as exc:
             if not _is_readonly_recovery_error(path, exc):
@@ -167,12 +195,18 @@ def upgrade_database(path: Path, initialize_base):
                     pace_ready,
                     local_history_ready,
                     traycer_indexes_ready,
+                    pending_ready,
                 ) = _inspect_source(rw_conn, allow_rw_fallback=False)
             finally:
                 rw_conn.close()
         if current:
             # A current database needs only the missing additive objects.
-            if not (pace_ready and local_history_ready and traycer_indexes_ready):
+            if not (
+                pace_ready
+                and local_history_ready
+                and traycer_indexes_ready
+                and pending_ready
+            ):
                 with connect(path) as connection:
                     if not pace_ready:
                         ensure_quota_pace_table(connection)
@@ -180,7 +214,11 @@ def upgrade_database(path: Path, initialize_base):
                         ensure_local_usage_history_indexes(connection)
                     if not traycer_indexes_ready:
                         ensure_traycer_source_indexes(connection)
+                    if not pending_ready:
+                        ensure_sweep_tracking(connection)
             return
+        if not may_create:
+            raise _NeedsCreation
         if existing:
             target = (
                 path.parent
@@ -206,6 +244,8 @@ def upgrade_database(path: Path, initialize_base):
             raise RuntimeError(
                 "Existing database schema could not be identified; backup created and upgrade stopped safely"
             )
+    if not may_create:
+        raise _NeedsCreation
     if version < 9:
         initialize_base(path)
     with connect(path) as connection:
@@ -273,6 +313,7 @@ def upgrade_database(path: Path, initialize_base):
         # verified old database survives.
         migrate_release_a(connection)
         backfill_event_epochs(connection)
+        ensure_sweep_tracking(connection)
         connection.execute(
             "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

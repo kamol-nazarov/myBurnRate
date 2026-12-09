@@ -176,6 +176,9 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, bytes | None]]:
     out: dict[str, tuple[str, bytes | None]] = {}
     for entry in sorted(root.rglob("*")):
         rel = entry.relative_to(root).as_posix()
+        if entry.name.endswith(".init.lock"):
+            # The start-up lock (spend_app.db_lock) is a sidecar of the new build only; it is not database content.
+            continue
         if entry.is_dir():
             out[rel] = ("dir", None)
         else:
