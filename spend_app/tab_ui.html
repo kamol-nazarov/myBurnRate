@@ -118,7 +118,6 @@ body.up { flex-direction: column-reverse; }
   padding: 0 5px;
   border-radius: 20px;
   background: var(--surface);
-  box-shadow: inset 0 0 0 1px var(--line);
   overflow: hidden;
 }
 .home {
@@ -141,7 +140,6 @@ body.up { flex-direction: column-reverse; }
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  background: var(--brand);
   color: #ffffff;
   flex: none;
   transition: transform 200ms var(--spring);
@@ -193,9 +191,6 @@ body.up { flex-direction: column-reverse; }
   border-radius: 999px;
   background: var(--spend-bg);
   color: var(--ink);
-  font-size: 12.5px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
   white-space: nowrap;
   overflow: hidden;
   transition: background-color 160ms ease, color 160ms ease;
@@ -243,16 +238,11 @@ html[data-theme="dark"] .brand-chip { background: var(--bd-bg); color: var(--bd-
   overflow: hidden;
 }
 .pbig {
-  font-size: 13px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
   flex: none;
   white-space: nowrap;
   color: var(--ink);
 }
 .pst {
-  font-size: 10.5px;
-  font-weight: 700;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -284,8 +274,6 @@ html[data-theme="dark"] .brand-chip { background: var(--bd-bg); color: var(--bd-
   border-radius: 999px;
   background: var(--more-bg);
   color: var(--more-ink);
-  font-size: 10.5px;
-  font-weight: 800;
   white-space: nowrap;
   transition: transform 180ms var(--spring), background-color 160ms ease;
 }
@@ -367,13 +355,8 @@ body.up .card-wrap { padding: 0 0 6px; }
 .card {
   width: 356px;
   background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 13px 14px 11px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  box-shadow: 0 8px 24px rgba(24, 23, 43, 0.16);
   transform-origin: top center;
   transition: transform 140ms var(--spring);
 }
@@ -399,7 +382,7 @@ body.up .card.is-closing { transform: translateY(7px); }
   gap: 8px;
 }
 .ch-left { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
-.ch-val { font-size: 17px; font-weight: 800; letter-spacing: -0.025em; color: var(--ink); white-space: nowrap; }
+.ch-val { color: var(--ink); white-space: nowrap; }
 .ch-lbl { font-size: 11.5px; font-weight: 600; color: var(--muted); white-space: nowrap; }
 .ch-meta { font-size: 11px; font-weight: 600; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -420,18 +403,12 @@ body.up .card.is-closing { transform: translateY(7px); }
 .ov-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
 .ov-row {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 3px 6px;
-  margin: 0 -6px;
-  border-radius: 8px;
-  transition: background-color 140ms ease;
 }
 .ov-row:hover { background: var(--hover); }
 .card.is-entering .ov-row { animation: rowGlideDown 220ms var(--spring) both; }
@@ -461,7 +438,7 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
 .ov-stat.l-balance { color: var(--bal); }
 .ov-stat.l-idle { color: var(--muted); font-weight: 600; }
 
-.ov-bar { height: 3px; border-radius: 9px; background: var(--track); overflow: hidden; display: block; margin-left: 25px; }
+.ov-bar { border-radius: 9px; background: var(--track); overflow: hidden; display: block; margin-left: 25px; }
 .ov-bar i {
   display: block;
   height: 100%;
@@ -573,7 +550,6 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding-top: 6px;
   border-top: 1px solid var(--line);
 }
 .pill-cfg-btn {
@@ -582,9 +558,6 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
   justify-content: space-between;
   gap: 8px;
   width: calc(100% + 12px);
-  padding: 4px 6px;
-  margin: 0 -6px;
-  border-radius: 8px;
   font-size: 11px;
   transition: background-color 150ms ease, transform 140ms var(--spring);
 }
@@ -618,8 +591,6 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
 .pill-picker-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 4px 4px 2px 0;
   max-height: 196px;
   overflow-y: auto;
   overflow-x: hidden;
@@ -631,16 +602,12 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
   gap: 7px;
   width: 100%;
   min-width: 0;
-  padding: 5px 6px;
-  border-radius: 7px;
   font-size: 11px;
   line-height: 1.3;
   color: var(--ink);
   overflow: hidden;
-  transition: background-color 140ms ease;
 }
 .pick-row:hover { background: var(--hover); }
-.pick-row.is-active { background: var(--spend-bg); }
 .pick-row .logo { width: 16px; height: 16px; border-radius: 4px; flex: none; }
 .pick-row .logo svg { width: 9px; height: 9px; }
 .pick-auto-ico {
@@ -651,7 +618,6 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--spend-bg);
   color: var(--ok);
 }
 .pick-name {
@@ -718,7 +684,6 @@ body.up .card.is-entering .ov-row { animation: rowGlideUp 220ms var(--spring) bo
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
 .foot-open {

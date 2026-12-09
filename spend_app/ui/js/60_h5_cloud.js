@@ -495,7 +495,6 @@ function h5HubAccountHtml(context = "settings") {
         )
       : "";
     const backoffBadges = (info.syncErrRaw === "hub_unreachable" || info.pendingEvents > 0 || info.nextRetrySeconds !== null || info.circuitOpen)
-      && typeof syncBackoffBadgeHtml === "function"
       ? syncBackoffBadgeHtml(info)
       : "";
     const pairOpen = !!(state.cloudPairCodeIssued && state.cloudPairCodeIssued.code);
@@ -1025,7 +1024,7 @@ function h5ClearStaleSyncErrors({ standalone = false } = {}) {
       }
     }
   }
-  if (state.report && typeof renderNoticeBanner === "function") {
+  if (state.report) {
     renderNoticeBanner(state.report);
   }
 }
@@ -1104,9 +1103,7 @@ function h5ApplySignedInResult(res, { isCloud = true, email = "", computerName =
       });
     }
     state.onboarding.data = nextOb;
-    state.onboarding.sig = typeof onboardingSig === "function"
-      ? onboardingSig(state.onboarding.data)
-      : JSON.stringify(state.onboarding.data);
+    state.onboarding.sig = onboardingSig(state.onboarding.data);
   }
 }
 
@@ -1172,9 +1169,7 @@ window.cloudSubmitDeleteAccount = async function() {
         });
       }
       state.onboarding.data = nextOb;
-      state.onboarding.sig = typeof onboardingSig === "function"
-        ? onboardingSig(state.onboarding.data)
-        : JSON.stringify(state.onboarding.data);
+      state.onboarding.sig = onboardingSig(state.onboarding.data);
     }
     showToast("Cloud account deleted. Local history kept.");
     h5RenderAccountSurfaces({ full: true });
@@ -1335,11 +1330,9 @@ window.submitHubAccount = async function(context = "settings") {
     if (isCloud) {
       res = await window.pywebview.api.cloud_login(email, password, computerName);
     } else if (state.accountAuthMode === "register") {
-      if (apiHas("create_account")) res = await window.pywebview.api.create_account(email, password, computerName, setupToken, customUrl);
-      else res = await window.pywebview.api.connect_hub_account(email, password, computerName, "register");
+      res = await window.pywebview.api.create_account(email, password, computerName, setupToken, customUrl);
     } else {
-      if (apiHas("sign_in")) res = await window.pywebview.api.sign_in(email, password, computerName, customUrl);
-      else res = await window.pywebview.api.connect_hub_account(email, password, computerName, "login");
+      res = await window.pywebview.api.sign_in(email, password, computerName, customUrl);
     }
   } catch (err) {
     threw = true;
@@ -1434,9 +1427,7 @@ window.h5SignOut = async function() {
         });
       }
       state.onboarding.data = nextOb;
-      state.onboarding.sig = typeof onboardingSig === "function"
-        ? onboardingSig(state.onboarding.data)
-        : JSON.stringify(state.onboarding.data);
+      state.onboarding.sig = onboardingSig(state.onboarding.data);
     }
     if (res.ok) showToast("Signed out");
     h5RenderAccountSurfaces({ full: true });
@@ -1538,9 +1529,7 @@ window.h5ConfirmRemoveComputer = async function(id) {
       }
       if (Array.isArray(nextMachines) && state.onboarding && state.onboarding.data) {
         state.onboarding.data = Object.assign({}, state.onboarding.data, { machines: nextMachines });
-        state.onboarding.sig = typeof onboardingSig === "function"
-          ? onboardingSig(state.onboarding.data)
-          : JSON.stringify(state.onboarding.data);
+        state.onboarding.sig = onboardingSig(state.onboarding.data);
         if (!state.report || !getNormalizedProviders(state.report).length) {
           rebuildOnboarding({ force: true });
         }

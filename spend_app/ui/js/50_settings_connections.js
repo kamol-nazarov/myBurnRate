@@ -32,7 +32,7 @@ function positionScopePopover() {
 }
 
 function toggleScopePopover() {
-  if (typeof closeH9RangePopover === "function") closeH9RangePopover(false);
+  closeH9RangePopover(false);
   const pop = document.getElementById("scopePopover");
   const back = document.getElementById("scopeBackdrop");
   if (pop.classList.contains("open")) {
@@ -85,7 +85,7 @@ window.selectScope = function(machineId) {
 /* Settings Sheet */
 window.openSettings = async function(tab = "sources", trigger = null) {
   closeScopePopover(false);
-  if (typeof closeH9RangePopover === "function") closeH9RangePopover(false);
+  closeH9RangePopover(false);
   const sheet = document.getElementById("settingsSheet");
   const wasOpen = state.settingsOpen;
   if (!wasOpen) state.settingsTrigger = trigger;
@@ -412,7 +412,7 @@ function planSettingsHtml() {
           if (val <= 0 && matchProvidersUnpriced(term.tool_key, provList)) return '<span class="plan-roi-badge">—</span>';
           const mult = val / pCost;
           const cls = mult >= 1 ? "is-good" : "is-warn";
-          return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)} · ${fmtMoney(val, true, true)}` : "0×")}</span>`;
+          return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)} · ${fmtMoney(val)}` : "0×")}</span>`;
         })()
       : "";
     where.push(`<div class="plan-settings-row">
@@ -647,7 +647,7 @@ function paintSettingsBody() {
           })}
         </div>
       ` : ""}
-      ${(apiHas("set_quick_peek_hotkey") || apiHas("hotkey_state")) && typeof quickPeekHotkeyRowHtml === "function" ? `<div id="quickPeekHotkeySlot" data-hk-sig="${esc(typeof quickPeekHotkeySig === "function" ? quickPeekHotkeySig() : "")}">${quickPeekHotkeyRowHtml()}</div>` : ""}
+      ${(apiHas("set_quick_peek_hotkey") || apiHas("hotkey_state")) ? `<div id="quickPeekHotkeySlot" data-hk-sig="${esc(quickPeekHotkeySig())}">${quickPeekHotkeyRowHtml()}</div>` : ""}
       ${state.providerOrder.length ? `
         <div class="toggle-row">
           <div>
@@ -731,8 +731,8 @@ function patchGeneralSettingsInPlace() {
   }
 
   const hkSlot = document.getElementById("quickPeekHotkeySlot");
-  if (hkSlot && typeof quickPeekHotkeyRowHtml === "function") {
-    const nextSig = typeof quickPeekHotkeySig === "function" ? quickPeekHotkeySig() : "";
+  if (hkSlot) {
+    const nextSig = quickPeekHotkeySig();
     if (hkSlot.dataset.hkSig !== nextSig) {
       const active = document.activeElement;
       const wasFocused = !!(active && hkSlot.contains(active));
@@ -1107,7 +1107,7 @@ window.toggleSourceEdit = function(source, profileKey = "default") {
 window.openUpdateApiKey = async function(sourceKey) {
   const src = String(sourceKey || "").trim();
   if (!src) return;
-  if (state.diagnosticsOpen && typeof closeDiagnostics === "function") {
+  if (state.diagnosticsOpen) {
     closeDiagnostics(false);
   }
   state.cloudResetOpen = false;

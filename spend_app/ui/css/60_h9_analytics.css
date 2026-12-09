@@ -4,9 +4,6 @@
 .h9-more-btn[hidden] {
   display: none !important;
 }
-.section-stack {
-  grid-template-columns: minmax(0, 1fr);
-}
 
 .h9-period-row {
   display: flex;
@@ -148,7 +145,6 @@
   background: currentColor;
 }
 .h9-analytics-section {
-  display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 7px;
   min-width: 0;
@@ -259,12 +255,10 @@
   border-color: var(--warn-border);
 }
 .h9-kpi-val {
-  font-family: var(--display);
   font-size: 17px;
   font-weight: 750;
   line-height: 1.15;
   color: var(--ink);
-  font-variant-numeric: tabular-nums lining-nums;
   display: flex;
   align-items: baseline;
   gap: 1px;
@@ -278,16 +272,7 @@
   overflow-wrap: anywhere;
 }
 .h9-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 13px;
-  box-shadow: var(--shadow-card);
-  padding: 10px 12px;
-  display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
 }
 .h9-card-head {
   display: flex;
@@ -298,12 +283,9 @@
 }
 .h9-card-title {
   font-family: var(--display);
-  font-size: 12.5px;
-  font-weight: 680;
   color: var(--ink);
 }
 .h9-card-sub {
-  font-size: 10.5px;
   color: var(--ink-secondary);
 }
 .h9-hover-readout {
@@ -535,7 +517,6 @@
   border-radius: 999px;
 }
 .h9-two-col {
-  display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 7px;
 }
@@ -800,7 +781,6 @@
 }
 .h9-num {
   text-align: right;
-  font-variant-numeric: tabular-nums lining-nums;
 }
 .h9-model-card,
 .h9-session-card {

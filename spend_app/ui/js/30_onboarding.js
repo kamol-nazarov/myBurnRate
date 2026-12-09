@@ -266,7 +266,7 @@ function onboardingPlanCardsHtml(scan) {
   const ob = state.onboarding;
   const rawSuggestions = scan && scan.plans && Array.isArray(scan.plans.suggestions) ? scan.plans.suggestions : [];
   if (!rawSuggestions.length) return "";
-  const dismissed = new Set(typeof getDismissedPlans === "function" ? getDismissedPlans() : []);
+  const dismissed = new Set(getDismissedPlans());
   const suggestions = rawSuggestions.filter(item => item && !dismissed.has(String(item.lane || item.tool_key || "")));
   if (!suggestions.length) return "";
   const cards = suggestions.map(sug => {
@@ -552,7 +552,7 @@ function rebuildOnboarding(opts = {}) {
   ob.renderedSig = ob.sig;
   ob.renderedStatus = ob.status;
   const obAcct = list.querySelector(".h5-ob-account");
-  if (obAcct && typeof h5SyncSegThumbs === "function") h5SyncSegThumbs(obAcct, false);
+  if (obAcct) h5SyncSegThumbs(obAcct, false);
   const nextMore = list.querySelector(".ob-more-tools");
   if (nextMore) {
     nextMore.addEventListener("toggle", () => {
@@ -796,8 +796,8 @@ async function confirmOnboardingPlan(laneKey) {
       showToast(`Added ${sug.name || "plan"}`);
       announce(`Added ${sug.name || "plan"}`);
       state.lastPlanCheckAt = 0;
-      if (typeof h11RefreshSetupScan === "function") await h11RefreshSetupScan(true);
-      if (typeof checkSuggestedPlan === "function") await checkSuggestedPlan(true);
+      await h11RefreshSetupScan(true);
+      await checkSuggestedPlan(true);
       await loadUsage(true, false);
     } else {
       const errMsg = (res && res.error) || "Could not save plan";
@@ -814,7 +814,7 @@ async function confirmOnboardingPlan(laneKey) {
 
 function dismissOnboardingPlan(laneKey) {
   if (!laneKey) return;
-  const existing = typeof getDismissedPlans === "function" ? getDismissedPlans() : [];
+  const existing = getDismissedPlans();
   const next = [...new Set([...existing, laneKey])];
   try { localStorage.setItem("burnrate:hud-dismissed-plans", JSON.stringify(next)); } catch (err) {}
   delete state.onboarding.planDrafts[laneKey];
@@ -826,7 +826,7 @@ function dismissOnboardingPlan(laneKey) {
     delete qp.dataset.planKey;
   }
   state.lastPlanCheckAt = 0;
-  if (typeof checkSuggestedPlan === "function") checkSuggestedPlan(true);
+  checkSuggestedPlan(true);
   rebuildOnboarding({ force: true });
 }
 
