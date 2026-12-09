@@ -788,10 +788,8 @@ def _event_is_exact(event: dict) -> bool:
     return event.get("source") in EXACT_USAGE_SOURCES
 
 
-def _actualize_all_window(connection, window: ResolvedWindow, timezone: str) -> ResolvedWindow:
-    if window.key != "all":
-        return window
-    earliest = connection.execute(
+def _earliest_usage_at(connection) -> str | None:
+    return connection.execute(
         """
         SELECT MIN(value) FROM (
             SELECT MIN(occurred_at) AS value FROM usage_events
@@ -800,6 +798,12 @@ def _actualize_all_window(connection, window: ResolvedWindow, timezone: str) -> 
         ) WHERE value IS NOT NULL
         """
     ).fetchone()[0]
+
+
+def _actualize_all_window(connection, window: ResolvedWindow, timezone: str) -> ResolvedWindow:
+    if window.key != "all":
+        return window
+    earliest = _earliest_usage_at(connection)
     subscription = connection.execute("SELECT MIN(start_date) FROM subscriptions").fetchone()[0]
     starts: list[datetime] = []
     if earliest:
@@ -2433,15 +2437,7 @@ def _day_coverage(connection, timezone: str, now: datetime) -> list[dict]:
     local_today = now.astimezone(zone).date()
 
     def compute() -> tuple[dict, ...]:
-        earliest = connection.execute(
-            """
-            SELECT MIN(value) FROM (
-                SELECT MIN(occurred_at) AS value FROM usage_events
-                UNION ALL
-                SELECT MIN(occurred_at) AS value FROM unpriced_usage_events
-            ) WHERE value IS NOT NULL
-            """
-        ).fetchone()[0]
+        earliest = _earliest_usage_at(connection)
         if not earliest:
             return ()
         current = _parse(earliest).astimezone(zone).date()
@@ -2483,6 +2479,50 @@ def _value_marker(is_exact: bool, value: float | None) -> str | None:
     if value is None or is_exact:
         return None
     return "≈"
+
+
+def _new_stat(key: str, name: str, **extra) -> dict:
+    """Running totals shared by a summary's model rows and tool rows."""
+    return {
+        "key": key,
+        "name": name,
+        "value": Decimal(0),
+        "tokens": 0,
+        "cached": 0,
+        "fresh": 0,
+        "writes": 0,
+        "complete": True,
+        "telemetry": True,
+        "exactEvents": 0,
+        "derivedEvents": 0,
+        **extra,
+    }
+
+
+def _bump_stat(
+    stat: dict, event: dict, *, measured: int, fresh: int, writes: int, spend: Decimal | None, exact: bool
+) -> None:
+    if spend is None:
+        stat["complete"] = False
+    else:
+        stat["value"] += spend
+    stat["tokens"] += measured
+    stat["cached"] += event["cached_input_tokens"]
+    stat["fresh"] += fresh
+    stat["writes"] += writes
+    stat["telemetry"] = stat["telemetry"] and event["telemetry_complete"]
+    if exact:
+        stat["exactEvents"] += 1
+    else:
+        stat["derivedEvents"] += 1
+
+
+def _stat_figures(stat: dict) -> tuple[float | None, float | None, bool]:
+    """The value, cache hit rate and exactness a summary row reports."""
+    cache_pct = _cache_hit_pct(stat["cached"], stat["fresh"], stat["writes"], complete=stat["telemetry"])
+    value = _money(stat["value"]) if stat["complete"] else None
+    exact = stat["exactEvents"] > 0 and stat["derivedEvents"] == 0
+    return value, cache_pct, exact
 
 
 def _window_payload(window: ResolvedWindow, bucket_count: int | None = None) -> dict:
@@ -2926,6 +2966,7 @@ def aggregate_summary(
     with connect_readonly(database_path) as connection:
         window = _actualize_all_window(connection, window, timezone)
         enriched, enriched_unpriced = _enriched_usage(connection, pricing, window.start, window.end, tool, machine)
+        loaded_events = (*enriched, *enriched_unpriced)
         charge_conflicts: list[str] = []
         authority = _cost_buckets(connection, window.start, window.end, machine, conflicts=charge_conflicts)
         local_now = now.astimezone(zone)
@@ -2968,45 +3009,18 @@ def aggregate_summary(
             key = (model_key, tool_key)
             stat = model_stats.get(key)
             if stat is None:
-                stat = {
-                    "key": model_key,
-                    "name": display_model(model_key),
-                    "toolKey": tool_key,
-                    "value": Decimal(0),
-                    "tokens": 0,
-                    "cached": 0,
-                    "fresh": 0,
-                    "writes": 0,
-                    "runs": set(),
-                    "complete": True,
-                    "telemetry": True,
-                    "exactEvents": 0,
-                    "derivedEvents": 0,
-                }
+                stat = _new_stat(model_key, display_model(model_key), toolKey=tool_key, runs=set())
                 model_stats[key] = stat
             return stat
 
         def ensure_tool(tool_key: str) -> dict:
             stat = tool_stats.get(tool_key)
             if stat is None:
-                stat = {
-                    "key": tool_key,
-                    "name": tool_name(tool_key),
-                    "value": Decimal(0),
-                    "tokens": 0,
-                    "cached": 0,
-                    "fresh": 0,
-                    "writes": 0,
-                    "complete": True,
-                    "telemetry": True,
-                    "series": [0] * len(buckets),
-                    "exactEvents": 0,
-                    "derivedEvents": 0,
-                }
+                stat = _new_stat(tool_key, tool_name(tool_key), series=[0] * len(buckets))
                 tool_stats[tool_key] = stat
             return stat
 
-        for event in (*enriched, *enriched_unpriced):
+        for event in loaded_events:
             model = ensure_model(event["model_key"], event["tool_key"])
             tool_stat = ensure_tool(event["tool_key"])
             measured = _measured(event)
@@ -3020,38 +3034,18 @@ def aggregate_summary(
             if not event["telemetry_complete"]:
                 api_equivalent_complete = False
             spend = event["spend"]
-            if spend is None:
-                model["complete"] = False
-                tool_stat["complete"] = False
-            else:
-                model["value"] += spend
-                tool_stat["value"] += spend
-            cached = event["cached_input_tokens"]
             fresh = _fresh(event)
             writes = int(event.get("cache_write_tokens") or 0)
-            model["tokens"] += measured
-            model["cached"] += cached
-            model["fresh"] += fresh
-            model["writes"] += writes
-            model["telemetry"] = model["telemetry"] and event["telemetry_complete"]
             if event.get("session_id"):
                 model["runs"].add(event["session_id"])
-            tool_stat["tokens"] += measured
-            tool_stat["cached"] += cached
-            tool_stat["fresh"] += fresh
-            tool_stat["writes"] += writes
-            tool_stat["telemetry"] = tool_stat["telemetry"] and event["telemetry_complete"]
             index = _bucket_index(event["when"], buckets, bucket_starts=bucket_starts)
             tool_stat["series"][index] += measured
             if tool != "all":
                 add_bucket_value(index, spend)
             mix.add_event(event)
-            if spend is not None and _event_is_exact(event):
-                model["exactEvents"] += 1
-                tool_stat["exactEvents"] += 1
-            else:
-                model["derivedEvents"] += 1
-                tool_stat["derivedEvents"] += 1
+            exact = spend is not None and _event_is_exact(event)
+            for stat in (model, tool_stat):
+                _bump_stat(stat, event, measured=measured, fresh=fresh, writes=writes, spend=spend, exact=exact)
 
         for tool_key, amount in subscription_by_tool.items():
             ensure_tool(tool_key)
@@ -3060,7 +3054,7 @@ def aggregate_summary(
         month_parts, month_usage, month_usage_complete = _month_usage(
             connection, pricing, month_start, now, tool, machine
         )
-        account_events: tuple[dict, ...] = (*enriched, *enriched_unpriced)
+        account_events: tuple[dict, ...] = loaded_events
         if tool != "all":
             # Waste and the capacity cards describe the account. The plans and
             # accrual they compare against cover every tool, so their usage
@@ -3091,10 +3085,8 @@ def aggregate_summary(
             amount = Decimal(str(row["amount_usd"]))
             monthly = _monthly_equivalent(amount, row["cadence"])
             note = None
-            if row["cadence"] == "quarterly":
-                note = f"${float(amount):.2f} quarterly; ${float(monthly):.2f}/mo equivalent"
-            elif row["cadence"] == "annual":
-                note = f"${float(amount):.2f} annual; ${float(monthly):.2f}/mo equivalent"
+            if row["cadence"] in ("quarterly", "annual"):
+                note = f"${float(amount):.2f} {row['cadence']}; ${float(monthly):.2f}/mo equivalent"
             zero = amount <= 0
             if not plan_has_ended(row["plan_end"], local_now.date()):
                 subscription_rows.append(
@@ -3159,9 +3151,7 @@ def aggregate_summary(
         selected_today = None
         if tool != "all" and window.key == "1d":
             if window.start <= today_start:
-                today_events = [
-                    e for e in (*enriched, *enriched_unpriced) if e["when"] >= today_start
-                ]
+                today_events = [e for e in loaded_events if e["when"] >= today_start]
             else:
                 # Local midnight is outside the last 24 hours only in the final
                 # hour of a 25-hour day.
@@ -3171,7 +3161,7 @@ def aggregate_summary(
         day_coverage = _day_coverage(connection, timezone, now)
         heat_start, heat_end, heat_fallback = _heatmap_window(window, now, timezone)
         if heat_start == window.start and heat_end == window.end:
-            heat = _accumulate_heatmap((*enriched, *enriched_unpriced), zone)
+            heat = _accumulate_heatmap(loaded_events, zone)
         else:
             heat = _heatmap_cells(connection, pricing, heat_start, heat_end, tool, zone, machine)
         heatmap = [
@@ -3206,11 +3196,7 @@ def aggregate_summary(
         )
         models = []
         for stat in model_stats.values():
-            cache_pct = _cache_hit_pct(
-                stat["cached"], stat["fresh"], stat["writes"], complete=stat["telemetry"]
-            )
-            value = _money(stat["value"]) if stat["complete"] else None
-            exact = stat["exactEvents"] > 0 and stat["derivedEvents"] == 0
+            value, cache_pct, exact = _stat_figures(stat)
             public = {
                 "key": stat["key"],
                 "name": stat["name"],
@@ -3227,11 +3213,7 @@ def aggregate_summary(
         models.sort(key=lambda row: (row["value"] is None, -(row["value"] or 0), -row["tokens"]))
         tools = []
         for stat in tool_stats.values():
-            cache_pct = _cache_hit_pct(
-                stat["cached"], stat["fresh"], stat["writes"], complete=stat["telemetry"]
-            )
-            value = _money(stat["value"]) if stat["complete"] else None
-            exact = stat["exactEvents"] > 0 and stat["derivedEvents"] == 0
+            value, cache_pct, exact = _stat_figures(stat)
             tools.append(
                 {
                     "key": stat["key"],
@@ -3379,10 +3361,7 @@ def aggregate_summary(
             "capacityForecast": capacity_forecast,
             "activity": activity_payload,
             "waste": waste,
-            "cacheSavings": _cache_savings(
-                events=[*enriched, *enriched_unpriced],
-                pricing=pricing,
-            ),
+            "cacheSavings": _cache_savings(events=loaded_events, pricing=pricing),
             "projected": projected,
             "mix": _mix_payload(mix),
             "series": series,
@@ -3536,10 +3515,8 @@ def aggregate_entity(
         share_of_tokens = (
             parts.tokens / scope_parts.tokens * 100 if scope_parts.tokens else None
         )
-        all_entity_events = (*enriched, *enriched_unpriced)
-        entity_exact = bool(all_entity_events) and all(
-            event["spend"] is not None and _event_is_exact(event)
-            for event in all_entity_events
+        entity_exact = bool(all_enriched) and all(
+            event["spend"] is not None and _event_is_exact(event) for event in all_enriched
         )
         return {
             "window": _window_payload(window, len(buckets)),
