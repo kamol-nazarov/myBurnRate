@@ -234,7 +234,7 @@ def test_ingest_rows_aliases_and_progress_share_transaction_on_failure(monkeypat
             db.events, db.meta = before
             raise
     monkeypatch.setattr(common, "connect", transaction)
-    for name in ("initialize", "sync_model_prices", "resolve_pricing_gaps", "record_coverage_gap", "pricing_gap_snapshot"):
+    for name in ("initialize", "sync_model_prices", "resolve_pricing_gaps", "record_coverage_gap"):
         monkeypatch.setattr(common, name, Mock())
     monkeypatch.setattr(common, "promote_priced_unpriced_events", lambda *_, **__: 0)
     run = SimpleNamespace(events_written=0, finish=Mock())
