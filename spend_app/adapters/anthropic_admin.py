@@ -6,11 +6,14 @@ from pathlib import Path
 import httpx
 from spend_app import __version__
 
-from spend_app.adapters.common import CostRow, UsageRow, skipped_result, stable_id
+from spend_app.adapters.common import CostRow, UsageRow, stable_id
 from spend_app.adapters.report_pages import (
     bucket_results as _bucket_results,
     collect_and_persist_admin,
+    iter_buckets as _iter_buckets,
+    make_admin_client,
     nonneg_int as _nonneg_int,
+    parse_float as _parse_float,
 )
 from spend_app.organization import clean_context_window, clean_request_count, organization_scope
 from spend_app.pricing import PricingEngine
@@ -27,19 +30,13 @@ def _time(value: str) -> datetime:
 def _cents_to_usd(value: object) -> float | None:
     # Official Cost API amount is a decimal string in lowest units (cents),
     # including fractional cents such as "123.78912".
-    if isinstance(value, bool) or value is None or value == "":
-        return None
-    try:
-        return float(value) / 100
-    except (TypeError, ValueError):
-        return None
+    cents = _parse_float(value)
+    return None if cents is None else cents / 100
 
 
 def parse_usage(payload: dict) -> list[UsageRow]:
     rows: list[UsageRow] = []
-    for bucket in payload.get("data", []):
-        if not isinstance(bucket, dict):
-            continue
+    for bucket in _iter_buckets(payload):
         occurred_at = _time(bucket["starting_at"])
         for result in _bucket_results(bucket):
             model = result.get("model")
@@ -87,9 +84,7 @@ def parse_usage(payload: dict) -> list[UsageRow]:
 
 def parse_costs(payload: dict) -> list[CostRow]:
     rows: list[CostRow] = []
-    for bucket in payload.get("data", []):
-        if not isinstance(bucket, dict):
-            continue
+    for bucket in _iter_buckets(payload):
         start = _time(bucket["starting_at"])
         end = _time(bucket["ending_at"])
         for result in _bucket_results(bucket):
@@ -129,15 +124,12 @@ def fetch_pages(client: httpx.Client, *, path: str, params: dict) -> list[dict]:
 
 
 def make_client(admin_key: str) -> httpx.Client:
-    return httpx.Client(
-        headers={
+    return make_admin_client(
+        {
             "x-api-key": admin_key,
             "anthropic-version": "2023-06-01",
             "User-Agent": f"BURNRATE/{__version__}",
-        },
-        timeout=30,
-        trust_env=False,
-        follow_redirects=False,
+        }
     )
 
 
@@ -164,18 +156,12 @@ def ingest(
     client: httpx.Client | None = None,
     credential_ref: str | None = None,
 ) -> dict:
-    if not admin_key:
-        return skipped_result(
-            database_path=database_path,
-            source=SOURCE,
-            reason="ANTHROPIC_ADMIN_KEY is not configured",
-        )
-    usage_rows: list[UsageRow] = []
-    cost_rows: list[CostRow] = []
-
-    def collect(http_client: httpx.Client) -> None:
+    def run_collect(active: httpx.Client):
+        scope = _fetch_organization_scope(active)
+        usage_rows: list[UsageRow] = []
+        cost_rows: list[CostRow] = []
         for payload in fetch_pages(
-            http_client,
+            active,
             path="/v1/organizations/usage_report/messages",
             params={
                 "starting_at": start.isoformat().replace("+00:00", "Z"),
@@ -186,24 +172,22 @@ def ingest(
             },
         ):
             usage_rows.extend(parse_usage(payload))
-        if end.replace(hour=0, minute=0, second=0, microsecond=0) <= start.replace(hour=0, minute=0, second=0, microsecond=0):
-            return
+        start_day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_day = end.replace(hour=0, minute=0, second=0, microsecond=0)
+        if end_day <= start_day:
+            return usage_rows, cost_rows, scope
         for payload in fetch_pages(
-            http_client,
+            active,
             path="/v1/organizations/cost_report",
             params={
-                "starting_at": start.replace(hour=0, minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z"),
-                "ending_at": end.replace(hour=0, minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z"),
+                "starting_at": start_day.isoformat().replace("+00:00", "Z"),
+                "ending_at": end_day.isoformat().replace("+00:00", "Z"),
                 "bucket_width": "1d",
                 "group_by[]": ["workspace_id", "description"],
                 "limit": 31,
             },
         ):
             cost_rows.extend(parse_costs(payload))
-
-    def run_collect(active: httpx.Client):
-        scope = _fetch_organization_scope(active)
-        collect(active)
         return usage_rows, cost_rows, scope
 
     return collect_and_persist_admin(
