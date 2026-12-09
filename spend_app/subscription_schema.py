@@ -8,7 +8,28 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
+class _NeedsCreation(Exception):
+    """The database is not current: the schema work must be done under the first-create lock."""
+
+
 def upgrade_database(path: Path, initialize_base):
+    """Bring the database to the current schema, creating it if need be.
+
+    A current database is recognised without any lock. Anything else is done by one thread at a
+    time (see ``db_lock.first_create``), after looking at the file again: the thread that waited
+    usually finds it finished.
+    """
+    from spend_app import db_lock
+
+    path = Path(path)
+    try:
+        return _upgrade(path, initialize_base, may_create=False)
+    except _NeedsCreation:
+        with db_lock.first_create(path):
+            return _upgrade(path, initialize_base, may_create=True)
+
+
+def _upgrade(path: Path, initialize_base, *, may_create: bool):
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
@@ -196,6 +217,8 @@ def upgrade_database(path: Path, initialize_base):
                     if not pending_ready:
                         ensure_sweep_tracking(connection)
             return
+        if not may_create:
+            raise _NeedsCreation
         if existing:
             target = (
                 path.parent
@@ -221,6 +244,8 @@ def upgrade_database(path: Path, initialize_base):
             raise RuntimeError(
                 "Existing database schema could not be identified; backup created and upgrade stopped safely"
             )
+    if not may_create:
+        raise _NeedsCreation
     if version < 9:
         initialize_base(path)
     with connect(path) as connection:

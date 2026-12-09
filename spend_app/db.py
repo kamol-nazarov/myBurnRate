@@ -10,14 +10,14 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from spend_app import connection_paths
+from spend_app import connection_paths, db_lock
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -772,6 +772,8 @@ def remove_database_backups(
             continue
         if _is_symlink_or_surrogate(entry):
             continue
+        if name.endswith(db_lock.OWN_SIDECAR_SUFFIXES):
+            continue  # the start-up lock of a copy opened in place: left alone, and not a copy
         if not _remove_backup_entry(entry):
             failed.append(name)
         elif not name.endswith(_SQLITE_SIDECAR_SUFFIXES):
@@ -801,8 +803,8 @@ def prune_automatic_backups(backups_dir: Path, *, keep: int | None = None) -> in
     for entry in entries:
         if not entry.name.startswith(_AUTOMATIC_BACKUP_PREFIXES):
             continue
-        if entry.name.endswith(("-wal", "-shm")):
-            continue
+        if entry.name.endswith(("-wal", "-shm")) or entry.name.endswith(db_lock.OWN_SIDECAR_SUFFIXES):
+            continue  # a database kept here may have SQLite's sidecars and BURNRATE's lock: not entries
         try:
             if _is_symlink_or_surrogate(entry):
                 continue
@@ -1161,7 +1163,8 @@ def recover_corrupt_database(
     from spend_app.local_access import protect_file
 
     result: dict | None = None
-    with _recovery_lock(db_path):
+    # The OS lock first, then the in-process leaf lock: nothing is waited for while holding the leaf.
+    with db_lock.exclusive(db_path), _recovery_lock(db_path):
         if _is_symlink_or_surrogate(db_path):
             raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
         if not db_path.exists():
@@ -2890,37 +2893,41 @@ def initialize(path: Path) -> None:
         with _RECOVERY_CHECKED_LOCK:
             already_checked = resolved in _RECOVERY_CHECKED
 
-    recovery: dict | None = None
-    if not already_checked:
-        # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
-        # around the corruption probe + filesystem swap/fresh-seed and releases
-        # it before clearing caches or running _initialize_steps().
-        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+    # The first initialize of a process holds the file's start-up lock from the corruption probe to
+    # the end of the schema work (see spend_app.db_lock): another process then sees the file only
+    # once this one is done with it.
+    with nullcontext() if (is_memory or already_checked) else db_lock.exclusive(db_path):
+        recovery: dict | None = None
+        if not already_checked:
+            # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
+            # around the corruption probe + filesystem swap/fresh-seed and releases
+            # it before clearing caches or running _initialize_steps().
+            recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
 
-    try:
-        _initialize_steps(path)
-    except sqlite3.DatabaseError as exc:
+        try:
+            _initialize_steps(path)
+        except sqlite3.DatabaseError as exc:
+            if resolved is not None:
+                with _RECOVERY_CHECKED_LOCK:
+                    _RECOVERY_CHECKED.discard(resolved)
+            if not _is_sqlite_corruption_error(exc):
+                raise
+            recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+            _initialize_steps(path)
+
+        if recovery is not None:
+            receipt = {**recovery, "at": utc_now()}
+            with connect(db_path) as connection:
+                # The restored file's sweep state is for the rows it held, not these.
+                connection.execute("DELETE FROM app_meta WHERE key LIKE 'sweep.%.v1'")
+                connection.execute(
+                    "INSERT INTO app_meta(key, value) VALUES('db_recovery.last', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps(receipt, sort_keys=True),),
+                )
         if resolved is not None:
             with _RECOVERY_CHECKED_LOCK:
-                _RECOVERY_CHECKED.discard(resolved)
-        if not _is_sqlite_corruption_error(exc):
-            raise
-        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
-        _initialize_steps(path)
-
-    if recovery is not None:
-        receipt = {**recovery, "at": utc_now()}
-        with connect(db_path) as connection:
-            # The restored file's sweep state is for the rows it held, not these.
-            connection.execute("DELETE FROM app_meta WHERE key LIKE 'sweep.%.v1'")
-            connection.execute(
-                "INSERT INTO app_meta(key, value) VALUES('db_recovery.last', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (json.dumps(receipt, sort_keys=True),),
-            )
-    if resolved is not None:
-        with _RECOVERY_CHECKED_LOCK:
-            _RECOVERY_CHECKED.add(resolved)
+                _RECOVERY_CHECKED.add(resolved)
 
 
 def _same_content(existing: sqlite3.Row | None, values: dict) -> bool:
