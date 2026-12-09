@@ -26,9 +26,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SUFFIX = ".init.lock"
-# The files BURNRATE keeps beside a database that are not part of it (the lock, and the marker of a
-# restore in progress); anything that lists or removes a database's files has to know them.
-OWN_SIDECAR_SUFFIXES = (SUFFIX, ".restoring", ".restoring.tmp")
+# The file BURNRATE keeps beside a database that is not part of it; anything that lists or removes a
+# database's files has to know it (see ``unlink_if_free``).
+OWN_SIDECAR_SUFFIXES = (SUFFIX,)
 TIMEOUT_SECONDS = 600.0
 FIRST_CREATE_SECONDS = 30.0
 
@@ -49,7 +49,11 @@ def _key(db_path: Path) -> str:
     return os.path.normcase(str(Path(db_path).resolve()))
 
 
-_CONTENTION = {errno.EACCES, errno.EAGAIN, errno.EDEADLK, 36, 33}  # 36: EDEADLOCK, 33: ERROR_LOCK_VIOLATION
+# EACCES / EDEADLK(36): what the C runtime's byte-range locking reports for "another process holds it".
+# A Win32 error code, when the exception carries one, is exact: only ERROR_LOCK_VIOLATION is contention
+# (ERROR_ACCESS_DENIED, 5, is a permission problem and must surface at once).
+_CRT_CONTENTION = {errno.EACCES, errno.EDEADLK, 36}
+_WIN32_LOCK_VIOLATION = 33
 
 
 def _try_lock(handle) -> bool:
@@ -67,7 +71,12 @@ def _try_lock(handle) -> bool:
     except BlockingIOError:
         return False
     except OSError as exc:
-        if exc.errno in _CONTENTION or getattr(exc, "winerror", None) in _CONTENTION:
+        winerror = getattr(exc, "winerror", None)
+        if winerror is not None:
+            contended = winerror == _WIN32_LOCK_VIOLATION
+        else:
+            contended = exc.errno in _CRT_CONTENTION or exc.errno == errno.EAGAIN
+        if contended:
             return False
         raise OSError(exc.errno, f"cannot take the start-up lock {handle.name}: {exc.strerror or exc}") from exc
     return True
@@ -86,13 +95,6 @@ def _unlock(handle) -> None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     except OSError:
         pass
-
-
-def held(db_path: Path) -> bool:
-    """True when this process holds the database's start-up lock (some thread of it is inside ``exclusive``)."""
-    with _GUARD:
-        state = _STATES.get(_key(Path(db_path)))
-    return state is not None and state.depth > 0
 
 
 @contextmanager
@@ -175,3 +177,20 @@ def first_create(db_path: Path, *, timeout: float = FIRST_CREATE_SECONDS):
         yield
     finally:
         lock.release()
+
+
+def unlink_if_free(lock_file: Path) -> bool:
+    """Remove a ``<db>.init.lock`` only if no process holds or waits for it (a file unlinked under a
+    holder splits the next lock onto a different file). True when it is gone."""
+    lock_file = Path(lock_file)
+    name = lock_file.name
+    if not name.endswith(SUFFIX):
+        return False
+    database = lock_file.with_name(name[: -len(SUFFIX)])
+    try:
+        with exclusive(database, timeout=0):
+            pass
+        lock_file.unlink(missing_ok=True)
+    except (TimeoutError, OSError):
+        return False
+    return True

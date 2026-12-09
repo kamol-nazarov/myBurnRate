@@ -354,9 +354,8 @@ def _cmd_serve(host: str, port: int) -> int:
 
 
 def database_files(db_path: Path) -> tuple[Path, ...]:
-    """The database and every file BURNRATE keeps beside it: SQLite's sidecars, its start-up lock and
-    the marker of a restore in progress. The lock may be held by a process that is still running; the
-    caller removes what the operating system lets it and leaves the rest."""
+    """The database and every file BURNRATE keeps beside it: SQLite's sidecars and its start-up lock.
+    The lock is removed only while no process holds it (``db_lock.unlink_if_free``)."""
     from spend_app.db_lock import OWN_SIDECAR_SUFFIXES
 
     return (
@@ -632,6 +631,7 @@ def _main() -> int:
         import shutil
         import tempfile
         from spend_app.connection_secrets import wipe_all_credentials
+        from spend_app.db_lock import OWN_SIDECAR_SUFFIXES, unlink_if_free
 
         if not args.yes or (not args.credentials and not args.data):
             print(
@@ -652,7 +652,11 @@ def _main() -> int:
                 data_dir / "native-window.json",
             ):
                 try:
-                    if target_file.exists() and not target_file.is_symlink():
+                    if target_file.name.endswith(OWN_SIDECAR_SUFFIXES):
+                        # The start-up lock goes only while no process holds it.
+                        if target_file.exists() and unlink_if_free(target_file):
+                            removed_paths.append(target_file.name)
+                    elif target_file.exists() and not target_file.is_symlink():
                         target_file.unlink()
                         removed_paths.append(target_file.name)
                 except OSError:

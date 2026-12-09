@@ -7,10 +7,12 @@ a process finding the file another had just created before its schema existed (s
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import textwrap
 import time
 from contextlib import closing
@@ -255,3 +257,143 @@ def test_the_lock_is_shared_by_the_threads_of_one_process(tmp_path):
         cwd=str(REPO), env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True, timeout=60,
     )
     assert holder_free.stdout.strip() == "ok", holder_free.stderr
+
+
+# ----------------------------------------------------- first creation across the threads of a process
+
+
+def test_two_threads_creating_one_database_both_succeed(tmp_path):
+    path = tmp_path / "spend.db"
+    first_in_create, release = threading.Event(), threading.Event()
+    real_base = db._initialize_base
+    errors: list[BaseException] = []
+
+    def slow_base(p):
+        if not first_in_create.is_set():
+            first_in_create.set()
+            with db.connect(p) as connection:  # the file exists with no schema
+                connection.execute("PRAGMA user_version")
+            release.wait(30)
+        return real_base(p)
+
+    def run():
+        try:
+            db.initialize(path)
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    db._initialize_base = slow_base
+    try:
+        a = threading.Thread(target=run)
+        a.start()
+        assert first_in_create.wait(30)
+        b = threading.Thread(target=run)
+        b.start()
+        time.sleep(1.5)  # b is up against the half-created file
+        release.set()
+        a.join(60)
+        b.join(60)
+    finally:
+        db._initialize_base = real_base
+    assert errors == []
+    _assert_whole(path)
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT 1 FROM app_meta WHERE key='schema_version'").fetchone()
+
+
+# ------------------------------------------------------ the lock file: hygiene and errors
+
+
+def test_the_lock_sidecar_is_not_a_backup_and_not_counted_as_one(tmp_path):
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    names = [f"auto-verified-20260101T00000{i}Z-aaaa.db" for i in range(3)]
+    for name in names:
+        (backups / name).write_bytes(b"x")
+    (backups / f"{names[0]}.init.lock").write_bytes(b"\0")
+    assert db.prune_automatic_backups(backups, keep=3) == 0
+    assert sorted(p.name for p in backups.glob("*.db")) == sorted(names)
+    removed, failed = db.remove_database_backups(backups)
+    assert (removed, failed) == (3, [])  # three copies; the lock is neither counted nor a failure
+    assert not (backups / f"{names[0]}.init.lock").exists()  # nobody held it
+
+
+def test_a_lock_file_is_removed_only_while_no_process_holds_it(tmp_path):
+    path = tmp_path / "spend.db"
+    holder = _holder(path)
+    lock_file = Path(f"{path}{db_lock.SUFFIX}")
+    try:
+        assert lock_file.exists()
+        assert db_lock.unlink_if_free(lock_file) is False
+        assert lock_file.exists()
+    finally:
+        holder.kill()
+        holder.wait()
+    assert db_lock.unlink_if_free(lock_file) is True
+    assert not lock_file.exists()
+
+
+def test_wipe_data_and_the_uninstaller_know_the_lock_sidecar():
+    from spend_app import cli
+
+    names = {file.name for file in cli.database_files(Path("data") / "spend.db")}
+    assert {"spend.db", "spend.db-wal", "spend.db-shm", "spend.db.init.lock"} <= names
+    installer = (REPO / "packaging" / "burnrate-native.nsi").read_text(encoding="utf-8")
+    assert "spend.db.init.lock" in installer
+
+
+def test_an_unwritable_lock_file_is_its_own_clear_error_not_a_timeout(tmp_path, monkeypatch):
+    real_open = open
+
+    def refusing(file, *args, **kwargs):
+        if str(file).endswith(db_lock.SUFFIX):
+            raise PermissionError(errno.EACCES, "denied")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refusing)
+    started = time.monotonic()
+    with pytest.raises(OSError, match="start-up lock"):
+        with db_lock.exclusive(tmp_path / "spend.db"):
+            pass
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the byte-range lock call under test is msvcrt's")
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.EIO, "input/output error"),
+        OSError(errno.EACCES, "Access is denied", None, 5),  # ERROR_ACCESS_DENIED: a permission problem
+    ],
+    ids=["EIO", "winerror-5"],
+)
+def test_a_lock_failure_that_is_not_contention_surfaces_at_once(tmp_path, monkeypatch, error):
+    import msvcrt
+
+    calls = []
+
+    def broken(*_args):
+        calls.append(1)
+        raise error
+
+    monkeypatch.setattr(msvcrt, "locking", broken)
+    started = time.monotonic()
+    with pytest.raises(OSError, match="start-up lock"):
+        with db_lock.exclusive(tmp_path / "other.db", timeout=30):
+            pass
+    assert time.monotonic() - started < 5 and len(calls) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the byte-range lock call under test is msvcrt's")
+def test_real_contention_is_still_waited_for(tmp_path):
+    path = tmp_path / "spend.db"
+    holder = _holder(path)
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            with db_lock.exclusive(path, timeout=0.4):
+                pass
+        assert time.monotonic() - started >= 0.3
+    finally:
+        holder.kill()
+        holder.wait()

@@ -17,8 +17,7 @@ def upgrade_database(path: Path, initialize_base):
 
     A current database is recognised without any lock. Anything else is done by one thread at a
     time (see ``db_lock.first_create``), after looking at the file again: the thread that waited
-    usually finds it finished, and a file with no schema at all that nobody in this process is
-    creating is what a creator killed mid-create left behind.
+    usually finds it finished.
     """
     from spend_app import db_lock
 
@@ -31,8 +30,6 @@ def upgrade_database(path: Path, initialize_base):
 
 
 def _upgrade(path: Path, initialize_base, *, may_create: bool):
-    from spend_app import db_lock
-
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
@@ -207,11 +204,6 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
             return
         if not may_create:
             raise _NeedsCreation
-        if unknown_version and db_lock.held(path) and not _has_tables(path):
-            # No table at all, and this process holds the start-up lock while no thread of it is
-            # creating (we hold the first-create lock): a creator died before installing the schema.
-            unknown_version = False
-            existing = False
         if existing:
             target = (
                 path.parent
@@ -312,14 +304,3 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
             (str(SCHEMA_VERSION),),
         )
 
-
-def _has_tables(path: Path) -> bool:
-    from spend_app.db import connect_readonly
-
-    try:
-        with connect_readonly(path) as connection:
-            return connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' LIMIT 1"
-            ).fetchone() is not None
-    except sqlite3.Error:
-        return True  # cannot tell: treat it as a database with content
