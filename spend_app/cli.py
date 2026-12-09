@@ -38,7 +38,6 @@ BACKFILL_SOURCES = (
 DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 17331
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]", "*"})
 _RUNTIME_IMPORTS = (
     "fastapi",
     "uvicorn",
@@ -75,8 +74,47 @@ def _local_path(source: str, session_glob: str | None, settings: Settings) -> st
     return session_glob if session_glob else default_source_path(source, settings)
 
 
-def require_loopback_host(host: str) -> str:
-    return validate_bind_host(host, central=False)
+def _backfill_direct(args, settings: Settings) -> dict | None:
+    """Run the collector that ``backfill --source`` names; None for an unknown source.
+
+    A local source reads a folder or glob. An admin source reads its API key and
+    the ``--start``/``--end`` window. The ingest names are read when this runs,
+    not kept in a module-level table, so a test can still replace
+    ``cli.ingest_<name>``.
+    """
+    local = {
+        "codex-local": (ingest_codex_local, "session_glob"),
+        "claude-local": (ingest_claude_local, "session_glob"),
+        "traycer-local": (ingest_traycer_local, "database_glob"),
+        "opencode-local": (ingest_opencode_local, "source_database"),
+    }.get(args.source)
+    if local is not None:
+        ingest, keyword = local
+        pricing = PricingEngine.load(settings.pricing_path)
+        location = _local_path(args.source, args.session_glob, settings)
+        if keyword == "source_database":
+            location = Path(location)
+        return ingest(
+            database_path=settings.database_path,
+            pricing=pricing,
+            **{keyword: location},
+        )
+    admin = {
+        "openai-admin": (ingest_openai_admin, "openai_admin_key"),
+        "anthropic-admin": (ingest_anthropic_admin, "anthropic_admin_key"),
+    }.get(args.source)
+    if admin is None:
+        return None
+    ingest, key_attribute = admin
+    end = _parse_utc(args.end, datetime.now(UTC))
+    start = _parse_utc(args.start, end - timedelta(hours=2))
+    return ingest(
+        database_path=settings.database_path,
+        pricing=PricingEngine.load(settings.pricing_path),
+        admin_key=getattr(settings, key_attribute),
+        start=start,
+        end=end,
+    )
 
 
 def _display_path(path: Path) -> str:
@@ -522,62 +560,10 @@ def _main() -> int:
                 result = execute(settings, PricingEngine.load(settings.pricing_path), spec, spec.ingest, {"start": start, "end": end})
                 print(json.dumps(result, indent=2))
                 return 2 if result["status"] == "failed" else 0
-    if args.command == "backfill" and args.source == "openai-admin":
-        end = _parse_utc(args.end, datetime.now(UTC))
-        start = _parse_utc(args.start, end - timedelta(hours=2))
-        result = ingest_openai_admin(
-            database_path=settings.database_path,
-            pricing=PricingEngine.load(settings.pricing_path),
-            admin_key=settings.openai_admin_key,
-            start=start,
-            end=end,
-        )
-        print(json.dumps(result, indent=2))
-        return 2 if result["status"] == "failed" else 0
-    if args.command == "backfill" and args.source == "codex-local":
-        result = ingest_codex_local(
-            database_path=settings.database_path,
-            pricing=PricingEngine.load(settings.pricing_path),
-            session_glob=_local_path(args.source, args.session_glob, settings),
-        )
-        print(json.dumps(result, indent=2))
-        return 2 if result["status"] == "failed" else 0
-    if args.command == "backfill" and args.source == "anthropic-admin":
-        end = _parse_utc(args.end, datetime.now(UTC))
-        start = _parse_utc(args.start, end - timedelta(hours=2))
-        result = ingest_anthropic_admin(
-            database_path=settings.database_path,
-            pricing=PricingEngine.load(settings.pricing_path),
-            admin_key=settings.anthropic_admin_key,
-            start=start,
-            end=end,
-        )
-        print(json.dumps(result, indent=2))
-        return 2 if result["status"] == "failed" else 0
-    if args.command == "backfill" and args.source == "claude-local":
-        result = ingest_claude_local(
-            database_path=settings.database_path,
-            pricing=PricingEngine.load(settings.pricing_path),
-            session_glob=_local_path(args.source, args.session_glob, settings),
-        )
-        print(json.dumps(result, indent=2))
-        return 2 if result["status"] == "failed" else 0
-    if args.command == "backfill" and args.source == "traycer-local":
-        result = ingest_traycer_local(
-            database_path=settings.database_path,
-            pricing=PricingEngine.load(settings.pricing_path),
-            database_glob=_local_path(args.source, args.session_glob, settings),
-        )
-        print(json.dumps(result, indent=2))
-        return 2 if result["status"] == "failed" else 0
-    if args.command == "backfill" and args.source == "opencode-local":
-        result = ingest_opencode_local(
-            database_path=settings.database_path,
-            pricing=PricingEngine.load(settings.pricing_path),
-            source_database=Path(_local_path(args.source, args.session_glob, settings)),
-        )
-        print(json.dumps(result, indent=2))
-        return 2 if result["status"] == "failed" else 0
+        result = _backfill_direct(args, settings)
+        if result is not None:
+            print(json.dumps(result, indent=2))
+            return 2 if result["status"] == "failed" else 0
     if args.command == "subscription":
         initialize(settings.database_path)
         with connect(settings.database_path) as connection:

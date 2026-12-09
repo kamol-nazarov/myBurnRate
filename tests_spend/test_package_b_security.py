@@ -424,21 +424,21 @@ def test_l5_user_facing_error_passes_message_through(
     settings, client = _make_local_client(tmp_path, monkeypatch)
     headers = {**LOCAL_UI, **_local_bearer(settings)}
     with client:
-        bad_threshold = client.post(
-            "/api/capacity/forecast-preferences",
+        missing_id = client.post(
+            "/api/capacity/forecast-alerts/dismiss",
             headers=headers,
-            json={"threshold": 0},
+            json={},
         )
-        assert bad_threshold.status_code == 400
-        assert bad_threshold.json() == {"error": "Threshold must be from 1 to 99"}
+        assert missing_id.status_code == 400
+        assert missing_id.json() == {"error": "Missing alert id"}
 
-        bad_clock = client.post(
-            "/api/capacity/forecast-preferences",
+        not_an_object = client.post(
+            "/api/capacity/forecast-alerts/dismiss",
             headers=headers,
-            json={"quietStart": "99:99"},
+            json=[1, 2],
         )
-        assert bad_clock.status_code == 400
-        assert bad_clock.json() == {"error": "Quiet hours use HH:MM"}
+        assert not_an_object.status_code == 400
+        assert not_an_object.json() == {"error": "Expected a JSON object"}
 
         unknown_alert = client.post(
             "/api/capacity/forecast-alerts/dismiss",
@@ -455,11 +455,16 @@ def test_l5_internal_value_error_logged_and_masked(
     settings, client = _make_local_client(tmp_path, monkeypatch)
     headers = {**LOCAL_UI, **_local_bearer(settings)}
     with client:
+        # The dismiss route parses nothing, so an internal error is raised from its handler.
+        def _parse_error(*_args, **_kwargs):
+            raise ValueError("invalid literal for int() with base 10: 'abc'")
+
+        monkeypatch.setattr("spend_app.capacity_forecast.dismiss_alert", _parse_error)
         with caplog.at_level(logging.ERROR, logger="burnrate.api"):
             non_numeric = client.post(
-                "/api/capacity/forecast-preferences",
+                "/api/capacity/forecast-alerts/dismiss",
                 headers=headers,
-                json={"threshold": "abc"},
+                json={"id": "any-alert"},
             )
         assert non_numeric.status_code == 400
         assert non_numeric.json() == {"error": "invalid_request"}
@@ -474,12 +479,12 @@ def test_l5_internal_value_error_logged_and_masked(
         def _boom(*_args, **_kwargs):
             raise ValueError("secret internal path C:/private/keys.db")
 
-        monkeypatch.setattr("spend_app.capacity_forecast.save_preferences", _boom)
+        monkeypatch.setattr("spend_app.capacity_forecast.dismiss_alert", _boom)
         with caplog.at_level(logging.ERROR, logger="burnrate.api"):
             internal_err = client.post(
-                "/api/capacity/forecast-preferences",
+                "/api/capacity/forecast-alerts/dismiss",
                 headers=headers,
-                json={"threshold": 80},
+                json={"id": "any-alert"},
             )
         assert internal_err.status_code == 400
         assert internal_err.json() == {"error": "invalid_request"}

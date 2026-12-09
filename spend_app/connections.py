@@ -1617,12 +1617,3 @@ def execute(settings, pricing, spec, ingest, window=None, profile="default"):
             with lock_for(settings.database_path):
                 service.completion(spec.key, binding["revision"], result, profile=profile)
         return result
-
-
-def serialize_collection(function):
-    from functools import wraps
-    @wraps(function)
-    def wrapped(database_path, *args, **kwargs):
-        with lock_for(database_path):
-            return function(database_path, *args, **kwargs)
-    return wrapped

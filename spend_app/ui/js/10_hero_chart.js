@@ -11,14 +11,14 @@ function animateHeroNumber(targetVal, hasEvents, unavailable) {
      non-animated branch of paintHeroText prints, and do not count toward zero. */
   if (hasEvents && (targetVal === null || targetVal === undefined)) {
     state.displayedUsd = 0;
-    el.textContent = fmtMoney(targetVal, true, true);
+    el.textContent = fmtMoney(targetVal);
     return;
   }
   const end = hasEvents && Number.isFinite(Number(targetVal)) ? Math.max(0, Number(targetVal)) : 0;
   const start = Number.isFinite(state.displayedUsd) ? state.displayedUsd : end;
   if (prefersReducedMotion() || Math.abs(end - start) < 0.01) {
     state.displayedUsd = end;
-    el.textContent = fmtMoney(end, true, true);
+    el.textContent = fmtMoney(end);
     return;
   }
   const t0 = performance.now();
@@ -28,12 +28,12 @@ function animateHeroNumber(targetVal, hasEvents, unavailable) {
     const eased = 1 - Math.pow(1 - p, 3);
     const cur = start + (end - start) * eased;
     state.displayedUsd = cur;
-    el.textContent = fmtMoney(cur, true, true);
+    el.textContent = fmtMoney(cur);
     if (p < 1) {
       heroAnimId = requestAnimationFrame(step);
     } else {
       state.displayedUsd = end;
-      el.textContent = fmtMoney(end, true, true);
+      el.textContent = fmtMoney(end);
     }
   }
   heroAnimId = requestAnimationFrame(step);
@@ -91,8 +91,8 @@ function isMoreWindowActive() {
   );
 }
 
-function h9ScopeKey(tool = state.tool) {
-  return JSON.stringify([state.analyticsWindow, state.machine, tool || "all"]);
+function h9ScopeKey() {
+  return JSON.stringify([state.analyticsWindow, state.machine, state.tool || "all"]);
 }
 
 /* The summary behind the headline while a tool or a More range is selected.
@@ -296,11 +296,11 @@ function scrubTo(idx) {
   document.querySelectorAll("#chartSvg .ch-bar").forEach((b, i) => b.classList.toggle("on", i === idx));
   const pt = best[2];
   cancelAnimationFrame(heroAnimId);
-  const value = fmtMoney(pt.cumulativeUsd, true, true);
+  const value = fmtMoney(pt.cumulativeUsd);
   const partial = pt.cumulativeUsd != null && pt.cumulativeUsdComplete === false;
   document.getElementById("heroValue").textContent = partial ? "≈" + value : value;
   document.getElementById("heroTokens").textContent = `${fmtTokens(pt.cumulativeTokens)} tokens`;
-  const added = pt.bucketUsd === null || pt.bucketUsd === undefined ? "" : ` (+${fmtMoney(Math.max(0, Number(pt.bucketUsd)), true, true)})`;
+  const added = pt.bucketUsd === null || pt.bucketUsd === undefined ? "" : ` (+${fmtMoney(Math.max(0, Number(pt.bucketUsd)))})`;
   document.getElementById("heroTokensContext").textContent = `through ${pt.label}${added}`;
   return true;
 }
@@ -390,7 +390,7 @@ function getNormalizedProviders(data) {
     organization: !!t.organization,
     remaining: {
       kind: "usage_only",
-      headline: fmtMoney(t.valueUsd, t.complete !== false, true),
+      headline: fmtMoney(t.valueUsd),
       sub: "API value",
       barPct: 100,
       tone: "muted",
@@ -438,7 +438,7 @@ function paintHeroText(data, animate = true) {
     document.getElementById("heroValue").textContent = unavailable
       ? "Unavailable"
       : hasEvents
-        ? fmtMoney(total.valueUsd, total.complete !== false, true)
+        ? fmtMoney(total.valueUsd)
         : "$0.00";
   }
   document.getElementById("subtotalPill").style.display = (!unavailable && hasEvents && total.complete === false) ? "" : "none";

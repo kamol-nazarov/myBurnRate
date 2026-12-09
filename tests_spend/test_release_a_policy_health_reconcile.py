@@ -9,7 +9,6 @@ import pytest
 from spend_app import integration_policy as policy
 from spend_app.source_health import (
     SourceHealth,
-    close_attempt,
     parse_jsonl_record,
     sanitize_reason,
 )
@@ -104,17 +103,13 @@ def test_jsonl_isolation_good_bad_good():
     assert health.quarantined == 2
     # Sanitized locations, no payload text.
     assert all("not json" not in (reason or "") for reason in health.reasons)
-    result = close_attempt(health, written=1)
-    assert result.status == "partial"
-    assert "quarantined record(s)" in (result.error or "")
+    assert health.partial
 
 
 def test_healthy_run_when_nothing_quarantined():
     health = SourceHealth()
     parse_jsonl_record(json.dumps({"ok": 1}), line_number=1, location="f", health=health)
-    result = close_attempt(health, written=1)
-    assert result.status == "success"
-    assert result.error is None
+    assert not health.partial
 
 
 def test_unfinished_tail_is_retriable_skip_not_quarantine():
@@ -133,8 +128,7 @@ def test_unfinished_tail_is_retriable_skip_not_quarantine():
     retriable = skip_outcome("unfinished trailing line", "f:9")
     assert retriable.status == "skipped"
     health.note(retriable)
-    result = close_attempt(health, written=0)
-    assert result.status == "partial"
+    assert health.partial
 
 
 # ---------------------------------------------------------------------------

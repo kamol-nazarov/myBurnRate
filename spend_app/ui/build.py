@@ -230,12 +230,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override target HTML output path (defaults to spend_app/wealthfront_ui.html).",
     )
-    parser.add_argument(
-        "--ui-dir",
-        type=Path,
-        default=None,
-        help="Override partials root directory (defaults to spend_app/ui).",
-    )
     return parser
 
 
@@ -244,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     target = args.target if args.target is not None else DEFAULT_TARGET
     try:
         if args.check:
-            if check_wealthfront_ui(target=target, ui_dir=args.ui_dir):
+            if check_wealthfront_ui(target=target):
                 print(f"OK: {target} is up to date.")
                 return 0
             print(
@@ -254,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        updated = write_wealthfront_ui(target=target, ui_dir=args.ui_dir)
+        updated = write_wealthfront_ui(target=target)
         status = "Updated" if updated else "Up to date"
         print(f"{status}: {target}")
         return 0

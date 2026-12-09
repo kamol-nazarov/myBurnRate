@@ -204,7 +204,7 @@ function h9SyncHeroFromFilter(redrawChart = true) {
         rateEl.textContent = "$0.00";
       } else if (val != null && spanHours != null) {
         const perVal = hourly ? (val / spanHours) : (val / spanHours) * 24;
-        rateEl.textContent = fmtMoney(perVal, true, true) + (totals?.trackedValue == null ? "+" : "");
+        rateEl.textContent = fmtMoney(perVal) + (totals?.trackedValue == null ? "+" : "");
       } else {
         rateEl.textContent = "—";
       }
@@ -1104,7 +1104,7 @@ async function openH9Detail(kind, key, opts = {}) {
   closeScopePopover(false);
   closeH9RangePopover(false);
   if (!opts.preserveFocus) {
-    if (state.diagnosticsOpen && typeof closeDiagnostics === "function") closeDiagnostics(false);
+    if (state.diagnosticsOpen) closeDiagnostics(false);
   }
   const scrollEl = document.getElementById("scrollBody");
   if (state.h9View !== "detail" && scrollEl) {

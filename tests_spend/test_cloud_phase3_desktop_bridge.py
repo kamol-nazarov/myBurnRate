@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from spend_app.cloud.app import create_cloud_app
 from spend_app.cloud.auth_store import CloudAuthStore
-from spend_app.cloud.email_sender import MemoryEmailSender
+from tests_spend.memory_email_sender import MemoryEmailSender
 from spend_app.cloud.tenant import TenantManager
 from spend_app.config import ROOT, Settings
 from spend_app.db import connect, initialize

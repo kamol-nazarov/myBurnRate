@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import sys
 
+from spend_app.wealthfront import bind_user32_prototypes
+
 CLIENT = 1
 CAPTION = 2
 LEFT, RIGHT, TOP, TOPLEFT, TOPRIGHT, BOTTOM, BOTTOMLEFT, BOTTOMRIGHT = range(10, 18)
@@ -79,40 +81,20 @@ class NativeFrame:
             [w.HWND, c.c_int, pointer],
             pointer,
         )
-        api.GetParent.argtypes, api.GetParent.restype = [w.HWND], w.HWND
-        api.CallWindowProcW.argtypes = [c.c_void_p, w.HWND, w.UINT, w.WPARAM, w.LPARAM]
-        api.CallWindowProcW.restype = pointer
-        api.DefWindowProcW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
-        api.DefWindowProcW.restype = pointer
-        api.SetWindowPos.argtypes = [
-            w.HWND,
-            w.HWND,
-            c.c_int,
-            c.c_int,
-            c.c_int,
-            c.c_int,
-            w.UINT,
-        ]
-        api.SetWindowPos.restype = w.BOOL
-        api.GetWindowRect.argtypes, api.GetWindowRect.restype = (
-            [w.HWND, c.POINTER(w.RECT)],
-            w.BOOL,
-        )
-        api.IsZoomed.argtypes, api.IsZoomed.restype = [w.HWND], w.BOOL
-        api.IsIconic.argtypes, api.IsIconic.restype = [w.HWND], w.BOOL
-        api.SendMessageW.argtypes, api.SendMessageW.restype = (
-            [w.HWND, w.UINT, w.WPARAM, w.LPARAM],
-            pointer,
-        )
-        api.PostMessageW.argtypes, api.PostMessageW.restype = (
-            [w.HWND, w.UINT, w.WPARAM, w.LPARAM],
-            w.BOOL,
-        )
-        api.ReleaseCapture.argtypes, api.ReleaseCapture.restype = [], w.BOOL
-        api.ShowWindow.argtypes, api.ShowWindow.restype = [w.HWND, c.c_int], w.BOOL
-        api.MonitorFromWindow.argtypes, api.MonitorFromWindow.restype = (
-            [w.HWND, w.DWORD],
-            w.HANDLE,
+        bind_user32_prototypes(
+            api,
+            "GetParent",
+            "CallWindowProcW",
+            "DefWindowProcW",
+            "SetWindowPos",
+            "GetWindowRect",
+            "IsZoomed",
+            "IsIconic",
+            "SendMessageW",
+            "PostMessageW",
+            "ReleaseCapture",
+            "ShowWindow",
+            "MonitorFromWindow",
         )
 
         class MonitorInfo(c.Structure):

@@ -178,7 +178,7 @@ function h11SyncCardHtml() {
   const st = state.syncTrigger;
   const statusText = st.status || "";
   const spoke = (state.settingsData && state.settingsData.setup && state.settingsData.setup.spokeConfig) || null;
-  const backoffBadges = spoke && typeof syncBackoffBadgeHtml === "function" ? syncBackoffBadgeHtml(spoke) : "";
+  const backoffBadges = spoke ? syncBackoffBadgeHtml(spoke) : "";
   return `
     <div class="wf-card" id="h11SyncCard">
       <div class="toggle-row">
@@ -237,7 +237,7 @@ function h11DiagnosticsCardHtml() {
   const canCopy = apiHas("get_diagnostics_report");
   const canHealth = apiHas("run_diagnostics_health") || apiHas("run_diagnostics_repair");
   const canExport = apiHas("export_support_bundle");
-  const healthSummary = typeof diagHealthSummaryHtml === "function" ? diagHealthSummaryHtml() : "";
+  const healthSummary = diagHealthSummaryHtml();
   return `
     <div class="wf-card" id="h11DiagnosticsCard">
       <div class="toggle-row">
@@ -293,7 +293,7 @@ function h11RenderScanSurfaces(opts = {}) {
   const force = !!(opts && typeof opts === "object" && opts.force);
   if (state.settingsOpen && state.settingsTab === "sources") {
     if (!h11PatchSourcesScanCard()) {
-      const hasDraft = typeof sourcesEditorHasActiveDraft === "function" && sourcesEditorHasActiveDraft();
+      const hasDraft = sourcesEditorHasActiveDraft();
       if (!hasDraft) renderSettingsBody();
     }
   }
@@ -330,9 +330,7 @@ async function h11RefreshSetupScan(silent = false, opts = {}) {
     ss.error = "";
     if (state.onboarding.data) {
       state.onboarding.data = Object.assign({}, state.onboarding.data, { scan: res });
-      state.onboarding.sig = typeof onboardingSig === "function"
-        ? onboardingSig(state.onboarding.data)
-        : JSON.stringify(state.onboarding.data);
+      state.onboarding.sig = onboardingSig(state.onboarding.data);
     }
   } else {
     ss.status = "failed";
@@ -828,7 +826,7 @@ function h11EnsureSettingsTabExtras(tab) {
   if (tab === "general" && apiHas("get_notification_settings") && state.notifications.status === "idle") {
     h11LoadNotifications(false);
   }
-  if (tab === "general" && apiHas("hotkey_state") && !state.quickPeekHotkey.loaded && typeof loadHotkeyState === "function") {
+  if (tab === "general" && apiHas("hotkey_state") && !state.quickPeekHotkey.loaded) {
     loadHotkeyState(false);
   }
 }

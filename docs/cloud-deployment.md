@@ -1,6 +1,6 @@
 # Hosting myBurnRate Cloud (`BURNRATE_CLOUD_SERVER=1`)
 
-This guide deploys the multi-user **myBurnRate Cloud** backend cleanly in an isolated Docker Compose stack alongside existing workloads on a Linux server, and shows how to move it to a dedicated VPS later.
+Deploys the multi-user **myBurnRate Cloud** backend as an isolated Docker Compose stack on a Linux server, and moves it to a dedicated VPS later.
 
 ## Architecture at a Glance
 

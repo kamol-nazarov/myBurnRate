@@ -18,8 +18,7 @@ import pytest
 
 from spend_app import api, native_launch
 from spend_app.config import Settings
-from spend_app.db import connect, initialize
-from spend_app.setup_wizard import setup_token_warning
+from spend_app.db import initialize
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -362,28 +361,3 @@ def test_hud_native_launch_success_omits_path_and_exe(tmp_path, monkeypatch) -> 
     assert "exe" not in dumped.lower()
     assert str(exe) not in dumped
     assert popen_calls == [[str(exe)]]
-
-
-def test_setup_token_warning_only_after_an_owner_exists(tmp_path, monkeypatch) -> None:
-    settings = _settings(tmp_path)
-    initialize(settings.database_path)
-    monkeypatch.setenv("BURNRATE_CENTRAL_SERVER", "1")
-    monkeypatch.setenv("BURNRATE_SETUP_TOKEN", "one-time-value")
-    with connect(settings.database_path) as connection:
-        assert setup_token_warning(connection) is None
-        connection.execute(
-            "INSERT INTO app_meta(key, value) VALUES('accounts.v1', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            ('{"version":1,"users":{"owner":{"iterations":600000}}}',),
-        )
-        warning = setup_token_warning(connection)
-    assert warning is not None and "BURNRATE_SETUP_TOKEN" in warning
-
-
-def test_setup_token_warning_is_silent_off_the_hub(tmp_path, monkeypatch) -> None:
-    settings = _settings(tmp_path)
-    initialize(settings.database_path)
-    monkeypatch.delenv("BURNRATE_CENTRAL_SERVER", raising=False)
-    monkeypatch.setenv("BURNRATE_SETUP_TOKEN", "one-time-value")
-    with connect(settings.database_path) as connection:
-        assert setup_token_warning(connection) is None

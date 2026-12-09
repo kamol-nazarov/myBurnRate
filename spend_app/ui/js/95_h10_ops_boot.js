@@ -51,7 +51,7 @@ async function boot() {
     state.trayAvailable = !!init.trayAvailable;
     state.version = init.version ? String(init.version) : "";
     state.update = init.update && typeof init.update === "object" ? init.update : null;
-    if (init.quickPeekHotkey && typeof init.quickPeekHotkey === "object" && typeof applyHotkeyState === "function") {
+    if (init.quickPeekHotkey && typeof init.quickPeekHotkey === "object") {
       applyHotkeyState(init.quickPeekHotkey);
     }
     document.querySelectorAll(".period-pill").forEach(b => {
@@ -60,8 +60,7 @@ async function boot() {
       b.setAttribute("aria-pressed", String(on));
     });
     updatePeriodIndicator();
-    if (typeof renderH9Ranges === "function") renderH9Ranges();
-    if (typeof applyHudDensity === "function") applyHudDensity(init.hudDensity || "compact", false);
+    renderH9Ranges();
   }
   reportEffectiveTheme();
   await loadUsage(false, true);
@@ -135,12 +134,6 @@ function renderRunningNow(data) {
 
 function renderHudOps(data) {
   renderRunningNow(data);
-}
-
-/* Spacing density unified in Copilot Pulse; keep compatibility shim for older host payloads. */
-function applyHudDensity(density, _persist = false) {
-  state.hudDensity = density === "comfortable" ? "comfortable" : "compact";
-  document.documentElement.classList.remove("is-comfortable");
 }
 
 function diagAgoText(seconds) {
@@ -218,7 +211,7 @@ function diagDisplayName(rawKey) {
     return showBadge ? `${exactProv.name} · ${exactProv.badge}` : exactProv.name;
   }
 
-  const storeMatch = typeof findStoreProfileName === "function" ? findStoreProfileName(key) : null;
+  const storeMatch = findStoreProfileName(key);
   if (storeMatch && storeMatch.providerName) {
     return storeMatch.profileName && storeMatch.profileName !== "Default"
       ? `${storeMatch.providerName} · ${storeMatch.profileName}`
@@ -409,7 +402,7 @@ function renderDiagHealthResults() {
     expBtn.disabled = busy;
     expBtn.textContent = busy ? "Exporting…" : "Export support bundle (.zip)";
   }
-  if (state.settingsOpen && state.settingsTab === "general" && typeof h11PatchDiagnosticsCard === "function") {
+  if (state.settingsOpen && state.settingsTab === "general") {
     h11PatchDiagnosticsCard();
   }
 }
@@ -615,7 +608,7 @@ window.openDiagnostics = async function() {
     state.savedOverviewScrollTop = scrollBody.scrollTop;
   }
   closeScopePopover(false);
-  if (typeof closeH9RangePopover === "function") closeH9RangePopover(false);
+  closeH9RangePopover(false);
   state.diagnosticsOpen = true;
   document.documentElement.classList.add("is-diagnostics");
   document.getElementById("opsBar").hidden = true;
@@ -709,7 +702,7 @@ function drawWeekCard(week) {
   ctx.fillStyle = ink;
   ctx.font = "700 112px " + displayFont;
   const valuePrefix = week.complete === false && week.usd != null ? "≥" : "";
-  ctx.fillText(valuePrefix + fmtMoney(week.usd, true, true), 80, 265);
+  ctx.fillText(valuePrefix + fmtMoney(week.usd), 80, 265);
   ctx.fillStyle = muted;
   ctx.font = "25px " + bodyFont;
   ctx.fillText("of AI coding at published API rates", 84, 312);
@@ -718,7 +711,7 @@ function drawWeekCard(week) {
     ctx.font = "600 25px " + bodyFont;
     const times = Number(week.usd) / Number(week.planUsd);
     ctx.fillText(
-      "on " + fmtMoney(week.planUsd, true, true) + " of plans" + (times >= 1.5 ? " · " + times.toFixed(1) + "× the plan cost" : ""),
+      "on " + fmtMoney(week.planUsd) + " of plans" + (times >= 1.5 ? " · " + times.toFixed(1) + "× the plan cost" : ""),
       84,
       352
     );
@@ -756,7 +749,7 @@ function drawWeekCard(week) {
     ctx.fillStyle = muted;
     ctx.font = "20px " + bodyFont;
     ctx.textAlign = "right";
-    ctx.fillText(fmtMoney(tool.usd, true, true), 1120, y);
+    ctx.fillText(fmtMoney(tool.usd), 1120, y);
     ctx.textAlign = "left";
     ctx.fillStyle = track;
     ctx.fillRect(760, y + 14, 360, 6);
@@ -888,9 +881,7 @@ async function checkSuggestedPlan(force = false) {
         showToast("Plan saving unavailable");
         return;
       }
-      const check = typeof validatePlanPriceInput === "function"
-        ? validatePlanPriceInput(priceEl, "")
-        : { ok: false, error: "Enter a valid monthly price." };
+      const check = validatePlanPriceInput(priceEl, "");
       if (!check.ok) {
         if (errEl) {
           errEl.textContent = check.error;
@@ -987,7 +978,7 @@ window.retryHubSyncNow = async function(triggerBtn = null) {
   const st = state.syncTrigger;
   if (st.busy) return;
   st.busy = true;
-  if (typeof h11PatchSyncCard === "function") h11PatchSyncCard();
+  h11PatchSyncCard();
   const origText = triggerBtn ? triggerBtn.textContent : "";
   if (triggerBtn) {
     triggerBtn.disabled = true;
@@ -1000,13 +991,11 @@ window.retryHubSyncNow = async function(triggerBtn = null) {
     } catch (err) {
       res = { ok: false, code: "SYNC-201", error: "Could not sync with hub." };
     }
-    if (typeof applySyncResultToCachedState === "function") {
-      applySyncResultToCachedState(res);
-    }
+    applySyncResultToCachedState(res);
     if (res && res.ok) {
       st.code = "";
       st.isError = false;
-      st.status = res.triggeredAt && typeof h11FormatTime === "function"
+      st.status = res.triggeredAt
         ? `Synced at ${h11FormatTime(res.triggeredAt)}.`
         : "Synced with hub.";
       showToast("Synced with hub");
@@ -1028,7 +1017,7 @@ window.retryHubSyncNow = async function(triggerBtn = null) {
       triggerBtn.disabled = false;
       triggerBtn.textContent = origText || "Retry sync now";
     }
-    if (state.settingsOpen && state.settingsTab === "computers" && typeof h11PatchSyncCard === "function") {
+    if (state.settingsOpen && state.settingsTab === "computers") {
       h11PatchSyncCard();
     }
   }
@@ -1055,12 +1044,12 @@ window.restartLocalService = async function(triggerBtn = null) {
       res = { ok: false, error: "Could not restart local service." };
     }
     if (res && res.ok) {
-      if (typeof clearLoadError === "function") clearLoadError();
+      clearLoadError();
       state.accountError = null;
       showToast("Local service restarted");
       announce("Local service restarted");
       await loadUsage(true, false);
-      if (state.settingsOpen && typeof refreshSettingsData === "function") {
+      if (state.settingsOpen) {
         try { await refreshSettingsData(); } catch (err) {}
       }
       if (state.diagnosticsOpen) {
@@ -1123,8 +1112,8 @@ window.triggerRefreshPricing = async function(triggerBtn = null) {
       announce(msg);
       await loadUsage(false, false);
       if (state.diagnosticsOpen) await loadDiagnostics(false);
-      if (typeof loadH9Analytics === "function" && !state.diagnosticsOpen) {
-        if (state.h9View === "detail" && state.h9Entity && typeof loadH9Detail === "function") {
+      if (!state.diagnosticsOpen) {
+        if (state.h9View === "detail" && state.h9Entity) {
           await loadH9Detail(true);
         } else {
           await loadH9Analytics(true);
@@ -1251,7 +1240,7 @@ document.getElementById("viewNavBar")?.addEventListener("click", (e) => {
   const btn = e.target.closest(".view-tab");
   if (!btn) return;
   const view = btn.dataset.view;
-  if (state.h9View === "detail" && typeof closeH9Detail === "function") {
+  if (state.h9View === "detail") {
     closeH9Detail(false);
   }
   setActiveViewTab(view, true);

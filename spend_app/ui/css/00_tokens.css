@@ -33,9 +33,6 @@
   --danger-quiet-bg: #fff5f6;
   --danger-ink: #be123c;
   --lane-name: 62px;
-  --lane-pct: 40px;
-  --lane-gap: 8px;
-  --lane-level: rgba(37, 99, 235, 0.26);
   --border: rgba(15, 23, 42, 0.085);
   --border-input: rgba(15, 23, 42, 0.15);
   --divider: rgba(15, 23, 42, 0.065);
@@ -47,7 +44,6 @@
   --track: #e6ecf5;
   --track-strong: #dde5f0;
   --track-muted: #cbd5e1;
-  --tab-bg: #e9eff8;
   --seg-bg: #e9eff8;
   --seg-thumb: #ffffff;
   --seg-border: rgba(15, 23, 42, 0.08);
@@ -69,13 +65,10 @@
   --chart-grid: #e8eef6;
   --chart-scrub: #93c5fd;
   --chart-bar-opacity: 0.20;
-  --preview-border: #dce2ea;
   --shadow-card: 0 3px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.03);
   --shadow-pop: 0 18px 40px rgba(15, 23, 42, 0.15), 0 4px 10px rgba(15, 23, 42, 0.07);
   --shadow-drag: 0 22px 44px rgba(15, 23, 42, 0.18), 0 6px 14px rgba(37, 99, 235, 0.14);
   --shadow-brand: 0 2px 8px rgba(37, 99, 235, 0.28);
-  --shadow-indicator: 0 1px 2px rgba(37, 99, 235, 0.10);
-  --shadow-preview: 0 12px 32px rgba(15, 23, 42, 0.09), 0 2px 8px rgba(15, 23, 42, 0.04);
   --shadow-seg-inset: inset 0 1px 2px rgba(15, 23, 42, 0.06);
   --shadow-btn-hover: 0 4px 12px rgba(37, 99, 235, 0.28);
   --shadow-drop-settle: 0 0 0 2px var(--accent), 0 10px 26px rgba(37, 99, 235, 0.22);
@@ -120,8 +113,6 @@
   --h9-banner-partial-border: #fde68a;
   --h9-banner-quiet-bg: #f8fafd;
   --h9-banner-quiet-border: rgba(15, 23, 42, 0.10);
-  --h9-cum-area-top: rgba(37, 99, 235, 0.22);
-  --h9-cum-area-bottom: rgba(37, 99, 235, 0.02);
   --h9-tip-bg: #0f172a;
   --h9-tip-border: rgba(255, 255, 255, 0.14);
   --h9-tip-fg: #f8fafc;
@@ -160,7 +151,6 @@ html[data-theme="dark"] {
   --danger-border: rgba(244, 63, 94, 0.34);
   --danger-quiet-bg: rgba(244, 63, 94, 0.12);
   --danger-ink: #fda4af;
-  --lane-level: rgba(96, 165, 250, 0.34);
   --border: rgba(255, 255, 255, 0.08);
   --border-input: rgba(255, 255, 255, 0.15);
   --divider: rgba(255, 255, 255, 0.065);
@@ -172,7 +162,6 @@ html[data-theme="dark"] {
   --track: #202738;
   --track-strong: #252e42;
   --track-muted: #475569;
-  --tab-bg: #151b29;
   --seg-bg: #151b29;
   --seg-thumb: #252d40;
   --seg-border: rgba(255, 255, 255, 0.10);
@@ -194,13 +183,10 @@ html[data-theme="dark"] {
   --chart-grid: #1e2638;
   --chart-scrub: #3b82f6;
   --chart-bar-opacity: 0.34;
-  --preview-border: #1e2636;
   --shadow-card: 0 6px 20px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.22);
   --shadow-pop: 0 20px 44px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.32);
   --shadow-drag: 0 26px 52px rgba(0, 0, 0, 0.62), 0 8px 20px rgba(59, 130, 246, 0.22);
   --shadow-brand: 0 2px 10px rgba(59, 130, 246, 0.38);
-  --shadow-indicator: none;
-  --shadow-preview: 0 14px 36px rgba(0, 0, 0, 0.50), 0 2px 8px rgba(0, 0, 0, 0.32);
   --shadow-seg-inset: inset 0 1px 2px rgba(0, 0, 0, 0.24);
   --shadow-btn-hover: 0 4px 14px rgba(59, 130, 246, 0.36);
   --shadow-drop-settle: 0 0 0 2px var(--accent), 0 10px 26px rgba(59, 130, 246, 0.30);
@@ -241,8 +227,6 @@ html[data-theme="dark"] {
   --h9-banner-partial-border: rgba(251, 191, 36, 0.30);
   --h9-banner-quiet-bg: #181f2e;
   --h9-banner-quiet-border: rgba(255, 255, 255, 0.10);
-  --h9-cum-area-top: rgba(59, 130, 246, 0.30);
-  --h9-cum-area-bottom: rgba(59, 130, 246, 0.02);
   --h9-tip-bg: #1e273b;
   --h9-tip-border: rgba(255, 255, 255, 0.14);
   --h9-tip-fg: #f1f5f9;

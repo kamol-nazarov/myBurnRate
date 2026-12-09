@@ -27,8 +27,6 @@ _SECURITY_ENV = {
 
 LOCAL_INGEST_INTERVAL_SECONDS = 15
 ADMIN_INGEST_INTERVAL_MINUTES = 15
-# Backward-compatible name for callers that only configure remote/admin cadence.
-INGEST_INTERVAL_MINUTES = ADMIN_INGEST_INTERVAL_MINUTES
 # Quota job tick. Each lane decides whether it is due on a tick (see
 # spend_app.quotas.LANE_CADENCE); external endpoints are never called on
 # every tick.
