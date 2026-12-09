@@ -303,4 +303,3 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
         )
-
