@@ -32,7 +32,13 @@ from spend_app.organization import (
     admin_row_pricing_args,
 )
 from spend_app.redact import redact
-from spend_app.pricing import Price, PricingEngine, UncertainAggregatePriceError, UnpricedModelError
+from spend_app.pricing import (
+    Price,
+    PricingEngine,
+    UncertainAggregatePriceError,
+    UnpricedModelError,
+    snapshot_pricing,
+)
 from spend_app.timeutil import iso_utc
 
 HEALTHY_INGEST_STATUSES = frozenset({"success", "partial"})
@@ -167,8 +173,69 @@ def _unpriced_from_row(row: UsageRow) -> UnpricedUsageEvent:
     )
 
 
-def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
+def promote_priced_unpriced_events(
+    connection,
+    pricing: PricingEngine,
+    *,
+    only_pending: bool = False,
+) -> int:
+    """Move unpriced rows that a price card now covers into ``usage_events``.
+
+    ``only_pending`` is for a caller that holds the write lock for the whole sweep
+    (``persist_rows``). While the stored state still names this pricing digest and the same
+    tracking objects (the table that lists every unpriced row written since the last sweep, and
+    its triggers, with the identity they had then), the only rows that can have become promotable
+    are the listed ones. Anything else (first sweep, new prices, a missing, recreated or edited
+    trigger, a database without the objects) scans everything, as every sweep once did.
+    The digest recorded with the scan is that of the engine the scan used, never a caller's.
+    """
+    # A direct caller may hold the live, replaceable engine: pin it here so the digest and the scan
+    # are of one calendar (a view of an already pinned engine is itself).
+    pricing = snapshot_pricing(pricing)
+    if not only_pending:
+        return _promote_scan(connection, pricing, pending_only=False)
+    digest = _promotion_digest(pricing)
+    token = _tracking_token(connection)
+    if digest is None or token is None:
+        return _promote_scan(connection, pricing, pending_only=False)
+    state = _read_sweep_state(connection, PROMOTE_STATE_KEY)
+    promoted = _promote_scan(connection, pricing, pending_only=state == [digest, token])
+    connection.execute("DELETE FROM unpriced_pending")
+    _write_sweep_state(connection, PROMOTE_STATE_KEY, [digest, token])
+    return promoted
+
+
+def _promotion_digest(pricing) -> str | None:
+    from spend_app.pricing import pricing_digest
+
+    prices = getattr(pricing, "prices", None)
+    if not isinstance(prices, tuple) or not prices or not isinstance(getattr(pricing, "_index", None), dict):
+        return None
+    return pricing_digest(pricing)
+
+
+def _tracking_token(connection) -> str | None:
+    """Identity of the tracking objects, repairing them first when they are missing or edited.
+
+    A repair runs in the caller's transaction and drops both stored sweep states, so the sweeps
+    that follow scan everything. None when the connection has no such tables at all.
+    """
+    from spend_app.db import _sweep_tracking_token, ensure_sweep_tracking
+
+    try:
+        token = _sweep_tracking_token(connection)
+        if token is None:
+            if ensure_sweep_tracking(connection):
+                token = _sweep_tracking_token(connection)
+                # the repair dropped the stored states; the caller reads them after this
+        return token
+    except sqlite3.Error:
+        return None
+
+
+def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> int:
     promoted = 0
+    pending_sql = " AND id IN (SELECT uid FROM unpriced_pending)" if pending_only else ""
     earliest: dict[str, datetime] = {}
     indexed_models = getattr(pricing, "_index", None)
     if isinstance(indexed_models, dict) and indexed_models:
@@ -176,6 +243,7 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
             row[0]
             for row in connection.execute(
                 "SELECT DISTINCT model_key FROM unpriced_usage_events WHERE telemetry_complete != 0"
+                + pending_sql
             ).fetchall()
         ]
         promotable_models = [m for m in distinct_models if m in indexed_models]
@@ -189,27 +257,16 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
             starts = [getattr(price, "effective_from", None) for price in indexed_models[model]]
             if starts and all(isinstance(start, datetime) for start in starts):
                 earliest[model] = min(starts)
-        floor_sql, floor_args = "", []
-        if len(earliest) == len(promotable_models):
-            # Narrow the read too. Two days of slack keeps any row whose stored epoch and
-            # parsed time could disagree; the exact check below decides. A card dated within two
-            # days of the calendar's start has no floor to subtract from, so nothing is narrowed.
-            try:
-                floor = min(earliest.values()) - timedelta(days=2)
-            except OverflowError:
-                floor = None
-            if floor is not None:
-                floor_sql, floor_args = (
-                    " AND (occurred_epoch_us IS NULL OR occurred_epoch_us >= ?)",
-                    [int(floor.timestamp() * 1_000_000)],
-                )
+        # No SQL narrowing by stored epoch: every complete row of a priced model is tried and the
+        # exact per-row check below decides, as 7c90b0d does. (A floor derived from stored epochs
+        # skips a row whose epoch is off, which no price rule justifies.)
         placeholders = ",".join("?" for _ in promotable_models)
         # rowid order is the order the unfiltered scan always produced, so rows are promoted,
         # and usage_events ids assigned, exactly as before.
         rows = connection.execute(
             f"SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0 "
-            f"AND model_key IN ({placeholders}){floor_sql} ORDER BY rowid",
-            [*promotable_models, *floor_args],
+            f"AND model_key IN ({placeholders}){pending_sql} ORDER BY rowid",
+            promotable_models,
         ).fetchall()
     else:
         rows = connection.execute(
@@ -270,38 +327,129 @@ def promote_priced_unpriced_events(connection, pricing: PricingEngine) -> int:
     return promoted
 
 
-def resolve_pricing_gaps(connection, pricing: PricingEngine) -> None:
-    del pricing
-    # A price is not resolution. Clear a gap event only after that raw_id has
-    # been staged into usage_events. Unstaged historical observations stay.
+GAP_STATE_KEY = "sweep.gaps.v1"
+PROMOTE_STATE_KEY = "sweep.promote.v1"
+
+
+def _read_sweep_state(connection, key: str) -> list[str] | None:
+    """The fields stored by ``_write_sweep_state``, or None when absent or from another build.
+
+    A plain ``|`` list, not JSON: this runs on every collection pass.
+    """
+    from spend_app import __version__
+    from spend_app.db import SCHEMA_VERSION
+
+    row = connection.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+    if row is None or not isinstance(row[0], str):
+        return None
+    fields = row[0].split("|")
+    if len(fields) < 2 or fields[0] != str(SCHEMA_VERSION) or fields[1] != __version__:
+        return None
+    return fields[2:]
+
+
+def _write_sweep_state(connection, key: str, fields: list) -> None:
+    from spend_app import __version__
+    from spend_app.db import SCHEMA_VERSION
+
+    value = "|".join([str(SCHEMA_VERSION), __version__, *map(str, fields)])
     connection.execute(
-        """
-        DELETE FROM pricing_gap_events
-        WHERE EXISTS (
-            SELECT 1 FROM usage_events WHERE usage_events.raw_id = pricing_gap_events.raw_id
-        )
-        """
+        "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
     )
+
+
+def resolve_pricing_gaps(connection, pricing: PricingEngine, *, tracked: bool = False) -> None:
+    """Keep ``pricing_gap_events`` and the ``pricing_gaps`` summary exact.
+
+    Contract of the tracked sweep: it covers every product writer and ordinary DML by natural key
+    (``raw_id`` for events, ``model_key`` for summaries), including REPLACE and conflicting UPDATEs.
+    It does not cover a direct write that assigns the hidden ``rowid`` of either table (that could
+    displace a row without any trigger running); no product code does, and a best-effort static test (not a SQL parser) watches for it.
+    The displaced row's DELETE trigger does not run on a REPLACE (other triggers do). Dead ids in
+    ``unpriced_pending`` after an implicit REPLACE or a rekey are storage only: the next successful
+    tracked sweep clears them.
+
+    A price is not resolution. A gap event is cleared only after its raw_id has been staged into
+    ``usage_events``; unstaged historical observations stay.
+
+    Without ``tracked`` every gap event is checked against ``usage_events``. A caller that holds
+    the write lock for the whole sweep (``persist_rows``) passes ``tracked``: triggers have listed
+    every model whose gap events, summary row, or staged twin changed since the last sweep
+    (``pricing_gap_dirty``), whoever wrote them, so only those models are cleared and summarised
+    again. The stored state names the tracking objects as they were then; if they are missing,
+    recreated or edited, everything is redone. Marks written after this sweep (by a finalize
+    callback, or by another writer once this transaction ends) stay for the next one.
+    """
+    del pricing
+    token = _tracking_token(connection) if tracked else None
+    state = _read_sweep_state(connection, GAP_STATE_KEY) if token is not None else None
+    if token is None or state != [token]:
+        affected = None
+        connection.execute(
+            """
+            DELETE FROM pricing_gap_events
+            WHERE EXISTS (
+                SELECT 1 FROM usage_events WHERE usage_events.raw_id = pricing_gap_events.raw_id
+            )
+            """
+        )
+    else:
+        affected = sorted(row[0] for row in connection.execute("SELECT model_key FROM pricing_gap_dirty"))
+        for index in range(0, len(affected), 500):
+            chunk = affected[index : index + 500]
+            marks = ",".join("?" for _ in chunk)
+            connection.execute(
+                f"""
+                DELETE FROM pricing_gap_events
+                WHERE model_key IN ({marks}) AND EXISTS (
+                    SELECT 1 FROM usage_events WHERE usage_events.raw_id = pricing_gap_events.raw_id
+                )
+                """,
+                chunk,
+            )
+    if affected is None:
+        _summarise_gap_models(connection, None)
+    else:
+        for index in range(0, len(affected), 500):  # a long dirty list must not need that many binds at once
+            _summarise_gap_models(connection, affected[index : index + 500])
+    if token is not None:
+        # This sweep's own writes marked their models too; they are done. Writers are serialised
+        # by SQLite and this transaction holds the write lock, so no other mark can be dropped.
+        connection.execute("DELETE FROM pricing_gap_dirty")
+        _write_sweep_state(connection, GAP_STATE_KEY, [token])
+
+
+def _summarise_gap_models(connection, models: list[str] | None) -> None:
+    """Rebuild the ``pricing_gaps`` rows of ``models`` from their events (all of them when None)."""
+    scope, scope_args = "", ()
+    if models is not None:
+        scope, scope_args = f"WHERE model_key IN ({','.join('?' for _ in models)}) ", tuple(models)
     remaining = connection.execute(
-        """
+        f"""
         SELECT model_key, source,
                MIN(occurred_at) AS first_seen_at,
                MAX(occurred_at) AS last_seen_at,
                COUNT(*) AS occurrences,
                MIN(raw_id) AS sample_raw_id
         FROM pricing_gap_events
-        GROUP BY model_key
-        """
+        {scope}GROUP BY model_key
+        """,
+        scope_args,
     ).fetchall()
     keep = {row["model_key"] for row in remaining}
-    if keep:
-        placeholders = ",".join("?" for _ in keep)
-        connection.execute(
-            f"DELETE FROM pricing_gaps WHERE model_key NOT IN ({placeholders})",
-            tuple(keep),
-        )
+    if models is None:
+        if keep:
+            placeholders = ",".join("?" for _ in keep)
+            connection.execute(
+                f"DELETE FROM pricing_gaps WHERE model_key NOT IN ({placeholders})",
+                tuple(keep),
+            )
+        else:
+            connection.execute("DELETE FROM pricing_gaps")
     else:
-        connection.execute("DELETE FROM pricing_gaps")
+        for model in sorted(set(models) - keep):
+            connection.execute("DELETE FROM pricing_gaps WHERE model_key=?", (model,))
     for row in remaining:
         connection.execute(
             """
@@ -323,7 +471,6 @@ def resolve_pricing_gaps(connection, pricing: PricingEngine) -> None:
                 row["sample_raw_id"],
             ),
         )
-
 
 
 def _preserve_existing_tool_keys(
@@ -370,6 +517,9 @@ def persist_rows(
     delta baseline — can never commit without its rows or vice versa.
     """
     initialize(database_path)
+    # One immutable pricing snapshot for the whole call (a refresh may replace the live engine at any
+    # moment): rows are priced, and promotion scans and is certified, under the same calendar.
+    pricing = snapshot_pricing(pricing)
     usage_rows = tuple(usage_rows)
     observed_rows = len(usage_rows)
     cost_rows = tuple(cost_rows)
@@ -381,6 +531,8 @@ def persist_rows(
     unknown_request_tier = False
     status = "success"
     with connect(database_path) as connection:
+        # The default 2 MB page cache cannot hold the index pages a batch touches in a big history.
+        connection.execute("PRAGMA cache_size=-65536")
         sync_model_prices(connection, pricing)
         run = IngestRun.start(connection, source)
         try:
@@ -530,9 +682,9 @@ def persist_rows(
                     ),
                 ):
                     cost_buckets_written += 1
-            promoted = promote_priced_unpriced_events(connection, pricing)
+            promoted = promote_priced_unpriced_events(connection, pricing, only_pending=True)
             run.events_written += promoted
-            resolve_pricing_gaps(connection, pricing)
+            resolve_pricing_gaps(connection, pricing, tracked=True)
             if finalize is not None:
                 finalize(connection)
             error = f"Unpriced models: {', '.join(sorted(unpriced))}" if unpriced else None

@@ -34,6 +34,155 @@ class UserFacingError(ValueError):
 
 EXACT_USAGE_SOURCES = ("codex_local", "openai_admin", "claude_local", "anthropic_admin")
 
+def _mark_dirty(table: str, key_sql: str) -> str:
+    """Body of a trigger that records ``key_sql`` in ``table`` once (never INSERT OR IGNORE: inside
+    ``INSERT ... ON CONFLICT DO UPDATE`` the outer statement's conflict handling wins and a key
+    already listed would abort the upsert)."""
+    column = "uid" if table == "unpriced_pending" else "model_key"
+    return (
+        f"INSERT INTO {table}({column}) SELECT {key_sql} "
+        f"WHERE {key_sql} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {table} WHERE {column} = {key_sql});"
+    )
+
+
+def _gap_triggers() -> tuple[tuple[str, str, str], ...]:
+    dirty = lambda key: _mark_dirty("pricing_gap_dirty", key)  # noqa: E731
+    out = []
+    for table in ("pricing_gap_events", "pricing_gaps"):
+        out.append(("trigger", f"{table}_dirty_insert",
+                    f"CREATE TRIGGER {table}_dirty_insert AFTER INSERT ON {table} BEGIN {dirty('NEW.model_key')} END"))
+        out.append(("trigger", f"{table}_dirty_update",
+                    f"CREATE TRIGGER {table}_dirty_update AFTER UPDATE ON {table} BEGIN "
+                    f"{dirty('OLD.model_key')} {dirty('NEW.model_key')} END"))
+        out.append(("trigger", f"{table}_dirty_delete",
+                    f"CREATE TRIGGER {table}_dirty_delete AFTER DELETE ON {table} BEGIN {dirty('OLD.model_key')} END"))
+    # REPLACE removes the row it conflicts with without running its DELETE trigger (recursive_triggers
+    # is off unless a connection turns it on), so the model that row held is marked before the write.
+    # An INSERT OR IGNORE of an identical event must not mark anything: persist_rows does that every pass.
+    held = "SELECT model_key FROM pricing_gap_events WHERE raw_id = NEW.raw_id"
+    out.append(("trigger", "pricing_gap_events_dirty_replace",
+                "CREATE TRIGGER pricing_gap_events_dirty_replace BEFORE INSERT ON pricing_gap_events "
+                "WHEN EXISTS (SELECT 1 FROM pricing_gap_events WHERE raw_id = NEW.raw_id AND "
+                "(model_key IS NOT NEW.model_key OR source IS NOT NEW.source OR occurred_at IS NOT NEW.occurred_at)) "
+                f"BEGIN {dirty('(' + held + ')')} END"))
+    out.append(("trigger", "pricing_gap_events_dirty_conflict",
+                "CREATE TRIGGER pricing_gap_events_dirty_conflict BEFORE UPDATE OF raw_id ON pricing_gap_events "
+                "WHEN NEW.raw_id IS NOT OLD.raw_id AND EXISTS (SELECT 1 FROM pricing_gap_events WHERE raw_id = NEW.raw_id) "
+                f"BEGIN {dirty('(' + held + ')')} END"))
+    # A usage row staged under the raw_id of a gap event makes that gap resolvable. The WHEN clause
+    # keeps the body to the rows that can matter: one primary-key probe per inserted event.
+    twin = "SELECT model_key FROM pricing_gap_events WHERE raw_id = NEW.raw_id"
+    out.append(("trigger", "usage_events_gap_dirty_insert",
+                "CREATE TRIGGER usage_events_gap_dirty_insert AFTER INSERT ON usage_events "
+                "WHEN EXISTS (SELECT 1 FROM pricing_gap_events WHERE raw_id = NEW.raw_id) BEGIN "
+                f"{dirty('(' + twin + ')')} END"))
+    out.append(("trigger", "usage_events_gap_dirty_rawid",
+                "CREATE TRIGGER usage_events_gap_dirty_rawid AFTER UPDATE OF raw_id ON usage_events "
+                "WHEN EXISTS (SELECT 1 FROM pricing_gap_events WHERE raw_id = NEW.raw_id) BEGIN "
+                f"{dirty('(' + twin + ')')} END"))
+    return tuple(out)
+
+
+# What the collection sweeps need beside the schema: lists of what changed since the last sweep,
+# kept by triggers so that every writer (this app's, another build's, a repair) is covered.
+# All additive. ``ensure_sweep_tracking`` adds them to a database that lacks them and, in the same
+# transaction, forgets the sweeps' stored state, which no longer describes a continuous history.
+SWEEP_TRACKING = (
+    ("table", "unpriced_pending", "CREATE TABLE unpriced_pending (uid INTEGER PRIMARY KEY)"),
+    ("trigger", "unpriced_pending_insert",
+     "CREATE TRIGGER unpriced_pending_insert AFTER INSERT ON unpriced_usage_events "
+     f"BEGIN {_mark_dirty('unpriced_pending', 'NEW.id')} END"),
+    ("trigger", "unpriced_pending_update",
+     "CREATE TRIGGER unpriced_pending_update AFTER UPDATE ON unpriced_usage_events "
+     f"BEGIN {_mark_dirty('unpriced_pending', 'NEW.id')} END"),
+    ("trigger", "unpriced_pending_delete",
+     "CREATE TRIGGER unpriced_pending_delete AFTER DELETE ON unpriced_usage_events "
+     "BEGIN DELETE FROM unpriced_pending WHERE uid = OLD.id; END"),
+    ("table", "pricing_gap_dirty", "CREATE TABLE pricing_gap_dirty (model_key TEXT PRIMARY KEY)"),
+    ("index", "idx_pricing_gap_events_model",
+     "CREATE INDEX idx_pricing_gap_events_model ON pricing_gap_events(model_key)"),
+    *_gap_triggers(),
+)
+SWEEP_STATE_KEYS = ("sweep.gaps.v1", "sweep.promote.v1")
+
+
+def _normalized_sql(sql: str | None) -> str:
+    text = " ".join((sql or "").split()).lower()
+    return text.replace(" if not exists", "").rstrip(";")
+
+
+def sweep_tracking_ready(connection: sqlite3.Connection) -> bool:
+    """True when every object of ``SWEEP_TRACKING`` exists with exactly the expected definition."""
+    return _sweep_tracking_token(connection) is not None
+
+
+def _sweep_tracking_token(connection: sqlite3.Connection) -> str | None:
+    """A token that changes whenever the schema does after one of the objects was dropped, recreated
+    or edited; None when any is missing or differs from its expected definition.
+
+    ``sqlite_master`` rowids alone are not enough: objects dropped from the end of it and recreated
+    in order get the same rowids back. The schema cookie moves with every DDL statement, so a
+    drop-and-recreate between two sweeps always changes the token (an unrelated schema change does
+    too, and merely costs one full scan).
+    """
+    try:
+        cookie = connection.execute("PRAGMA schema_version").fetchone()[0]
+        stored = {
+            row[0]: (row[1], row[2])
+            for row in connection.execute(
+                "SELECT name, rowid, sql FROM sqlite_master WHERE name IN (%s)"
+                % ",".join("?" for _ in SWEEP_TRACKING),
+                [name for _kind, name, _sql in SWEEP_TRACKING],
+            )
+        }
+    except sqlite3.Error:
+        return None
+    parts = []
+    for _kind, name, sql in SWEEP_TRACKING:
+        entry = stored.get(name)
+        if entry is None or _normalized_sql(entry[1]) != _normalized_sql(sql):
+            return None
+        parts.append(f"{name}:{entry[0]}")
+    return f"{cookie};" + ",".join(parts)
+
+
+def ensure_sweep_tracking(connection: sqlite3.Connection) -> bool:
+    """Create or repair the sweep tracking objects. True when anything was (re)created.
+
+    Runs in the caller's transaction, or in its own when there is none, and drops both sweeps'
+    stored state in that same transaction: a missing or edited trigger means rows changed without
+    being listed, so the next sweeps must scan everything.
+    """
+    if sweep_tracking_ready(connection):
+        return False
+    own = not connection.in_transaction
+    if own:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        existing = {
+            row[0]: row[1]
+            for row in connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE name IN (%s)" % ",".join("?" for _ in SWEEP_TRACKING),
+                [name for _kind, name, _sql in SWEEP_TRACKING],
+            )
+        }
+        for kind, name, sql in SWEEP_TRACKING:
+            if name in existing:
+                if _normalized_sql(existing[name]) == _normalized_sql(sql):
+                    continue
+                connection.execute(f"DROP {kind.upper()} {name}")
+            connection.execute(sql)
+        for key in SWEEP_STATE_KEYS:
+            connection.execute("DELETE FROM app_meta WHERE key=?", (key,))
+        if own:
+            connection.execute("COMMIT")
+    except BaseException:
+        if own and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    return True
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
@@ -1393,7 +1542,7 @@ def schema_is_current(connection: sqlite3.Connection) -> bool:
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
         )
     }
-    return REQUIRED_SCHEMA_OBJECTS <= present
+    return REQUIRED_SCHEMA_OBJECTS <= present and sweep_tracking_ready(connection)
 
 
 def _iso_before(stamp: str, delta: timedelta) -> str:
@@ -2769,6 +2918,8 @@ def initialize(path: Path) -> None:
         if recovery is not None:
             receipt = {**recovery, "at": utc_now()}
             with connect(db_path) as connection:
+                # The restored file's sweep state is for the rows it held, not these.
+                connection.execute("DELETE FROM app_meta WHERE key LIKE 'sweep.%.v1'")
                 connection.execute(
                     "INSERT INTO app_meta(key, value) VALUES('db_recovery.last', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

@@ -1,6 +1,7 @@
 """Observed Grok session updates/signals, reduced without conversation content."""
 import json
 import os
+import sqlite3
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import replace
@@ -362,14 +363,37 @@ def remember_sessions(key, memo) -> None:
     _RECONCILED[key] = {"sessions": memo["next"], "traycer": memo["traycer"], "full_at": memo["full_at"]}
 
 
+_TRAYCER_SESSION_INDEXES = {
+    "usage_events": "idx_usage_events_traycer_session",
+    "unpriced_usage_events": "idx_unpriced_usage_traycer_session",
+}
+
+
+def _has_traycer_grok_rows(connection, table: str) -> bool:
+    """True when ``table`` holds a Traycer row of tool ``grok``.
+
+    The partial index on Traycer rows answers this by reading only those rows; the general index
+    on ``tool_key`` made it read every Grok row of every source (0.15 s per pass at 1M events).
+    A database without that index takes the general query, with the same answer.
+    """
+    try:
+        return connection.execute(
+            f"SELECT 1 FROM {table} INDEXED BY {_TRAYCER_SESSION_INDEXES[table]} "
+            "WHERE source='traycer_local' AND tool_key=? LIMIT 1",
+            ("grok",),
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return connection.execute(
+            f"SELECT 1 FROM {table} WHERE source=? AND tool_key=? LIMIT 1", ("traycer_local", "grok")
+        ).fetchone() is not None
+
+
 def reconcile(connection, incoming, issues, memo=None, models=None):
     # A Traycer chat ID is not a Grok session ID. A native cumulative signal
     # has no start boundary with which to prove its otherwise-uncovered share.
     # Disabling Traycer preserves that history; it must not make a new signal
     # safe to layer over it. Preserve existing measurements and report the gap.
-    traycer_history = any(connection.execute(
-        f"SELECT 1 FROM {table} WHERE source=? AND tool_key=? LIMIT 1", ("traycer_local", "grok")
-    ).fetchone() for table in ("usage_events", "unpriced_usage_events"))
+    traycer_history = any(_has_traycer_grok_rows(connection, table) for table in ("usage_events", "unpriced_usage_events"))
     if traycer_history and any(row.raw_id.startswith("grok-native-total:") for row in incoming):
         issues.append("grok_native_total_traycer_history_scope_unproven")
         incoming = [row for row in incoming if not row.raw_id.startswith("grok-native-total:")]

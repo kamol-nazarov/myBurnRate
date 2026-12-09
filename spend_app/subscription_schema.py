@@ -43,8 +43,10 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
         connect_readonly,
         ensure_local_usage_history_indexes,
         ensure_quota_pace_table,
+        ensure_sweep_tracking,
         ensure_traycer_source_indexes,
         migrate_release_a,
+        sweep_tracking_ready,
     )
 
     path = Path(path)
@@ -54,18 +56,20 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
     pace_ready = False
     local_history_ready = False
     traycer_indexes_ready = False
+    pending_ready = False
     existing = path.is_file() and path.stat().st_size > 0
     if path.is_file():
 
         def _inspect_source(
             source: sqlite3.Connection, *, allow_rw_fallback: bool
-        ) -> tuple[int, bool, bool, bool, bool, bool]:
+        ) -> tuple[int, bool, bool, bool, bool, bool, bool]:
             inspected_version = 0
             inspected_unknown = False
             inspected_current = False
             inspected_pace_ready = False
             inspected_local_history_ready = False
             inspected_traycer_indexes_ready = False
+            inspected_pending_ready = False
             try:
                 inspected_version = int(
                     source.execute(
@@ -120,6 +124,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     f"WHERE type='index' AND name IN ({','.join('?' for _ in expected_perf_indexes)})",
                     expected_perf_indexes,
                 ).fetchone()[0] == len(expected_perf_indexes)
+                inspected_pending_ready = sweep_tracking_ready(source)
                 inspected_current = (
                     inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns
@@ -159,6 +164,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                 inspected_pace_ready,
                 inspected_local_history_ready,
                 inspected_traycer_indexes_ready,
+                inspected_pending_ready,
             )
 
         try:
@@ -170,6 +176,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     pace_ready,
                     local_history_ready,
                     traycer_indexes_ready,
+                    pending_ready,
                 ) = _inspect_source(source, allow_rw_fallback=True)
         except sqlite3.OperationalError as exc:
             if not _is_readonly_recovery_error(path, exc):
@@ -188,12 +195,18 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     pace_ready,
                     local_history_ready,
                     traycer_indexes_ready,
+                    pending_ready,
                 ) = _inspect_source(rw_conn, allow_rw_fallback=False)
             finally:
                 rw_conn.close()
         if current:
             # A current database needs only the missing additive objects.
-            if not (pace_ready and local_history_ready and traycer_indexes_ready):
+            if not (
+                pace_ready
+                and local_history_ready
+                and traycer_indexes_ready
+                and pending_ready
+            ):
                 with connect(path) as connection:
                     if not pace_ready:
                         ensure_quota_pace_table(connection)
@@ -201,6 +214,8 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                         ensure_local_usage_history_indexes(connection)
                     if not traycer_indexes_ready:
                         ensure_traycer_source_indexes(connection)
+                    if not pending_ready:
+                        ensure_sweep_tracking(connection)
             return
         if not may_create:
             raise _NeedsCreation
@@ -298,6 +313,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
         # verified old database survives.
         migrate_release_a(connection)
         backfill_event_epochs(connection)
+        ensure_sweep_tracking(connection)
         connection.execute(
             "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
