@@ -491,7 +491,7 @@ def test_reasoning_detail_absent_from_source_is_stored_as_null(tmp_path: Path) -
     connection.execute("INSERT INTO session VALUES('s2','p','C:/x','C:/x',?,0.0,10,2,0,5,0,1788300000000)", (model,))
     connection.commit()
     connection.close()
-    opencode_rows = {row.session_id: row for row in opencode_local.parse_database(opencode_db)}
+    opencode_rows = {row.session_id: row for row in opencode_local.plan_rows(opencode_local.read_session_snapshots(opencode_db), {})[0]}
     assert opencode_rows["s1"].reasoning_tokens is None
     assert opencode_rows["s2"].reasoning_tokens == 0
 

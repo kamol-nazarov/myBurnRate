@@ -5,11 +5,14 @@ from pathlib import Path
 
 import httpx
 
-from spend_app.adapters.common import CostRow, UsageRow, skipped_result, stable_id
+from spend_app.adapters.common import CostRow, UsageRow, stable_id
 from spend_app.adapters.report_pages import (
     bucket_results as _bucket_results,
     collect_and_persist_admin,
+    iter_buckets as _iter_buckets,
+    make_admin_client,
     nonneg_int as _nonneg_int,
+    parse_float as _parse_float,
 )
 from spend_app.organization import clean_request_count, organization_scope
 from spend_app.pricing import PricingEngine
@@ -25,9 +28,7 @@ def _time(epoch: int | float) -> datetime:
 
 def parse_usage(payload: dict) -> list[UsageRow]:
     rows: list[UsageRow] = []
-    for bucket in payload.get("data", []):
-        if not isinstance(bucket, dict):
-            continue
+    for bucket in _iter_buckets(payload):
         occurred_at = _time(bucket["start_time"])
         for result in _bucket_results(bucket):
             model = result.get("model")
@@ -68,9 +69,7 @@ def parse_usage(payload: dict) -> list[UsageRow]:
 
 def parse_costs(payload: dict) -> list[CostRow]:
     rows: list[CostRow] = []
-    for bucket in payload.get("data", []):
-        if not isinstance(bucket, dict):
-            continue
+    for bucket in _iter_buckets(payload):
         start = _time(bucket["start_time"])
         end = _time(bucket["end_time"])
         for result in _bucket_results(bucket):
@@ -79,12 +78,8 @@ def parse_costs(payload: dict) -> list[CostRow]:
                 continue
             if str(amount.get("currency", "usd")).lower() != "usd":
                 continue
-            value = amount.get("value")
-            if isinstance(value, bool) or value is None or value == "":
-                continue
-            try:
-                cost_usd = float(value)
-            except (TypeError, ValueError):
+            cost_usd = _parse_float(amount.get("value"))
+            if cost_usd is None:
                 continue
             raw_id = stable_id(
                 "openai-cost",
@@ -120,12 +115,7 @@ def fetch_pages(
 
 
 def make_client(admin_key: str) -> httpx.Client:
-    return httpx.Client(
-        headers={"Authorization": f"Bearer {admin_key}", "Content-Type": "application/json"},
-        timeout=30,
-        trust_env=False,
-        follow_redirects=False,
-    )
+    return make_admin_client({"Authorization": f"Bearer {admin_key}", "Content-Type": "application/json"})
 
 
 def ingest(
@@ -138,14 +128,6 @@ def ingest(
     client: httpx.Client | None = None,
     credential_ref: str | None = None,
 ) -> dict:
-    if not admin_key:
-        return skipped_result(
-            database_path=database_path,
-            source=SOURCE,
-            reason="OPENAI_ADMIN_KEY is not configured",
-        )
-    usage_rows: list[UsageRow] = []
-    cost_rows: list[CostRow] = []
     observed_scopes: set[str] = set()
 
     def observe_response(response: httpx.Response) -> None:
@@ -155,9 +137,11 @@ def ingest(
         if len(observed_scopes) > 1:
             raise ValueError("OpenAI reported different organizations within one ingest run.")
 
-    def collect(http_client: httpx.Client) -> None:
+    def run_collect(active: httpx.Client):
+        usage_rows: list[UsageRow] = []
+        cost_rows: list[CostRow] = []
         for payload in fetch_pages(
-            http_client,
+            active,
             path="/organization/usage/completions",
             params={
                 "start_time": int(start.timestamp()),
@@ -169,14 +153,16 @@ def ingest(
             observe_response=observe_response,
         ):
             usage_rows.extend(parse_usage(payload))
-        if end.replace(hour=0, minute=0, second=0, microsecond=0) <= start.replace(hour=0, minute=0, second=0, microsecond=0):
-            return
+        start_day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_day = end.replace(hour=0, minute=0, second=0, microsecond=0)
+        if end_day <= start_day:
+            return usage_rows, cost_rows, next(iter(observed_scopes), None)
         for payload in fetch_pages(
-            http_client,
+            active,
             path="/organization/costs",
             params={
-                "start_time": int(start.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()),
-                "end_time": int(end.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()),
+                "start_time": int(start_day.timestamp()),
+                "end_time": int(end_day.timestamp()),
                 "bucket_width": "1d",
                 "group_by": ["project_id", "line_item"],
                 "limit": 180,
@@ -184,9 +170,6 @@ def ingest(
             observe_response=observe_response,
         ):
             cost_rows.extend(parse_costs(payload))
-
-    def run_collect(active: httpx.Client):
-        collect(active)
         return usage_rows, cost_rows, next(iter(observed_scopes), None)
 
     return collect_and_persist_admin(
