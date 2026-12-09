@@ -715,6 +715,27 @@ def _terminate_verified_pid(pid: int, timeout: float = 10.0, *, proc=None) -> bo
     return _wait_exit(kill_wait)
 
 
+GRACEFUL_STOP_SECONDS = 8.0
+
+
+def _stop_verified_service(pid: int, run_dir: Path, timeout: float = 10.0, *, proc=None) -> bool:
+    """Stop a verified tracker, letting it close the database first when Windows can't signal it.
+
+    Windows has no SIGTERM, so the old stop was an immediate TerminateProcess that
+    always left the database looking crashed. The tracker is asked to leave first
+    (bounded); anything it ignores is stopped exactly as before.
+    """
+    if sys.platform == "win32":
+        from spend_app import service
+
+        try:
+            if service.request_graceful_stop(pid, run_dir, GRACEFUL_STOP_SECONDS):
+                return True
+        except Exception:  # noqa: BLE001 - never let the courtesy step block the real stop
+            LOGGER.debug("Graceful stop request failed", exc_info=True)
+    return _terminate_verified_pid(pid, timeout=timeout, proc=proc)
+
+
 def _mapped_service_error(response, data, path: str, token: str) -> DesktopError:
     """The error a failed response from the local service maps to."""
     mapped = map_http_error(
@@ -1426,8 +1447,8 @@ class NativeClient:
                     }
                 cmdline = _read_process_command_line(pid)
                 if _is_burnrate_service_cmdline(cmdline):
-                    stopped = _terminate_verified_pid(
-                        pid, timeout=10.0, proc=self.process
+                    stopped = _stop_verified_service(
+                        pid, self._run_dir(), timeout=10.0, proc=self.process
                     )
                     if not stopped and _pid_is_running(pid):
                         LOGGER.warning(
@@ -1460,8 +1481,8 @@ class NativeClient:
                 else:
                     cmdline = _read_process_command_line(file_pid)
                     if _is_burnrate_service_cmdline(cmdline):
-                        stopped = _terminate_verified_pid(
-                            file_pid, timeout=10.0, proc=self.process
+                        stopped = _stop_verified_service(
+                            file_pid, self._run_dir(), timeout=10.0, proc=self.process
                         )
                         if not stopped and _pid_is_running(file_pid):
                             LOGGER.warning(

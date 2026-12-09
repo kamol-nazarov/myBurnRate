@@ -27,6 +27,7 @@ from spend_app.native_launch import evaluate as evaluate_native_binary
 from spend_app.native_launch import locked_binary
 
 
+from spend_app.db_lifecycle import DatabaseRepairingError, halted as _database_halted
 from spend_app.db import UserFacingError  # re-exported
 GZIP_MINIMUM_SIZE = 1024
 # How long a paired Spoke's HUD may show its last Hub copy while renewing it.
@@ -560,6 +561,14 @@ def create_app(
 
     app.exception_handler(StarletteHTTPException)(not_found_handler)
 
+    @app.exception_handler(DatabaseRepairingError)
+    async def database_repairing_handler(_request, exc: DatabaseRepairingError):
+        return JSONResponse(
+            status_code=503,
+            content={"error": "database_repairing", "message": str(exc)},
+            headers={"Retry-After": "15", "Cache-Control": "no-store"},
+        )
+
     @app.exception_handler(ValueError)
     async def value_error_handler(_request, exc: ValueError):
         if isinstance(exc, UserFacingError):
@@ -1061,6 +1070,7 @@ def create_app(
         from spend_app.freshness import heartbeat
 
         return {"status": "ok", "application": "burnrate", "pid": os.getpid(),
+                "databaseRepairing": _database_halted(settings.database_path),
                 "protocolVersion": HUB_PROTOCOL_VERSION,
                 "collectorEnabled": scheduler is not None,
                 "ingest": heartbeat(current_now(), cadence_seconds=settings.local_ingest_interval_seconds)

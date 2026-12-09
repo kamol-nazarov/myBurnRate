@@ -23,6 +23,7 @@ def upgrade_database(path: Path, initialize_base):
         ensure_local_usage_history_indexes,
         ensure_quota_pace_table,
         ensure_traycer_source_indexes,
+        ensure_unpriced_pending,
         migrate_release_a,
     )
 
@@ -33,18 +34,20 @@ def upgrade_database(path: Path, initialize_base):
     pace_ready = False
     local_history_ready = False
     traycer_indexes_ready = False
+    pending_ready = False
     existing = path.is_file() and path.stat().st_size > 0
     if path.is_file():
 
         def _inspect_source(
             source: sqlite3.Connection, *, allow_rw_fallback: bool
-        ) -> tuple[int, bool, bool, bool, bool, bool]:
+        ) -> tuple[int, bool, bool, bool, bool, bool, bool]:
             inspected_version = 0
             inspected_unknown = False
             inspected_current = False
             inspected_pace_ready = False
             inspected_local_history_ready = False
             inspected_traycer_indexes_ready = False
+            inspected_pending_ready = False
             try:
                 inspected_version = int(
                     source.execute(
@@ -99,6 +102,10 @@ def upgrade_database(path: Path, initialize_base):
                     f"WHERE type='index' AND name IN ({','.join('?' for _ in expected_perf_indexes)})",
                     expected_perf_indexes,
                 ).fetchone()[0] == len(expected_perf_indexes)
+                inspected_pending_ready = source.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name IN "
+                    "('unpriced_pending', 'unpriced_pending_insert', 'unpriced_pending_update')"
+                ).fetchone()[0] == 3
                 inspected_current = (
                     inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns
@@ -138,6 +145,7 @@ def upgrade_database(path: Path, initialize_base):
                 inspected_pace_ready,
                 inspected_local_history_ready,
                 inspected_traycer_indexes_ready,
+                inspected_pending_ready,
             )
 
         try:
@@ -149,6 +157,7 @@ def upgrade_database(path: Path, initialize_base):
                     pace_ready,
                     local_history_ready,
                     traycer_indexes_ready,
+                    pending_ready,
                 ) = _inspect_source(source, allow_rw_fallback=True)
         except sqlite3.OperationalError as exc:
             if not _is_readonly_recovery_error(path, exc):
@@ -167,12 +176,13 @@ def upgrade_database(path: Path, initialize_base):
                     pace_ready,
                     local_history_ready,
                     traycer_indexes_ready,
+                    pending_ready,
                 ) = _inspect_source(rw_conn, allow_rw_fallback=False)
             finally:
                 rw_conn.close()
         if current:
             # A current database needs only the missing additive objects.
-            if not (pace_ready and local_history_ready and traycer_indexes_ready):
+            if not (pace_ready and local_history_ready and traycer_indexes_ready and pending_ready):
                 with connect(path) as connection:
                     if not pace_ready:
                         ensure_quota_pace_table(connection)
@@ -180,6 +190,8 @@ def upgrade_database(path: Path, initialize_base):
                         ensure_local_usage_history_indexes(connection)
                     if not traycer_indexes_ready:
                         ensure_traycer_source_indexes(connection)
+                    if not pending_ready:
+                        ensure_unpriced_pending(connection)
             return
         if existing:
             target = (

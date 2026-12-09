@@ -13,6 +13,7 @@ import ctypes
 import errno
 import hashlib
 import importlib
+import json
 import logging
 import logging.handlers
 import os
@@ -20,6 +21,8 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from spend_app.exposure import is_loopback_bind_host, trusted_proxies, validate_bind_host
@@ -30,6 +33,7 @@ DEFAULT_APP = "spend_app.api:app"
 MUTEX_NAME = r"Local\BURNRATE-Dashboard"
 PID_NAME = "burnrate.pid"
 PORT_NAME = "burnrate.port"
+STOP_REQUEST_NAME = "stop-request"
 ERROR_ALREADY_EXISTS = 183
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -319,6 +323,70 @@ def read_pid(path: Path | None = None) -> int | None:
         return None
     pid = int(text)
     return pid if pid > 0 else None
+
+
+def _stop_request_path(run_directory: Path | None = None) -> Path:
+    return (Path(run_directory) if run_directory is not None else run_dir()) / STOP_REQUEST_NAME
+
+
+def request_graceful_stop(pid: int, run_directory: Path, timeout: float = 8.0) -> bool:
+    """Ask the tracker ``pid`` to leave through its normal shutdown. True only if it left in time.
+
+    The request names the process by id and start time, so it can stop that
+    instance and no other. False means nothing was stopped (or not in time);
+    the caller then stops it the way it always has.
+    """
+    from spend_app import db_lifecycle
+
+    stamp = db_lifecycle.process_stamp(pid)
+    if stamp is None:
+        return False
+    target = _stop_request_path(run_directory)
+    try:
+        _write_owned_file(
+            json.dumps({"pid": pid, "stamp": stamp}).encode("ascii"), target, "Stop request"
+        )
+    except (OSError, ValueError):
+        return False
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        if db_lifecycle.process_stamp(pid) != stamp:
+            return True
+        time.sleep(0.1)
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
+
+
+def _stop_requested(target: Path, pid: int, stamp: str | None) -> bool:
+    """True when ``target`` holds a request naming this very process."""
+    text = _read_owned_file(target, 512)
+    if not text:
+        return False
+    try:
+        request = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(request, dict) and request.get("pid") == pid and request.get("stamp") == stamp
+
+
+def _watch_for_stop(server, done: threading.Event) -> None:
+    """Turn a stop request for this process, or a database-damage exit, into a graceful uvicorn exit."""
+    from spend_app import db_lifecycle
+
+    pid = os.getpid()
+    stamp = db_lifecycle.process_stamp(pid)
+    target = _stop_request_path()
+    while not done.wait(0.5):
+        if db_lifecycle.EXIT_REQUESTED.is_set() or _stop_requested(target, pid, stamp):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            server.should_exit = True
+            return
 
 
 def _log_config(log_path: Path) -> dict:
@@ -656,6 +724,12 @@ def serve(
                 stopped_path.unlink(missing_ok=True)
         except OSError:
             pass
+        # A stop request left from an earlier tracker must never stop this one.
+        try:
+            if not _is_link_or_surrogate(run_dir()):
+                _stop_request_path().unlink(missing_ok=True)
+        except OSError:
+            pass
 
         # Close the bootstrap RotatingFileHandler before uvicorn's dictConfig opens
         # its own RotatingFileHandler on dashboard.log (prevents WinError 32 on rollover).
@@ -671,10 +745,17 @@ def serve(
         )
         if use_prebound:
             config = uvicorn.Config(app, **uvicorn_kwargs)
+            server = uvicorn.Server(config)
+            watching = threading.Event()
+            threading.Thread(
+                target=_watch_for_stop, args=(server, watching), name="burnrate-stop-watch", daemon=True
+            ).start()
             try:
-                uvicorn.Server(config).run(sockets=sockets)
+                server.run(sockets=sockets)
             except KeyboardInterrupt:
                 pass
+            finally:
+                watching.set()
         else:
             uvicorn.run(app, **uvicorn_kwargs)
     finally:

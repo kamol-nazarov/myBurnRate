@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from spend_app import connection_paths
+from spend_app import connection_paths, db_lifecycle
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -33,6 +33,28 @@ class UserFacingError(ValueError):
     """Validation error whose message is safe to return to the client."""
 
 EXACT_USAGE_SOURCES = ("codex_local", "openai_admin", "claude_local", "anthropic_admin")
+
+UNPRICED_PENDING_SQL = """
+-- Every unpriced row written (inserted or changed in place) since the collection sweep last
+-- looked: promote_priced_unpriced_events only has to try these while prices are unchanged. The
+-- triggers catch every writer, this app's or another build's. Additive; read by that sweep only.
+-- A new or upgraded database gets it from SCHEMA_SQL; a current one from ensure_unpriced_pending.
+-- (Not INSERT OR IGNORE: inside INSERT ... ON CONFLICT DO UPDATE the outer statement's conflict
+-- handling wins, and a uid already listed would abort the upsert.)
+CREATE TABLE IF NOT EXISTS unpriced_pending (uid INTEGER PRIMARY KEY);
+
+CREATE TRIGGER IF NOT EXISTS unpriced_pending_insert AFTER INSERT ON unpriced_usage_events
+BEGIN
+    INSERT INTO unpriced_pending(uid) SELECT NEW.id
+    WHERE NOT EXISTS (SELECT 1 FROM unpriced_pending WHERE uid = NEW.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS unpriced_pending_update AFTER UPDATE ON unpriced_usage_events
+BEGIN
+    INSERT INTO unpriced_pending(uid) SELECT NEW.id
+    WHERE NOT EXISTS (SELECT 1 FROM unpriced_pending WHERE uid = NEW.id);
+END;
+"""
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS app_meta (
@@ -220,7 +242,7 @@ CREATE TABLE IF NOT EXISTS opencode_session_progress (
     observed_at TEXT NOT NULL,
     PRIMARY KEY (session_id, provider_id)
 );
-"""
+""" + UNPRICED_PENDING_SQL
 
 QUOTAS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS quotas (
@@ -392,6 +414,10 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA cache_size=-2000")
+        if not is_memory and db_lifecycle.halted(db_path):
+            # The background check found damage: reads still work, any write fails
+            # until the database is repaired (see db_lifecycle).
+            connection.execute("PRAGMA query_only=ON")
         try:
             yield connection
             connection.commit()
@@ -983,6 +1009,19 @@ def _find_verified_backup_candidate(backups_dir: Path) -> Path | None:
     return None
 
 
+def _replace_waiting(source: Path, dest: Path, seconds: float = 10.0) -> None:
+    """``source.replace(dest)``, waiting out a process that still has the file open (Windows refuses)."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            source.replace(dest)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
 def recover_corrupt_database(
     path: Path,
     *,
@@ -1085,7 +1124,9 @@ def recover_corrupt_database(
                     continue
                 dest = qdir / artifact.name
                 try:
-                    artifact.replace(dest)
+                    _replace_waiting(artifact, dest)
+                except FileNotFoundError:
+                    continue  # a process that held it open closed it, and SQLite removed the sidecar
                 except OSError as exc:
                     if exc.errno != errno.EXDEV:
                         raise
@@ -1307,6 +1348,11 @@ def ensure_traycer_source_indexes(connection: sqlite3.Connection) -> None:
         )
 
 
+def ensure_unpriced_pending(connection: sqlite3.Connection) -> None:
+    """Add the unpriced change list to a database made before it existed (additive, idempotent)."""
+    connection.executescript(UNPRICED_PENDING_SQL)
+
+
 def ensure_activity_table_shapes(connection: sqlite3.Connection) -> None:
     quota_columns = {row[1] for row in connection.execute("PRAGMA table_info('quotas')")}
     agent_columns = {row[1] for row in connection.execute("PRAGMA table_info('agent_runs')")}
@@ -1352,6 +1398,7 @@ REQUIRED_SCHEMA_OBJECTS = frozenset(
         *LOCAL_USAGE_HISTORY_INDEXES,
         *TRAYCER_SOURCE_INDEXES,
         "idx_unpriced_usage_session",
+        "unpriced_pending",
         "idx_quotas_polled_at",
         "idx_quotas_lane_polled",
         "idx_ingest_runs_source_status_finished",
@@ -2743,10 +2790,16 @@ def initialize(path: Path) -> None:
 
     recovery: dict | None = None
     if not already_checked:
-        # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
-        # around the corruption probe + filesystem swap/fresh-seed and releases
-        # it before clearing caches or running _initialize_steps().
-        recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+        # After a verified clean shutdown the whole-file check is left to a background
+        # pass (see db_lifecycle); any doubt keeps it here, before anything else runs.
+        decision = None if is_memory else db_lifecycle.begin(db_path)
+        if decision is None or decision.blocking:
+            # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
+            # around the corruption probe + filesystem swap/fresh-seed and releases
+            # it before clearing caches or running _initialize_steps().
+            recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
+            if decision is not None:
+                db_lifecycle.checked(db_path, decision, repaired=True)
 
     try:
         _initialize_steps(path)
@@ -2762,6 +2815,8 @@ def initialize(path: Path) -> None:
     if recovery is not None:
         receipt = {**recovery, "at": utc_now()}
         with connect(db_path) as connection:
+            # The restored file's sweep state is for the rows it held, not these.
+            connection.execute("DELETE FROM app_meta WHERE key LIKE 'sweep.%.v1'")
             connection.execute(
                 "INSERT INTO app_meta(key, value) VALUES('db_recovery.last', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
