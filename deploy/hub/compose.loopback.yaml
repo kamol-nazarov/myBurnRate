@@ -1,0 +1,86 @@
+# BURNRATE hub as a container behind a reverse proxy on the same machine (Tailscale Serve, Caddy,
+# nginx), published on 127.0.0.1 only. This is the shape deploy/hub/rollout.sh moves between release
+# images; see docs/hub-container.md. For a hub that terminates HTTPS itself, use compose.yaml.
+#
+# Files beside this one (keep both mode 600, owned by the user that runs Docker):
+#   .env     BURNRATE_HUB_IMAGE=ghcr.io/kamol-nazarov/myburnrate-hub@sha256:...   (rollout.sh writes it)
+#            and, all optional:
+#            BURNRATE_HUB_PORT=17331         host loopback port
+#            BURNRATE_HUB_DATA=./data        host folder with the hub's data
+#            BURNRATE_HUB_DATA_MOUNT=/data   where the container sees it (and its HOME)
+#            BURNRATE_HUB_DATA_ROOT=/data    BURNRATE_DATA_ROOT; set it empty for the default
+#                                            $HOME/.local/share/BURNRATE layout of a systemd install
+#            BURNRATE_HUB_DATABASE=spend.db  database file name inside the data folder
+#            BURNRATE_HUB_USER=10001         user the hub runs as. On rootless Docker, 0:0 is the
+#                                            host account that owns an existing data folder
+#            BURNRATE_HUB_CPUS=0             CPU cap (0: none; needs the cpu cgroup delegated)
+#   hub.env  the hub's settings: BURNRATE_ALLOWED_HOSTS, BURNRATE_ALLOWED_ORIGINS, SPEND_TIMEZONE,
+#            BURNRATE_TRUSTED_PROXIES and any token or tuning values. Values set under
+#            `environment:` below win over hub.env.
+#
+# Moving an existing systemd hub keeps its data where it is: mount the state folder at its own path
+# (BURNRATE_HUB_DATA and BURNRATE_HUB_DATA_MOUNT both /var/lib/burnrate), so paths the hub stored
+# stay valid and backups and checks that read the database keep working (docs/hub-container.md).
+#
+# The hub binds its own fixed address on a private bridge network (172.31.231.10, inside an RFC 1918
+# range the hub accepts), and only the host's loopback port reaches it. The proxy's requests arrive
+# from the bridge gateway, so BURNRATE_TRUSTED_PROXIES in hub.env names that gateway (docs/hub-container.md
+# says how to confirm the address on a rootless Docker host).
+
+name: burnrate-hub
+
+services:
+  hub:
+    image: ${BURNRATE_HUB_IMAGE:?deploy/hub/rollout.sh writes BURNRATE_HUB_IMAGE into .env}
+    restart: unless-stopped
+    command: ["burnrate", "serve", "--host", "172.31.231.10", "--port", "17331"]
+    env_file:
+      - path: hub.env
+        required: true
+    user: "${BURNRATE_HUB_USER:-10001}"
+    environment:
+      BURNRATE_CENTRAL_SERVER: "1"
+      BURNRATE_DATA_ROOT: ${BURNRATE_HUB_DATA_ROOT-/data}
+      SPEND_DATABASE_PATH: ${BURNRATE_HUB_DATA_MOUNT:-/data}/${BURNRATE_HUB_DATABASE:-spend.db}
+      HOME: ${BURNRATE_HUB_DATA_MOUNT:-/data}
+      XDG_CACHE_HOME: /tmp/cache
+    volumes:
+      - ${BURNRATE_HUB_DATA:-./data}:${BURNRATE_HUB_DATA_MOUNT:-/data}
+    ports:
+      - "127.0.0.1:${BURNRATE_HUB_PORT:-17331}:17331"
+    networks:
+      hub:
+        ipv4_address: 172.31.231.10
+    # The image's own check asks 127.0.0.1, which this container does not listen on. This one asks the
+    # bound address with the loopback Host the hub always accepts, every second while it starts, so a
+    # rollout sees "healthy" within a second or two of the hub answering.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen(r.Request('http://172.31.231.10:17331/healthz', headers={'Host': '127.0.0.1'}), timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+      start_interval: 1s
+    # The limits a hardened systemd unit has: an unprivileged user, no capabilities or privilege gain,
+    # a read-only system, bounded memory and tasks, and a CPU cap where the host can apply one.
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    mem_limit: 12g
+    cpus: ${BURNRATE_HUB_CPUS:-0}
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: 20m
+        max-file: "5"
+
+networks:
+  hub:
+    ipam:
+      config:
+        - subnet: 172.31.231.0/24
+          gateway: 172.31.231.1

@@ -1,0 +1,5 @@
+# Release signing keys trusted for BURNRATE version tags (git verify-tag, SSH signatures).
+# The same list as /etc/burnrate/release-allowed-signers on the self-hosted hub. The release and
+# hub image workflows refuse a version tag that no key here signed. Public keys only.
+kamol-nazarov namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHxj8QUZKNY6waCaxYxAe02/UTc2O7x1Cw2+OdKEfiEs
+kamol-nazarov namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVlVONq41jvTFTE7jrHcJZrfID+OP9yC33/N+w7t/Pi
