@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import fields
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -90,6 +90,9 @@ MACHINE_ONLINE_SECONDS = 90
 _MACHINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$")
 _MACHINE_BEARER_RE = re.compile(r"br_m_([a-z0-9][a-z0-9_-]{0,47})_[A-Za-z0-9_-]{43}")
+_PUSHED_TOKEN_FIELDS = (
+    "input_tokens", "cached_input_tokens", "cache_write_tokens", "cache_write_1h_tokens", "output_tokens",
+)
 _USAGE_EVENT_FIELDS = {field.name for event in (UsageEvent, UnpricedUsageEvent) for field in fields(event)}
 
 
@@ -139,21 +142,17 @@ def _clean_device_id(value: object) -> str | None:
 def get_or_create_device_id(database_path: Path) -> str:
     initialize(database_path)
     with connect(database_path) as connection:
-        row = connection.execute(
-            "SELECT value FROM app_meta WHERE key=?", (DEVICE_ID_META_KEY,)
-        ).fetchone()
-        if row and row[0]:
-            existing = _clean_device_id(row[0])
-            if existing:
-                return existing
+        def stored_device_id() -> str | None:
+            row = connection.execute(
+                "SELECT value FROM app_meta WHERE key=?", (DEVICE_ID_META_KEY,)
+            ).fetchone()
+            return _clean_device_id(row[0]) if row and row[0] else None
+
+        if existing := stored_device_id():
+            return existing
         connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute(
-            "SELECT value FROM app_meta WHERE key=?", (DEVICE_ID_META_KEY,)
-        ).fetchone()
-        if row and row[0]:
-            existing = _clean_device_id(row[0])
-            if existing:
-                return existing
+        if existing := stored_device_id():
+            return existing
         created = f"dev-{secrets.token_hex(16)}"
         connection.execute(
             "INSERT INTO app_meta(key, value) VALUES(?, ?) "
@@ -201,12 +200,10 @@ def _read_state(connection: sqlite3.Connection) -> dict:
     row = connection.execute(
         "SELECT value FROM app_meta WHERE key=?", (MACHINES_META_KEY,)
     ).fetchone()
-    if not row or not row[0]:
-        return {"version": 1, "hub_name": _default_hub_name(), "machines": {}}
     try:
-        data = json.loads(row[0])
+        data = json.loads(row[0]) if row and row[0] else None
     except ValueError:
-        return {"version": 1, "hub_name": _default_hub_name(), "machines": {}}
+        data = None
     if not isinstance(data, dict) or not isinstance(data.get("machines"), dict):
         return {"version": 1, "hub_name": _default_hub_name(), "machines": {}}
     data.setdefault("version", 1)
@@ -630,7 +627,6 @@ class StreamBroker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._revision = 0
-        self._last_event: dict = {"type": "init", "revision": 0}
         self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
 
     @property
@@ -638,18 +634,15 @@ class StreamBroker:
         with self._lock:
             return self._revision
 
-    def publish(self, payload: dict) -> dict:
+    def publish(self, payload: dict) -> None:
         with self._lock:
             self._revision += 1
-            event = {**payload, "revision": self._revision}
-            self._last_event = event
             waiters = list(self._waiters)
         for loop, flag in waiters:
             try:
                 loop.call_soon_threadsafe(flag.set)
             except RuntimeError:
                 pass
-        return event
 
     def subscribe(self) -> tuple[tuple[asyncio.AbstractEventLoop, asyncio.Event], int]:
         loop = asyncio.get_running_loop()
@@ -687,11 +680,7 @@ def _price_pushed_event(pricing: PricingEngine, item: dict) -> tuple[float, bool
     cost = pricing.compute(
         model_key=str(item["model_key"]),
         occurred_at=occurred,
-        input_tokens=int(item.get("input_tokens") or 0),
-        cached_input_tokens=int(item.get("cached_input_tokens") or 0),
-        cache_write_tokens=int(item.get("cache_write_tokens") or 0),
-        cache_write_1h_tokens=int(item.get("cache_write_1h_tokens") or 0),
-        output_tokens=int(item.get("output_tokens") or 0),
+        **{key: int(item.get(key) or 0) for key in _PUSHED_TOKEN_FIELDS},
         **admin_row_pricing_args(item),
     )
     if source in ORGANIZATION_SOURCES:
@@ -842,6 +831,14 @@ def _usage_change_batch(connection, machine_id: str, batch: object, proof: objec
     return usage, unpriced, deleted, key, max(acknowledged, through), skipped, window
 
 
+def _optional_float(value) -> float | None:
+    return None if value is None else float(value)
+
+
+def _optional_int(value) -> int | None:
+    return None if value is None else int(value)
+
+
 def _validate_usage_timestamp(item: dict) -> None:
     if not isinstance(item, dict) or _parse_iso(str(item.get("occurred_at") or "")) is None:
         raise ValueError("Usage event requires a valid occurred_at timestamp.")
@@ -945,21 +942,9 @@ def apply_sync_push(
                     "occurred_at": str(item["occurred_at"]),
                     "session_id": session_id,
                     "project": item.get("project"),
-                    "input_tokens": int(item.get("input_tokens") or 0),
-                    "cached_input_tokens": int(item.get("cached_input_tokens") or 0),
-                    "cache_write_tokens": int(item.get("cache_write_tokens") or 0),
-                    "cache_write_1h_tokens": int(item.get("cache_write_1h_tokens") or 0),
-                    "output_tokens": int(item.get("output_tokens") or 0),
-                    "reasoning_tokens": (
-                        int(item["reasoning_tokens"])
-                        if item.get("reasoning_tokens") is not None
-                        else None
-                    ),
-                    "cost_usd": (
-                        float(item["cost_usd"])
-                        if item.get("cost_usd") is not None
-                        else None
-                    ),
+                    **{key: int(item.get(key) or 0) for key in _PUSHED_TOKEN_FIELDS},
+                    "reasoning_tokens": _optional_int(item.get("reasoning_tokens")),
+                    "cost_usd": _optional_float(item.get("cost_usd")),
                     "raw_id": raw_id,
                     "ingested_at": str(item.get("ingested_at") or stamp),
                     "grok_turn_elapsed_ms": pushed_turn_elapsed_ms(connection, item, raw_id),
@@ -1070,13 +1055,9 @@ def apply_sync_push(
                 ):
                     continue
                 label_val = str(item["label"])
-                used_val = float(item["used"]) if item.get("used") is not None else None
-                allowance_val = (
-                    float(item["allowance"])
-                    if item.get("allowance") is not None
-                    else None
-                )
-                pct_val = float(item["pct"]) if item.get("pct") is not None else None
+                used_val = _optional_float(item.get("used"))
+                allowance_val = _optional_float(item.get("allowance"))
+                pct_val = _optional_float(item.get("pct"))
                 resets_val = item.get("resets_at")
                 payg_val = item.get("is_payg")
                 fields = (
@@ -1452,10 +1433,7 @@ def export_sync_batch(
     cost_resume_at = cost_batch.pop("resumeAt")
     if cost_resume_at:
         next_cursor[COST_SEQ] = cost_resume_at
-    for row in usage_rows:
-        row.pop("id", None)
-        row.pop("occurred_epoch_us", None)
-    for row in unpriced_rows:
+    for row in (*usage_rows, *unpriced_rows):
         row.pop("id", None)
         row.pop("occurred_epoch_us", None)
 
@@ -1837,30 +1815,20 @@ def sync_once(
         from spend_app.quotas import poll_activity
         from spend_app.scheduler import _run_ingest_specs
 
-        try:
+        with suppress(Exception):
             _run_ingest_specs(
                 [(spec, {}) for spec in REGISTRY if spec.kind in {"local", "manual"}],
                 settings,
                 pricing,
             )
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             poll_activity(database_path=settings.database_path)
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             from spend_app.quotas import poll_quotas
 
             poll_quotas(database_path=settings.database_path, settings=settings)
-        except Exception:
-            pass
 
-    try:
-        from spend_app.connection_secrets import flush_pending_revokes
-        flush_pending_revokes(settings.database_path, hub_url, client=client)
-    except Exception:
-        pass
+    _flush_pending_revokes(settings.database_path, hub_url, client=client)
     cursor = read_sync_cursor(settings.database_path, hub_url)
     generation = cursor.get("generation")
     if cursor.get("credential_hash") and not hmac.compare_digest(cursor["credential_hash"], _token_hash(token.strip())):
@@ -2068,13 +2036,31 @@ _HUB_PROXY_RENEWING: set[tuple] = set()
 _HUB_TEST_CLIENTS: dict[str, object] = {}
 
 
-def register_hub_test_client(hub_url: str, client: object) -> None:
-    """Allow in-process unit tests to route spoke read-through calls to a TestClient."""
-    _HUB_TEST_CLIENTS[hub_url.strip().rstrip("/")] = client
-
-
 _OWNER_ROTATION_LOCKS_GUARD = threading.Lock()
 _OWNER_ROTATION_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _flush_pending_revokes(database_path: Path, hub_url: str, **kwargs) -> None:
+    """Send queued owner-session revocations; a failure never blocks the caller."""
+    with suppress(Exception):
+        from spend_app.connection_secrets import flush_pending_revokes
+
+        flush_pending_revokes(database_path, hub_url, **kwargs)
+
+
+def _spoke_owner_session(database_path: Path, spoke: dict) -> str:
+    return str(spoke.get("ownerSession") or "").strip() or (
+        _vault_get_secret(database_path, "burnrate-owner-session") or ""
+    )
+
+
+def _hub_write_headers(token: str) -> dict:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "X-BURNRATE-Request": "1",
+        "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
+    }
 
 
 def _owner_rotation_lock(database_path: Path) -> threading.Lock:
@@ -2210,10 +2196,8 @@ def migrate_legacy_spoke_secrets(database_path: Path, *, vault=None) -> dict[str
                     )
                     return outcome
                 finally:
-                    try:
+                    with suppress(Exception):
                         connection.execute(f"PRAGMA busy_timeout = {prev_timeout}")
-                    except Exception:
-                        pass
 
                 connection.execute("BEGIN IMMEDIATE")
                 cur_state = read_setup_state(connection)
@@ -2227,10 +2211,8 @@ def migrate_legacy_spoke_secrets(database_path: Path, *, vault=None) -> dict[str
                         (CLEANUP_PENDING_META_KEY,),
                     )
                 connection.commit()
-                try:
+                with suppress(Exception):
                     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except Exception:
-                    pass
         except Exception as exc:
             LOGGER.warning(
                 "Legacy credential migration failed (%s)",
@@ -2301,25 +2283,27 @@ def ensure_fresh_owner_session(
         read_vault_secret,
         revoke_or_queue_owner_session,
     )
-    from spend_app.error_codes import CodedError, HUB_PROTOCOL_VERSION, map_transport_error
+    from spend_app.error_codes import CodedError, map_transport_error
     from spend_app.setup_wizard import read_setup_state
 
     with connect(db_file) as connection:
         spoke = (read_setup_state(connection).get("spokeConfig") or {})
     if not spoke.get("ownerSessionRotationRequired"):
         return clean_token
-    initial_stored = (
-        read_vault_secret(db_file, OWNER_SESSION_VAULT_REF, vault=vault)
-        or str(spoke.get("ownerSession") or "").strip()
-    )
+    def stored_owner_session(current_spoke: dict) -> str:
+        return (
+            read_vault_secret(db_file, OWNER_SESSION_VAULT_REF, vault=vault)
+            or str(current_spoke.get("ownerSession") or "").strip()
+        )
+
+    initial_stored = stored_owner_session(spoke)
     if not initial_stored or clean_token != initial_stored:
         return clean_token
 
     with _owner_rotation_lock(db_file):
         with connect(db_file) as connection:
             spoke = (read_setup_state(connection).get("spokeConfig") or {})
-        vault_tok = read_vault_secret(db_file, OWNER_SESSION_VAULT_REF, vault=vault)
-        stored_tok = vault_tok or str(spoke.get("ownerSession") or "").strip()
+        stored_tok = stored_owner_session(spoke)
         captured_gen = int(spoke.get("credentialGeneration") or 0)
         if not spoke.get("ownerSessionRotationRequired"):
             if stored_tok and stored_tok != clean_token:
@@ -2333,15 +2317,9 @@ def ensure_fresh_owner_session(
             return clean_token
 
         captured_token = stored_tok
-        headers = {
-            "Authorization": f"Bearer {captured_token}",
-            "Content-Type": "application/json",
-            "X-BURNRATE-Request": "1",
-            "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
-        }
         try:
             response = _hub_post_with_cookie_isolation(
-                hub_url, "/api/auth/session/rotate", headers, client=client
+                hub_url, "/api/auth/session/rotate", _hub_write_headers(captured_token), client=client
             )
         except Exception as exc:
             err_code, err_status = map_transport_error(exc)
@@ -2360,48 +2338,42 @@ def ensure_fresh_owner_session(
         class _StaleOwnerLifecycle(Exception):
             pass
 
-        def _check_lifecycle_fence(_conn, current_state) -> None:
+        def _fence(current_state, *, rotation_pending: bool) -> None:
             sp = current_state.get("spokeConfig") or {}
             cur_gen = int(sp.get("credentialGeneration") or 0)
-            cur_tok = (
-                read_vault_secret(db_file, OWNER_SESSION_VAULT_REF, vault=vault)
-                or str(sp.get("ownerSession") or "").strip()
-            )
-            if (
-                cur_gen != captured_gen
-                or cur_tok != captured_token
-                or not sp.get("ownerSessionRotationRequired")
-                or sp.get("signedOut")
-            ):
-                raise _StaleOwnerLifecycle()
-
-        def _fence_clear_on_err(_conn, current_state) -> None:
-            sp = current_state.get("spokeConfig") or {}
-            cur_gen = int(sp.get("credentialGeneration") or 0)
-            cur_tok = (
-                read_vault_secret(db_file, OWNER_SESSION_VAULT_REF, vault=vault)
-                or str(sp.get("ownerSession") or "").strip()
-            )
+            cur_tok = stored_owner_session(sp)
             if cur_gen != captured_gen or cur_tok != captured_token:
                 raise _StaleOwnerLifecycle()
+            if rotation_pending and (not sp.get("ownerSessionRotationRequired") or sp.get("signedOut")):
+                raise _StaleOwnerLifecycle()
+
+        def _check_lifecycle_fence(_conn, current_state) -> None:
+            _fence(current_state, rotation_pending=True)
+
+        def _fence_clear_on_err(_conn, current_state) -> None:
+            _fence(current_state, rotation_pending=False)
+
+        def _clear_owner_session(fence) -> None:
+            clear_spoke_credentials(
+                db_file,
+                clear_owner_session=True,
+                vault=vault,
+                prepare_state=fence,
+            )
+            clear_hub_proxy_cache()
+
+        def _revoke_or_queue(owner_token: str) -> None:
+            revoke_or_queue_owner_session(db_file, hub_url, owner_token, vault=vault, client=client)
 
         if response.status_code != 200 or not new_token or not isinstance(data, dict):
             q_err: CodedError | None = None
             if response.status_code != 401:
                 try:
-                    revoke_or_queue_owner_session(
-                        db_file, hub_url, captured_token, vault=vault, client=client
-                    )
+                    _revoke_or_queue(captured_token)
                 except CodedError as qe:
                     q_err = qe
             try:
-                clear_spoke_credentials(
-                    db_file,
-                    clear_owner_session=True,
-                    vault=vault,
-                    prepare_state=_check_lifecycle_fence,
-                )
-                clear_hub_proxy_cache()
+                _clear_owner_session(_check_lifecycle_fence)
             except _StaleOwnerLifecycle:
                 pass
             if q_err is not None:
@@ -2426,30 +2398,16 @@ def ensure_fresh_owner_session(
                 apply_state=_apply,
             )
         except _StaleOwnerLifecycle:
-            revoke_or_queue_owner_session(
-                db_file, hub_url, new_token, vault=vault, client=client
-            )
+            _revoke_or_queue(new_token)
             raise CodedError("AUTH-107", status_code=401) from None
         except CodedError:
-            try:
-                clear_spoke_credentials(
-                    db_file,
-                    clear_owner_session=True,
-                    vault=vault,
-                    prepare_state=_fence_clear_on_err,
-                )
-                clear_hub_proxy_cache()
-            except (_StaleOwnerLifecycle, CodedError):
-                pass
-            revoke_or_queue_owner_session(
-                db_file, hub_url, new_token, vault=vault, client=client
-            )
+            with suppress(_StaleOwnerLifecycle, CodedError):
+                _clear_owner_session(_fence_clear_on_err)
+            _revoke_or_queue(new_token)
             raise
         except Exception as exc:
             try:
-                revoke_or_queue_owner_session(
-                    db_file, hub_url, new_token, vault=vault, client=client
-                )
+                _revoke_or_queue(new_token)
             except CodedError as q_exc:
                 raise q_exc from exc
             raise
@@ -2496,6 +2454,15 @@ def hub_write_scope(state: dict, hub_url: str) -> tuple[str, str, int, str | Non
         str(account.get("machineId") or ""),
         int(spoke.get("credentialGeneration") or 0),
         account.get("connectedAt"),
+    )
+
+
+def _map_hub_error(response, payload, path: str):
+    return map_http_error(
+        response.status_code,
+        payload,
+        headers=getattr(response, "headers", None),
+        endpoint_path=path,
     )
 
 
@@ -2546,9 +2513,7 @@ def post_to_configured_hub(
     scope_changed = "The hub connection changed. Reload setup before changing plans."
     if expected_scope is not None and hub_write_scope(state, hub_url) != expected_scope:
         raise HubMutationError(scope_changed, 409)
-    owner_tok = str(spoke.get("ownerSession") or "").strip() or (
-        _vault_get_secret(settings.database_path, "burnrate-owner-session") or ""
-    )
+    owner_tok = _spoke_owner_session(settings.database_path, spoke)
     token = owner_tok
     using_owner_session = bool(owner_tok)
     if path == "/api/machines" and not token:
@@ -2560,11 +2525,7 @@ def post_to_configured_hub(
         if strict:
             raise HubMutationError("Reconnect this computer to its hub before saving plans.")
         return None
-    try:
-        from spend_app.connection_secrets import flush_pending_revokes
-        flush_pending_revokes(settings.database_path, hub_url)
-    except Exception:
-        pass
+    _flush_pending_revokes(settings.database_path, hub_url)
     if using_owner_session:
         try:
             token = ensure_fresh_owner_session(settings.database_path, hub_url, token)
@@ -2585,9 +2546,7 @@ def post_to_configured_hub(
                 current_url = bound_hub_origin(current_spoke, resolve_hub_url())
             except ValueError as exc:
                 raise HubMutationError(scope_changed, 409) from exc
-            current_owner = str(current_spoke.get("ownerSession") or "").strip() or (
-                _vault_get_secret(settings.database_path, "burnrate-owner-session") or ""
-            )
+            current_owner = _spoke_owner_session(settings.database_path, current_spoke)
             if (
                 current.get("role") != "spoke"
                 or not current_spoke.get("enabled")
@@ -2595,12 +2554,7 @@ def post_to_configured_hub(
                 or current_owner != token
             ):
                 raise HubMutationError(scope_changed, 409)
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "X-BURNRATE-Request": "1",
-        "X-BURNRATE-Protocol": str(HUB_PROTOCOL_VERSION),
-    }
+    headers = _hub_write_headers(token)
     test_client = _HUB_TEST_CLIENTS.get(hub_url)
     try:
         if test_client is not None:
@@ -2622,12 +2576,7 @@ def post_to_configured_hub(
                 except (ValueError, AttributeError):
                     payload = None
                 if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
-                    mapped = map_http_error(
-                        status,
-                        payload,
-                        headers=getattr(response, "headers", None),
-                        endpoint_path=path,
-                    )
+                    mapped = _map_hub_error(response, payload, path)
                     err_code = mapped.code
                     retry_after = mapped.retry_after
                     message = format_error(err_code, retry_after=retry_after)
@@ -2638,12 +2587,7 @@ def post_to_configured_hub(
                         if isinstance(error, str) and error:
                             message = error
                     if status in {401, 403, 429}:
-                        mapped = map_http_error(
-                            status,
-                            payload,
-                            headers=getattr(response, "headers", None),
-                            endpoint_path=path,
-                        )
+                        mapped = _map_hub_error(response, payload, path)
                         err_code = mapped.code
                         retry_after = mapped.retry_after
                 else:
@@ -2907,11 +2851,8 @@ def _overlay_fresher_local_quotas(database_path: Path, capacity: list[dict]) -> 
         )
         local_balances |= keys
     if local_balances:
-        try:
-            with connect(database_path) as connection:
-                apply_balance_runway(merged_cards, connection, now=now_utc, providers=local_balances, local_only=True)
-        except Exception:
-            pass
+        with suppress(Exception), connect(database_path) as connection:
+            apply_balance_runway(merged_cards, connection, now=now_utc, providers=local_balances, local_only=True)
     return merged_cards
 
 
@@ -2955,19 +2896,13 @@ def fetch_from_configured_hub(
     except ValueError:
         return None
     from spend_app.auth_model import digest, moment, parse
-    token = str(spoke.get("ownerSession") or "").strip() or (
-        _vault_get_secret(settings.database_path, "burnrate-owner-session") or ""
-    )
+    token = _spoke_owner_session(settings.database_path, spoke)
     expiry = parse(spoke.get("ownerSessionExpiresAt"))
     if expiry is not None and expiry <= moment():
         return None
     if not credential_origin_allowed(settings.database_path, token, hub_url, spoke):
         return None
-    try:
-        from spend_app.connection_secrets import flush_pending_revokes
-        flush_pending_revokes(settings.database_path, hub_url)
-    except Exception:
-        pass
+    _flush_pending_revokes(settings.database_path, hub_url)
     try:
         token = ensure_fresh_owner_session(settings.database_path, hub_url, token)
     except Exception:
@@ -3114,6 +3049,9 @@ def _resolve_stream_machines(settings) -> list[dict]:
 
 
 def sync_router(settings, pricing: PricingEngine) -> APIRouter:
+    from spend_app.exposure import resolve_client_ip
+    from spend_app.setup_wizard import RequestTooLargeError, _bounded_json
+
     router = APIRouter()
 
     @router.get("/api/machines")
@@ -3134,8 +3072,6 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
         proto_err = check_protocol_version(request.headers.get("x-burnrate-protocol"))
         if proto_err is not None:
             return error_response(proto_err, status_code=426)
-        from spend_app.exposure import resolve_client_ip
-        from spend_app.setup_wizard import RequestTooLargeError, _bounded_json
         try:
             body = await _bounded_json(request)
             if not isinstance(body, dict):
@@ -3230,7 +3166,6 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
         keep_backup: bool = Query(default=False),
     ):
         from spend_app.connection_api import central_server
-        from spend_app.exposure import resolve_client_ip
         from spend_app.machine_data import delete_machine_data
 
         actor = getattr(request.state, "principal", None)
@@ -3262,8 +3197,6 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
             return error_response("AUTH-107", status_code=403)
         if request.headers.get("x-burnrate-request") != "1":
             return error_response("NET-002", status_code=403)
-        from spend_app.setup_wizard import RequestTooLargeError
-
         try:
             limit = 65536
             declared = request.headers.get("content-length", "")
@@ -3290,7 +3223,6 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
                 request.state.audit_action = "machine.revoke"
                 request.state.audit_target = target_id
                 return error_response("AUTH-107", status_code=403)
-            from spend_app.exposure import resolve_client_ip
             request.state.audit_action = "machine.revoke"
             request.state.audit_target = principal.id
             revoke_machine(
@@ -3326,14 +3258,10 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
 
         def _do_trigger() -> dict:
             initialize(settings.database_path)
-            try:
+            with suppress(Exception):
                 nudge_quota_lanes(database_path=settings.database_path, reset_failure_backoff=True)
-            except Exception:
-                pass
-            try:
+            with suppress(Exception):
                 poll_quotas(database_path=settings.database_path, settings=settings)
-            except Exception:
-                pass
             reset_spoke_sync_backoff(settings.database_path)
             sync_res = maybe_run_configured_spoke_sync(settings, pricing, reset_backoff=True)
             expire_hub_proxy_cache()
@@ -3372,7 +3300,7 @@ def sync_router(settings, pricing: PricingEngine) -> APIRouter:
         else:
             machine_id = await run_in_threadpool(authenticate_machine_token, settings.database_path, token)
         if not machine_id:
-                return error_response("DEV-301", status_code=401)
+            return error_response("DEV-301", status_code=401)
         if not _PUSH_WINDOW.allow((settings.database_path, machine_id), record=True):
             return JSONResponse(
                 {"error": "Sync rate limit exceeded."}, status_code=429, headers={"Retry-After": "60"},
