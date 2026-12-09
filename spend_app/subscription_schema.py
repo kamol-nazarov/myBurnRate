@@ -22,10 +22,10 @@ def upgrade_database(path: Path, initialize_base):
         connect_readonly,
         ensure_local_usage_history_indexes,
         ensure_quota_pace_table,
-        ensure_traycer_source_indexes,
         ensure_sweep_tracking,
-        sweep_tracking_ready,
+        ensure_traycer_source_indexes,
         migrate_release_a,
+        sweep_tracking_ready,
     )
 
     path = Path(path)
@@ -180,7 +180,12 @@ def upgrade_database(path: Path, initialize_base):
                 rw_conn.close()
         if current:
             # A current database needs only the missing additive objects.
-            if not (pace_ready and local_history_ready and traycer_indexes_ready and pending_ready):
+            if not (
+                pace_ready
+                and local_history_ready
+                and traycer_indexes_ready
+                and pending_ready
+            ):
                 with connect(path) as connection:
                     if not pace_ready:
                         ensure_quota_pace_table(connection)
