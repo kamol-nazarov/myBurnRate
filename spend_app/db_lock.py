@@ -179,18 +179,26 @@ def first_create(db_path: Path, *, timeout: float = FIRST_CREATE_SECONDS):
         lock.release()
 
 
-def unlink_if_free(lock_file: Path) -> bool:
+def unlink_if_free(lock_file: Path, *, patience: float = 0.5) -> bool:
     """Remove a ``<db>.init.lock`` only if no process holds or waits for it (a file unlinked under a
-    holder splits the next lock onto a different file). True when it is gone."""
+    holder splits the next lock onto a different file). True when it is gone.
+
+    A holder that has just exited, or a scanner that has the file open for a moment, gets ``patience``
+    seconds to let go.
+    """
     lock_file = Path(lock_file)
     name = lock_file.name
     if not name.endswith(SUFFIX):
         return False
     database = lock_file.with_name(name[: -len(SUFFIX)])
-    try:
-        with exclusive(database, timeout=0):
-            pass
-        lock_file.unlink(missing_ok=True)
-    except (TimeoutError, OSError):
-        return False
-    return True
+    deadline = time.monotonic() + max(0.0, patience)
+    while True:
+        try:
+            with exclusive(database, timeout=0):
+                pass
+            lock_file.unlink(missing_ok=True)
+            return True
+        except (TimeoutError, OSError):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)

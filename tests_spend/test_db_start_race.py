@@ -262,6 +262,11 @@ def test_the_lock_is_shared_by_the_threads_of_one_process(tmp_path):
 # ----------------------------------------------------- first creation across the threads of a process
 
 
+def _assert_whole(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+
+
 def test_two_threads_creating_one_database_both_succeed(tmp_path):
     path = tmp_path / "spend.db"
     first_in_create, release = threading.Event(), threading.Event()
