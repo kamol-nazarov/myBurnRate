@@ -804,7 +804,10 @@ def test_startup_wait_for_token_failure_kills_serve_tree_and_removes_tmp_dir(mon
         script = (
             "import pathlib, subprocess, sys, time; "
             f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+            # Write to a temp name, then rename: the test never sees a half-written pid file.
+            f"tmp = pathlib.Path({str(child_pid_file) + '.tmp'!r}); "
+            "tmp.write_text(str(c.pid), encoding='utf-8'); "
+            f"tmp.replace({str(child_pid_file)!r}); "
             "time.sleep(60)"
         )
         kwargs = {"stdout": log_path.open("wb"), "stderr": subprocess.STDOUT}
@@ -854,8 +857,9 @@ def test_startup_wait_for_token_failure_kills_serve_tree_and_removes_tmp_dir(mon
         proc = spawned["proc"]
         assert proc.poll() is not None, "Serve parent process was orphaned after _wait_for_token failure!"
 
-        if child_pid_file.is_file():
-            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        pid_text = child_pid_file.read_text(encoding="utf-8").strip() if child_pid_file.is_file() else ""
+        if pid_text:
+            child_pid = int(pid_text)
             if os.name == "nt":
                 snap = bench_run._win32_process_snapshot()
                 assert child_pid not in snap, f"Serve child PID {child_pid} survived cleanup!"
