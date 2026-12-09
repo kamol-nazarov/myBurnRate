@@ -14,6 +14,9 @@ LOCAL_PATHS = {
     "traycer_local": (".traycer", "host"),
     "antigravity_local": ("AppData", "Roaming", "Antigravity"),
     "muse_local": (".local", "share", "muse"),
+    "copilot_local": (".copilot", "session-state"),
+    "qoder_local": (".qoder", "projects"),
+    "minimax_local": (".minimax", "v2", "sqlite", "runtime-state.sqlite"),
 }
 SETTINGS = {
     "openai_admin": "OPENAI_ADMIN_KEY",
@@ -26,6 +29,9 @@ EXPERIMENTAL = {
     "traycer_local",
     "antigravity_local",
     "muse_local",
+    "copilot_local",
+    "qoder_local",
+    "minimax_local",
 }
 HELP_URL = "https://github.com/kamol-nazarov/myBurnRate/blob/main/docs/providers.md"
 

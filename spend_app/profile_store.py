@@ -53,6 +53,9 @@ DEFAULT_TOOL_KEYS: dict[str, str] = {
     "grok_local": "grok",
     "antigravity_local": "antigravity",
     "muse_local": "muse",
+    "copilot_local": "copilot",
+    "qoder_local": "qoder",
+    "minimax_local": "minimax",
 }
 
 

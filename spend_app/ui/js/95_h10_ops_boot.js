@@ -186,6 +186,12 @@ const DIAG_SOURCE_DISPLAY_NAMES = {
   antigravity: "Antigravity",
   muse_local: "Muse Code",
   muse: "Muse Code",
+  copilot_local: "GitHub Copilot",
+  copilot: "GitHub Copilot",
+  qoder_local: "Qoder",
+  qoder: "Qoder",
+  minimax_local: "MiniMax Agent",
+  minimax: "MiniMax Agent",
   cursor_local: "Cursor",
   cursor_usage_service: "Cursor",
   cursor_csv: "Cursor",
@@ -230,6 +236,9 @@ function diagDisplayName(rawKey) {
   if (lower.startsWith("antigravity-")) return "Antigravity";
   if (lower.startsWith("grok-")) return "Grok Build";
   if (lower.startsWith("muse-")) return "Muse Code";
+  if (lower.startsWith("copilot-")) return "GitHub Copilot";
+  if (lower.startsWith("qoder-")) return "Qoder";
+  if (lower.startsWith("minimax-")) return "MiniMax Agent";
   if (lower.startsWith("opencode-provider:")) return key.slice("opencode-provider:".length) || "OpenCode";
   return key;
 }

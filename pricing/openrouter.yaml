@@ -43,13 +43,21 @@ prices:
   # Popular open-source and multi-provider models from OpenRouter's official
   # /api/v1/models metadata, verified 2026-11-19.
   - model_key: openrouter:qwen/qwen4-max
-    aliases: [opencode:qwen/qwen4-max, opencode:qwen4-max, qwen4-max]
+    aliases: [opencode:qwen/qwen4-max, opencode:qwen4-max, qwen4-max, qoder:qwen4-max]
     input_per_mtok: 1.425
     cached_input_per_mtok: 0.07125
     cache_write_per_mtok: 1.78125
     output_per_mtok: 4.275
     effective_from: 2026-11-19T00:00:00Z
     source_url: https://openrouter.ai/api/v1/models?q=qwen/qwen4-max
+  - model_key: openrouter:qwen/qwen4-35b-a3b
+    aliases: [opencode:qwen/qwen4-35b-a3b, opencode:qwen4-35b-a3b, qwen4-35b-a3b]
+    input_per_mtok: 0.024
+    cached_input_per_mtok: 0.0012
+    cache_write_per_mtok: 0.00
+    output_per_mtok: 0.144
+    effective_from: 2026-12-04T02:21:08Z
+    source_url: https://openrouter.ai/api/v1/models?q=qwen/qwen4-35b-a3b
   - model_key: openrouter:qwen/qwen3.8-max-0902
     aliases: [opencode:qwen/qwen3.8-max-0902, opencode:qwen3.8-max-0902, qwen3.8-max-0902]
     input_per_mtok: 2.00
@@ -397,8 +405,16 @@ prices:
     output_per_mtok: 2.30
     effective_from: 2026-11-19T00:00:00Z
     source_url: https://openrouter.ai/api/v1/models?q=moonshotai/kimi-k2
+  - model_key: openrouter:minimax/minimax-m4
+    aliases: [opencode:minimax/minimax-m4, opencode:minimax-m4, minimax-m4, minimax:minimax-m4, qoder:minimax-m4]
+    input_per_mtok: 0.80
+    cached_input_per_mtok: 0.05
+    cache_write_per_mtok: 0.00
+    output_per_mtok: 3.10
+    effective_from: 2026-12-03T15:24:49Z
+    source_url: https://openrouter.ai/api/v1/models?q=minimax/minimax-m4
   - model_key: openrouter:minimax/minimax-m3.1-flash
-    aliases: [opencode:minimax/minimax-m3.1-flash, opencode:minimax-m3.1-flash, minimax-m3.1-flash]
+    aliases: [opencode:minimax/minimax-m3.1-flash, opencode:minimax-m3.1-flash, minimax-m3.1-flash, minimax:minimax-m3.1-flash]
     input_per_mtok: 0.075
     cached_input_per_mtok: 0.0075
     cache_write_per_mtok: 0.00
@@ -638,7 +654,7 @@ prices:
     effective_from: 2026-11-19T00:00:00Z
     source_url: https://openrouter.ai/api/v1/models?q=nvidia/nemotron-3-nano-30b-a3b
   - model_key: openrouter:xiaomi/mimo-v2.6-pro
-    aliases: [opencode:xiaomi/mimo-v2.6-pro, opencode:mimo-v2.6-pro, mimo-v2.6-pro]
+    aliases: [opencode:xiaomi/mimo-v2.6-pro, opencode:mimo-v2.6-pro, mimo-v2.6-pro, qoder:mimo-v2.6-pro]
     input_per_mtok: 0.435
     cached_input_per_mtok: 0.0036
     cache_write_per_mtok: 0.00

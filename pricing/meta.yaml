@@ -9,6 +9,17 @@
 provider: meta
 exactness: derived
 prices:
+  - model_key: muse:muse-ember-1.1
+    aliases: [muse-ember-1.1, opencode:muse-ember-1.1, opencode:meta/muse-ember-1.1, openrouter:meta/muse-ember-1.1]
+    input_per_mtok: 0.07
+    cached_input_per_mtok: 0.002
+    cache_write_per_mtok: 0.00
+    output_per_mtok: 0.35
+    # Published Meta Model API Standard list rate (no long-context premium);
+    # free launch promotional access through 2026-12-15 is valued at list rate
+    # for consistent API-equivalent usage reporting.
+    effective_from: 2026-12-08T00:00:00Z
+    source_url: https://dev.meta.ai/docs/pricing-rate-limits
   - model_key: muse:muse-ember-1.0
     aliases: [muse-ember-1.0]
     input_per_mtok: 0.10

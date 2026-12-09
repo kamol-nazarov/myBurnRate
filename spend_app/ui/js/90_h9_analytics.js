@@ -28,7 +28,10 @@ const H9_TOOL_VARS = {
   xai: "var(--h9-t-grok)",
   openrouter: "var(--h9-t-openrouter)",
   antigravity: "var(--h9-t-antigravity)",
-  muse: "var(--h9-t-muse)"
+  muse: "var(--h9-t-muse)",
+  copilot: "var(--h9-t-copilot)",
+  qoder: "var(--h9-t-qoder)",
+  minimax: "var(--h9-t-minimax)"
 };
 const H9_MIX_VARS = {
   cached_input: "var(--h9-mix-cached)",

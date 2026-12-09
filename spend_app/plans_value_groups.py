@@ -42,6 +42,9 @@ PROFILE_TOOL_FAMILIES: tuple[str, ...] = (
     "grok",
     "antigravity",
     "muse",
+    "copilot",
+    "qoder",
+    "minimax",
 )
 
 
@@ -63,6 +66,9 @@ GROUP_DISPLAY_NAMES: dict[str, str] = {
     "xai": "xAI",
     "antigravity": "Antigravity",
     "muse": "Muse Code",
+    "copilot": "GitHub Copilot",
+    "qoder": "Qoder",
+    "minimax": "MiniMax Agent",
     "custom": "Custom",
 }
 

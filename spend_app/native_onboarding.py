@@ -37,7 +37,7 @@ STATE_LABELS = {
     "receiving_usage": "Receiving usage",
 }
 
-#: All 8 non-retired local harnesses:
+#: All 11 non-retired local harnesses:
 #: (connection source, display name, executables, data-folder kind, headline, manual_only)
 LOCAL_TOOLS = (
     ("claude_local", "Claude Code", ("claude",), "claude", True, False),
@@ -47,6 +47,9 @@ LOCAL_TOOLS = (
     ("grok_local", "Grok Build", ("grok",), "grok", False, False),
     ("traycer_local", "Traycer", ("traycer",), "traycer", False, False),
     ("muse_local", "Muse Code", ("muse",), "muse", False, False),
+    ("copilot_local", "GitHub Copilot CLI", ("copilot",), "copilot", False, False),
+    ("qoder_local", "Qoder", ("qoder",), "qoder", False, False),
+    ("minimax_local", "MiniMax Agent", ("minimax",), "minimax", False, False),
     ("antigravity_local", "Antigravity", (), "antigravity", False, True),
 )
 
@@ -57,6 +60,9 @@ _BRANDS = {
     "zcode_local": "zcode",
     "grok_local": "grok",
     "muse_local": "muse",
+    "copilot_local": "copilot",
+    "qoder_local": "qoder",
+    "minimax_local": "minimax",
     "antigravity_local": "antigravity",
     "cursor_local": "cursor",
     "traycer_local": "traycer",
@@ -80,6 +86,9 @@ def brand_for(source: str) -> str:
         ("codex", "codex"),
         ("opencode", "opencode-go"),
         ("muse", "muse"),
+        ("copilot", "copilot"),
+        ("qoder", "qoder"),
+        ("minimax", "minimax"),
         ("grok", "grok"),
         ("zcode", "zcode"),
         ("antigravity", "antigravity"),
@@ -121,6 +130,12 @@ def _data_folders(kind: str, env: Mapping[str, str], home: Path) -> tuple[Path, 
     if kind == "muse":
         base = _env_path(env, "XDG_DATA_HOME", home) or (home / ".local" / "share")
         return (base / "muse",)
+    if kind == "copilot":
+        return (home / ".copilot",)
+    if kind == "qoder":
+        return (home / ".qoder",)
+    if kind == "minimax":
+        return (home / ".minimax",)
     if kind == "antigravity":
         folders = [
             home / "BURNRATE-imports" / "antigravity",
@@ -269,6 +284,9 @@ def demo_onboarding_data() -> dict:
         "grok_local": (False, False, "~/.grok"),
         "traycer_local": (False, False, "~/.traycer"),
         "muse_local": (False, False, "~/.local/share/muse"),
+        "copilot_local": (False, False, "~/.copilot"),
+        "qoder_local": (False, False, "~/.qoder"),
+        "minimax_local": (False, False, "~/.minimax"),
         "antigravity_local": (False, False, "~/BURNRATE-imports/antigravity"),
     }
     apis = [

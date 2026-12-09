@@ -43,9 +43,9 @@ def test_probe_tools_covers_all_eight_harnesses_strictly_existence_only(
     monkeypatch.setattr(Path, "read_bytes", forbidden)
     monkeypatch.setattr(Path, "iterdir", forbidden)
 
-    assert len(native_onboarding.LOCAL_TOOLS) == 8
+    assert len(native_onboarding.LOCAL_TOOLS) == 11
 
-    # Empty home + empty PATH -> all 8 False
+    # Empty home + empty PATH -> all 11 False
     empty = native_onboarding.probe_tools(
         which=lambda _name: None, env={}, home=tmp_path
     )
@@ -57,6 +57,9 @@ def test_probe_tools_covers_all_eight_harnesses_strictly_existence_only(
         "grok_local": False,
         "traycer_local": False,
         "muse_local": False,
+        "copilot_local": False,
+        "qoder_local": False,
+        "minimax_local": False,
         "antigravity_local": False,
     }
 
@@ -73,6 +76,9 @@ def test_probe_tools_covers_all_eight_harnesses_strictly_existence_only(
         grok_dir,
         tmp_path / ".traycer",
         xdg_dir / "muse",
+        tmp_path / ".copilot",
+        tmp_path / ".qoder",
+        tmp_path / ".minimax",
         tmp_path / "BURNRATE-imports" / "antigravity",
     ):
         folder.mkdir(parents=True)
@@ -159,7 +165,7 @@ def test_build_onboarding_data_emits_rich_fields_and_detected_profiles(
         _Client(), which=lambda _name: None, env={}, home=tmp_path
     )
     assert payload["ok"] is True
-    assert len(payload["tools"]) == 8
+    assert len(payload["tools"]) == 11
     by_src = {t["source"]: t for t in payload["tools"]}
 
     required_keys = {

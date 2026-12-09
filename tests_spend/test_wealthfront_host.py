@@ -770,6 +770,9 @@ def test_onboarding_probe_uses_existence_only_and_honours_env_overrides(
         "grok_local": False,
         "traycer_local": False,
         "muse_local": False,
+        "copilot_local": False,
+        "qoder_local": False,
+        "minimax_local": False,
         "antigravity_local": False,
     }
 
@@ -810,6 +813,9 @@ def test_onboarding_error_path_still_returns_the_local_probe_and_never_raises(tm
         False,
         False,
         False,
+        False,
+        False,
+        False,
     ]
 
     class Exploding:
@@ -837,6 +843,9 @@ def test_onboarding_demo_returns_sample_data_without_probing(monkeypatch):
         "grok",
         "traycer",
         "muse",
+        "copilot",
+        "qoder",
+        "minimax",
         "antigravity",
     }
     assert any(a["connected"] for a in data["apiSources"])

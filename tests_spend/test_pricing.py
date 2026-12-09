@@ -36,6 +36,7 @@ _OFFICIAL_SOURCE_HOSTS = (
     "https://api-docs.deepseek.com/",
     "https://dev.meta.ai/",
     "https://research.meta.ai/",
+    "https://docs.github.com/",
 )
 
 

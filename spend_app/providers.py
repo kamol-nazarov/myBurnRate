@@ -25,10 +25,13 @@ if TYPE_CHECKING:
     from spend_app.adapters.antigravity_local import ingest as ingest_antigravity_local
     from spend_app.adapters.claude_local import ingest as ingest_claude_local
     from spend_app.adapters.codex_local import ingest as ingest_codex_local
+    from spend_app.adapters.copilot_local import ingest as ingest_copilot_local
     from spend_app.adapters.grok_local import ingest as ingest_grok_local
+    from spend_app.adapters.minimax_local import ingest as ingest_minimax_local
     from spend_app.adapters.muse_local import ingest as ingest_muse_local
     from spend_app.adapters.opencode_local import ingest as ingest_opencode_local
     from spend_app.adapters.openai_admin import ingest as ingest_openai_admin
+    from spend_app.adapters.qoder_local import ingest as ingest_qoder_local
     from spend_app.adapters.traycer_local import ingest as ingest_traycer_local
     from spend_app.adapters.zcode_local import ingest as ingest_zcode_local
 
@@ -47,10 +50,13 @@ _LAZY_EXPORT_IMPORTS: dict[str, str] = {
     "ingest_antigravity_local": "spend_app.adapters.antigravity_local:ingest",
     "ingest_claude_local": "spend_app.adapters.claude_local:ingest",
     "ingest_codex_local": "spend_app.adapters.codex_local:ingest",
+    "ingest_copilot_local": "spend_app.adapters.copilot_local:ingest",
     "ingest_grok_local": "spend_app.adapters.grok_local:ingest",
+    "ingest_minimax_local": "spend_app.adapters.minimax_local:ingest",
     "ingest_muse_local": "spend_app.adapters.muse_local:ingest",
     "ingest_opencode_local": "spend_app.adapters.opencode_local:ingest",
     "ingest_openai_admin": "spend_app.adapters.openai_admin:ingest",
+    "ingest_qoder_local": "spend_app.adapters.qoder_local:ingest",
     "ingest_traycer_local": "spend_app.adapters.traycer_local:ingest",
     "ingest_zcode_local": "spend_app.adapters.zcode_local:ingest",
 }
@@ -115,6 +121,32 @@ def default_grok_log() -> Path:
     return default_grok_root() / "logs" / "unified.jsonl"
 
 
+def default_t3_antigravity_acp_glob() -> str:
+    return str(
+        _home()
+        / ".t3"
+        / "userdata"
+        / "providers"
+        / "antigravity"
+        / "*"
+        / "antigravity-acp"
+        / "conversations"
+        / "*.db"
+    )
+
+
+def default_copilot_glob() -> str:
+    return str(_home() / ".copilot" / "session-state" / "**" / "events.jsonl")
+
+
+def default_qoder_glob() -> str:
+    return str(_home() / ".qoder" / "projects" / "**" / "*.jsonl")
+
+
+def default_minimax_database() -> Path:
+    return _home() / ".minimax" / "v2" / "sqlite" / "runtime-state.sqlite"
+
+
 def _base_kwargs(settings: Settings, pricing: PricingEngine) -> dict:
     return {"database_path": settings.database_path, "pricing": pricing}
 
@@ -129,6 +161,18 @@ def _claude_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> d
 
 def _muse_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> dict:
     return {**_base_kwargs(settings, pricing), "session_glob": default_muse_glob()}
+
+
+def _copilot_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> dict:
+    return {**_base_kwargs(settings, pricing), "session_glob": default_copilot_glob()}
+
+
+def _qoder_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> dict:
+    return {**_base_kwargs(settings, pricing), "session_glob": default_qoder_glob()}
+
+
+def _minimax_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> dict:
+    return {**_base_kwargs(settings, pricing), "source_database": default_minimax_database()}
 
 
 def _traycer_kwargs(settings: Settings, pricing: PricingEngine, **_: object) -> dict:
@@ -207,6 +251,9 @@ CONNECTION_SPECS = {
     "zcode_local": ConnectionSpec("ZCode", "source_database", default_zcode_database, shape="zcode", home_name=".zcode", child="", table="model_usage", columns=("id", "session_id", "provider_id", "model_id", "completed_at", "input_tokens", "output_tokens", "reasoning_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "raw_usage_json", "status")),
     "grok_local": ConnectionSpec("Grok Build", "log_path", default_grok_root, shape="grok", home_name=".grok", child="", location_env="GROK_HOME"),
     "muse_local": ConnectionSpec("Muse Code", "session_glob", default_muse_glob, "**/*.jsonl", home_name="muse", child=""),
+    "copilot_local": ConnectionSpec("GitHub Copilot CLI", "session_glob", default_copilot_glob, "**/events.jsonl", home_name=".copilot", child="session-state"),
+    "qoder_local": ConnectionSpec("Qoder", "session_glob", default_qoder_glob, "**/*.jsonl", home_name=".qoder", child="projects"),
+    "minimax_local": ConnectionSpec("MiniMax Agent", "source_database", default_minimax_database, shape="sqlite", home_name=".minimax", child="v2/sqlite/runtime-state.sqlite", table="local_runtime_token_usage", columns=("id", "session_id", "model", "ts", "input_tokens", "output_tokens")),
     "antigravity_local": ConnectionSpec("Antigravity populated cache", "import_path", lambda: _home() / "BURNRATE-imports" / "antigravity", "*.jsonl", manual_only=True),
     "openai_admin": ConnectionSpec("OpenAI Admin", "admin_key", lambda: "", shape="api", credential_env="OPENAI_ADMIN_KEY", credential_help="Organization Admin API key created by an organization owner, with organization usage and cost read access. Not a ChatGPT subscription login."),
     "anthropic_admin": ConnectionSpec("Anthropic Admin", "admin_key", lambda: "", shape="api", credential_env="ANTHROPIC_ADMIN_KEY", credential_help="Claude Console organization Admin API key with usage and cost report access (admin role required to create it). Not a Claude subscription login."),
@@ -444,6 +491,42 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         capability_exactness={"quota": "exact"},
     ),
     _spec(
+        "copilot_local",
+        "spend_app.adapters.copilot_local:ingest",
+        ("usage",),
+        stability="experimental",
+        exactness="derived",
+        enabled_by_default=True,
+        tool_keys=("copilot",),
+        kind="local",
+        scheduler_alias="ingest_copilot_local",
+        ingest_kwargs=_copilot_kwargs,
+    ),
+    _spec(
+        "qoder_local",
+        "spend_app.adapters.qoder_local:ingest",
+        ("usage",),
+        stability="experimental",
+        exactness="derived",
+        enabled_by_default=True,
+        tool_keys=("qoder",),
+        kind="local",
+        scheduler_alias="ingest_qoder_local",
+        ingest_kwargs=_qoder_kwargs,
+    ),
+    _spec(
+        "minimax_local",
+        "spend_app.adapters.minimax_local:ingest",
+        ("usage",),
+        stability="experimental",
+        exactness="derived",
+        enabled_by_default=True,
+        tool_keys=("minimax",),
+        kind="local",
+        scheduler_alias="ingest_minimax_local",
+        ingest_kwargs=_minimax_kwargs,
+    ),
+    _spec(
         "openai_admin",
         "spend_app.adapters.openai_admin:ingest",
         ("usage", "admin"),
@@ -575,10 +658,13 @@ __all__ = (
     "ingest_antigravity_local",
     "ingest_claude_local",
     "ingest_codex_local",
+    "ingest_copilot_local",
     "ingest_grok_local",
+    "ingest_minimax_local",
     "ingest_muse_local",
     "ingest_opencode_local",
     "ingest_openai_admin",
+    "ingest_qoder_local",
     "ingest_traycer_local",
     "ingest_zcode_local",
     "iter_admin_ingest",

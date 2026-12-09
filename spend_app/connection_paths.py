@@ -744,7 +744,7 @@ class Inspector:
             usable = False
             # These collectors report a folder they could not list as a partial pass,
             # so the check before each pass must not fail on one either.
-            unreadable = [] if source in {"claude_local", "codex_local", "muse_local"} else None
+            unreadable = [] if source in {"claude_local", "codex_local", "muse_local", "copilot_local", "qoder_local"} else None
             if source == "grok_local":
                 from spend_app.adapters.grok_native import files
                 candidates = files(path, budget=256)
@@ -812,6 +812,12 @@ class Inspector:
                             from spend_app.adapters.grok_records import reduce_records
                             recognized |= "msg" in row and "sid" in row or isinstance(row.get("params"), dict)
                             usable |= bool(reduce_updates([row])[0] or reduce_records([row])[0])
+                        elif source == "copilot_local":
+                            recognized |= isinstance(kind, str) and (kind.startswith("session.") or kind.startswith("assistant.") or kind.startswith("user."))
+                            usable |= kind == "session.usage_record" and isinstance(row.get("data"), dict) and isinstance(row["data"].get("usage"), dict)
+                        elif source == "qoder_local":
+                            recognized |= kind in {"user", "assistant", "system", "summary", "progress"} or "sessionId" in row
+                            usable |= kind == "assistant" and isinstance(row.get("message"), dict) and isinstance(row["message"].get("usage"), dict)
                     if not recognized:
                         raise LocationError("The sample is not a supported usage log.")
                 if found >= 3:

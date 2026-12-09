@@ -356,6 +356,9 @@ TOOL_NAMES = {
     "xai": "Direct xAI",
     "antigravity": "Antigravity",
     "muse": "Muse Code",
+    "copilot": "GitHub Copilot",
+    "qoder": "Qoder",
+    "minimax": "MiniMax Agent",
 }
 TOOL_COLORS = {
     "claude-code": "#9b7bff",
@@ -370,6 +373,9 @@ TOOL_COLORS = {
     "xai": "#5cd6e8",
     "antigravity": "#4aa5ff",
     "muse": "#6c8cff",
+    "copilot": "#3b4354",
+    "qoder": "#0d9488",
+    "minimax": "#e11d48",
 }
 PROVIDER_META = {
     "claude-code": {
@@ -501,6 +507,20 @@ MODEL_NAMES = {
     "muse:muse-wonder": "Muse Wonder",
     "muse:muse-wonder-full": "Muse Wonder Full",
     "muse:muse-glimmer": "Muse Glimmer",
+    "muse:muse-ember-1.1": "Muse Ember 1.1",
+    "muse:muse-ember-1.0": "Muse Ember 1.0",
+    "copilot:mai-code-2-flash": "Copilot MAI Code 2 Flash",
+    "openrouter:qwen/qwen4-35b-a3b": "OpenRouter Qwen4 35B A3B",
+    "openrouter:qwen/qwen4-max": "OpenRouter Qwen4 Max",
+    "openrouter:minimax/minimax-m4": "OpenRouter MiniMax M4",
+    "minimax:minimax-m4": "MiniMax M4",
+    "minimax:minimax-m3.1-flash": "MiniMax M3.1 Flash",
+    "qoder:qwen4-max": "Qoder Qwen4 Max",
+    "qoder:minimax-m4": "Qoder MiniMax M4",
+    "qoder:mimo-v2.6-pro": "Qoder MiMo V2.6 Pro",
+    "openrouter:xiaomi/mimo-v2.6-pro": "OpenRouter MiMo V2.6 Pro",
+    "openrouter:xiaomi/mimo-v2.6-flash": "OpenRouter MiMo V2.6 Flash",
+    "openrouter:deepseek/deepseek-v4.1-flash-1017": "OpenRouter DeepSeek V4.1 Flash",
 }
 MODEL_REPORTING_ALIASES = {
     # Flash vs Flash High is a thinking/effort label on the same model.
@@ -567,6 +587,13 @@ def display_model(model_key: str) -> str:
     if model_key.startswith("muse:"):
         slug = model_key.split(":", 1)[1].replace("-", " ").title()
         return slug if slug.startswith("Muse ") else "Muse " + slug
+    if model_key.startswith("copilot:"):
+        return "Copilot " + model_key.split(":", 1)[1].replace("-", " ").title()
+    if model_key.startswith("qoder:"):
+        return "Qoder " + model_key.split(":", 1)[1].replace("-", " ").title()
+    if model_key.startswith("minimax:"):
+        slug = model_key.split(":", 1)[1].replace("-", " ").title()
+        return slug if slug.startswith("Minimax ") else "MiniMax " + slug
     return model_key
 
 

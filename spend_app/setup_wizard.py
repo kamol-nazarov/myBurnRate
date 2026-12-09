@@ -86,6 +86,9 @@ HARNESS_CATALOG = {
     "antigravity_local": {"name": "Antigravity", "tool": "antigravity", "desc": "Local Antigravity app state"},
     "traycer_local": {"name": "Traycer", "tool": "traycer", "desc": "Local Traycer host database"},
     "muse_local": {"name": "Muse Code", "tool": "muse", "desc": "Local Muse Code session logs"},
+    "copilot_local": {"name": "GitHub Copilot CLI", "tool": "copilot", "desc": "Local ~/.copilot/session-state usage logs"},
+    "qoder_local": {"name": "Qoder", "tool": "qoder", "desc": "Local ~/.qoder/projects session logs"},
+    "minimax_local": {"name": "MiniMax Agent", "tool": "minimax", "desc": "Local ~/.minimax runtime-state SQLite database"},
 }
 
 SUBSCRIPTION_PRESETS = (

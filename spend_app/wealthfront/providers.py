@@ -136,6 +136,9 @@ _SOURCE_DISPLAY_NAMES = {
     "grok_local": ("grok", "Grok Build"),
     "antigravity_local": ("antigravity", "Antigravity"),
     "muse_local": ("muse", "Muse Code"),
+    "copilot_local": ("copilot", "GitHub Copilot"),
+    "qoder_local": ("qoder", "Qoder"),
+    "minimax_local": ("minimax", "MiniMax Agent"),
     "openrouter": ("openrouter", "OpenRouter"),
     "deepseek": ("deepseek", "DeepSeek"),
 }
@@ -370,6 +373,12 @@ def _default_provider_rank(key: str) -> tuple[int, str]:
         return (80, k)
     if k.startswith("muse-"):
         return (81, k)
+    if k == "copilot" or k.startswith("copilot-"):
+        return (82, k)
+    if k == "qoder" or k.startswith("qoder-"):
+        return (84, k)
+    if k == "minimax" or k.startswith("minimax-"):
+        return (86, k)
     return (90, k)
 
 def _usage_telemetry(

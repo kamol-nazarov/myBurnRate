@@ -26,6 +26,7 @@ _OFFICIAL_SOURCE_PREFIXES = (
     "https://api-docs.deepseek.com/",
     "https://dev.meta.ai/",
     "https://research.meta.ai/",
+    "https://docs.github.com/",
 )
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 

@@ -98,6 +98,9 @@
   --h9-t-openrouter: #7c3aed;
   --h9-t-antigravity: #2563eb;
   --h9-t-muse: #0284c7;
+  --h9-t-copilot: #3b4354;
+  --h9-t-qoder: #0d9488;
+  --h9-t-minimax: #e11d48;
   --h9-t-other: #64748b;
   --h9-mix-cached: #059669;
   --h9-mix-fresh: #2563eb;
@@ -212,6 +215,9 @@ html[data-theme="dark"] {
   --h9-t-openrouter: #c084fc;
   --h9-t-antigravity: #60a5fa;
   --h9-t-muse: #38bdf8;
+  --h9-t-copilot: #9fb2d4;
+  --h9-t-qoder: #2dd4bf;
+  --h9-t-minimax: #fb7185;
   --h9-t-other: #75849e;
   --h9-mix-cached: #34d399;
   --h9-mix-fresh: #60a5fa;

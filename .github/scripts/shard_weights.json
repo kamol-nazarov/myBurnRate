@@ -95,6 +95,7 @@
   "tests_spend/test_h6_bridge_and_packaging.py": 5.56,
   "tests_spend/test_h8_exposure_guard.py": 24.76,
   "tests_spend/test_h9_desktop_analytics.py": 0.21,
+  "tests_spend/test_harness_coverage_0623.py": 1.33,
   "tests_spend/test_hotkey_and_diagnostics_bundle.py": 13.22,
   "tests_spend/test_hub_account_remediation.py": 2.82,
   "tests_spend/test_hub_update.py": 11.6,

@@ -165,6 +165,15 @@ def _accumulate_rows(
                 )
             except (UnpricedModelError, ValueError):
                 pass
+            src = row.get("source")
+            if src == "copilot_local":
+                stored = aggregate._stored_cost(row.get("cost_usd"))
+                if stored is not None:
+                    value = stored
+            elif src == "qoder_local" and tokens == 0:
+                stored = aggregate._stored_cost(row.get("cost_usd"))
+                if stored is not None:
+                    value = stored
         org = row.get("source") in ORGANIZATION_SOURCES
         if org and verified_bucket_id(row) is None:
             organization_scope_unknown += 1
