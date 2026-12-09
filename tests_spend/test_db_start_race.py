@@ -66,15 +66,37 @@ CHILD = textwrap.dedent(
 )
 
 
+_CHILDREN: list[subprocess.Popen] = []
+
+
+def _track(proc: subprocess.Popen) -> subprocess.Popen:
+    _CHILDREN.append(proc)
+    return proc
+
+
+@pytest.fixture(autouse=True)
+def _no_child_outlives_its_test():
+    """A failed assertion must not leave a child holding the database's files (or its lock)."""
+    yield
+    while _CHILDREN:
+        child = _CHILDREN.pop()
+        if child.poll() is None:
+            child.kill()
+        try:
+            child.communicate(timeout=30)
+        except Exception:  # noqa: BLE001 - cleanup only
+            pass
+
+
 def _spawn(path: Path, role: str, barrier: Path, **env: str) -> subprocess.Popen:
-    return subprocess.Popen(
+    return _track(subprocess.Popen(
         [sys.executable, "-c", CHILD, str(path), role, str(barrier)],
         cwd=str(REPO),
         env={**os.environ, "PYTHONPATH": str(REPO), **env},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-    )
+    ))
 
 
 def _wait_for(path: Path, timeout: float = 60.0) -> bool:
@@ -211,10 +233,10 @@ HOLDER = textwrap.dedent(
 
 
 def _holder(path: Path) -> subprocess.Popen:
-    proc = subprocess.Popen(
+    proc = _track(subprocess.Popen(
         [sys.executable, "-c", HOLDER, str(path)], cwd=str(REPO),
         env={**os.environ, "PYTHONPATH": str(REPO)}, stdout=subprocess.PIPE, text=True,
-    )
+    ))
     assert proc.stdout.readline().strip() == "held"
     return proc
 
