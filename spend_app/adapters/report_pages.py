@@ -3,7 +3,7 @@ from dataclasses import replace
 import time
 from datetime import timedelta
 
-from spend_app.adapters.common import failed_result, persist_rows, public_error
+from spend_app.adapters.common import failed_result, persist_rows, public_error, skipped_result
 from spend_app.db import connect, initialize
 from spend_app.organization import scoped_raw_id
 from spend_app.organization_store import (
@@ -25,6 +25,21 @@ def nonneg_int(value: object) -> int:
         return 0
 
 
+def parse_float(value: object) -> float | None:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def iter_buckets(payload: dict):
+    for bucket in payload.get("data", []):
+        if isinstance(bucket, dict):
+            yield bucket
+
+
 def bucket_results(bucket: dict) -> list[dict]:
     raw = bucket.get("results")
     if raw is None:
@@ -34,6 +49,12 @@ def bucket_results(bucket: dict) -> list[dict]:
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, dict)]
     return []
+
+
+def make_admin_client(headers: dict[str, str]):
+    import httpx
+
+    return httpx.Client(headers=headers, timeout=30, trust_env=False, follow_redirects=False)
 
 
 def _confirmed_scope(source: str, scope: str, credential_ref: str | None):
@@ -53,7 +74,7 @@ def collect_and_persist_admin(
     source: str,
     client,
     make_client,
-    admin_key: str,
+    admin_key: str | None,
     run_collect,
     credential_ref: str | None = None,
 ) -> dict:
@@ -64,6 +85,12 @@ def collect_and_persist_admin(
     apart from the key an organization was confirmed for, without keeping
     the key or anything made from it.
     """
+    if not admin_key:
+        return skipped_result(
+            database_path=database_path,
+            source=source,
+            reason=f"{source.upper()}_KEY is not configured",
+        )
     try:
         if client is not None:
             usage_rows, cost_rows, scope = run_collect(client)

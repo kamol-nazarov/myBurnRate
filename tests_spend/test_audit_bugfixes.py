@@ -983,7 +983,7 @@ def test_26_hub_proxy_cache_is_bounded(
             return httpx.Response(200, json={"ok": True, "params": params})
 
     hub_url = "https://bounded-cache.example"
-    sync.register_hub_test_client(hub_url, FakeClient())
+    sync._HUB_TEST_CLIENTS[hub_url] = FakeClient()
     try:
         for i in range(12):
             key = (hub_url, "/api/spend/entity", (("key", f"m{i}"),), "tok-digest")
