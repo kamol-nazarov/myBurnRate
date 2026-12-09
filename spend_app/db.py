@@ -101,9 +101,16 @@ def sweep_tracking_ready(connection: sqlite3.Connection) -> bool:
 
 
 def _sweep_tracking_token(connection: sqlite3.Connection) -> str | None:
-    """A token that changes whenever one of the objects is dropped, recreated or edited; None when
-    any is missing or differs from its expected definition."""
+    """A token that changes whenever the schema does after one of the objects was dropped, recreated
+    or edited; None when any is missing or differs from its expected definition.
+
+    ``sqlite_master`` rowids alone are not enough: objects dropped from the end of it and recreated
+    in order get the same rowids back. The schema cookie moves with every DDL statement, so a
+    drop-and-recreate between two sweeps always changes the token (an unrelated schema change does
+    too, and merely costs one full scan).
+    """
     try:
+        cookie = connection.execute("PRAGMA schema_version").fetchone()[0]
         stored = {
             row[0]: (row[1], row[2])
             for row in connection.execute(
@@ -120,7 +127,7 @@ def _sweep_tracking_token(connection: sqlite3.Connection) -> str | None:
         if entry is None or _normalized_sql(entry[1]) != _normalized_sql(sql):
             return None
         parts.append(f"{name}:{entry[0]}")
-    return ",".join(parts)
+    return f"{cookie};" + ",".join(parts)
 
 
 def ensure_sweep_tracking(connection: sqlite3.Connection) -> bool:

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +14,13 @@ from pathlib import Path
 import pytest
 
 from spend_app import db
-from spend_app.adapters.common import UsageRow, persist_rows, promote_priced_unpriced_events
+from spend_app.adapters.common import (
+    GAP_STATE_KEY,
+    PROMOTE_STATE_KEY,
+    UsageRow,
+    persist_rows,
+    promote_priced_unpriced_events,
+)
 from spend_app.db import UnpricedUsageEvent, connect, initialize, upsert_unpriced_event
 from spend_app.pricing import Price, PricingEngine
 from spend_app.timeutil import iso_utc
@@ -144,12 +151,9 @@ def test_static_guard_usage_events_ids_only_grow() -> None:
                 )
 
     assert not findings, (
-        "Incremental gap resolution (resolve_pricing_gaps) relies on usage_events.id strictly "
-        "growing monotonically via AUTOINCREMENT (watermark sweep.gaps.v1 checks `usage_events.id > seq`), "
-        "and never rewriting existing usage_events.id / usage_events.raw_id. "
-        "Only spend_app/db.py:_upsert_event_row may execute the generic `INTO {target}` upsert "
-        "(which omits `id` and never mutates `raw_id`). Violations found:\n"
-        + "\n".join(findings)
+        "spend_app/ must keep usage_events.id strictly monotonic via AUTOINCREMENT and route "
+        "event writes through spend_app/db.py:_upsert_event_row (which omits `id` and never mutates "
+        "`raw_id` in place). Violations found:\n" + "\n".join(findings)
     )
 
 
@@ -276,13 +280,29 @@ def test_unpriced_pending_never_holds_unwritten_uid(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# TEST 2c: Fast-init vs ordinary-init both install unpriced_pending & triggers
+# TEST 2c: All 13 SWEEP_TRACKING objects installed on every initialize path
 # ---------------------------------------------------------------------------
 
 
-def test_fast_and_ordinary_init_both_have_unpriced_pending_and_triggers(
-    tmp_path: Path, monkeypatch
-) -> None:
+def _assert_all_sweep_tracking_present(db_path: Path, label: str) -> None:
+    assert len(db.SWEEP_TRACKING) == 13
+    expected = {(kind, name): db._normalized_sql(sql) for kind, name, sql in db.SWEEP_TRACKING}
+    names = [name for _kind, name, _sql in db.SWEEP_TRACKING]
+    with db.connect_readonly(db_path) as conn:
+        actual = {
+            (kind, name): db._normalized_sql(sql)
+            for kind, name, sql in conn.execute(
+                f"SELECT type, name, sql FROM sqlite_master WHERE name IN ({','.join('?' for _ in names)})",
+                names,
+            ).fetchall()
+        }
+        assert actual == expected, f"{label}: missing or mismatched SWEEP_TRACKING objects"
+        assert db.sweep_tracking_ready(conn), f"{label}: sweep_tracking_ready is False"
+        assert db._sweep_tracking_token(conn) is not None, f"{label}: tracking token is None"
+
+
+def test_all_sweep_tracking_objects_installed_on_fresh_init(tmp_path: Path, monkeypatch) -> None:
+    """All 13 SWEEP_TRACKING objects exist after the first initialize() on both fast and ordinary paths."""
     fast_db = tmp_path / "fast.db"
     ordinary_db = tmp_path / "ordinary.db"
 
@@ -301,39 +321,176 @@ def test_fast_and_ordinary_init_both_have_unpriced_pending_and_triggers(
     monkeypatch.setattr(db, "_initialize_fresh_steps_in_one_tx", lambda _path: False)
     db.initialize(ordinary_db)
 
-    for label, path in (("fast", fast_db), ("ordinary", ordinary_db)):
-        with db.connect_readonly(path) as conn:
-            objects = {
-                (kind, name): tbl
-                for kind, name, tbl in conn.execute(
-                    "SELECT type, name, tbl_name FROM sqlite_master "
-                    "WHERE name IN ('unpriced_pending', 'unpriced_pending_insert', 'unpriced_pending_update')"
-                ).fetchall()
-            }
-            assert objects.get(("table", "unpriced_pending")) == "unpriced_pending", (
-                f"{label} init missing unpriced_pending table"
-            )
-            assert objects.get(("trigger", "unpriced_pending_insert")) == "unpriced_usage_events", (
-                f"{label} init missing unpriced_pending_insert trigger"
-            )
-            assert objects.get(("trigger", "unpriced_pending_update")) == "unpriced_usage_events", (
-                f"{label} init missing unpriced_pending_update trigger"
-            )
+    _assert_all_sweep_tracking_present(fast_db, "fast_init")
+    _assert_all_sweep_tracking_present(ordinary_db, "ordinary_init")
 
 
-def test_existing_current_database_gets_the_pending_table_and_triggers_on_next_initialize(tmp_path):
-    """A database made by an earlier build is current but has no ``unpriced_pending``; initialize adds it."""
-    path = tmp_path / "old.db"
+def test_existing_current_database_gets_all_sweep_tracking_objects_on_next_initialize(
+    tmp_path: Path,
+) -> None:
+    """A current-version DB missing any or all SWEEP_TRACKING objects gets them on initialize()."""
+    path = tmp_path / "current_missing.db"
     db.initialize(path)
     with db.connect(path) as conn:
-        conn.execute("DROP TRIGGER unpriced_pending_insert")
-        conn.execute("DROP TRIGGER unpriced_pending_update")
-        conn.execute("DROP TABLE unpriced_pending")
+        conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES (?, 'stale'), (?, 'stale')",
+            (GAP_STATE_KEY, PROMOTE_STATE_KEY),
+        )
+        for kind, name, _sql in reversed(db.SWEEP_TRACKING):
+            conn.execute(f"DROP {kind.upper()} IF EXISTS {name}")
+        assert not db.sweep_tracking_ready(conn)
+        assert conn.execute("SELECT value FROM app_meta WHERE key='schema_version'").fetchone()[0] == str(
+            db.SCHEMA_VERSION
+        )
+
     db._RECOVERY_CHECKED.clear()
     db.initialize(path)
+    _assert_all_sweep_tracking_present(path, "current_db_all_dropped")
+
     with db.connect_readonly(path) as conn:
-        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'unpriced_pending%'")}
-    assert names == {"unpriced_pending", "unpriced_pending_insert", "unpriced_pending_update"}
+        for key in (GAP_STATE_KEY, PROMOTE_STATE_KEY):
+            assert conn.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone() is None
+
+    # Dropping a single tracking trigger or editing one trigger definition is also repaired.
+    with db.connect(path) as conn:
+        conn.execute("DROP TRIGGER usage_events_gap_dirty_insert")
+        conn.execute(
+            "CREATE TRIGGER usage_events_gap_dirty_insert AFTER INSERT ON usage_events BEGIN SELECT 1; END"
+        )
+        conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES (?, 'stale'), (?, 'stale')",
+            (GAP_STATE_KEY, PROMOTE_STATE_KEY),
+        )
+    db._RECOVERY_CHECKED.clear()
+    db.initialize(path)
+    _assert_all_sweep_tracking_present(path, "current_db_edited_trigger")
+    with db.connect_readonly(path) as conn:
+        for key in (GAP_STATE_KEY, PROMOTE_STATE_KEY):
+            assert conn.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone() is None
+
+
+def test_schema_12_database_gets_all_sweep_tracking_objects_on_initialize(tmp_path: Path) -> None:
+    """A schema_version=12 DB missing SWEEP_TRACKING gets all 13 objects on next initialize()."""
+    path = tmp_path / "v12.db"
+    db.initialize(path)
+    with db.connect(path) as conn:
+        for kind, name, _sql in reversed(db.SWEEP_TRACKING):
+            conn.execute(f"DROP {kind.upper()} IF EXISTS {name}")
+        conn.execute("UPDATE app_meta SET value='12' WHERE key='schema_version'")
+        conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES (?, 'stale'), (?, 'stale')",
+            (GAP_STATE_KEY, PROMOTE_STATE_KEY),
+        )
+        assert not db.sweep_tracking_ready(conn)
+
+    db._RECOVERY_CHECKED.clear()
+    db.initialize(path)
+    _assert_all_sweep_tracking_present(path, "schema_12_upgrade")
+    with db.connect_readonly(path) as conn:
+        assert conn.execute("SELECT value FROM app_meta WHERE key='schema_version'").fetchone()[0] == str(
+            db.SCHEMA_VERSION
+        )
+        for key in (GAP_STATE_KEY, PROMOTE_STATE_KEY):
+            assert conn.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone() is None
+
+
+# ---------------------------------------------------------------------------
+# TEST 2d: WHEN clause selectivity on usage_events_gap_dirty_insert at scale
+# ---------------------------------------------------------------------------
+
+
+def test_usage_events_gap_trigger_when_clause_runs_only_for_matching_raw_ids(
+    tmp_path: Path,
+) -> None:
+    """Inserting 5,000 usage_events against 60,000 gap events fires the dirty body only for matches."""
+    db_path = tmp_path / "trigger_scale.db"
+    initialize(db_path)
+
+    total_gaps = 60_000
+    total_usage = 5_000
+    hit_indices = (100, 1_200, 2_500, 3_800, 4_900)
+    hit_models = {idx: f"hit-model-{pos}" for pos, idx in enumerate(hit_indices)}
+
+    insert_sql = (
+        "INSERT INTO usage_events("
+        "source, tool_key, model_key, occurred_at, session_id, project, "
+        "input_tokens, cached_input_tokens, cache_write_tokens, cache_write_1h_tokens, "
+        "output_tokens, reasoning_tokens, cost_usd, computed_cost_usd, is_exact, "
+        "raw_id, ingested_at"
+        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    def _usage_tuple(raw_id: str) -> tuple:
+        return (
+            "codex_local",
+            "codex",
+            "shared-gap-model-0",
+            "2026-06-02T00:00:00Z",
+            "sess-scale",
+            "proj",
+            100,
+            0,
+            0,
+            0,
+            25,
+            None,
+            None,
+            0.001,
+            0,
+            raw_id,
+            "2026-06-02T00:00:00Z",
+        )
+
+    with connect(db_path) as conn:
+        gap_rows = [
+            (
+                f"scale-gap-{i}",
+                hit_models[i] if i in hit_models else f"shared-gap-model-{i % 20}",
+                "codex_local",
+                "2026-06-01T00:00:00Z",
+            )
+            for i in range(total_gaps)
+        ]
+        conn.executemany(
+            "INSERT INTO pricing_gap_events(raw_id, model_key, source, occurred_at) VALUES(?, ?, ?, ?)",
+            gap_rows,
+        )
+        conn.execute("DELETE FROM pricing_gap_dirty")
+        assert conn.execute("SELECT count(*) FROM pricing_gap_dirty").fetchone()[0] == 0
+
+        # Measure baseline total_changes per non-matching usage_events insert (table + journal triggers).
+        probe_before = conn.total_changes
+        conn.execute(insert_sql, _usage_tuple("probe-nonmatching-raw-id"))
+        per_insert_base_changes = conn.total_changes - probe_before
+        assert conn.execute("SELECT count(*) FROM pricing_gap_dirty").fetchone()[0] == 0
+
+        usage_rows = [
+            _usage_tuple(f"scale-gap-{i}" if i in hit_models else f"normal-usage-{i}")
+            for i in range(total_usage)
+        ]
+
+        sql_log: list[str] = []
+        changes_before = conn.total_changes
+        started = time.perf_counter()
+        conn.set_trace_callback(sql_log.append)
+        try:
+            conn.executemany(insert_sql, usage_rows)
+        finally:
+            conn.set_trace_callback(None)
+        elapsed = time.perf_counter() - started
+        changes_delta = conn.total_changes - changes_before
+
+        dirty_models = {
+            row[0] for row in conn.execute("SELECT model_key FROM pricing_gap_dirty").fetchall()
+        }
+
+    assert dirty_models == set(hit_models.values())
+    # total_changes must reflect ONLY the baseline changes per insert plus one pricing_gap_dirty
+    # insert for each of the 5 matching raw_ids (never firing the dirty body for the 4,995 others).
+    assert changes_delta == total_usage * per_insert_base_changes + len(hit_indices)
+    trigger_body_traces = [q for q in sql_log if "pricing_gap_dirty" in q]
+    assert len(trigger_body_traces) <= len(hit_indices)
+    assert elapsed < 10.0, f"5,000 usage_events inserts took unexpectedly long: {elapsed:.2f}s"
 
 
 # ---------------------------------------------------------------------------

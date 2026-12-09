@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from spend_app import db
-from spend_app.adapters import common
+from spend_app.adapters import common, grok_native
 from spend_app.adapters.common import (
     UNKNOWN_REQUEST_TIER_ISSUE,
     UsageRow,
@@ -385,13 +385,6 @@ def _trace_new_sql(sql_log: list[str]):
         common.connect = orig_connect
 
 
-def _drop_pending_triggers(db_path: Path) -> None:
-    with connect(db_path) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS unpriced_pending_insert")
-        conn.execute("DROP TRIGGER IF EXISTS unpriced_pending_update")
-        conn.execute("DELETE FROM unpriced_pending")
-
-
 # ---------------------------------------------------------------------------
 # Randomized operation harness
 # ---------------------------------------------------------------------------
@@ -401,7 +394,7 @@ def _run_differential_sequence(
     tmp_path: Path,
     seed: int,
     *,
-    num_ops: int = 35,
+    num_ops: int = 42,
     on_after_init=None,
     on_before_new_step=None,
 ) -> tuple[int, int]:
@@ -414,9 +407,6 @@ def _run_differential_sequence(
 
     initialize(base_db)
     initialize(new_db)
-    # Baseline DB simulates the 857eb0b schema (no unpriced_pending triggers),
-    # while new_db runs with the real new triggers intact.
-    _drop_pending_triggers(base_db)
     if on_after_init is not None:
         on_after_init(base_db, new_db)
     _assert_dbs_equal(base_db, new_db, step_label="init")
@@ -448,14 +438,19 @@ def _run_differential_sequence(
         *,
         raw_id: str | None = None,
         source: str | None = None,
+        tool_key: str | None = None,
         model_key: str | None = None,
         occurred_at: datetime | None = None,
+        session_id: str | None = None,
         telemetry_complete: bool = True,
         input_tokens: int | None = None,
         cached_input_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
         output_tokens: int | None = None,
+        cost_usd: float | None = None,
         admin_request_count: int | None = None,
         organization_scope: str | None = None,
+        grok_turn_elapsed_ms: int | None = None,
     ) -> UsageRow:
         src = source or rng.choice(["codex_local", "claude_local", "opencode_local"])
         tool_map = {
@@ -463,6 +458,7 @@ def _run_differential_sequence(
             "claude_local": "claude-code",
             "opencode_local": "opencode",
             "openai_admin": "openai-admin",
+            "grok_local": "grok",
         }
         model = model_key or rng.choice(
             ["model-open", "model-rev", "model-alias", "model-late", "model-newcard", "model-always-gap"]
@@ -487,67 +483,88 @@ def _run_differential_sequence(
         out_tok = output_tokens if output_tokens is not None else rng.choice([100, 800])
         return UsageRow(
             source=src,
-            tool_key=tool_map.get(src, "codex"),
+            tool_key=tool_key or tool_map.get(src, "codex"),
             model_key=model,
             occurred_at=at,
-            session_id=f"sess-{seed}-{counter % 5}",
+            session_id=session_id or f"sess-{seed}-{counter % 5}",
             project="proj-a",
             input_tokens=in_tok,
             cached_input_tokens=cached_tok,
-            cache_write_tokens=50,
+            cache_write_tokens=50 if cache_write_tokens is None else cache_write_tokens,
             cache_write_1h_tokens=0,
             output_tokens=out_tok,
             reasoning_tokens=None,
-            cost_usd=None,
+            cost_usd=cost_usd,
             raw_id=raw_id or next_id("evt"),
             telemetry_complete=telemetry_complete,
             admin_request_count=admin_request_count,
             organization_scope=organization_scope,
+            grok_turn_elapsed_ms=grok_turn_elapsed_ms,
         )
 
-    def run_persist(source: str, rows: list[UsageRow], step_label: str) -> None:
+    def run_persist(
+        source: str,
+        rows: list[UsageRow],
+        step_label: str,
+        *,
+        prepare=None,
+        finalize=None,
+    ) -> None:
         nonlocal incremental_promote_steps, incremental_gap_steps
         pricing = engines[current_engine_name]
         with _use_baseline_sweeps():
             base_ret = persist_rows(
-                database_path=base_db, pricing=pricing, source=source, usage_rows=rows
+                database_path=base_db,
+                pricing=pricing,
+                source=source,
+                usage_rows=rows,
+                prepare=prepare,
+                finalize=finalize,
             )
         sql_log: list[str] = []
         if on_before_new_step is not None:
             on_before_new_step(new_db)
         with _trace_new_sql(sql_log):
             new_ret = persist_rows(
-                database_path=new_db, pricing=pricing, source=source, usage_rows=rows
+                database_path=new_db,
+                pricing=pricing,
+                source=source,
+                usage_rows=rows,
+                prepare=prepare,
+                finalize=finalize,
             )
         _assert_dbs_equal(
             base_db, new_db, base_ret=base_ret, new_ret=new_ret, step_label=step_label
         )
 
         # Track whether incremental promotion & gap sweeps actually executed.
+        normalized_sql = [" ".join(q.split()) for q in sql_log]
         used_pending_promote = any(
-            "FROM unpriced_usage_events" in q and "unpriced_pending" in q for q in sql_log
+            "FROM unpriced_usage_events" in q and "unpriced_pending" in q for q in normalized_sql
         )
         used_full_promote = any(
-            q.strip() == "SELECT DISTINCT model_key FROM unpriced_usage_events WHERE telemetry_complete != 0"
-            for q in sql_log
+            q == "SELECT DISTINCT model_key FROM unpriced_usage_events WHERE telemetry_complete != 0"
+            for q in normalized_sql
         )
         if used_pending_promote and not used_full_promote:
             incremental_promote_steps += 1
 
         used_inc_gap = any(
-            "DELETE FROM pricing_gap_events WHERE raw_id IN (SELECT raw_id FROM usage_events WHERE id >"
-            in q
-            for q in sql_log
+            "SELECT model_key FROM pricing_gap_dirty" in q for q in normalized_sql
         )
         used_full_gap = any(
-            "DELETE FROM pricing_gap_events" in q and "WHERE EXISTS (" in q for q in sql_log
+            "DELETE FROM pricing_gap_events WHERE EXISTS (" in q for q in normalized_sql
         )
         if used_inc_gap and not used_full_gap:
             incremental_gap_steps += 1
 
-        if current_engine_name != "empty":
-            with db.connect_readonly(new_db) as conn:
+        with db.connect_readonly(new_db) as conn:
+            if current_engine_name != "empty":
                 assert conn.execute("SELECT count(*) FROM unpriced_pending").fetchone()[0] == 0
+            # A finalize callback runs after resolve_pricing_gaps and may intentionally leave
+            # dirty marks for the next sweep; otherwise pricing_gap_dirty must be empty.
+            if finalize is None:
+                assert conn.execute("SELECT count(*) FROM pricing_gap_dirty").fetchone()[0] == 0
 
         # Refresh local tracking from the new DB's authoritative state.
         for r in rows:
@@ -560,6 +577,9 @@ def _run_differential_sequence(
                 ).fetchone():
                     unpriced_rows[r.raw_id] = r
                     priced_rows.pop(r.raw_id, None)
+                else:
+                    priced_rows.pop(r.raw_id, None)
+                    unpriced_rows.pop(r.raw_id, None)
                 if conn.execute(
                     "SELECT 1 FROM pricing_gap_events WHERE raw_id=?", (r.raw_id,)
                 ).fetchone():
@@ -593,6 +613,13 @@ def _run_differential_sequence(
         "repair_cursor_cleanup",
         "repair_machine_data",
         "repair_org_twins",
+        "persist_prepare_grok_reconcile",
+        "persist_finalize_delete_gap",
+        "drop_and_recreate_trigger",
+        "drop_trigger_then_write_then_persist",
+        "explicit_lower_id_usage_insert",
+        "gap_event_occurred_at_update",
+        "raw_id_rewrite",
         "legacy_full_sweep",
         "re_initialize",
         "empty_batch",
@@ -824,7 +851,7 @@ def _run_differential_sequence(
 
         elif op == "sync_resolve_existing_gap":
             # Create a gap row for m:mach, then stage that exact raw_id via upsert_usage_event directly,
-            # then run persist_rows so watermark must detect the new usage_events row!
+            # then run persist_rows so usage_events_gap_dirty_insert marks the model!
             mid = f"mach-{seed}"
             raw_id = f"m:{mid}:{next_id('syncgap')}"
             gap_row = make_row(
@@ -1012,6 +1039,316 @@ def _run_differential_sequence(
             run_on_both(_remove_twins, f"{label}:remove-twins")
             run_persist("codex_local", [], f"{label}:after")
 
+        elif op == "persist_prepare_grok_reconcile":
+            # Stage an unpriced Grok call, then cover it with a turn inside prepare=grok_native.reconcile.
+            sid = next_id("grok-sess")
+            call_at = T_OPEN + timedelta(days=4)
+            call_row = make_row(
+                raw_id=f"grok-local:{next_id('call')}",
+                source="grok_local",
+                tool_key="grok",
+                model_key="supergrok:unknown",
+                occurred_at=call_at,
+                session_id=sid,
+                input_tokens=120,
+                cached_input_tokens=20,
+                cache_write_tokens=0,
+                output_tokens=30,
+                telemetry_complete=True,
+            )
+            turn_row = make_row(
+                raw_id=f"grok-native-usage:{next_id('turn')}",
+                source="grok_local",
+                tool_key="grok",
+                model_key="model-open",
+                occurred_at=call_at + timedelta(seconds=2),
+                session_id=sid,
+                input_tokens=120,
+                cached_input_tokens=20,
+                cache_write_tokens=0,
+                output_tokens=30,
+                cost_usd=0.0,
+                telemetry_complete=True,
+                grok_turn_elapsed_ms=3000,
+            )
+
+            def _prepare_grok(connection, rows):
+                return grok_native.reconcile(connection, rows, [])
+
+            run_persist("grok_local", [call_row], f"{label}:call", prepare=_prepare_grok)
+            run_persist("grok_local", [turn_row], f"{label}:turn", prepare=_prepare_grok)
+            run_persist("grok_local", [], f"{label}:after")
+
+        elif op == "persist_finalize_delete_gap":
+            g1 = make_row(
+                raw_id=next_id("fin-gap"),
+                source="codex_local",
+                model_key="model-fin-gap",
+                occurred_at=T_OPEN + timedelta(days=2),
+            )
+            g2 = make_row(
+                raw_id=next_id("fin-gap"),
+                source="codex_local",
+                model_key="model-fin-gap",
+                occurred_at=T_OPEN + timedelta(days=3),
+            )
+            run_persist("codex_local", [g1, g2], f"{label}:seed")
+
+            def _finalize_del(connection) -> None:
+                connection.execute("DELETE FROM pricing_gap_events WHERE raw_id=?", (g1.raw_id,))
+
+            run_persist("codex_local", [], f"{label}:finalize", finalize=_finalize_del)
+            run_persist("codex_local", [], f"{label}:after")
+
+        elif op == "drop_and_recreate_trigger":
+            # Drop a tracking trigger, write rows that depend on it, then recreate it with the
+            # exact same SQL. sweep_tracking_ready stays True; only the token detects lost continuity.
+            unp_id = next_id("recreate-unp")
+            gap_id = next_id("recreate-gap")
+            seed_gap = make_row(
+                raw_id=gap_id,
+                source="codex_local",
+                model_key="model-recreate-gap",
+                occurred_at=T_OPEN + timedelta(days=2),
+            )
+            run_persist("codex_local", [seed_gap], f"{label}:seed-gap")
+
+            def _swap_unpriced_trigger(db_path: Path, *, is_baseline: bool) -> None:
+                del is_baseline
+                with connect(db_path) as conn:
+                    upsert_unpriced_event(
+                        conn,
+                        UnpricedUsageEvent(
+                            source="codex_local",
+                            tool_key="codex",
+                            model_key="model-open",
+                            occurred_at=iso_utc(T_OPEN + timedelta(days=2)),
+                            session_id="sess-swap",
+                            project="proj",
+                            input_tokens=100,
+                            cached_input_tokens=0,
+                            cache_write_tokens=0,
+                            cache_write_1h_tokens=0,
+                            output_tokens=20,
+                            reasoning_tokens=None,
+                            unclassified_tokens=0,
+                            telemetry_complete=False,
+                            cost_usd=None,
+                            raw_id=unp_id,
+                            ingested_at=utc_now(),
+                        ),
+                    )
+
+            run_on_both(_swap_unpriced_trigger, f"{label}:seed-unpriced")
+            run_persist("codex_local", [], f"{label}:before-swap")
+
+            def _drop_write_recreate(db_path: Path, *, is_baseline: bool) -> None:
+                del is_baseline
+                with connect(db_path) as conn:
+                    trig_names = (
+                        "unpriced_pending_update",
+                        "pricing_gap_events_dirty_delete",
+                    )
+                    saved_sql = {
+                        name: conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE name=?", (name,)
+                        ).fetchone()[0]
+                        for name in trig_names
+                    }
+                    for name in trig_names:
+                        conn.execute(f"DROP TRIGGER {name}")
+                    # In-place update on unpriced_usage_events while update trigger is absent.
+                    upsert_unpriced_event(
+                        conn,
+                        UnpricedUsageEvent(
+                            source="codex_local",
+                            tool_key="codex",
+                            model_key="model-open",
+                            occurred_at=iso_utc(T_OPEN + timedelta(days=2)),
+                            session_id="sess-swap",
+                            project="proj",
+                            input_tokens=100,
+                            cached_input_tokens=0,
+                            cache_write_tokens=0,
+                            cache_write_1h_tokens=0,
+                            output_tokens=45,
+                            reasoning_tokens=None,
+                            unclassified_tokens=0,
+                            telemetry_complete=True,
+                            cost_usd=None,
+                            raw_id=unp_id,
+                            ingested_at=utc_now(),
+                        ),
+                    )
+                    # Gap deletion while gap delete trigger is absent.
+                    conn.execute("DELETE FROM pricing_gap_events WHERE raw_id=?", (gap_id,))
+                    for name in trig_names:
+                        conn.execute(saved_sql[name])
+
+            run_on_both(_drop_write_recreate, f"{label}:swap")
+            run_persist("codex_local", [], f"{label}:after")
+
+        elif op == "drop_trigger_then_write_then_persist":
+            # Drop a trigger, perform a tracked write, leave it dropped so initialize() repairs
+            # it and clears sweep state before the next sweep runs.
+            unp_id = next_id("drop-unp")
+            gap_id = next_id("drop-gap")
+            run_persist(
+                "codex_local",
+                [
+                    make_row(
+                        raw_id=gap_id,
+                        source="codex_local",
+                        model_key="model-drop-gap",
+                        occurred_at=T_OPEN + timedelta(days=2),
+                    )
+                ],
+                f"{label}:seed-gap",
+            )
+
+            def _seed_unp(db_path: Path, *, is_baseline: bool) -> None:
+                del is_baseline
+                with connect(db_path) as conn:
+                    upsert_unpriced_event(
+                        conn,
+                        UnpricedUsageEvent(
+                            source="codex_local",
+                            tool_key="codex",
+                            model_key="model-open",
+                            occurred_at=iso_utc(T_OPEN + timedelta(days=2)),
+                            session_id="sess-drop",
+                            project="proj",
+                            input_tokens=100,
+                            cached_input_tokens=0,
+                            cache_write_tokens=0,
+                            cache_write_1h_tokens=0,
+                            output_tokens=20,
+                            reasoning_tokens=None,
+                            unclassified_tokens=0,
+                            telemetry_complete=False,
+                            cost_usd=None,
+                            raw_id=unp_id,
+                            ingested_at=utc_now(),
+                        ),
+                    )
+
+            run_on_both(_seed_unp, f"{label}:seed-unp")
+            run_persist("codex_local", [], f"{label}:before-drop")
+
+            def _drop_and_write(db_path: Path, *, is_baseline: bool) -> None:
+                del is_baseline
+                with connect(db_path) as conn:
+                    conn.execute("DROP TRIGGER IF EXISTS unpriced_pending_update")
+                    conn.execute("DROP TRIGGER IF EXISTS pricing_gap_events_dirty_delete")
+                    upsert_unpriced_event(
+                        conn,
+                        UnpricedUsageEvent(
+                            source="codex_local",
+                            tool_key="codex",
+                            model_key="model-open",
+                            occurred_at=iso_utc(T_OPEN + timedelta(days=2)),
+                            session_id="sess-drop",
+                            project="proj",
+                            input_tokens=100,
+                            cached_input_tokens=0,
+                            cache_write_tokens=0,
+                            cache_write_1h_tokens=0,
+                            output_tokens=55,
+                            reasoning_tokens=None,
+                            unclassified_tokens=0,
+                            telemetry_complete=True,
+                            cost_usd=None,
+                            raw_id=unp_id,
+                            ingested_at=utc_now(),
+                        ),
+                    )
+                    conn.execute("DELETE FROM pricing_gap_events WHERE raw_id=?", (gap_id,))
+
+            run_on_both(_drop_and_write, f"{label}:drop-write")
+            run_persist("codex_local", [], f"{label}:after")
+
+        elif op == "explicit_lower_id_usage_insert":
+            # Stage a gap row's raw_id into an older recycled usage_events.id slot.
+            slot_id = next_id("slot-priced")
+            gap_id = next_id("slot-gap")
+            run_persist(
+                "codex_local",
+                [
+                    make_row(raw_id=slot_id, model_key="model-open", occurred_at=T_OPEN + timedelta(days=1)),
+                    make_row(raw_id=gap_id, model_key="model-always-gap", occurred_at=T_OPEN + timedelta(days=2)),
+                ],
+                f"{label}:seed",
+            )
+
+            def _insert_lower_id(db_path: Path, *, is_baseline: bool) -> None:
+                del is_baseline
+                with connect(db_path) as conn:
+                    record = dict(
+                        conn.execute("SELECT * FROM usage_events WHERE raw_id=?", (slot_id,)).fetchone()
+                    )
+                    conn.execute("DELETE FROM usage_events WHERE raw_id=?", (slot_id,))
+                    record["raw_id"] = gap_id
+                    cols = tuple(record)
+                    conn.execute(
+                        f"INSERT INTO usage_events ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                        tuple(record[k] for k in cols),
+                    )
+                    conn.execute("DELETE FROM unpriced_usage_events WHERE raw_id=?", (gap_id,))
+
+            run_on_both(_insert_lower_id, f"{label}:insert")
+            run_persist("codex_local", [], f"{label}:after")
+
+        elif op == "gap_event_occurred_at_update":
+            # Same-shape update: count and min/max rowid stay identical, only occurred_at changes.
+            g1_id = next_id("shape-gap-1")
+            g2_id = next_id("shape-gap-2")
+            run_persist(
+                "codex_local",
+                [
+                    make_row(raw_id=g1_id, model_key="model-shape-gap", occurred_at=T_OPEN + timedelta(days=3)),
+                    make_row(raw_id=g2_id, model_key="model-shape-gap", occurred_at=T_OPEN + timedelta(days=4)),
+                ],
+                f"{label}:seed",
+            )
+
+            def _update_ts(db_path: Path, *, is_baseline: bool) -> None:
+                del is_baseline
+                with connect(db_path) as conn:
+                    conn.execute(
+                        "UPDATE pricing_gap_events SET occurred_at=? WHERE raw_id=?",
+                        ("2026-07-15T00:00:00Z", g1_id),
+                    )
+
+            run_on_both(_update_ts, f"{label}:update")
+            run_persist("codex_local", [], f"{label}:after")
+
+        elif op == "raw_id_rewrite":
+            # Insert a temp usage_events row, then rewrite its raw_id to match an existing gap.
+            gap_id = next_id("rewrite-gap")
+            tmp_id = next_id("tmp-rewrite")
+            run_persist(
+                "codex_local",
+                [make_row(raw_id=gap_id, model_key="model-rewrite-gap", occurred_at=T_OPEN + timedelta(days=2))],
+                f"{label}:seed",
+            )
+
+            def _rewrite(db_path: Path, *, is_baseline: bool) -> None:
+                del is_baseline
+                with connect(db_path) as conn:
+                    conn.execute(
+                        "INSERT INTO usage_events(source,tool_key,model_key,occurred_at,session_id,"
+                        "input_tokens,cached_input_tokens,cache_write_tokens,output_tokens,"
+                        "computed_cost_usd,raw_id,ingested_at) "
+                        "VALUES('codex_local','codex','model-open','2026-06-02T00:00:00Z','s',"
+                        "1,0,0,1,0.0,?, '2026-06-02T00:00:00Z')",
+                        (tmp_id,),
+                    )
+                    conn.execute("UPDATE usage_events SET raw_id=? WHERE raw_id=?", (gap_id, tmp_id))
+                    conn.execute("DELETE FROM unpriced_usage_events WHERE raw_id=?", (gap_id,))
+
+            run_on_both(_rewrite, f"{label}:rewrite")
+            run_persist("codex_local", [], f"{label}:after")
+
         elif op == "legacy_full_sweep":
             other_pricing = engines["expanded"] if current_engine_name == "base" else engines["base"]
 
@@ -1053,7 +1390,6 @@ def _run_differential_sequence(
 
             _restore(base_db, base_bak)
             _restore(new_db, new_bak)
-            _drop_pending_triggers(base_db)
             backup_restored = True
             _assert_dbs_equal(base_db, new_db, step_label=label)
             run_persist("codex_local", [make_row(model_key="model-open")], f"{label}:post-restore")
@@ -1063,7 +1399,7 @@ def _run_differential_sequence(
 
 @pytest.mark.parametrize("seed", [1, 2, 7, 19, 42, 99])
 def test_randomized_differential_equivalence(tmp_path: Path, seed: int) -> None:
-    inc_promote, inc_gaps = _run_differential_sequence(tmp_path, seed, num_ops=35)
+    inc_promote, inc_gaps = _run_differential_sequence(tmp_path, seed, num_ops=42)
     assert inc_promote >= 5, f"expected incremental promotion sweeps, got {inc_promote}"
     assert inc_gaps >= 5, f"expected incremental gap sweeps, got {inc_gaps}"
 
@@ -1073,67 +1409,72 @@ def test_randomized_differential_equivalence(tmp_path: Path, seed: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_teeth_gap_sweep_ignores_watermark(tmp_path: Path, monkeypatch) -> None:
-    """Mutation (1): gap sweep treats usage_events seq watermark as huge."""
-    monkeypatch.setattr(common, "_usage_sequence", lambda _conn: 10**9)
+def test_teeth_gap_sweep_ignores_dirty_table(tmp_path: Path, monkeypatch) -> None:
+    """Mutation (1): gap sweep treats pricing_gap_dirty as empty during incremental sweeps."""
+    orig_connect = common.connect
+
+    class _EmptyDirtyConnection:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if isinstance(sql, str) and "SELECT model_key FROM pricing_gap_dirty" in sql:
+                return self._inner.execute("SELECT model_key FROM pricing_gap_dirty WHERE 0")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def _mutated_connect(path: Path):
+        with orig_connect(path) as conn:
+            yield _EmptyDirtyConnection(conn)
+
+    monkeypatch.setattr(common, "connect", _mutated_connect)
     with pytest.raises(AssertionError, match="pricing_gap_events|pricing_gaps"):
-        _run_differential_sequence(tmp_path, seed=1, num_ops=35)
+        _run_differential_sequence(tmp_path, seed=1, num_ops=42)
 
 
-def test_teeth_fingerprint_check_skipped(tmp_path: Path, monkeypatch) -> None:
-    """Mutation (2): fingerprint check is skipped (always incremental) when repairs run."""
-    monkeypatch.setattr(common, "pricing_gap_snapshot", lambda _conn: [0, None, None, 0])
-    with pytest.raises(AssertionError, match="pricing_gaps|pricing_gap_events"):
-        _run_differential_sequence(tmp_path, seed=1, num_ops=35)
+def test_teeth_tracking_token_check_skipped(tmp_path: Path, monkeypatch) -> None:
+    """Mutation (2): tracking token check is skipped (frozen token), missing drop+recreate."""
+    monkeypatch.setattr(common, "_tracking_token", lambda _conn: "constant-token")
+    with pytest.raises(
+        AssertionError, match="pricing_gaps|pricing_gap_events|usage_events|unpriced_usage_events|return value"
+    ):
+        _run_differential_sequence(tmp_path, seed=1, num_ops=42)
 
 
 def test_teeth_update_trigger_dropped(tmp_path: Path, monkeypatch) -> None:
-    """Mutation (3): promotion trusts pending, but unpriced_pending_update trigger was dropped.
-
-    Every initialize re-adds a missing trigger (``ensure_unpriced_pending``), so the mutation also
-    switches that repair off; without it the drop would heal itself and prove nothing.
-    """
-    from spend_app import db as db_module
-
-    monkeypatch.setattr(db_module, "ensure_unpriced_pending", lambda _connection: None)
+    """Mutation (3): unpriced_pending_update trigger dropped, with repair and token check disabled."""
+    monkeypatch.setattr(common, "_tracking_token", lambda _conn: "constant-token")
 
     def _drop_update_trigger(_base_db: Path, new_db: Path) -> None:
         with connect(new_db) as conn:
             conn.execute("DROP TRIGGER IF EXISTS unpriced_pending_update")
+        monkeypatch.setattr(db, "ensure_sweep_tracking", lambda _connection: False)
 
     with pytest.raises(AssertionError, match="usage_events|unpriced_usage_events|return value"):
-        _run_differential_sequence(tmp_path, seed=1, num_ops=35, on_after_init=_drop_update_trigger)
+        _run_differential_sequence(
+            tmp_path, seed=1, num_ops=42, on_after_init=_drop_update_trigger
+        )
 
 
 def test_teeth_promotion_ignores_digest_change(tmp_path: Path, monkeypatch) -> None:
     """Mutation (4): promotion treats pricing digest as unchanged across engine switches."""
     monkeypatch.setattr(common, "_promotion_digest", lambda _pricing: "constant-digest")
     with pytest.raises(AssertionError, match="usage_events|unpriced_usage_events|return value"):
-        _run_differential_sequence(tmp_path, seed=1, num_ops=35)
+        _run_differential_sequence(tmp_path, seed=1, num_ops=42)
 
 
-def test_teeth_touched_models_passed_as_empty(tmp_path: Path, monkeypatch) -> None:
-    """Mutation (5): persist_rows passes touched_models=set() to resolve_pricing_gaps."""
+def test_teeth_dirty_table_cleared_before_sweep(tmp_path: Path, monkeypatch) -> None:
+    """Mutation (5): pricing_gap_dirty is cleared before resolve_pricing_gaps reads it."""
     real_resolve = common.resolve_pricing_gaps
 
-    def _mutated_resolve(
-        connection,
-        pricing,
-        *,
-        snapshot=None,
-        touched_models=None,
-        touched_raw_ids=None,
-    ):
-        if touched_models is not None:
-            touched_models = set()
-        return real_resolve(
-            connection,
-            pricing,
-            snapshot=snapshot,
-            touched_models=touched_models,
-            touched_raw_ids=touched_raw_ids,
-        )
+    def _mutated_resolve(connection, pricing, *, tracked: bool = False):
+        if tracked:
+            connection.execute("DELETE FROM pricing_gap_dirty")
+        return real_resolve(connection, pricing, tracked=tracked)
 
     monkeypatch.setattr(common, "resolve_pricing_gaps", _mutated_resolve)
-    with pytest.raises(AssertionError, match="pricing_gaps"):
-        _run_differential_sequence(tmp_path, seed=1, num_ops=35)
+    with pytest.raises(AssertionError, match="pricing_gap_events|pricing_gaps"):
+        _run_differential_sequence(tmp_path, seed=1, num_ops=42)
