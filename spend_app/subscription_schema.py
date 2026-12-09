@@ -104,8 +104,9 @@ def upgrade_database(path: Path, initialize_base):
                 ).fetchone()[0] == len(expected_perf_indexes)
                 inspected_pending_ready = source.execute(
                     "SELECT COUNT(*) FROM sqlite_master WHERE name IN "
-                    "('unpriced_pending', 'unpriced_pending_insert', 'unpriced_pending_update')"
-                ).fetchone()[0] == 3
+                    "('unpriced_pending', 'unpriced_pending_insert', 'unpriced_pending_update', "
+                    "'idx_pricing_gap_events_model')"
+                ).fetchone()[0] == 4
                 inspected_current = (
                     inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns

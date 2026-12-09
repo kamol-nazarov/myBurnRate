@@ -237,8 +237,16 @@ _ATEXIT_REGISTERED = False
 DISABLE_ATEXIT_ENV = "BURNRATE_LIFECYCLE_NO_ATEXIT"
 
 
+_KEYS: dict[str, str] = {}
+
+
 def _key(db_path: Path) -> str:
-    return os.path.normcase(str(Path(db_path).resolve()))
+    """The path's identity. ``resolve`` is a syscall on Windows and ``connect`` asks on every open."""
+    text = str(db_path)
+    key = _KEYS.get(text)
+    if key is None:
+        key = _KEYS[text] = os.path.normcase(str(Path(db_path).resolve()))
+    return key
 
 
 def _peers(folder: Path) -> tuple[list[dict], list[Path]]:

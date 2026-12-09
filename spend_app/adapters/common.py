@@ -578,6 +578,8 @@ def persist_rows(
     unknown_request_tier = False
     status = "success"
     with connect(database_path) as connection:
+        # The default 2 MB page cache cannot hold the index pages a batch touches in a big history.
+        connection.execute("PRAGMA cache_size=-65536")
         sync_model_prices(connection, pricing)
         run = IngestRun.start(connection, source)
         # The write lock is held now: what the gap tables hold here is what this call starts from.

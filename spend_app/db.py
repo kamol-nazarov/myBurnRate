@@ -54,6 +54,10 @@ BEGIN
     INSERT INTO unpriced_pending(uid) SELECT NEW.id
     WHERE NOT EXISTS (SELECT 1 FROM unpriced_pending WHERE uid = NEW.id);
 END;
+
+-- The gap sweep summarises only the models whose gap events changed; without this it read every
+-- gap event once per model.
+CREATE INDEX IF NOT EXISTS idx_pricing_gap_events_model ON pricing_gap_events(model_key);
 """
 
 SCHEMA_SQL = """
@@ -1399,6 +1403,7 @@ REQUIRED_SCHEMA_OBJECTS = frozenset(
         *TRAYCER_SOURCE_INDEXES,
         "idx_unpriced_usage_session",
         "unpriced_pending",
+        "idx_pricing_gap_events_model",
         "idx_quotas_polled_at",
         "idx_quotas_lane_polled",
         "idx_ingest_runs_source_status_finished",

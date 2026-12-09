@@ -119,11 +119,13 @@ def _table_pk_columns(conn: sqlite3.Connection, table: str) -> list[str]:
 
 # Added after the recorded base module: the change list the collection sweep reads (additive,
 # read by nothing else). Everything else must still match.
-_ADDED_OBJECTS = frozenset({"unpriced_pending", "unpriced_pending_insert", "unpriced_pending_update"})
+_ADDED_OBJECTS = frozenset(
+    {"unpriced_pending", "unpriced_pending_insert", "unpriced_pending_update", "idx_pricing_gap_events_model"}
+)
 
 
 def _without_added_sql(trace: list[str]) -> list[str]:
-    return [statement for statement in trace if "unpriced_pending" not in statement]
+    return [statement for statement in trace if "unpriced_pending" not in statement and "idx_pricing_gap_events_model" not in statement]
 
 
 def _snapshot_db(db_path: Path, *, check_integrity: bool = True) -> dict:
