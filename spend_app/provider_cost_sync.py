@@ -30,6 +30,40 @@ _FIELDS = (
 )
 
 
+def apply_provider_cost_journal_on_connection(connection) -> None:
+    """Install provider_cost_changes DDL/triggers on an open BEGIN IMMEDIATE connection."""
+    columns = {
+        row[1]
+        for row in connection.execute("PRAGMA table_info('provider_cost_buckets')")
+    }
+    if "organization_scope" not in columns:
+        connection.execute(
+            "ALTER TABLE provider_cost_buckets ADD COLUMN organization_scope TEXT"
+        )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS provider_cost_changes ("
+        "seq INTEGER PRIMARY KEY AUTOINCREMENT, raw_id TEXT NOT NULL UNIQUE)"
+    )
+    for operation, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+        condition = f"{row}.source IN ('openai_admin','anthropic_admin') AND {row}.raw_id NOT LIKE 'm:%'"
+        if operation == "DELETE":
+            action = "DELETE FROM provider_cost_changes WHERE raw_id=OLD.raw_id"
+        else:
+            action = (
+                "DELETE FROM provider_cost_changes WHERE raw_id=NEW.raw_id; "
+                "INSERT INTO provider_cost_changes(raw_id) VALUES(NEW.raw_id)"
+            )
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS provider_cost_journal_{operation.lower()} "
+            f"AFTER {operation} ON provider_cost_buckets WHEN {condition} BEGIN {action}; END"
+        )
+    connection.execute(
+        "INSERT OR IGNORE INTO provider_cost_changes(raw_id) SELECT raw_id "
+        f"FROM provider_cost_buckets WHERE {_SOURCE_FILTER} ORDER BY id"
+    )
+    connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (_MARKER,))
+
+
 def ensure_provider_cost_journal(path) -> None:
     # Keep one latest change per local bucket, bounded by retained cost
     # observations. AUTOINCREMENT gives in-place corrections a new position.
@@ -43,36 +77,7 @@ def ensure_provider_cost_journal(path) -> None:
             "SELECT 1 FROM app_meta WHERE key=?", (_MARKER,)
         ).fetchone():
             return
-        columns = {
-            row[1]
-            for row in connection.execute("PRAGMA table_info('provider_cost_buckets')")
-        }
-        if "organization_scope" not in columns:
-            connection.execute(
-                "ALTER TABLE provider_cost_buckets ADD COLUMN organization_scope TEXT"
-            )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS provider_cost_changes ("
-            "seq INTEGER PRIMARY KEY AUTOINCREMENT, raw_id TEXT NOT NULL UNIQUE)"
-        )
-        for operation, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
-            condition = f"{row}.source IN ('openai_admin','anthropic_admin') AND {row}.raw_id NOT LIKE 'm:%'"
-            if operation == "DELETE":
-                action = "DELETE FROM provider_cost_changes WHERE raw_id=OLD.raw_id"
-            else:
-                action = (
-                    "DELETE FROM provider_cost_changes WHERE raw_id=NEW.raw_id; "
-                    "INSERT INTO provider_cost_changes(raw_id) VALUES(NEW.raw_id)"
-                )
-            connection.execute(
-                f"CREATE TRIGGER IF NOT EXISTS provider_cost_journal_{operation.lower()} "
-                f"AFTER {operation} ON provider_cost_buckets WHEN {condition} BEGIN {action}; END"
-            )
-        connection.execute(
-            "INSERT OR IGNORE INTO provider_cost_changes(raw_id) SELECT raw_id "
-            f"FROM provider_cost_buckets WHERE {_SOURCE_FILTER} ORDER BY id"
-        )
-        connection.execute("INSERT INTO app_meta(key,value) VALUES(?, '1')", (_MARKER,))
+        apply_provider_cost_journal_on_connection(connection)
 
 
 def export_provider_costs(connection, after: int, limit: int) -> dict:

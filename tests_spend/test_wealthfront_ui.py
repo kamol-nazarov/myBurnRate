@@ -10,13 +10,20 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from spend_app.native_desktop import DemoClient, demo_hud, demo_hud_usage
 from spend_app.wealthfront_window import load_ui_html, merge_provider_entries
-from tests_spend.browser_runtime import CHROME, _probe
+from tests_spend.browser_runtime import (
+    CHROME,
+    _probe,
+    base_chrome_flags,
+    cdp_dump_dom,
+    run_chrome_command,
+)
 
 THEME_ATTR = 'data-theme-pref="system"'
 REDUCE_MEDIA = "@media (prefers-reduced-motion: reduce)"
@@ -302,58 +309,51 @@ def run_chrome(
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    profile = tmp / f"p{os.getpid()}"
-    profile.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        str(CHROME),
-        "--headless=new",
-        "--disable-gpu",
-        "--hide-scrollbars",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--mute-audio",
-        "--disable-dev-shm-usage",
-        f"--user-data-dir={profile}",
-        f"--window-size={max(width, 500)},{height}",
-        f"--virtual-time-budget={budget_ms}",
-        "--force-device-scale-factor=1",
-        "--lang=en-US",
-        "--disable-features=ForcedColors",
-        # BURNRATE_TEST_CHROME_FLAGS imitates an unfriendly host (for example
-        # --force-prefers-reduced-motion); the pinned page must not care.
-        *os.environ.get("BURNRATE_TEST_CHROME_FLAGS", "").split(),
-        *flags,
-    ]
-    if screenshot is not None:
-        cmd.append(f"--screenshot={screenshot}")
-    else:
-        cmd.append("--dump-dom")
-    cmd.append(f"http://127.0.0.1:{server.server_port}/")
+    server.daemon_threads = True
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
+    tmp.mkdir(parents=True, exist_ok=True)
+    extra_flags = os.environ.get("BURNRATE_TEST_CHROME_FLAGS", "").split()
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
+        if screenshot is None and not flags and not extra_flags:
+            return cdp_dump_dom(
+                f"http://127.0.0.1:{server.server_port}/",
+                max(width, 500),
+                height,
+                budget_ms,
+            )
+        profile = Path(tempfile.mkdtemp(prefix="p", dir=tmp))
+        cmd = [
+            *base_chrome_flags(profile, max(width, 500), height, budget_ms),
+            "--force-device-scale-factor=1",
+            "--lang=en-US",
+            "--disable-features=ForcedColors,Translate,OptimizationHints,MediaRouter",
+            # BURNRATE_TEST_CHROME_FLAGS imitates an unfriendly host (for example
+            # --force-prefers-reduced-motion); the pinned page must not care.
+            *extra_flags,
+            *flags,
+        ]
+        if screenshot is not None:
+            cmd.append(f"--screenshot={screenshot}")
+        else:
+            cmd.append("--dump-dom")
+        cmd.append(f"http://127.0.0.1:{server.server_port}/")
+        returncode, out, stderr = run_chrome_command(cmd, tmp, timeout=60)
     finally:
         server.shutdown()
         server.server_close()
-    out = result.stdout or ""
-    if screenshot is None and "PROBE:" not in out and result.returncode != 0:
+    if screenshot is None and "PROBE:" not in out and returncode != 0:
         raise AssertionError(
-            f"chrome failed rc={result.returncode} stderr={result.stderr[-1500:]}"
+            f"chrome failed rc={returncode} stderr={stderr[-1500:]}"
         )
     return out
 

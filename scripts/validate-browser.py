@@ -32,6 +32,8 @@ def main():
             "--ignore=tests_spend/test_s01_real_db.py",
             "--ignore=tests_spend/test_s02_real_db.py",
             "--ignore=tests_spend/test_s03_real_db.py",
+            "-n",
+            "4",
             "-q",
             "-o",
             "addopts=",
