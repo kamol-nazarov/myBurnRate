@@ -413,12 +413,12 @@ def test_h2_email_change_requires_owner_session_and_bridge_validates_register_lo
         assert standalone_res.status_code == 409
         assert standalone_res.json() == {"error": {"code": "AUTH-107"}}
 
-        # DesktopBridge.connect_hub_account(mode="register") validates email & password length locally
+        # DesktopBridge.create_account(...) validates email & password length locally
         bridge, _tc = _make_bridge(ss, monkeypatch, spoke_app)
-        bad_reg_email = bridge.connect_hub_account("not-an-email", PASSWORD, mode="register")
+        bad_reg_email = bridge.create_account("not-an-email", PASSWORD)
         assert bad_reg_email["ok"] is False and bad_reg_email["code"] == "AUTH-106"
 
-        bad_reg_pw = bridge.connect_hub_account("Owner@Example.com", "short", mode="register")
+        bad_reg_pw = bridge.create_account("Owner@Example.com", "short")
         assert bad_reg_pw["ok"] is False and bad_reg_pw["code"] == "AUTH-105"
 
 

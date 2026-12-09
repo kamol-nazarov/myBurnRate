@@ -372,6 +372,35 @@ def _default_provider_rank(key: str) -> tuple[int, str]:
         return (81, k)
     return (90, k)
 
+def _usage_telemetry(
+    entry: dict,
+    *,
+    day_tokens: int | None,
+    week_tokens: int | None,
+    week_basis: str | None,
+    session_tokens: int | None = None,
+    has_session: bool = False,
+) -> dict:
+    return {
+        "organization": bool(entry.get("organization")),
+        "burn": {
+            "dayTokens": day_tokens,
+            "sessionTokens": session_tokens,
+            "hasSession": has_session,
+            "weekTokens": week_tokens,
+            "weekBasis": week_basis,
+        },
+        "tokens": int(entry.get("tokens") or 0),
+        "valueUsd": entry.get("valueUsd"),
+        "complete": entry.get("complete", True),
+        "input": int(entry.get("input") or 0),
+        "cached": int(entry.get("cached") or 0),
+        "writes": int(entry.get("writes") or 0),
+        "output": int(entry.get("output") or 0),
+        "reasoning": entry.get("reasoning"),
+        "models": entry.get("models") or [],
+    }
+
 
 def merge_provider_entries(
     period_report: dict,
@@ -758,25 +787,16 @@ def merge_provider_entries(
             "fundsRunwayInfo": build_funds_runway(card.get("fundsRunway"))
             if has_funds
             else None,
-            "organization": bool(period_entry.get("organization")),
             "remaining": remaining,
-            "burn": {
-                "dayTokens": day_tokens,
-                "sessionTokens": session_tokens,
-                "hasSession": has_session,
-                "weekTokens": week_tokens,
-                "weekBasis": week_basis,
-            },
             "windows": windows,
-            "tokens": int(period_entry.get("tokens") or 0),
-            "valueUsd": period_entry.get("valueUsd"),
-            "complete": period_entry.get("complete", True),
-            "input": int(period_entry.get("input") or 0),
-            "cached": int(period_entry.get("cached") or 0),
-            "writes": int(period_entry.get("writes") or 0),
-            "output": int(period_entry.get("output") or 0),
-            "reasoning": period_entry.get("reasoning"),
-            "models": period_entry.get("models") or [],
+            **_usage_telemetry(
+                period_entry,
+                day_tokens=day_tokens,
+                session_tokens=session_tokens,
+                has_session=has_session,
+                week_tokens=week_tokens,
+                week_basis=week_basis,
+            ),
         }
         provider["urgency"] = compute_urgency(provider, now)
         providers.append(provider)
@@ -841,7 +861,6 @@ def merge_provider_entries(
             "sourceKey": source_key,
             "fundsRemainingUsd": None,
             "fundsRunwayInfo": None,
-            "organization": bool(tool.get("organization")),
             "remaining": {
                 "kind": "usage_only",
                 "headline": headline,
@@ -853,23 +872,13 @@ def merge_provider_entries(
                 if tool.get("organization")
                 else f"{len(tool.get('models') or [])} models recorded",
             },
-            "burn": {
-                "dayTokens": day_tok,
-                "sessionTokens": None,
-                "hasSession": False,
-                "weekTokens": week_tok,
-                "weekBasis": "rolling" if week_tok is not None else None,
-            },
             "windows": [],
-            "tokens": int(tool.get("tokens") or 0),
-            "valueUsd": val_usd,
-            "complete": tool.get("complete", True),
-            "input": int(tool.get("input") or 0),
-            "cached": int(tool.get("cached") or 0),
-            "writes": int(tool.get("writes") or 0),
-            "output": int(tool.get("output") or 0),
-            "reasoning": tool.get("reasoning"),
-            "models": tool.get("models") or [],
+            **_usage_telemetry(
+                tool,
+                day_tokens=day_tok,
+                week_tokens=week_tok,
+                week_basis="rolling" if week_tok is not None else None,
+            ),
         }
         provider["urgency"] = compute_urgency(provider, now)
         providers.append(provider)
