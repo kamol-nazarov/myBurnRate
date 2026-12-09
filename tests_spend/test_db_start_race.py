@@ -1,0 +1,243 @@
+"""Processes that start on one database together must not interleave their start-up steps.
+
+Real processes, with files as barriers, in both orders. Two defects of v0.6.21 are covered:
+a second process restoring a database the first had already repaired (committed data lost), and
+a process finding the file another had just created before its schema existed (start refused).
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from spend_app import db, db_lock
+
+REPO = Path(__file__).resolve().parents[1]
+
+CHILD = textwrap.dedent(
+    """
+    import os, sys, time
+    from pathlib import Path
+    from contextlib import nullcontext
+    from spend_app import db, db_lock
+
+    path, role, barrier = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+
+    def wait_for(name):
+        while not (barrier / name).exists():
+            time.sleep(0.01)
+
+    if os.environ.get("NO_LOCK"):
+        db_lock.exclusive = lambda *a, **k: nullcontext()
+    if os.environ.get("HOLD_AFTER_PROBE"):
+        real_probe = db._probe_database_corrupt
+        def probe(p):
+            damaged = real_probe(p)
+            if damaged:
+                (barrier / f"{role}.probed").write_text("x")
+                wait_for(f"{role}.go")
+            return damaged
+        db._probe_database_corrupt = probe
+    if os.environ.get("HOLD_AT_CREATE"):
+        real_base = db._initialize_base
+        def base(p):
+            with db.connect(p) as connection:  # the file now exists, with no schema yet
+                connection.execute("PRAGMA user_version")
+            (barrier / f"{role}.created").write_text("x")
+            wait_for(f"{role}.go")
+            return real_base(p)
+        db._initialize_base = base
+    print("started", flush=True)
+    db.initialize(path)
+    with db.connect(path) as connection:
+        connection.execute("INSERT INTO app_meta(key, value) VALUES(?, '1')", (f"row-{role}",))
+    print("done", flush=True)
+    """
+)
+
+
+def _spawn(path: Path, role: str, barrier: Path, **env: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", CHILD, str(path), role, str(barrier)],
+        cwd=str(REPO),
+        env={**os.environ, "PYTHONPATH": str(REPO), **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def _wait_for(path: Path, timeout: float = 60.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _finish(proc: subprocess.Popen, timeout: float = 120.0) -> tuple[int, str]:
+    out, _ = proc.communicate(timeout=timeout)
+    return proc.returncode, out
+
+
+def _rows(path: Path) -> set[str]:
+    with closing(sqlite3.connect(path)) as connection:
+        return {row[0] for row in connection.execute("SELECT key FROM app_meta WHERE key LIKE 'row-%' OR key='kept'")}
+
+
+def _damaged_database(tmp_path: Path) -> Path:
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    with db.connect(path) as connection:
+        connection.execute("INSERT INTO app_meta(key, value) VALUES('kept', '1')")
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    db.backup_database(path, backups / "auto-verified-20260101T000000Z-aaaa.db")
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db._RECOVERY_CHECKED.clear()
+    size = path.stat().st_size
+    with open(path, "r+b") as handle:
+        handle.seek(size // 2)
+        handle.write(b"\xff" * 4096)
+        handle.seek(size // 3)
+        handle.write(b"\x00" * 4096)
+    return path
+
+
+@pytest.mark.parametrize("first, second", [("A", "B"), ("B", "A")])
+def test_a_second_process_never_restores_a_database_the_first_already_repaired(tmp_path, first, second):
+    path = _damaged_database(tmp_path)
+    barrier = tmp_path / "barrier"
+    barrier.mkdir()
+    one = _spawn(path, first, barrier, HOLD_AFTER_PROBE="1")
+    assert _wait_for(barrier / f"{first}.probed"), "the first process never probed the damage"
+    two = _spawn(path, second, barrier, HOLD_AFTER_PROBE="1")
+    # The second process starts, and waits: it must not reach its own probe while the first holds the file.
+    assert not _wait_for(barrier / f"{second}.probed", timeout=3.0)
+    (barrier / f"{first}.go").write_text("go")
+    code_one, out_one = _finish(one)
+    code_two, out_two = _finish(two)
+    assert code_one == 0, out_one
+    assert code_two == 0, out_two
+    assert _rows(path) == {"kept", f"row-{first}", f"row-{second}"}  # the first's committed row survives
+    assert len(list((tmp_path / "backups").glob("corrupt-*"))) == 1  # one restore, not two
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+
+
+def test_without_the_lock_the_same_schedule_loses_the_committed_row(tmp_path):
+    """The schedule above is real: unlocked, both processes probe the damage and the second restore wins."""
+    path = _damaged_database(tmp_path)
+    barrier = tmp_path / "barrier"
+    barrier.mkdir()
+    env = {"HOLD_AFTER_PROBE": "1", "NO_LOCK": "1"}
+    a = _spawn(path, "A", barrier, **env)
+    b = _spawn(path, "B", barrier, **env)
+    assert _wait_for(barrier / "A.probed") and _wait_for(barrier / "B.probed")
+    (barrier / "A.go").write_text("go")
+    deadline = time.monotonic() + 60
+    while "row-A" not in _rows(path) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    (barrier / "B.go").write_text("go")
+    _finish(a)
+    _finish(b)
+    assert "row-A" not in _rows(path)  # replaced by the second restore: committed data lost
+
+
+@pytest.mark.parametrize("first, second", [("A", "B"), ("B", "A")])
+def test_a_process_waits_for_the_first_creation_to_finish_its_schema(tmp_path, first, second):
+    path = tmp_path / "spend.db"
+    barrier = tmp_path / "barrier"
+    barrier.mkdir()
+    one = _spawn(path, first, barrier, HOLD_AT_CREATE="1")
+    assert _wait_for(barrier / f"{first}.created")
+    two = _spawn(path, second, barrier)
+    time.sleep(2.0)  # the second one is up and waiting, not failing
+    assert two.poll() is None
+    (barrier / f"{first}.go").write_text("go")
+    code_one, out_one = _finish(one)
+    code_two, out_two = _finish(two)
+    assert (code_one, code_two) == (0, 0), (out_one, out_two)
+    assert _rows(path) == {f"row-{first}", f"row-{second}"}
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+
+
+def test_without_the_lock_the_second_process_refuses_to_start_on_a_half_created_file(tmp_path):
+    path = tmp_path / "spend.db"
+    barrier = tmp_path / "barrier"
+    barrier.mkdir()
+    one = _spawn(path, "A", barrier, HOLD_AT_CREATE="1", NO_LOCK="1")
+    assert _wait_for(barrier / "A.created")
+    two = _spawn(path, "B", barrier, NO_LOCK="1")
+    code_two, out_two = _finish(two)
+    (barrier / "A.go").write_text("go")
+    _finish(one)
+    assert code_two != 0 and "could not be identified" in out_two
+
+
+HOLDER = textwrap.dedent(
+    """
+    import sys, time
+    from pathlib import Path
+    from spend_app import db_lock
+    with db_lock.exclusive(Path(sys.argv[1])):
+        print("held", flush=True)
+        time.sleep(120)
+    """
+)
+
+
+def _holder(path: Path) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", HOLDER, str(path)], cwd=str(REPO),
+        env={**os.environ, "PYTHONPATH": str(REPO)}, stdout=subprocess.PIPE, text=True,
+    )
+    assert proc.stdout.readline().strip() == "held"
+    return proc
+
+
+def test_the_lock_is_released_when_its_holder_is_killed(tmp_path):
+    path = tmp_path / "spend.db"
+    holder = _holder(path)
+    with pytest.raises(TimeoutError):
+        with db_lock.exclusive(path, timeout=0.3):
+            pass
+    holder.kill()  # TerminateProcess on Windows: nothing runs in the holder
+    holder.wait()
+    started = time.monotonic()
+    with db_lock.exclusive(path, timeout=10):
+        pass
+    assert time.monotonic() - started < 5
+
+
+def test_the_lock_is_reentrant_in_a_process_and_excludes_other_threads(tmp_path):
+    import threading
+
+    path = tmp_path / "spend.db"
+    order: list[str] = []
+    with db_lock.exclusive(path):
+        with db_lock.exclusive(path):  # nested: no deadlock
+            order.append("inner")
+
+        def other():
+            with db_lock.exclusive(path):
+                order.append("other")
+
+        thread = threading.Thread(target=other)
+        thread.start()
+        time.sleep(0.3)
+        assert order == ["inner"]  # still waiting
+        order.append("outer done")
+    thread.join(10)
+    assert order == ["inner", "outer done", "other"]
