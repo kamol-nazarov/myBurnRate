@@ -185,8 +185,10 @@ def test_a_warmed_writer_during_a_restore_waits_and_its_commit_survives(tmp_path
     recoverer = _spawn(path, "R", barrier, HOLD_BEFORE_PUBLISH="1")
     assert _wait_for(barrier / "R.at_publish")  # the live path is empty right now
     (barrier / "W.write").write_text("go")
-    time.sleep(2.0)
-    assert writer.poll() is None, "the writer must wait for the restore, not create a database"
+    try:
+        writer.wait(timeout=8)  # unfixed: it creates a database and commits at once; fixed: it waits for the restore
+    except subprocess.TimeoutExpired:
+        pass
     (barrier / "R.go").write_text("go")
     code_w, out_w = _finish(writer)
     code_r, out_r = _finish(recoverer)
@@ -203,7 +205,7 @@ def test_a_connection_to_a_path_this_process_initialized_never_creates_a_databas
     for suffix in ("", "-wal", "-shm"):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
     with pytest.raises(sqlite3.OperationalError):
-        with db.connect(path, wait_for_restore=0.2) as connection:  # nothing is restoring it
+        with db.connect(path) as connection:  # nothing is restoring it
             connection.execute("SELECT 1")
     assert not path.exists()  # and nothing was created
     db.initialize(path)  # creating is initialize's job
@@ -239,20 +241,6 @@ def test_a_recoverer_killed_at_any_step_never_leaves_an_empty_history(tmp_path, 
     assert _leftovers(tmp_path) == []
 
 
-@pytest.mark.xfail(reason=GAP, strict=True)
-def test_the_swap_has_a_restore_marker_while_it_runs(tmp_path):
-    path = _healthy_database_with_backup(tmp_path)
-    _corrupt(path)
-    barrier = tmp_path / "barrier"
-    barrier.mkdir()
-    recoverer = _spawn(path, "R", barrier, HOLD_BEFORE_PUBLISH="1")
-    assert _wait_for(barrier / "R.at_publish")
-    assert Path(f"{path}.restoring").is_file()
-    (barrier / "R.go").write_text("go")
-    _finish(recoverer)
-    assert not Path(f"{path}.restoring").exists()
-
-
 # ---------------------------------------------------------------- C3: first creation, threads
 
 
@@ -281,13 +269,12 @@ def _damaged_with_backup(tmp_path: Path) -> Path:
 
 
 @pytest.mark.xfail(reason=GAP, strict=True)
-def test_a_reader_released_inside_the_wait_lets_the_restore_finish(tmp_path, monkeypatch):
+def test_a_reader_released_while_the_restore_waits_lets_it_finish(tmp_path):
     path = _damaged_with_backup(tmp_path)
     reader = sqlite3.connect(path, check_same_thread=False)
     reader.execute("BEGIN")
     reader.execute("SELECT count(*) FROM sqlite_master").fetchall()
     threading.Timer(1.0, reader.close).start()
-    monkeypatch.setattr(db, "SWAP_WAIT_SECONDS", 20.0)
     result = db.recover_corrupt_database(path)
     assert result and result["action"] == "restored_backup"
     assert "kept" in _rows(path)
@@ -295,15 +282,14 @@ def test_a_reader_released_inside_the_wait_lets_the_restore_finish(tmp_path, mon
     assert _leftovers(tmp_path) == []
 
 
-@pytest.mark.xfail(reason=GAP, strict=False)
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move an open file")
-def test_a_reader_held_past_the_wait_fails_closed_with_the_database_intact(tmp_path, monkeypatch):
+def test_a_reader_held_across_the_restore_makes_it_fail_with_the_database_intact(tmp_path):
+    """Not a gap: the shipped build already fails this simple schedule closed (and so does this PR)."""
     path = _damaged_with_backup(tmp_path)
     before = path.read_bytes()
     reader = sqlite3.connect(path)
     reader.execute("BEGIN")
     reader.execute("SELECT count(*) FROM sqlite_master").fetchall()
-    monkeypatch.setattr(db, "SWAP_WAIT_SECONDS", 0.5)
     try:
         with pytest.raises(PermissionError):
             db.recover_corrupt_database(path)

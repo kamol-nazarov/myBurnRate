@@ -355,7 +355,7 @@ def _cmd_serve(host: str, port: int) -> int:
 
 def database_files(db_path: Path) -> tuple[Path, ...]:
     """The database and every file BURNRATE keeps beside it: SQLite's sidecars and its start-up lock.
-    The lock is removed only while no process holds it (``db_lock.unlink_if_free``)."""
+    A wipe leaves the lock (see ``main``); the uninstaller removes it."""
     from spend_app.db_lock import OWN_SIDECAR_SUFFIXES
 
     return (
@@ -631,7 +631,7 @@ def _main() -> int:
         import shutil
         import tempfile
         from spend_app.connection_secrets import wipe_all_credentials
-        from spend_app.db_lock import OWN_SIDECAR_SUFFIXES, unlink_if_free
+        from spend_app.db_lock import OWN_SIDECAR_SUFFIXES
 
         if not args.yes or (not args.credentials and not args.data):
             print(
@@ -646,6 +646,7 @@ def _main() -> int:
             db_path = Path(settings.database_path)
             data_dir = db_path.parent
             removed_paths: list[str] = []
+            kept_paths: list[str] = []
             for target_file in (
                 *database_files(db_path),
                 data_dir / ".env",
@@ -653,9 +654,11 @@ def _main() -> int:
             ):
                 try:
                     if target_file.name.endswith(OWN_SIDECAR_SUFFIXES):
-                        # The start-up lock goes only while no process holds it.
-                        if target_file.exists() and unlink_if_free(target_file):
-                            removed_paths.append(target_file.name)
+                        # A wipe does not know that every process using the database has stopped, and
+                        # a lock file unlinked under a holder splits the next lock onto another file.
+                        # It stays (it holds nothing); the uninstaller, which does stop the app, removes it.
+                        if target_file.exists():
+                            kept_paths.append(target_file.name)
                     elif target_file.exists() and not target_file.is_symlink():
                         target_file.unlink()
                         removed_paths.append(target_file.name)
@@ -676,7 +679,7 @@ def _main() -> int:
                     removed_paths.append("burnrate-wv2-sessions")
             except OSError:
                 pass
-            outcome["data"] = {"removed": removed_paths}
+            outcome["data"] = {"removed": removed_paths, **({"kept": kept_paths} if kept_paths else {})}
         print(json.dumps(outcome, indent=2))
         return 0
     if args.command == "machines":

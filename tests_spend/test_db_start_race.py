@@ -342,29 +342,57 @@ def test_the_lock_sidecar_is_not_a_backup_and_not_counted_as_one(tmp_path):
     assert sorted(p.name for p in backups.glob("*.db")) == sorted(names)
     removed, failed = db.remove_database_backups(backups)
     assert (removed, failed) == (3, [])  # three copies; the lock is neither counted nor a failure
-    assert not (backups / f"{names[0]}.init.lock").exists()  # nobody held it
+    # and it is left alone: removing a lock file under a holder would split the next lock onto another file
+    assert (backups / f"{names[0]}.init.lock").exists()
 
 
-def test_a_lock_file_is_removed_only_while_no_process_holds_it(tmp_path):
+def test_a_short_timeout_is_not_stretched_by_another_thread_waiting_for_the_os_lock(tmp_path):
+    """The wait for another thread of this process counts against the caller's own timeout."""
     path = tmp_path / "spend.db"
     holder = _holder(path)
-    lock_file = Path(f"{path}{db_lock.SUFFIX}")
-    try:
-        assert lock_file.exists()
-        assert db_lock.unlink_if_free(lock_file) is False
-        assert lock_file.exists()
-    finally:
-        holder.kill()
-        holder.wait()
-    assert db_lock.unlink_if_free(lock_file) is True
-    assert not lock_file.exists()
+    waiter_started = threading.Event()
+
+    def long_waiter():
+        waiter_started.set()
+        try:
+            with db_lock.exclusive(path, timeout=20):
+                pass
+        except TimeoutError:
+            pass
+
+    thread = threading.Thread(target=long_waiter, daemon=True)
+    thread.start()
+    assert waiter_started.wait(5)
+    time.sleep(0.5)  # the waiter is now inside the operating-system wait, holding the process's mutex
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        with db_lock.exclusive(path, timeout=0.2):
+            pass
+    assert time.monotonic() - started < 3
+    holder.kill()
+    holder.wait()
+    thread.join(30)
 
 
-def test_wipe_data_and_the_uninstaller_know_the_lock_sidecar():
+def test_the_uninstaller_removes_the_lock_but_wipe_data_keeps_and_reports_it(tmp_path, monkeypatch, capsys):
+    """Only the uninstaller knows every process has stopped; a wipe leaves the lock and says so."""
+    import json
+    import tempfile
+
     from spend_app import cli
 
-    names = {file.name for file in cli.database_files(Path("data") / "spend.db")}
-    assert {"spend.db", "spend.db-wal", "spend.db-shm", "spend.db.init.lock"} <= names
+    path = tmp_path / "data" / "spend.db"
+    path.parent.mkdir()
+    path.write_bytes(b"x")
+    lock_file = Path(f"{path}{db_lock.SUFFIX}")
+    lock_file.write_bytes(b"\0")
+    monkeypatch.setenv("SPEND_DATABASE_PATH", str(path))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["burnrate", "wipe", "--data", "--yes"])
+    assert cli.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert not path.exists()
+    assert lock_file.exists() and report["data"]["kept"] == [lock_file.name]
     installer = (REPO / "packaging" / "burnrate-native.nsi").read_text(encoding="utf-8")
     assert "spend.db.init.lock" in installer
 

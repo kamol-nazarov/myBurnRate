@@ -27,7 +27,8 @@ from pathlib import Path
 
 SUFFIX = ".init.lock"
 # The file BURNRATE keeps beside a database that is not part of it; anything that lists or removes a
-# database's files has to know it (see ``unlink_if_free``).
+# database's files has to know it. It is never removed while a process may hold or wait for it: on
+# POSIX that would split the next lock onto another file.
 OWN_SIDECAR_SUFFIXES = (SUFFIX,)
 TIMEOUT_SECONDS = 600.0
 FIRST_CREATE_SECONDS = 30.0
@@ -113,10 +114,18 @@ def exclusive(db_path: Path, *, timeout: float | None = None):
     key = _key(path)
     with _GUARD:
         state = _STATES.setdefault(key, _State())
-    with state.mutex:
+    limit = TIMEOUT_SECONDS if timeout is None else timeout
+    deadline = time.monotonic() + limit
+    # Another thread of this process may be waiting for the operating-system lock: that wait is part
+    # of this caller's own time budget.
+    if not state.mutex.acquire(timeout=max(0.0, limit)):
+        raise TimeoutError(f"another thread has been taking the start-up lock of {path.name} for {limit:.0f} s")
+    try:
         if state.depth == 0:
-            state.handle = _take(path, TIMEOUT_SECONDS if timeout is None else timeout)
+            state.handle = _take(path, max(0.0, deadline - time.monotonic()))
         state.depth += 1
+    finally:
+        state.mutex.release()
     try:
         yield
     finally:
@@ -177,28 +186,3 @@ def first_create(db_path: Path, *, timeout: float = FIRST_CREATE_SECONDS):
         yield
     finally:
         lock.release()
-
-
-def unlink_if_free(lock_file: Path, *, patience: float = 0.5) -> bool:
-    """Remove a ``<db>.init.lock`` only if no process holds or waits for it (a file unlinked under a
-    holder splits the next lock onto a different file). True when it is gone.
-
-    A holder that has just exited, or a scanner that has the file open for a moment, gets ``patience``
-    seconds to let go.
-    """
-    lock_file = Path(lock_file)
-    name = lock_file.name
-    if not name.endswith(SUFFIX):
-        return False
-    database = lock_file.with_name(name[: -len(SUFFIX)])
-    deadline = time.monotonic() + max(0.0, patience)
-    while True:
-        try:
-            with exclusive(database, timeout=0):
-                pass
-            lock_file.unlink(missing_ok=True)
-            return True
-        except (TimeoutError, OSError):
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.05)

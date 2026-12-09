@@ -624,10 +624,7 @@ def remove_database_backups(
         if _is_symlink_or_surrogate(entry):
             continue
         if name.endswith(db_lock.OWN_SIDECAR_SUFFIXES):
-            # The start-up lock of a copy that was opened in place: removed only while nobody holds it,
-            # and never counted as a copy.
-            db_lock.unlink_if_free(entry)
-            continue
+            continue  # the start-up lock of a copy opened in place: left alone, and not a copy
         if not _remove_backup_entry(entry):
             failed.append(name)
         elif not name.endswith(_SQLITE_SIDECAR_SUFFIXES):
