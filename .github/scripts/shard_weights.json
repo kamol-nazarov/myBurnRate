@@ -65,6 +65,7 @@
   "tests_spend/test_codex_mixed_counters.py": 0.01,
   "tests_spend/test_codex_quota_unit.py": 0.05,
   "tests_spend/test_codex_speed.py": 0.04,
+  "tests_spend/test_collection_probe_equivalence.py": 2.5,
   "tests_spend/test_connections_profiles_api.py": 51.77,
   "tests_spend/test_connections_unit.py": 1.71,
   "tests_spend/test_d2_full_window.py": 0.0,
