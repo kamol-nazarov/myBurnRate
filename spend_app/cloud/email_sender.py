@@ -1,9 +1,8 @@
-"""Transactional email delivery for myBurnRate Cloud (Resend HTTP API + test fake)."""
+"""Transactional email delivery for myBurnRate Cloud (Resend HTTP API)."""
 from __future__ import annotations
 
 import html
 import os
-import threading
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -30,32 +29,6 @@ class EmailDeliveryError(RuntimeError):
 
 class EmailSender(Protocol):
     def send(self, message: OutboundEmail) -> None: ...
-
-
-class MemoryEmailSender:
-    """Thread-safe in-memory email sink for deterministic tests and local dev."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.sent: list[OutboundEmail] = []
-
-    def send(self, message: OutboundEmail) -> None:
-        with self._lock:
-            self.sent.append(message)
-
-    def clear(self) -> None:
-        with self._lock:
-            self.sent.clear()
-
-    def last(self, *, to: str | None = None, tag: str | None = None) -> OutboundEmail | None:
-        with self._lock:
-            for item in reversed(self.sent):
-                if to is not None and item.to.lower() != to.lower():
-                    continue
-                if tag is not None and item.tag != tag:
-                    continue
-                return item
-        return None
 
 
 class ResendEmailSender:
