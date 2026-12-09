@@ -9,10 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from spend_app.plans_value_periods import (
-    PeriodBounds,
-    accrue_plans_cost,
     accrue_term_cost,
-    period_bounds,
     resolve_period_bounds,
     term_effective_window,
 )
@@ -65,13 +62,6 @@ def test_last_month_across_year_boundary():
     assert end == datetime(2026, 1, 1, 5, tzinfo=UTC)
     assert local_start == date(2025, 12, 1)
     assert local_end == date(2025, 12, 31)
-
-
-def test_period_bounds_dataclass_matches_tuple():
-    as_of = datetime(2026, 9, 9, 0, 0, tzinfo=NY).astimezone(UTC)
-    bounds = period_bounds("this_month", as_of, NY)
-    assert isinstance(bounds, PeriodBounds)
-    assert bounds.as_tuple() == resolve_period_bounds("this_month", as_of, NY)
 
 
 def test_unsupported_period_key_raises():
@@ -212,25 +202,16 @@ def test_dst_local_day_durations_and_unrounded_intermediate_precision():
     assert daily_cost(29, "monthly", date(2024, 2, 29)) == Decimal("1")
 
 
-def test_case1_and_case6_accrue_plans_cost_across_price_change():
+def test_case1_and_case6_accrue_term_cost_across_price_change():
     as_of = datetime(2026, 9, 9, 0, 0, tzinfo=NY).astimezone(UTC)
     start, end, _, _ = resolve_period_bounds("this_month", as_of, NY)
-    assert accrue_plans_cost(
-        [{"amount_usd": 300, "cadence": "monthly", "start_date": "2026-09-01", "end_date": None}],
-        start,
-        end,
-        NY,
-    ) == Decimal("80")
+    assert accrue_term_cost(Decimal("300"), "monthly", date(2026, 9, 1), None, start, end, NY) == Decimal("80")
 
     # $200/30 x 15 (= $100) + $300/30 x 5 (= $50) = $150 exact literal total.
-    terms = [
-        {"amount_usd": "200", "cadence": "monthly", "start_date": date(2026, 9, 1), "end_date": date(2026, 9, 15)},
-        {"amount_usd": Decimal("300"), "cadence": "monthly", "start_date": "2026-09-16", "end_date": None},
-    ]
-    accrued = accrue_plans_cost(
-        terms,
-        datetime(2026, 9, 1, 4, tzinfo=UTC),
-        datetime(2026, 9, 21, 4, tzinfo=UTC),
-        NY,
+    win_start = datetime(2026, 9, 1, 4, tzinfo=UTC)
+    win_end = datetime(2026, 9, 21, 4, tzinfo=UTC)
+    accrued = (
+        accrue_term_cost(Decimal("200"), "monthly", date(2026, 9, 1), date(2026, 9, 15), win_start, win_end, NY)
+        + accrue_term_cost(Decimal("300"), "monthly", date(2026, 9, 16), None, win_start, win_end, NY)
     )
     assert abs(accrued - Decimal("150")) < Decimal("1e-25")

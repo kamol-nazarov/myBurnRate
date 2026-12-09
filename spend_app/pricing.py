@@ -229,10 +229,6 @@ class PricingEngine:
     def _index(self) -> dict[str, tuple[Price, ...]]:
         return self._snapshot.index
 
-    @property
-    def _single_open(self) -> dict[str, Price]:
-        return self._snapshot.single_open
-
     def snapshot_engine(self) -> "PricingEngine":
         """Return an immutable PricingEngine pinned to the current snapshot."""
         snap = self._snapshot
@@ -479,32 +475,6 @@ class PricingEngine:
             request_count=request_count,
         )
         return comps["fresh_input"] + comps["cached_input"] + comps["cache_write"] + comps["output"]
-
-    def components(
-        self,
-        *,
-        model_key: str,
-        occurred_at: datetime,
-        input_tokens: int,
-        cached_input_tokens: int,
-        cache_write_tokens: int,
-        output_tokens: int,
-        cache_write_1h_tokens: int = 0,
-        request_bucket: bool = False,
-        request_count: int | None = None,
-    ) -> dict[str, Decimal]:
-        _, comps, _ = self.price_and_components(
-            model_key=model_key,
-            occurred_at=occurred_at,
-            input_tokens=input_tokens,
-            cached_input_tokens=cached_input_tokens,
-            cache_write_tokens=cache_write_tokens,
-            output_tokens=output_tokens,
-            cache_write_1h_tokens=cache_write_1h_tokens,
-            request_bucket=request_bucket,
-            request_count=request_count,
-        )
-        return comps
 
 
 def snapshot_pricing(pricing: PricingEngine | None):

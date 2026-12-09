@@ -570,3 +570,13 @@ def test_historical_revaluation_telemetry_and_scope_rules(pricing_engine):
     # Admin sources, scope conflicts, and unknown models stay None (no charge fallback)
     for row in (_ev(source="openai_admin", cost_usd=25), _ev(scope_conflict=True), _ev(model_key="unknown-model", cost_usd=25)):
         assert assemble_unassigned_summary([], [row], pricing=pricing_engine)["usageValueUsd"] is None
+
+
+def test_interval_payload_rejects_mapping_intervals():
+    with pytest.raises(TypeError, match="tuples, not mappings"):
+        assemble_group_valuation(
+            _group(active_intervals=[{"startUtc": "2026-09-01T04:00:00Z", "endUtc": "2026-09-09T04:00:00Z"}]),
+            [],
+            [],
+            [],
+        )
