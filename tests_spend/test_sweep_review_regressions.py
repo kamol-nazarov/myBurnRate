@@ -308,3 +308,28 @@ def test_a_pricing_change_between_passes_never_reuses_the_old_digest(pair):
     pair.persist(pricing=PRICE, label="before the card exists")
     pair.persist(pricing=_engine_expanded(), label="the card arrives")
     pair.persist(pricing=PRICE, label="back to the old engine")
+
+
+def test_recreating_the_last_objects_in_order_is_still_a_lost_continuity(pair):
+    """Objects dropped from the end of sqlite_master and recreated in order get their rowids back."""
+    pair.persist([_row("priced"), _row("gap", "unknown-review-model")], label="seed")
+    tail = [item for item in db.SWEEP_TRACKING if item[1].startswith("usage_events_gap_dirty")]
+
+    def drop_write_recreate(connection):
+        for _kind, name, _sql in reversed(tail):
+            connection.execute(f"DROP TRIGGER {name}")
+        # staged while the triggers are gone
+        connection.execute("DELETE FROM usage_events WHERE raw_id='priced'")
+        connection.execute(
+            "INSERT INTO usage_events(source,tool_key,model_key,occurred_at,session_id,input_tokens,"
+            "cached_input_tokens,cache_write_tokens,output_tokens,computed_cost_usd,raw_id,ingested_at) "
+            "VALUES('grok_local','grok','model-open','2026-06-02T00:00:00Z','s',1,0,0,1,0.0,'gap','2026-06-02T00:00:00Z')"
+        )
+        connection.execute("DELETE FROM unpriced_usage_events WHERE raw_id='gap'")
+        for _kind, _name, sql in tail:
+            connection.execute(sql)
+
+    pair.apply(drop_write_recreate)
+    pair.persist(label="the sweep must not trust the recreated triggers")
+    with closing(sqlite3.connect(pair.inc)) as connection:
+        assert connection.execute("SELECT count(*) FROM pricing_gap_events").fetchone()[0] == 0
