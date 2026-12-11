@@ -393,7 +393,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     attributed: dict[str, str] = {}
     results: list[dict] = []
 
-    def flush() -> None:
+    def flush(final: bool = False) -> None:
         usage_rows, observations, session_rows = batch["usage_rows"], batch["observations"], batch["session_rows"]
         pending, tails = batch["pending"], batch["tails"]
         moved = dict(attributed)
@@ -441,7 +441,10 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
                 )
             remember(connection, moved)
             file_cache.save(connection, SOURCE, pending)
-            if write_standing:
+            if write_standing and final:
+                # Only the pass's last flush knows every file it saw: a
+                # mid-batch flush would record a partial count (or zero) and
+                # restart the standing fact's first-seen time.
                 _note_standing(connection, standing)
 
         results.append(persist_rows(
@@ -569,8 +572,9 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         batch["tails"].append((cache_key, next_tail))
         if len(batch["usage_rows"]) >= file_cache.BATCH_EVENTS:
             flush()
-    # Always once more: records this pass's run, sessions and remaining files.
-    flush()
+    # Always once more: records this pass's run, sessions, remaining files and
+    # the standing tally (only this flush has seen every file).
+    flush(final=True)
     result = file_cache.merge_results(results)
     result["files"] = parsed_files
     result["filesSkippedUnchanged"] = skipped_files

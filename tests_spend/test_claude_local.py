@@ -566,6 +566,71 @@ def test_appended_unreadable_line_is_partial_once_then_success(tmp_path: Path) -
     reset_file_cache()
 
 
+def test_standing_tally_is_written_once_on_the_final_flush(tmp_path: Path, monkeypatch) -> None:
+    """A mid-pass flush must not record a partial tally or restart its clock.
+
+    ``flush`` also runs when a batch reaches ``BATCH_EVENTS``. That batch has
+    only seen the files before it, so a tally written there could be lower, or
+    zero (deleting the row and restarting ``firstSeenAt``).
+    """
+    from datetime import UTC, datetime
+
+    from spend_app import ingest_standing
+    from spend_app.adapters import file_cache
+    from spend_app.db import initialize
+
+    clean = tmp_path / "a_clean.jsonl"
+    write_fixture(clean)
+    late = tmp_path / "b_late_bad.jsonl"
+    write_fixture(late)
+    with late.open("a", encoding="utf-8") as stream:
+        stream.write("{not json\n")
+    database = tmp_path / "spend.db"
+    pricing = PricingEngine.load(ROOT / "pricing")
+    reset_file_cache()
+    initialize(database)
+    seeded = datetime(2026, 11, 2, 9, 30, tzinfo=UTC)
+    with connect(database) as connection:
+        ingest_standing.note(
+            connection,
+            "claude_local",
+            ingest_standing.QUARANTINED_LINES,
+            1,
+            files=1,
+            now=seeded,
+        )
+
+    calls = []
+    original = ingest_standing.note
+
+    def counting(*args, **kwargs):
+        calls.append((args[3], kwargs.get("files")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_standing, "note", counting)
+    monkeypatch.setattr(file_cache, "BATCH_EVENTS", 1)
+    result = ingest(database_path=database, pricing=pricing, session_glob=str(tmp_path / "*.jsonl"))
+
+    # The first file's rows flushed mid-pass, before the quarantined file.
+    with connect(database) as connection:
+        runs = connection.execute(
+            "SELECT COUNT(*) FROM ingest_runs WHERE source='claude_local'"
+        ).fetchone()[0]
+        saved = ingest_standing.read(connection, "claude_local")
+    assert runs >= 2
+    assert calls == [(1, 1)], calls
+    assert saved == [
+        {
+            "kind": "quarantined_lines",
+            "count": 1,
+            "files": 1,
+            "firstSeenAt": "2026-11-02T09:30:00Z",
+        }
+    ]
+    assert result["status"] == "partial"
+    reset_file_cache()
+
+
 def test_diagnostics_shows_standing_quarantine_with_first_seen(tmp_path: Path) -> None:
     from spend_app.diagnostics import source_reports
 
