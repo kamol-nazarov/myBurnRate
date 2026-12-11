@@ -293,7 +293,7 @@ def _check_database(
 
     last_recovery: dict | None = None
     try:
-        with db.connect_readonly(db_path, busy_timeout_ms=5000) as conn:
+        with db.connect_readonly(db_path, busy_timeout_ms=30000) as conn:
             rows = [tuple(r) for r in conn.execute("PRAGMA quick_check").fetchall()]
             try:
                 rec_row = conn.execute(

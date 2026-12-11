@@ -154,6 +154,19 @@ def _snapshot_db(db_path: Path, *, check_integrity: bool = True) -> dict:
                 for row in row_dicts:
                     assert _HEX32_RE.fullmatch(str(row["mark"])), f"bad mark {row['mark']!r}"
                     row["mark"] = "<RANDOM_MARK_HEX32>"
+            # WS2 (schema 14): the frozen fixture keeps the legacy codec and
+            # schema 13; compare usage_keys by decoded value and normalize
+            # the schema_version stamp instead of raw stored bytes.
+            if name == "usage_keys":
+                for row in row_dicts:
+                    try:
+                        row["value"] = new_db.decode_usage_value(row["value"])
+                    except Exception:
+                        pass
+            if name == "app_meta":
+                for row in row_dicts:
+                    if row.get("key") == "schema_version":
+                        row["value"] = "<SCHEMA_VERSION>"
             tables[name] = row_dicts
         app_meta = (
             {row["key"]: row["value"] for row in tables["app_meta"]}
@@ -250,9 +263,19 @@ def _run_with_sql_trace(monkeypatch: pytest.MonkeyPatch, fn):
     traced: list[str] = []
     orig_connect = sqlite3.connect
 
+    def _traced(sql):
+        # WS2 (schema 14): normalize the deliberately changed literals —
+        # busy_timeout default (15000 -> 30000), the schema_version stamp,
+        # and usage_keys value bytes (legacy text/zlib vs v2 codec).
+        sql = re.sub(r"busy_timeout=\d+", "busy_timeout=<N>", sql)
+        sql = re.sub(r"('schema_version',\s*')\d+(')", r"\1<V>\2", sql)
+        if "INTO usage_keys" in sql:
+            sql = re.sub(r",\s*(?:[Xx]'[^']*'|'(?:[^']|'')*')\)$", ", <VALUE>)", sql)
+        traced.append(sql)
+
     def _traced_connect(*args, **kwargs):
         conn = orig_connect(*args, **kwargs)
-        conn.set_trace_callback(traced.append)
+        conn.set_trace_callback(_traced)
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", _traced_connect)
@@ -1493,6 +1516,13 @@ def test_prune_automatic_backups_with_sidecars_equivalence(
 def test_is_verified_restore_candidate_equivalence(tmp_path: Path) -> None:
     valid = tmp_path / "valid.db"
     new_db.initialize(valid)
+    with new_db.connect(valid) as conn:
+        # WS2 (schema 14): stamp at the fixture version so both modules
+        # accept this candidate (the fixture refuses newer schemas).
+        conn.execute(
+            "UPDATE app_meta SET value=? WHERE key='schema_version'",
+            (str(old_db.SCHEMA_VERSION),),
+        )
     _checkpoint_and_close(valid)
 
     missing_meta = tmp_path / "no_meta.db"
@@ -1613,6 +1643,12 @@ def test_recover_corrupt_database_paths_equivalence(
     good_seed = tmp_path / "good_seed.db"
     new_db.initialize(good_seed)
     with new_db.connect(good_seed) as conn:
+        # WS2 (schema 14): stamp at the fixture version so both modules
+        # accept this seed as a verified restore backup.
+        conn.execute(
+            "UPDATE app_meta SET value=? WHERE key='schema_version'",
+            (str(old_db.SCHEMA_VERSION),),
+        )
         _seed_rich_current_edges(conn, seed=55)
     _checkpoint_and_close(good_seed)
 
@@ -1671,7 +1707,15 @@ def test_recover_corrupt_database_paths_equivalence(
             norm_new = {**res_new, "quarantineDir": Path(res_new["quarantineDir"]).name}
             assert norm_old == norm_new
             assert _snapshot_db(old_dir / "spend.db") == _snapshot_db(new_dir / "spend.db")
-            assert _snapshot_tree(old_dir) == _snapshot_tree(new_dir)
+            # WS2 (schema 14): restored spend.db bytes differ only by the
+            # schema_version stamp (content compared just above); every
+            # other file in the tree must still match byte for byte.
+            tree_old = _snapshot_tree(old_dir)
+            tree_new = _snapshot_tree(new_dir)
+            assert tree_old.keys() == tree_new.keys()
+            for entry_name in tree_old:
+                if entry_name != "spend.db":
+                    assert tree_old[entry_name] == tree_new[entry_name], entry_name
             assert not (new_dir / "spend.db-wal").exists()
             assert not (new_dir / "spend.db-shm").exists()
 
@@ -1764,6 +1808,12 @@ def test_statement_level_sql_equivalence_path_functions(
     uk_seed = tmp_path / "uk_seed.db"
     new_db.initialize(uk_seed)
     with new_db.connect(uk_seed) as conn:
+        # WS2 (schema 14): seed at the fixture's schema version so both
+        # modules accept the copies as restore candidates (step 4 below).
+        conn.execute(
+            "UPDATE app_meta SET value=? WHERE key='schema_version'",
+            (str(old_db.SCHEMA_VERSION),),
+        )
         conn.execute("DELETE FROM app_meta WHERE key=?", (new_db.USAGE_KEYS_MARKER,))
         conn.execute(
             "INSERT INTO app_meta(key, value) VALUES(?, ?)",

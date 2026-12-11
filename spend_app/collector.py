@@ -39,7 +39,7 @@ def enabled() -> bool:
 
 def run_local_pass(settings, pricing) -> dict:
     """One local collection pass; runs in the worker (or in-process for tests)."""
-    from spend_app.db import migrate_usage_keys_step
+    from spend_app.db import compact_usage_keys_steps, migrate_usage_keys_step
     from spend_app.ingest_runner import run_ingest_specs
     from spend_app.providers import REGISTRY
 
@@ -60,6 +60,12 @@ def run_local_pass(settings, pricing) -> dict:
         migrate_usage_keys_step(settings.database_path)
     except Exception as exc:
         errors.append(f"identity migration step failed ({type(exc).__name__})")
+    try:
+        # Re-encodes identity records into the compact v2 codec within a
+        # per-pass time budget (each step releases the write lock).
+        compact_usage_keys_steps(settings.database_path)
+    except Exception as exc:
+        errors.append(f"usage key compaction failed ({type(exc).__name__})")
     run_profile_pass(settings, pricing, timings, results, errors)
     try:
         runner(
