@@ -164,6 +164,9 @@ const BALANCE_TONE = { danger: "is-soon", warn: "is-warn", mint: "" };
 
 /* The card's right-hand headline and the line under it, plus its bars and an optional quiet note. */
 function cardSummary(prov, windows) {
+  if (prov.quotaNote) {
+    return { head: "—", tone: "is-muted", sub: "", bars: [], note: String(prov.quotaNote), extra: "", age: null };
+  }
   const level = prov.urgency && prov.urgency.level ? String(prov.urgency.level) : "";
   const rem = prov.remaining || {};
   const isBalance = (w) => w.unit === "usd" && w.remainingUsd !== null && w.remainingUsd !== undefined;
@@ -246,18 +249,42 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
   const configuredSpeed = prov.key === "codex" && Object.hasOwn(speedLabels, prov.configuredSpeed) ? speedLabels[prov.configuredSpeed] : "";
   const urgencyLabel = LIMIT_TAGS[level] || "";
 
-  const dayValue = burn.dayTokens;
+  const creditMetered = !!burn.creditMetered;
+  const dayValue = creditMetered ? burn.dayCredits : burn.dayTokens;
+  const weekValue = creditMetered ? burn.weekCredits : burn.weekTokens;
   const hoverSummary = dayValue === null || dayValue === undefined
-    ? "No token data for today"
-    : Number(dayValue) === 0 ? "No tokens recorded today" : `Today: ${fmtTokens(dayValue)} tokens`;
+    ? (creditMetered ? "No credit data for today" : "No token data for today")
+    : Number(dayValue) === 0
+      ? (creditMetered ? "No credits recorded today" : "No tokens recorded today")
+      : creditMetered ? `Today: ${fmtCredits(dayValue)} credits` : `Today: ${fmtTokens(dayValue)} tokens`;
   const burnCells = [
-    ["Today", burn.dayTokens],
-    ...(burn.hasSession ? [["5-hour", burn.sessionTokens, "5-hour window"]] : []),
-    [burn.weekBasis === "window" ? "Weekly" : "7 days", burn.weekTokens, burn.weekBasis === "window" ? "Weekly window" : "Last 7 days"]
+    ["Today", dayValue],
+    ...(!creditMetered && burn.hasSession ? [["5-hour", burn.sessionTokens, "5-hour window"]] : []),
+    [burn.weekBasis === "window" ? "Weekly" : "7 days", weekValue, burn.weekBasis === "window" ? "Weekly window" : "Last 7 days"]
   ];
-  const missingBurn = burnCells.some(([, value]) => value === null || value === undefined);
+  const fmtBurn = (val) => val === null || val === undefined || val === "" ? "—" : creditMetered ? fmtCredits(val) : fmtTokens(val);
   const periodLabel = ({today: "Today", week: "Last 7 days", month: "This month", all: "All time"})[state.period] || "Selected period";
   const hasApiValue = prov.valueUsd !== null && prov.valueUsd !== undefined && Number(prov.valueUsd) > 0;
+  const fallbackModels = Array.isArray(prov.fallbackModels) ? prov.fallbackModels : [];
+  const fallbackPeriod = prov.fallbackPeriod ? String(prov.fallbackPeriod) : "Last 7 days";
+  const periodHasUsage = models.length > 0 || Number(prov.tokens || 0) > 0 || hasApiValue;
+  const hasBurnReading = (v) => v !== null && v !== undefined;
+  const anyBurnReading = hasBurnReading(dayValue) || hasBurnReading(weekValue);
+  const notUsedText = {today: "Not used today", week: "Not used in the last 7 days", month: "Not used this month", all: "No usage recorded yet"}[state.period] || "Not used in this period";
+  /* A measured zero for the selected period says "not used"; a missing
+     day or week reading (its report was never fetched) is no reading at
+     all and must never be dressed up as a measured zero. */
+  const selectedCellValue = state.period === "today" ? dayValue : state.period === "week" ? weekValue : null;
+  const selectedMeasuredZero = (state.period === "today" || state.period === "week")
+    ? hasBurnReading(selectedCellValue) && Number(selectedCellValue) === 0
+    : anyBurnReading;
+  const burnNote = !periodHasUsage && fallbackModels.length && hasBurnReading(dayValue) && Number(dayValue) === 0
+    ? "Not used today"
+    : !periodHasUsage && selectedMeasuredZero
+      ? notUsedText
+      : !hasBurnReading(dayValue) || !hasBurnReading(weekValue)
+        ? "No reading available for this period"
+        : "";
   const chips = [];
   if (Number(prov.tokens || 0) > 0) {
     chips.push(["Fresh input", prov.input], ["Cached input", prov.cached], ["Output", prov.output]);
@@ -272,6 +299,16 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
   const oldReading = age && age.flagged ? `Old reading · taken ${age.span}` : "";
   const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : "", summary.extra || "", age && !age.flagged ? age.text : ""].filter(Boolean).join(" · ");
   const cols = summary.bars.length <= 3 ? Math.max(1, summary.bars.length) : (summary.bars.length === 4 ? 2 : 3);
+
+  const modelRowHtml = (m) => `
+    <div class="model-row">
+      <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
+      <span class="model-metrics">
+        ${m.credits !== null && m.credits !== undefined
+          ? `<span class="model-tok">${fmtCredits(m.credits)} credits</span><span class="model-val">≈ ${esc(fmtMoney(m.valueUsd))}</span>`
+          : `<span class="model-tok">${fmtTokens(m.tokens || 0)}</span><span class="model-val">${esc(fmtMoney(m.valueUsd))}</span>`}
+      </span>
+    </div>`;
 
   const enterStyle = doStagger ? `style="animation-delay:${Math.min(idx * 26, 220)}ms"` : "";
   return `
@@ -320,16 +357,16 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
         <div class="drawer-inner">
           <div class="model-drawer">
             <div class="drawer-box">
-              <div class="burn-section-label burn-first">Tokens recorded</div>
+              <div class="burn-section-label burn-first">${creditMetered ? "Credits used" : "Tokens recorded"}</div>
               <div class="drawer-burn-strip">
                 ${burnCells.map(([lbl, val, full]) => `
                   <div class="burn-stat" title="${esc(full || lbl)}">
                     <span class="burn-stat-lbl">${esc(lbl)}</span>
-                    <span class="burn-stat-val">${esc(fmtTokens(val))}</span>
+                    <span class="burn-stat-val">${esc(fmtBurn(val))}</span>
                   </div>
                 `).join("")}
               </div>
-              ${missingBurn ? `<div class="burn-note">&#8212; No reading available for this period</div>` : ""}
+              ${burnNote ? `<div class="burn-note">&#8212; ${esc(burnNote)}</div>` : ""}
               ${(chips.length || hasApiValue) ? `
                 <div class="burn-section-label">${esc(periodLabel)} breakdown</div>
                 <div class="breakdown-box">
@@ -353,15 +390,13 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
               ` : ""}
               ${models.length ? `
                 <div class="model-rows">
-                  ${models.map(m => `
-                    <div class="model-row">
-                      <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
-                      <span class="model-metrics">
-                        <span class="model-tok">${fmtTokens(m.tokens || 0)}</span>
-                        <span class="model-val">${esc(fmtMoney(m.valueUsd))}</span>
-                      </span>
-                    </div>
-                  `).join("")}
+                  ${models.map(modelRowHtml).join("")}
+                </div>
+              ` : ""}
+              ${!models.length && fallbackModels.length ? `
+                <div class="burn-section-label">${esc(fallbackPeriod)}</div>
+                <div class="model-rows">
+                  ${fallbackModels.map(modelRowHtml).join("")}
                 </div>
               ` : ""}
             </div>
@@ -381,20 +416,53 @@ function loadErrorParts(res, fallback) {
   return parts;
 }
 
+/* APP-904: a newer BURNRATE version upgraded the database. Nothing here is broken and
+   no value is stale; the window only asks for a restart, in a plain neutral state.
+   The state is latched: the service exits right after the handoff, so the next poll is
+   a network error and must not replace this with a generic error banner. */
+let upgradeStateMessage = null;
+
+function upgradeStateLatched() {
+  return upgradeStateMessage !== null;
+}
+
+function showUpgradeState(message) {
+  upgradeStateMessage = String(message || "").trim() || "BURNRATE was updated — restart to continue.";
+  const banner = document.getElementById("errorBanner");
+  banner.classList.add("is-upgraded");
+  banner.innerHTML = `<div class="err-banner-copy"><span>${esc(upgradeStateMessage)}</span></div>`;
+  banner.hidden = false;
+  document.getElementById("sectionStack").classList.remove("is-stale");
+}
+
+/* Only a live answer from the service (a newer BURNRATE is up) ends the restart state. */
+function clearUpgradeState() {
+  upgradeStateMessage = null;
+}
+
 function showLoadError(res, fallback) {
   const { code, message } = loadErrorParts(res, fallback);
+  if (code === "APP-904") {
+    showUpgradeState(message);
+    return;
+  }
+  if (upgradeStateLatched()) return;
   const stale = !!state.report;
   const banner = document.getElementById("errorBanner");
   const restartBtn = code === "APP-901"
     ? `<button class="btn-secondary recovery-btn" id="errorRestartServiceBtn" type="button" data-recovery-action="restart_service">Restart service</button>`
     : "";
+  banner.classList.remove("is-upgraded");
   banner.innerHTML = `<div class="err-banner-copy"><span>${esc(message)}</span>${code ? `<code>${esc(code)}</code>` : ""}${stale ? `<small>Showing the last known values.</small>` : ""}</div>${restartBtn}`;
   banner.hidden = false;
   document.getElementById("sectionStack").classList.toggle("is-stale", stale);
 }
 
 function clearLoadError() {
-  document.getElementById("errorBanner").hidden = true;
+  if (upgradeStateLatched()) return;
+  const banner = document.getElementById("errorBanner");
+  banner.hidden = true;
+  banner.classList.remove("is-upgraded");
   document.getElementById("sectionStack").classList.remove("is-stale");
 }
 

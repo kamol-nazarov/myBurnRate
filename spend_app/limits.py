@@ -2,7 +2,8 @@
 
 Experimental / undocumented interfaces (may change without notice):
 
-- Antigravity localhost gRPC-Web language-server RPC
+- Antigravity official CLI ``agy usage --json`` quota read
+- Antigravity localhost gRPC-Web language-server RPC (fallback only)
 - Traycer CLI ``agent profile-rate-limits`` and ``agent list``
 
 Claude plan usage is never fetched with Claude's sign-in: it comes from what
@@ -15,7 +16,10 @@ import copy
 import json
 import os
 import re
+import shutil
+import signal
 import sqlite3
+import stat
 import struct
 import subprocess
 import threading
@@ -37,7 +41,7 @@ from spend_app.adapters.traycer_local import projection_index, settings_candidat
 from spend_app.connection_paths import source_files as _DEFAULT_CP_SOURCE_FILES
 from spend_app.db import connect
 from spend_app.integration_policy import authorize, identity_headers
-from spend_app.platform_paths import app_support_dir, process_command_lines, process_running
+from spend_app.platform_paths import app_support_dir, process_command_lines
 from spend_app.platform_paths import executable as platform_executable
 
 
@@ -354,13 +358,184 @@ def _antigravity_from_quota_result(payload: dict) -> dict:
     }
 
 
-ANTIGRAVITY_CLOSED_DETAIL = "Antigravity isn't running. Its meter is read from the app while it is open."
+# Antigravity quota comes from the official CLI first (``agy usage --json``,
+# only agy >= 1.5.28 has it); the localhost RPC below is a cheap fallback.
+# The quota is per account, so the CLI reads the same windows whether or
+# not the IDE is open — there is no "isn't running" state any more. Plain
+# notes only: no exception class names, ever.
+ANTIGRAVITY_UPDATE_DETAIL = "Update the Antigravity CLI (agy) to see quota here."
+ANTIGRAVITY_SIGNIN_DETAIL = "Sign in to the Antigravity CLI (agy) to see quota here."
+ANTIGRAVITY_TRANSIENT_DETAIL = "Antigravity quota is temporarily unavailable."
+ANTIGRAVITY_CLI_TIMEOUT_SECONDS = 45.0
+ANTIGRAVITY_CLI_PROBE_TIMEOUT_SECONDS = 10.0
+# Each usage probe starts a language server, so probes are rare: the poller
+# caches for 5 minutes and even a manual Refresh may probe at most once a
+# minute (enforced in _antigravity_limits_uncached).
+ANTIGRAVITY_MIN_PROBE_INTERVAL_SECONDS = 60.0
+_ANTIGRAVITY_STDOUT_CAP_BYTES = 256 * 1024
+_AGY_PROBE_CACHE: dict[tuple, tuple[tuple[int, int, int], bool]] = {}
+_ANTIGRAVITY_LAST_RESULT: dict | None = None
+_ANTIGRAVITY_LAST_PROBE_MONO = 0.0
+_ANTIGRAVITY_PROBE_LOCK = threading.Lock()
 
 
-def _antigravity_running() -> bool:
-    """True when an Antigravity language server process exists (a cheap process-list read)."""
-    running = process_running("language_server")
-    return True if running is None else running  # unknown: do not claim it is closed
+def _reset_antigravity_quota_state() -> None:
+    """Clear probe/discovery caches (tests; never called in production)."""
+    global _ANTIGRAVITY_LAST_RESULT, _ANTIGRAVITY_LAST_PROBE_MONO
+    with _ANTIGRAVITY_PROBE_LOCK:
+        _AGY_PROBE_CACHE.clear()
+        _ANTIGRAVITY_LAST_RESULT = None
+        _ANTIGRAVITY_LAST_PROBE_MONO = 0.0
+
+
+def _agy_usable(path: Path) -> bool:
+    """A candidate binary we may run: a real file, not a symlink/reparse
+    point, and never anything from the current directory tree."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+        return False
+    if os.name == "nt" and getattr(info, "st_file_attributes", 0) & 0x400:
+        return False
+    try:
+        cwd = Path.cwd().resolve()
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved != cwd and cwd not in resolved.parents
+
+
+def _agy_candidates() -> list[tuple[str, ...]]:
+    """agy command prefixes to consider, best-known locations first.
+
+    Each candidate is a command prefix (usually the resolved absolute
+    binary path alone) so tests can substitute a stub command.
+    """
+    home = Path.home()
+    exe = "agy.exe" if os.name == "nt" else "agy"
+    found: list[tuple[str, ...]] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        if not _agy_usable(path):
+            return
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        key = str(resolved).casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        found.append((str(resolved),))
+
+    add(home / ".gemini" / "bin" / exe)
+    on_path = shutil.which("agy")
+    if on_path:
+        add(Path(on_path))
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        add(Path(local_app_data) / "agy" / "bin" / exe)
+    t3_root = home / ".t3" / "tools" / "antigravity-acp"
+    t3_copies: list[tuple[float, Path]] = []
+    if t3_root.is_dir():
+        for copy_path in t3_root.glob(f"*/versions/*/{exe}"):
+            try:
+                t3_copies.append((copy_path.stat().st_mtime, copy_path))
+            except OSError:
+                continue
+    for _mtime, copy_path in sorted(t3_copies, reverse=True):
+        add(copy_path)
+    return found
+
+
+def _agy_env() -> dict[str, str]:
+    """Environment for agy spawns: the allowlisted system variables only
+    (HOME/USERPROFILE/PATH and friends, so the CLI's own sign-in is found),
+    plus auto-update off. ``SSH_CONNECTION`` and
+    ``AGY_ACP_FORCE_FILE_STORAGE`` are deliberately absent — the allowlist
+    drops them, and measured runs on this PC showed the SSH marker makes a
+    signed-in agy wrongly report "Please sign in" (0.5 s, exit 1) while
+    the identical run without it succeeds (~2 s); force-file-storage made
+    no difference to success and would change which credential store the
+    CLI reads. Interactive sign-in stays impossible regardless: stdin is
+    DEVNULL and stdout/stderr are pipes, never a terminal.
+    """
+    env = child_environment(AGY_CLI_DISABLE_AUTO_UPDATE="true")
+    env.pop("SSH_CONNECTION", None)
+    env.pop("AGY_ACP_FORCE_FILE_STORAGE", None)
+    return env
+
+
+def _agy_cwd() -> Path:
+    folder = app_support_dir() / "antigravity-cli"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _kill_agy_tree(pid: int) -> None:
+    """Kill the process tree rooted at a pid WE spawned (agy starts a
+    language_server child). Never called for any other pid."""
+    if not pid:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return
+    # POSIX: _run_agy starts agy in its own session, so the child's
+    # process-group id is its pid. Kill exactly that group -- never
+    # pgid 0 (our own group) and never any other group.
+    if pid <= 0 or pid == os.getpgrp():
+        return
+    try:
+        os.killpg(pid, getattr(signal, "SIGKILL", 9))
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _run_agy(
+    command: tuple[str, ...], args: list[str], *, timeout: float
+) -> tuple[int | None, bytes, bytes, bool]:
+    """Run one agy command safely. Returns (exit code, stdout, stderr,
+    timed out). Raw output is never logged or stored by the caller."""
+    try:
+        process = subprocess.Popen(
+            [*command, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(_agy_cwd()),
+            env=_agy_env(),
+            shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            start_new_session=os.name != "nt",
+        )
+    except OSError:
+        return (None, b"", b"", False)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_agy_tree(process.pid)
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.communicate(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return (None, b"", b"", True)
+    return (process.returncode, stdout or b"", stderr or b"", False)
 
 
 def _antigravity_loopback_client(base_url: str, *, timeout: float = 8) -> httpx.Client:
@@ -385,22 +560,185 @@ def _antigravity_loopback_client(base_url: str, *, timeout: float = 8) -> httpx.
     )
 
 
-def _antigravity_limits_uncached() -> dict:
+_AGY_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def _agy_probe(command: tuple[str, ...]) -> tuple[tuple[int, int, int], bool]:
+    """(version, supports `usage`) for one candidate, cached on the
+    binary's identity (path, size, mtime) so each file is probed once."""
+    try:
+        info = Path(command[-1]).stat()
+        sig: tuple = (command, info.st_size, info.st_mtime_ns)
+    except (OSError, IndexError):
+        sig = (command, None, None)
+    cached = _AGY_PROBE_CACHE.get(sig)
+    if cached is not None:
+        return cached
+    version = (0, 0, 0)
+    _code, stdout, stderr, _timed_out = _run_agy(
+        command, ["--version"], timeout=ANTIGRAVITY_CLI_PROBE_TIMEOUT_SECONDS
+    )
+    match = _AGY_VERSION_RE.search((stdout + stderr).decode("utf-8", "replace"))
+    if match:
+        version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    _code, stdout, stderr, _timed_out = _run_agy(
+        command, ["usage", "--help"], timeout=ANTIGRAVITY_CLI_PROBE_TIMEOUT_SECONDS
+    )
+    # The help text reaches stderr under Go's flag package; check both.
+    capable = b"Show account quota usage" in stdout + stderr
+    result = (version, capable)
+    _AGY_PROBE_CACHE[sig] = result
+    return result
+
+
+def _resolve_agy_cli() -> tuple[str, ...] | None:
+    """The capable candidate with the highest version, or None."""
+    best: tuple[str, ...] | None = None
+    best_key: tuple[tuple[int, int, int], int] | None = None
+    for index, command in enumerate(_agy_candidates()):
+        version, capable = _agy_probe(command)
+        if not capable:
+            continue
+        key = (version, -index)
+        if best_key is None or key > best_key:
+            best, best_key = command, key
+    return best
+
+
+# CLI bucket id -> (card label, window minutes). Unknown groups/buckets are
+# skipped: only these four account windows are ever shown or stored.
+_AGY_WINDOWS = {
+    "gemini-weekly": ("Gemini · Weekly", 10080),
+    "gemini-5h": ("Gemini · Five-hour", 300),
+    "3p-weekly": ("Claude / GPT · Weekly", 10080),
+    "3p-5h": ("Claude / GPT · Five-hour", 300),
+}
+
+
+def _antigravity_windows_from_cli(payload: object) -> list[dict]:
+    """Map `command.data.groups[].buckets[]` to the RPC window shape.
+
+    Only these fields are read; anything else in the output (response
+    text, token counts, conversation/account data) is never touched.
+    """
+    data = {}
+    if isinstance(payload, dict):
+        command = payload.get("command")
+        if isinstance(command, dict) and isinstance(command.get("data"), dict):
+            data = command["data"]
+    windows: list[dict] = []
+    seen: set[str] = set()
+    for group in data.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        for bucket in group.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            bucket_id = str(bucket.get("id") or "")
+            spec = _AGY_WINDOWS.get(bucket_id)
+            if spec is None or bucket_id in seen:
+                continue
+            remaining = _finite_number(bucket.get("remaining_fraction"))
+            if remaining is None or not 0 <= remaining <= 1:
+                continue
+            seen.add(bucket_id)
+            label, minutes = spec
+            reset = bucket.get("reset_time")
+            windows.append({
+                "key": bucket_id,
+                "label": label,
+                "usedPct": (1 - remaining) * 100,
+                "remainingPct": remaining * 100,
+                "resetAt": reset if isinstance(reset, str) and reset else None,
+                "windowMinutes": minutes,
+            })
+    return windows
+
+
+def _agy_signin_text(text: str) -> bool:
+    low = text.lower()
+    return any(phrase in low for phrase in ("sign in", "not signed in", "unauthenticated"))
+
+
+def _antigravity_cli_windows(
+    command: tuple[str, ...], *, timeout: float
+) -> tuple[str, list[dict]]:
+    """("exact", windows) | ("signin", []) | ("transient", [])."""
+    code, stdout, stderr, timed_out = _run_agy(command, ["usage", "--json"], timeout=timeout)
+    if timed_out:
+        return ("transient", [])
+    text = (stdout + stderr).decode("utf-8", "replace")
+    if code != 0:
+        return ("signin", []) if _agy_signin_text(text) else ("transient", [])
+    if len(stdout) > _ANTIGRAVITY_STDOUT_CAP_BYTES:
+        return ("transient", [])
+    try:
+        payload = json.loads(stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return ("signin", []) if _agy_signin_text(text) else ("transient", [])
+    windows = _antigravity_windows_from_cli(payload)
+    return ("exact", windows) if windows else ("transient", [])
+
+
+def _antigravity_failure(status: str, detail: str) -> dict:
+    return {
+        "key": "antigravity",
+        "name": "Antigravity",
+        "plan": "Google AI",
+        "status": status,
+        "windows": [],
+        "detail": detail,
+    }
+
+
+def _antigravity_limits_probe() -> dict:
+    state = "unsupported"
+    command = _resolve_agy_cli()
+    if command is not None:
+        state, windows = _antigravity_cli_windows(
+            command, timeout=ANTIGRAVITY_CLI_TIMEOUT_SECONDS
+        )
+        if state == "exact":
+            return {
+                "key": "antigravity",
+                "name": "Antigravity",
+                "plan": "Google AI",
+                "status": "exact",
+                "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "windows": windows,
+                "detail": "Antigravity account quota from the official CLI (agy usage).",
+            }
+    # Cheap fallback: the localhost RPC reads no process and spawns none.
+    # Its failure never decides the note — the CLI state above does.
     try:
         return _antigravity_from_quota_result(
             _antigravity_rpc_json("RetrieveUserQuotaSummary", {}, timeout=8)
         )
-    except Exception as exc:
-        closed = not _antigravity_running()
-        return {
-            "key": "antigravity",
-            "name": "Antigravity",
-            "plan": "Google AI",
-            "status": "error",
-            "windows": [],
-            "detail": ANTIGRAVITY_CLOSED_DETAIL if closed
-            else f"Antigravity is running but its quota lookup failed ({type(exc).__name__}). It may still be starting.",
-        }
+    except Exception:
+        pass
+    if state == "signin":
+        return _antigravity_failure("unavailable", ANTIGRAVITY_SIGNIN_DETAIL)
+    if state == "transient":
+        return _antigravity_failure("error", ANTIGRAVITY_TRANSIENT_DETAIL)
+    return _antigravity_failure("unavailable", ANTIGRAVITY_UPDATE_DETAIL)
+
+
+def _antigravity_limits_uncached() -> dict:
+    """CLI-first Antigravity quota, probed at most once a minute however
+    often callers ask (the poller additionally caches for 5 minutes; this
+    floor is what a manual Refresh hits)."""
+    global _ANTIGRAVITY_LAST_RESULT, _ANTIGRAVITY_LAST_PROBE_MONO
+    with _ANTIGRAVITY_PROBE_LOCK:
+        if (
+            _ANTIGRAVITY_LAST_RESULT is not None
+            and time.monotonic() - _ANTIGRAVITY_LAST_PROBE_MONO
+            < ANTIGRAVITY_MIN_PROBE_INTERVAL_SECONDS
+        ):
+            return copy.deepcopy(_ANTIGRAVITY_LAST_RESULT)
+        result = _antigravity_limits_probe()
+        _ANTIGRAVITY_LAST_RESULT = copy.deepcopy(result)
+        _ANTIGRAVITY_LAST_PROBE_MONO = time.monotonic()
+        return result
 
 
 def _antigravity_rpc_json(method: str, payload: dict, *, timeout: float = 8) -> dict:

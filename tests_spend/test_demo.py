@@ -64,6 +64,47 @@ def test_the_same_seed_draws_the_same_month(seeded_demo, tmp_path: Path) -> None
     assert totals[0] == totals[1]
 
 
+def test_seed_shows_not_used_today_antigravity_qoder_credits_and_quota_note(seeded_demo) -> None:
+    database, _ = seeded_demo
+    with connect(database) as connection:
+        qoder = connection.execute(
+            "SELECT COUNT(*), SUM(input_tokens + output_tokens), SUM(cost_usd) "
+            "FROM usage_events WHERE tool_key='qoder'"
+        ).fetchone()
+        antigravity_today = connection.execute(
+            "SELECT COUNT(*) FROM usage_events WHERE tool_key='antigravity' "
+            "AND occurred_at >= '2026-10-22'"
+        ).fetchone()[0]
+        antigravity_week = connection.execute(
+            "SELECT COUNT(*) FROM usage_events WHERE tool_key='antigravity'"
+        ).fetchone()[0]
+        quota = connection.execute(
+            "SELECT unit, label FROM quotas WHERE provider_key='antigravity'"
+        ).fetchall()
+    assert qoder[0] == 48 and qoder[1] == 0 and qoder[2] > 0
+    assert antigravity_week == 36 and antigravity_today == 0
+    assert len(quota) == 4 and all(unit == "unavailable" for unit, _label in quota)
+    assert all("Update the Antigravity CLI (agy) to see quota here." in label
+               for _unit, label in quota)
+
+
+def test_desktop_demo_fixtures_carry_the_same_states() -> None:
+    from spend_app.native_desktop import DemoClient, demo_hud
+
+    today_keys = {t["key"] for t in DemoClient().snapshot("today", "all")["tools"]}
+    week_keys = {t["key"] for t in DemoClient().snapshot("week", "all")["tools"]}
+    assert {"antigravity", "qoder", "openrouter"} <= week_keys
+    assert not ({"antigravity", "qoder", "openrouter"} & today_keys)
+    antigravity = next(
+        card for card in demo_hud()["capacity"] if card["providerKey"] == "antigravity"
+    )
+    assert len(antigravity["rows"]) == 4
+    assert {row["limitKey"]: row["pct"] for row in antigravity["rows"]} == {
+        "gemini-weekly": 23.0, "gemini-5h": 1.0, "3p-weekly": 0.0, "3p-5h": 0.0,
+    }
+    assert all("RuntimeError" not in row["label"] for row in antigravity["rows"])
+
+
 def test_the_demo_hud_shows_meters_repos_and_a_week_worth_more_than_its_plans(seeded_demo) -> None:
     database, _ = seeded_demo
     client = local_client(create_app(_settings(database), enable_scheduler=False, now=NOW), database)

@@ -142,6 +142,8 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         self._window = None
         self._hwnd = 0
         self._service_ready = demo
+        # Set once the service reports APP-904: stop trying to start it again.
+        self._database_upgraded = False
         self._lock = threading.Lock()
         self._mutations: dict[str, SourceMutation] = {}
         self._ui_busy = False
@@ -818,6 +820,24 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
                 if self._refreshes_running == 0:
                     self._refresh_idle.set()
 
+    def service_start_state(self) -> dict:
+        """What the window may say while the tracker is starting (polled by the UI).
+
+        ``updating`` is true only when the desktop has positively identified its own
+        service as starting *and* the stored schema is older than this build's, so the
+        window never calls an ordinary slow load an update.
+        """
+        state_fn = getattr(self._client, "start_state", None)
+        if not callable(state_fn):
+            return {"waiting": False, "updating": False}
+        state = state_fn()
+        if not isinstance(state, dict):
+            return {"waiting": False, "updating": False}
+        return {
+            "waiting": bool(state.get("waiting")),
+            "updating": bool(state.get("updating")),
+        }
+
     def _wait_for_refresh(self, timeout: float) -> bool:
         """Block until no refresh is running (True), or ``timeout`` passes (False)."""
         return self._refresh_idle.wait(timeout)
@@ -939,13 +959,17 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
     ) -> dict:
         use_period = period if period in PERIOD_LABELS else "today"
         use_machine = machine or "all"
+        if self._database_upgraded:
+            # A newer BURNRATE version owns the database. Every poll reports the same plain
+            # state, without spawning a service that would only exit with the handoff status.
+            return {"ok": False, "code": "APP-904", "error": format_error("APP-904")}
         auth_scope = self._quota_session_scope()
         with self._lock:
             if auth_scope != self._quota_auth_scope:
                 self._quota_auth_scope = auth_scope
                 self._quota_capacity.clear()
                 self._published_usage_machine = None
-            need_ensure = restart or not self._service_ready
+            need_ensure = (restart or not self._service_ready) and not self._database_upgraded
         try:
             if need_ensure:
                 self._client.ensure_service()
@@ -1046,6 +1070,13 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
             if code == "APP-901":
                 with self._lock:
                     self._service_ready = False
+            elif code == "APP-904":
+                # A newer version owns the database: this window can only ask for a restart.
+                # Remember it so every poll reports the same state instead of respawning a
+                # service that would exit with the handoff status again.
+                with self._lock:
+                    self._service_ready = False
+                    self._database_upgraded = True
             error = {"ok": False, "error": message, "code": code}
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             message, code = "Could not refresh usage. Retry shortly.", None

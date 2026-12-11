@@ -190,6 +190,21 @@ def _restore_work_db(seed_db: Path, work_db: Path) -> None:
     backup_database(seed_db, work_db)
 
 
+def _normalise_standing_clock(row: dict) -> dict:
+    """The standing tally's first-seen stamp is wall clock, not compared state."""
+    key = str(row.get("key", ""))
+    if not key.startswith("ingest.standing.v1:"):
+        return row
+    try:
+        items = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return row
+    for item in items:
+        if isinstance(item, dict) and "firstSeenAt" in item:
+            item["firstSeenAt"] = "<clock>"
+    return {**row, "value": json.dumps(items, sort_keys=True)}
+
+
 def _snapshot_tables(db_path: Path) -> dict[str, list[dict] | None]:
     snap: dict[str, list[dict] | None] = {}
     with connect(db_path) as conn:
@@ -206,6 +221,8 @@ def _snapshot_tables(db_path: Path) -> dict[str, list[dict] | None]:
                 {k: v for k, v in dict(row).items() if k not in ignored}
                 for row in conn.execute(f"SELECT * FROM {table} ORDER BY {order_by}").fetchall()
             ]
+            if table == "app_meta":
+                rows = [_normalise_standing_clock(row) for row in rows]
             snap[table] = rows
     return snap
 
@@ -1928,6 +1945,7 @@ def _baseline_opencode_persist_granular_sessions(
     repaired_sessions: set = set()
 
     def prepare(connection, rows):
+        from spend_app import ingest_standing
         from spend_app.adapters.opencode_cumulative_repair import repair_retained_provider_switches
 
         if not cumulative:
@@ -1935,8 +1953,20 @@ def _baseline_opencode_persist_granular_sessions(
             repaired_sessions.update(repaired)
             historical["historicalCorrections"] = corrected
             if unresolved:
-                issues.append("opencode_retained_provider_switches_could_not_be_verified")
                 historical["retainedHistoricalUnresolved"] = unresolved
+                known = next(
+                    (
+                        int(item.get("count") or 0)
+                        for item in ingest_standing.read(connection, "opencode_local")
+                        if item["kind"] == ingest_standing.UNVERIFIED_SWITCHES
+                    ),
+                    0,
+                )
+                if unresolved > known:
+                    issues.append("opencode_retained_provider_switches_could_not_be_verified")
+            ingest_standing.note(
+                connection, "opencode_local", ingest_standing.UNVERIFIED_SWITCHES, unresolved
+            )
             if pending:
                 historical["historicalRepairPending"] = True
         outputs = []

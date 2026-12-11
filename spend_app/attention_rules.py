@@ -12,6 +12,8 @@ REASONS = {
     "source_schema": "The monitored source reported an incompatible schema.",
     "source_permission": "The monitored source could not read its configured location.",
     "source_auth": "The monitored source reported an authentication failure.",
+    "source_stalled": "The tool's files changed but BURNRATE recorded nothing from it.",
+    "source_store_gone": "The tool's local data store is missing; its usage is no longer collected.",
     "missing_rate": "Recorded usage has no applicable event-time rate.",
     "awaiting_evidence": "Awaiting fresh, usable evidence.",
     "window_ambiguous": "Reset metadata changed; the window boundary is not yet established.",
@@ -188,12 +190,17 @@ def presentation(item):
         summary = f"{e['usedPercent']}% used · {e['pool']} · {e['window']}"
     elif item["family"] == "pricing":
         summary = f"{e['model']} · {e['records']} records · {e['tokens']} measured tokens" + (" (partial scan)" if not e["countsComplete"] else "")
+    elif item.get("reasonCode") == "source_stalled":
+        summary = f"Changed on disk, but nothing recorded since {e.get('lastRecordedAt') or 'missing'}."
+    elif item.get("reasonCode") == "source_store_gone":
+        summary = f"Data folder missing since {e.get('goneSince') or 'unknown'}."
     else:
         summary = e.get("detail") or "Recorded source status"
     times = [("observedAt", "Evidence"), ("firstDetectedAt", "First detected"), ("expiresAt", "Window reset"), ("resolutionObservedAt", "Recovery evidence"), ("closedAt", "Closed"),
              ("acknowledgedAt", "Acknowledged" if item.get("acknowledged", True) else "Escalated"), ("snoozedUntil", "Snooze until")]
     dates = [{"label":label,"at":item[key]} for key,label in times if item.get(key)]
-    dates += [{"label":label,"at":e[key]} for key,label in (("from","Event range start"),("to","Event range end")) if e.get(key)]
+    dates += [{"label":label,"at":e[key]} for key,label in (("from","Event range start"),("to","Event range end"),
+             ("lastRecordedAt","Last recorded"),("newestInputAt","Newest file change"),("goneSince","Missing since")) if e.get(key)]
     return {"summary":summary, "timestamps":dates,
             "stateLabel":item["status"] + " · " + ("High" if item["severity"] == 2 else "Warning" if item["severity"] == 1 else "Below threshold")}
 

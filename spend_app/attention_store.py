@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
-from spend_app import codex_quota
+from spend_app import cadence, codex_quota
 from spend_app.attention_rules import initial, iso, stamp, identity, reduce, mutate, snapshot
 from spend_app.diagnostics import collection_stale_after
 from spend_app.connections import eligible as usage_eligible
@@ -21,6 +21,7 @@ from spend_app.pricing import UnpricedModelError
 from spend_app.providers import REGISTRY
 from spend_app.quotas import REQUIRED_LIMITS, PROVIDER_SOURCES
 from spend_app.redact import redact
+from spend_app.usage_evidence import evaluate_source
 
 KEY = "attention.v1"
 BATCH = 500
@@ -132,8 +133,59 @@ def quota_facts(connection, config, now):
     return output
 
 
-def source_facts(connection, config, now, health=None):
+def _condition_facts(connection, now, row, binding, base, timezone_name):
+    """Stalled/store-gone facts for one source, sharing the base fact's gates."""
+    source = row["source"]
+    label = str(row["sourceLabel"]).removesuffix(" populated cache")
+    kinds = (("stalled", f"{label} isn't being recorded", "source_stalled"),
+             ("store_gone", f"{label}'s data folder is gone", "source_store_gone"))
+    disabled = base["eligibility"] == "disabled"
+    ineligible = not disabled and base["eligibility"] != "eligible"
+    evidence = evaluate_source(connection, source, now=now, binding=binding,
+                               timezone_name=timezone_name, latest=row) if not disabled and not ineligible else None
     out = []
+    for suffix, title, code in kinds:
+        item = fact("source", f"{source}:{suffix}", base["scope"], now, None, title=title,
+                    scopeConfirmed=bool(binding))
+        item["evidence"] = {"source": source}
+        if evidence is not None:
+            item["evidence"] = {
+                "source": source,
+                "lastRecordedAt": iso(evidence["last_recorded_at"]) if evidence["last_recorded_at"] else None,
+                "newestInputAt": iso(evidence["newest_input_at"]) if evidence["newest_input_at"] else None,
+                "goneSince": iso(evidence["gone_since"]) if evidence["gone_since"] else None,
+                "lastAttemptAt": row["lastAttemptAt"],
+            }
+        if disabled:
+            item.update(eligibility="disabled", reasonCode="source_disabled")
+        elif ineligible:
+            item["reasonCode"] = "not_eligible"
+        elif evidence is None or not evidence["known"]:
+            item["reasonCode"] = "awaiting_evidence"
+        elif evidence["state"] == suffix:
+            observed = evidence["newest_input_at"] if suffix == "stalled" else evidence["gone_since"]
+            item.update(condition="breach", eligibility="eligible", reasonCode=code,
+                        observedAt=iso(observed) if observed else None,
+                        usableUntil=iso(now + timedelta(seconds=120)))
+        else:
+            attempt = stamp(row["lastAttemptAt"])
+            if suffix == "stalled":
+                candidates = [value for value in (evidence["last_recorded_at"], attempt) if value is not None]
+                recovered = max(candidates) if candidates else None
+            else:
+                recovered = attempt or evidence["last_recorded_at"]
+            if recovered is not None and recovered <= now:
+                item.update(condition="clear", eligibility="eligible", reasonCode="recovered",
+                            observedAt=iso(recovered), usableUntil=iso(now + timedelta(seconds=120)))
+        out.append(item)
+    return out
+
+
+def source_facts(connection, config, now, health=None, timezone_name="UTC"):
+    out = []
+    # Failures whose evidence must stay usable until their source is next run: its interval is read
+    # once, and only when there is one.
+    breaches = []
     for row in (load_source_health(connection, as_of=now) if health is None else health):
         source = row["source"]
         spec = REGISTRY.get(source)
@@ -160,11 +212,25 @@ def source_facts(connection, config, now, health=None):
                         "The source schema is incompatible with the supported format.":"source_schema",
                         "Source authentication failed.":"source_auth"}.get(row["reason"], "source_failed")
                 item.update(condition="breach", reasonCode=code)
+                breaches.append((item, source, when))
             elif not binding and row["status"] == "success":
                 item.update(condition="clear", reasonCode="recovered")
             if when:
-                item.update(eligibility="eligible", usableUntil=iso(when + timedelta(seconds=collection_stale_after(source))))
+                item.update(
+                    eligibility="eligible",
+                    usableUntil=iso(when + timedelta(seconds=collection_stale_after(source))),
+                )
         out.append(item)
+        out.extend(_condition_facts(connection, now, row, binding, item, timezone_name))
+    if breaches:
+        # A source the pass reads every five minutes is not re-read for that long: its failure
+        # stays current evidence until a run would be overdue, not just for the 15-second pass.
+        intervals = cadence.intervals(connection)
+        for item, source, when in breaches:
+            if when:
+                item["usableUntil"] = iso(
+                    when + timedelta(seconds=collection_stale_after(source, intervals.get(source)))
+                )
     return out
 
 
@@ -367,7 +433,7 @@ class Service:
                         if family == "pricing":
                             loaded, scan = loader(connection, self.pricing, state, now, health=health)
                         elif family == 'source':
-                            loaded = loader(connection, config, now, health=health)
+                            loaded = loader(connection, config, now, health=health, timezone_name=self.timezone)
                         else:
                             loaded = loader(connection, config, now)
                         facts.extend(loaded)
@@ -375,11 +441,26 @@ class Service:
                     except Exception:
                         failures.append(family)
                 result = reduce(state, facts, now, complete=complete, failures=failures, pricing_complete=scan.get("authoritative", False))
-                result['evaluation']['eligibility'] = {
-                    family:{'enabled':state['preferences'][family],
-                            'eligible':sum(f['family']==family and f['eligibility']=='eligible' and stamp(f.get('observedAt')) is not None and stamp(f['observedAt'])<=now and stamp(f['usableUntil'])>now for f in facts),
-                            'observedSubjects':sum(f['family']==family for f in facts)}
-                    for family in ('quota','source','pricing')}
+                def _eligible(fact):
+                    return (fact['eligibility']=='eligible' and stamp(fact.get('observedAt')) is not None
+                            and stamp(fact['observedAt'])<=now and stamp(fact['usableUntil'])>now)
+                eligibility = {}
+                for family in ('quota','source','pricing'):
+                    if family == 'source':
+                        # One subject per source, however many condition facts it carries.
+                        subjects = {}
+                        for f in facts:
+                            if f['family'] == family:
+                                key = (f.get('evidence') or {}).get('source') or f['key']
+                                subjects[key] = subjects.get(key, False) or _eligible(f)
+                        eligibility[family] = {'enabled':state['preferences'][family],
+                                                'eligible':sum(subjects.values()),
+                                                'observedSubjects':len(subjects)}
+                    else:
+                        eligibility[family] = {'enabled':state['preferences'][family],
+                                                'eligible':sum(f['family']==family and _eligible(f) for f in facts),
+                                                'observedSubjects':sum(f['family']==family for f in facts)}
+                result['evaluation']['eligibility'] = eligibility
                 result["pricingScan"] = scan
                 save(connection, result)
                 connection.execute("DELETE FROM app_meta WHERE key=?", (KEY + ".error",))

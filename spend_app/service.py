@@ -23,6 +23,13 @@ import tempfile
 from pathlib import Path
 
 from spend_app.exposure import is_loopback_bind_host, trusted_proxies, validate_bind_host
+from spend_app.schema_handoff import (
+    EXIT_CODE as DATABASE_UPGRADED_EXIT_CODE,
+    DatabaseUpgradedError,
+    is_upgraded,
+    listen as listen_for_handoff,
+    record as record_handoff,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17331
@@ -671,12 +678,30 @@ def serve(
         )
         if use_prebound:
             config = uvicorn.Config(app, **uvicorn_kwargs)
+            server = uvicorn.Server(config)
+            # A newer version has upgraded the database: stop answering and leave with
+            # the distinct handoff status, so a newer desktop or supervisor takes over.
+            stop_for_handoff = listen_for_handoff(
+                lambda _exc: setattr(server, "should_exit", True)
+            )
             try:
-                uvicorn.Server(config).run(sockets=sockets)
+                server.run(sockets=sockets)
             except KeyboardInterrupt:
                 pass
+            finally:
+                stop_for_handoff()
         else:
             uvicorn.run(app, **uvicorn_kwargs)
+        if is_upgraded():
+            logging.getLogger("burnrate.handoff").info(
+                "BURNRATE is exiting with status %s so a newer version can take over.",
+                DATABASE_UPGRADED_EXIT_CODE,
+            )
+            return DATABASE_UPGRADED_EXIT_CODE
+    except DatabaseUpgradedError as exc:
+        # The app met the newer schema while starting: one WARNING, then the same status.
+        record_handoff(exc, exc.path)
+        return DATABASE_UPGRADED_EXIT_CODE
     finally:
         for sock in sockets:
             try:

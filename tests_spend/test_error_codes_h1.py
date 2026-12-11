@@ -20,6 +20,7 @@ from spend_app.error_codes import (
     ERROR_CATALOG,
     HUB_PROTOCOL_VERSION,
     CodedError,
+    default_status_for_code,
     error_message,
     error_response,
     format_error,
@@ -63,6 +64,7 @@ EXPECTED_CODES = {
     "APP-901",
     "APP-902",
     "APP-903",
+    "APP-904",
 }
 
 
@@ -261,16 +263,19 @@ def _patch_httpx_for_fake_responses(monkeypatch, handler):
 
 
 # ---------------------------------------------------------------------------
-# 1. All 17 ERROR_CATALOG codes produced by real endpoint / client / bridge
+# 1. All 18 ERROR_CATALOG codes produced by real endpoint / client / bridge
 # ---------------------------------------------------------------------------
 
 
-def test_error_catalog_has_all_21_codes() -> None:
+def test_error_catalog_has_all_22_codes() -> None:
     assert set(ERROR_CATALOG) == EXPECTED_CODES
     assert len(ERROR_CATALOG) == len(EXPECTED_CODES)
     msg = error_message("APP-903")
     assert "keychain" in msg.lower()
     assert format_error("APP-903") == f"{msg} Error APP-903"
+    handoff = error_message("APP-904")
+    assert "restart" in handoff.lower() and "updated" in handoff.lower()
+    assert default_status_for_code("APP-904") == 503
 
 
 def test_req_404_catalog_and_error_response() -> None:

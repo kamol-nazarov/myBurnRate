@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import os
 import re
 import stat
 import sys
 import types
+import weakref
 import zipfile
+from ctypes import wintypes
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -1259,6 +1263,175 @@ def test_hotkey_active_thunks_pinning_fast_fail_generation_guard_and_ok_flag(
     run_inline[0] = True
     ctl_gen.dispose()
     assert win32_gen.last_thunk not in native_hotkey._ACTIVE_THUNKS
+
+
+def _real_subclass_proc_type() -> type:
+    """The real ctypes callback type the Win32 seam creates (unhashable)."""
+    callback_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+    return callback_type(
+        ctypes.c_ssize_t,
+        wintypes.HWND,
+        ctypes.c_uint,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    )
+
+
+class _RealThunkWin32Hotkey(_FakeWin32Hotkey):
+    """Win32 seam that hands out the real ctypes callback, as ``_Win32`` does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._proc_type = _real_subclass_proc_type()
+        self.SubclassProc = self._build_thunk
+
+    def _build_thunk(self, fn) -> object:
+        self.thunk_creations += 1
+        self.last_thunk = self._proc_type(fn)
+        return self.last_thunk
+
+
+class _WeakThunk:
+    """Hashable, weak-referenceable stand-in for the thunk object."""
+
+    def __init__(self, fn) -> None:
+        self.fn = fn
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
+class _WeakRefWin32Hotkey(_FakeWin32Hotkey):
+    """Win32 seam that keeps only a weak reference to the thunk it creates."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.thunk_ref: weakref.ref | None = None
+
+    def SubclassProc(self, fn) -> _WeakThunk:
+        self.thunk_creations += 1
+        thunk = _WeakThunk(fn)
+        self.thunk_ref = weakref.ref(thunk)
+        return thunk
+
+
+def test_active_thunks_registry_accepts_unhashable_ctypes_thunk() -> None:
+    """Regression for "Hotkey UI work failed: TypeError: unhashable type".
+
+    A real ``SubclassProc`` cannot be hashed, so the old ``set`` registry raised on
+    both ``add`` and ``discard``. This test fails on that code with exactly
+    ``TypeError: unhashable type``.
+    """
+    thunk = _real_subclass_proc_type()(lambda *args: 0)
+    with pytest.raises(TypeError):
+        hash(thunk)
+
+    native_hotkey._ACTIVE_THUNKS.add(thunk)
+    try:
+        assert thunk in native_hotkey._ACTIVE_THUNKS
+    finally:
+        native_hotkey._ACTIVE_THUNKS.discard(thunk)
+    assert thunk not in native_hotkey._ACTIVE_THUNKS
+
+
+def test_hotkey_real_ctypes_thunk_subclasses_registers_and_dispatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real callback type must reach SetWindowSubclass and WM_HOTKEY dispatch."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    win32 = _RealThunkWin32Hotkey()
+    triggers: list[int] = []
+    ctl = native_hotkey.HotkeyController(
+        store=PreferenceStore(None),
+        on_trigger=lambda: triggers.append(1),
+        api_factory=lambda: win32,
+        run_on_ui_fn=lambda _n, fn: (fn(), True)[1],
+    )
+
+    ctl.attach(_FakeNative(hwnd=7101))
+    thunk = win32.last_thunk
+    assert thunk is not None
+    assert ctl._subclassed_hwnd == 7101
+    assert (
+        "SetWindowSubclass",
+        (7101, thunk, native_hotkey.SUBCLASS_ID, 0),
+    ) in win32.calls
+    assert thunk in native_hotkey._ACTIVE_THUNKS
+
+    state = ctl.set_shortcut("ctrl+alt+b")
+    assert state["registered"] is True
+    assert state["ok"] is True
+    assert state["error"] is None
+
+    # The OS posts WM_HOTKEY to the subclassed window; the real thunk must run
+    # and reach the trigger with the arguments the Win32 seam really passes.
+    result = thunk(
+        7101,
+        native_hotkey.WM_HOTKEY,
+        native_hotkey.HOTKEY_ID,
+        0,
+        native_hotkey.SUBCLASS_ID,
+        0,
+    )
+    assert result == win32.def_proc_return
+    assert triggers == [1]
+
+    ctl.dispose()
+    assert ctl._subclassed_hwnd == 0
+    assert thunk not in native_hotkey._ACTIVE_THUNKS
+
+
+def test_hotkey_thunk_stays_referenced_only_while_subclassed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The registry alone keeps the thunk alive until the subclass is removed."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    win32 = _WeakRefWin32Hotkey()
+    ctl = native_hotkey.HotkeyController(
+        store=PreferenceStore(None),
+        on_trigger=lambda: None,
+        api_factory=lambda: win32,
+        run_on_ui_fn=lambda _n, fn: (fn(), True)[1],
+    )
+    ctl.attach(_FakeNative(hwnd=7201))
+    ref = win32.thunk_ref
+    assert ref is not None
+    pinned = ref()
+    assert pinned is not None
+    assert pinned in native_hotkey._ACTIVE_THUNKS
+    del pinned
+
+    # The fake seam records each call, which is a strong reference of its own.
+    win32.calls.clear()
+    gc.collect()
+    assert ref() is not None
+
+    # Drop the controller's own reference: while the window is subclassed the
+    # registry alone must keep the thunk alive, or a late WM_HOTKEY would jump
+    # into freed memory and take the process down.
+    ctl._thunk = None
+    gc.collect()
+    assert ref() is not None, "the registry must pin the thunk while subclassed"
+
+    # Releasing the pin is what finally lets it go.
+    native_hotkey._ACTIVE_THUNKS.discard(ref())
+    gc.collect()
+    assert ref() is None
+
+    # A normal dispose() unpins too, after RemoveWindowSubclass succeeds.
+    win32_clean = _WeakRefWin32Hotkey()
+    ctl_clean = native_hotkey.HotkeyController(
+        store=PreferenceStore(None),
+        on_trigger=lambda: None,
+        api_factory=lambda: win32_clean,
+        run_on_ui_fn=lambda _n, fn: (fn(), True)[1],
+    )
+    ctl_clean.attach(_FakeNative(hwnd=7202))
+    thunk_clean = ctl_clean._thunk
+    ctl_clean.dispose()
+    assert thunk_clean not in native_hotkey._ACTIVE_THUNKS
 
 
 def test_repair_restart_service_propagates_failure_dict(tmp_path: Path) -> None:

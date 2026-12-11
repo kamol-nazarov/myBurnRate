@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
-from spend_app import __version__
+from spend_app import __version__, schema_handoff
 from spend_app.bounded_reads import BoundedReadExecutor, ReadCapacityExceeded
 from spend_app.build import build_id
 from spend_app.error_codes import HUB_PROTOCOL_VERSION, error_payload, error_response
@@ -280,7 +280,23 @@ def create_app(
 
             collection_resumed()
             for job_id in ("local-ingest", "provider-admin"):
-                scheduler.modify_job(job_id, next_run_time=datetime.now(UTC))
+                try:
+                    scheduler.modify_job(job_id, next_run_time=datetime.now(UTC))
+                except Exception:
+                    # A handoff removes the jobs; a viewer asking then must not 500.
+                    pass
+
+    def force_collection() -> None:
+        """A user asked for a refresh: every source runs on the next pass, which starts now."""
+        if scheduler is None:
+            return
+        cadence = getattr(scheduler, "cadence", None)
+        if cadence is not None:
+            cadence.request_refresh()
+        try:
+            scheduler.modify_job("local-ingest", next_run_time=datetime.now(UTC))
+        except Exception:
+            pass
 
     def collect_now():
         # The setup wizard's "check again": run the next collection pass and
@@ -289,6 +305,9 @@ def create_app(
             return
         from spend_app.freshness import collection_resumed
 
+        cadence = getattr(scheduler, "cadence", None)
+        if cadence is not None:
+            cadence.request_refresh()  # a check again reads every source, however idle
         history_demand.touch()
         collection_resumed()
         for job_id in ("local-ingest", "quota-poll"):
@@ -384,7 +403,7 @@ def create_app(
     Store(settings.database_path).bootstrap()
     from spend_app.connection_api import central_server, connection_router
     _central = central_server()
-    app.include_router(connection_router(settings))
+    app.include_router(connection_router(settings, request_collection=force_collection))
     from spend_app.product_api import product_router
     app.include_router(product_router(settings, pricing=pricing))
     from spend_app.attention_api import attention_router
@@ -411,13 +430,27 @@ def create_app(
         *,
         retry_after: str | None = None,
         code: str | None = None,
+        include_message: bool = False,
     ) -> JSONResponse:
         """Boundary rejections still carry the security headers."""
         headers = security_header_map(include_no_store=True)
         if retry_after is not None:
             headers["Retry-After"] = retry_after
-        payload = error_payload(code) if code is not None else {"error": message}
+        payload = (
+            error_payload(code, include_message=include_message)
+            if code is not None
+            else {"error": message}
+        )
         return JSONResponse(payload, status_code=status, headers=headers)
+
+    def database_upgraded_response() -> JSONResponse:
+        """The one answer an older process gives once a newer version owns the database."""
+        return boundary_error(
+            503,
+            "BURNRATE was updated — restart to continue.",
+            code=schema_handoff.ERROR_CODE,
+            include_message=True,
+        )
 
     # The local listener and the central hub have distinct credentials.
     _access_token = os.getenv("BURNRATE_ACCESS_TOKEN", "").strip()
@@ -433,6 +466,12 @@ def create_app(
 
     @app.middleware("http")
     async def access_boundary(request, call_next):
+        if request.url.path.startswith("/api/") and schema_handoff.is_upgraded(
+            settings.database_path
+        ):
+            # A newer BURNRATE version has upgraded the database: answer every API
+            # call with the one stable code instead of a 500 traceback per request.
+            return database_upgraded_response()
         from spend_app.auth_model import (
             COOKIE, LEGACY_COOKIE, Principal, authenticate_session, audit, break_glass_matches,
             scoped_machine_read,
@@ -559,6 +598,13 @@ def create_app(
         return await recorded(response, routed=True)
 
     app.exception_handler(StarletteHTTPException)(not_found_handler)
+
+    @app.exception_handler(schema_handoff.DatabaseUpgradedError)
+    async def database_upgraded_handler(_request, exc: schema_handoff.DatabaseUpgradedError):
+        # The request that first met the newer schema: record the one WARNING and
+        # answer with the stable code instead of an unhandled 500 traceback.
+        schema_handoff.record(exc, settings.database_path)
+        return database_upgraded_response()
 
     @app.exception_handler(ValueError)
     async def value_error_handler(_request, exc: ValueError):
@@ -791,6 +837,13 @@ def create_app(
             stale_seconds=HUD_HUB_STALE_SECONDS,
         )
         if hub is not None:
+            # An older hub still sends Antigravity's unavailable windows;
+            # drop them here too so this spoke's HUD never draws them.
+            # The field this adds (quotaNote) is optional for older readers.
+            if isinstance(hub.get("capacity"), list):
+                from spend_app.hud_data import apply_antigravity_hud_quota
+
+                hub = {**hub, "capacity": apply_antigravity_hud_quota(hub["capacity"])}
             scoped = {"scope": "all-computers" if machine == "all" else "computer", **hub}
             return _stamp_hub_age(scoped, now=current_now())
         return await _run_bounded_read(_spend_hud_live_sync, machine)
@@ -877,6 +930,8 @@ def create_app(
         if demo_mode():
             # The demo's meters are made up; polling would read this computer's accounts.
             return {"ok": True, "refreshedAt": stamp, "providersPolled": 0, "polledProviders": [], "syncResult": None}
+        # The window's Refresh button: local usage too, not only the meters.
+        force_collection()
         try:
             nudge_quota_lanes(database_path=settings.database_path, reset_failure_backoff=True)
         except Exception:

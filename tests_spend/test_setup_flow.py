@@ -492,7 +492,7 @@ def test_copy_diagnostics_removes_keys_addresses_and_the_home_folder(client: Tes
 def test_setup_switches_desktop_notifications_per_kind(client: TestClient, monkeypatch) -> None:
     shown = client.get("/api/setup/notifications").json()
     assert shown["available"] is False  # tests are not the desktop service
-    assert [kind["key"] for kind in shown["kinds"]] == ["threshold", "dry", "held", "sync"]
+    assert [kind["key"] for kind in shown["kinds"]] == ["threshold", "dry", "held", "sync", "source"]
     assert client.post("/api/setup/notifications", json={"kinds": {"held": False}}).status_code == 403
     saved = client.post("/api/setup/notifications", json={"kinds": {"held": False}}, headers=SETUP).json()
     assert {kind["key"]: kind["on"] for kind in saved["kinds"]}["held"] is False

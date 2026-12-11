@@ -85,7 +85,7 @@ def seed(database_path: Path, *, now: datetime | None = None, days: int = 30) ->
     """Fill an empty database with a month of synthetic usage, plans and meters."""
     from spend_app.adapters.common import persist_rows
     from spend_app.config import ROOT
-    from spend_app.db import connect, initialize, upsert_quota
+    from spend_app.db import UsageEvent, connect, initialize, upsert_quota, upsert_usage_event
     from spend_app.pricing import PricingEngine
     from spend_app.setup_wizard import read_setup_state, write_setup_state
     from spend_app.subscriptions import add_subscription
@@ -106,6 +106,44 @@ def seed(database_path: Path, *, now: datetime | None = None, days: int = 30) ->
             moved = replace(row, raw_id=prefix_machine_id(laptop, row.raw_id),
                             session_id=prefix_machine_id(laptop, row.session_id))
             by_source.setdefault(row.source, []).append(moved)
+    # Not used today, used this week: Antigravity token rows a few days
+    # ago, and Qoder credit-only rows (no tokens, pack list value as cost).
+    from decimal import Decimal
+
+    from spend_app.adapters.common import UsageRow
+
+    for index in range(36):
+        by_source.setdefault("antigravity_local", []).append(
+            UsageRow(
+                source="antigravity_local", tool_key="antigravity",
+                model_key="antigravity:gemini-3.8-flash-high",
+                occurred_at=now - timedelta(days=2 + index % 3, hours=index % 9),
+                session_id=f"demo-antigravity-{index}",
+                project=PROJECTS[index % len(PROJECTS)],
+                input_tokens=48_000, cached_input_tokens=30_000, cache_write_tokens=0,
+                cache_write_1h_tokens=0, output_tokens=6_000, reasoning_tokens=None,
+                cost_usd=None, raw_id=f"antigravity_local:demo-antigravity:{index}",
+            )
+        )
+    # Qoder credit-only rows carry no tokens and no rate card: like the
+    # real adapter's stored rows, they go in with the list value as their
+    # cost and a zero computed cost, instead of the priced-row path.
+    qoder_rows = []
+    for index in range(48):
+        credits = Decimal(6 + index % 5)
+        qoder_rows.append(
+            UsageRow(
+                source="qoder_local", tool_key="qoder",
+                model_key="qoder:qwen4-max" if index % 2 else "qoder:minimax-m4",
+                occurred_at=now - timedelta(days=3 + index % 4, hours=index % 7),
+                session_id=f"demo-qoder-{index}",
+                project=PROJECTS[index % len(PROJECTS)],
+                input_tokens=0, cached_input_tokens=0, cache_write_tokens=0,
+                cache_write_1h_tokens=0, output_tokens=0, reasoning_tokens=None,
+                cost_usd=float(credits * Decimal(20) / Decimal(1500)),
+                raw_id=f"qoder_local:demo-qoder:{index}",
+            )
+        )
     for source, rows in by_source.items():
         persist_rows(database_path=database_path, pricing=pricing, source=source, usage_rows=rows)
 
@@ -134,6 +172,29 @@ def seed(database_path: Path, *, now: datetime | None = None, days: int = 30) ->
                          resets_at=_iso(resets), source=source, polled_at=polled, is_payg=False, observed_at=observed)
         upsert_quota(connection, provider_key="openrouter", limit_key="balance", label="OpenRouter funds remaining",
                      unit="usd", used=23.40, source="demo", polled_at=polled, is_payg=True)
+        for limit_key, label in (
+            ("gemini-5h", "Antigravity Gemini models · Five-hour remaining"),
+            ("gemini-weekly", "Antigravity Gemini models · Weekly remaining"),
+            ("3p-5h", "Antigravity Claude/GPT models · Five-hour remaining"),
+            ("3p-weekly", "Antigravity Claude/GPT models · Weekly remaining"),
+        ):
+            upsert_quota(
+                connection, provider_key="antigravity", limit_key=limit_key,
+                label=f"{label} — Update the Antigravity CLI (agy) to see quota here.",
+                unit="unavailable", source="demo", polled_at=polled, is_payg=False,
+            )
+        for row in qoder_rows:
+            upsert_usage_event(
+                connection,
+                UsageEvent(
+                    source=row.source, tool_key=row.tool_key, model_key=row.model_key,
+                    occurred_at=_iso(row.occurred_at), session_id=row.session_id,
+                    project=row.project, input_tokens=0, cached_input_tokens=0,
+                    cache_write_tokens=0, cache_write_1h_tokens=0, output_tokens=0,
+                    reasoning_tokens=None, cost_usd=row.cost_usd, computed_cost_usd=0.0,
+                    raw_id=row.raw_id, ingested_at=polled,
+                ),
+            )
         state = read_setup_state(connection)
         state.update(completed=True, completedAt=polled, role="hub", computerName="Studio PC")
         write_setup_state(connection, state)

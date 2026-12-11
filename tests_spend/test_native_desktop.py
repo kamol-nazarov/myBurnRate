@@ -1073,6 +1073,161 @@ def test_wealthfront_distinguishes_missing_and_zero_window_tokens():
     assert rolling["weekBasis"] == "rolling"
 
 
+def test_wealthfront_today_is_measured_zero_with_week_fallback_and_quota_note():
+    from spend_app.wealthfront_window import merge_provider_entries
+
+    reason = (
+        "Antigravity is running but its quota lookup failed (RuntimeError). "
+        "It may still be starting."
+    )
+    hud = {"capacity": [{"providerKey": "antigravity", "rows": [
+        {"limitKey": "gemini-5h", "unit": "unavailable",
+         "label": f"Antigravity Gemini models · Five-hour remaining — {reason}"},
+        {"limitKey": "gemini-weekly", "unit": "unavailable",
+         "label": f"Antigravity Gemini models · Weekly remaining — {reason}"},
+    ]}]}
+    today = {"period": "today", "tools": []}
+    week = {"period": "week", "tools": [{
+        "key": "antigravity", "name": "Antigravity", "tokens": 1200,
+        "valueUsd": 3.5, "events": 4, "complete": True,
+        "input": 900, "cached": 100, "writes": 0, "output": 200,
+        "reasoning": None,
+        "models": [{"key": "antigravity:gemini-4-neon", "name": "Gemini 4 Neon",
+                    "tokens": 1200, "valueUsd": 3.5, "events": 4}],
+    }]}
+    row = merge_provider_entries(today, hud, {"windowTokens": {}}, today, week)[0]
+    assert row["burn"]["dayTokens"] == 0
+    assert row["burn"]["weekTokens"] == 1200
+    assert row["models"] == []
+    assert row["fallbackPeriod"] == "Last 7 days"
+    assert [m["tokens"] for m in row["fallbackModels"]] == [1200]
+    assert row["windows"] == []
+    # Legacy stored failure labels collapse to the plain transient note.
+    assert row["quotaNote"] == "Antigravity quota is temporarily unavailable."
+    assert "RuntimeError" not in row["quotaNote"]
+    assert row["urgency"]["level"] == "idle"
+
+
+def test_wealthfront_qoder_credits_come_from_the_pack_rate_only():
+    from spend_app.wealthfront_window import merge_provider_entries
+
+    def tool(key, tokens, value):
+        return {"key": key, "name": key, "tokens": tokens, "valueUsd": value,
+                "events": 3, "complete": True, "input": tokens, "cached": 0,
+                "writes": 0, "output": 0, "reasoning": None,
+                "models": [{"key": f"{key}:m", "name": "M", "tokens": tokens,
+                            "valueUsd": value, "events": 3}]}
+
+    today = {"period": "today", "tools": []}
+    week = {"period": "week", "tools": [
+        tool("qoder", 0, 1412 * 20 / 1500),
+        tool("copilot", 0, 2.0),
+    ]}
+    rows = {p["key"]: p for p in merge_provider_entries(
+        today, {"capacity": []}, {}, today, week)}
+    qoder = rows["qoder"]
+    assert qoder["burn"]["creditMetered"] is True
+    assert qoder["burn"]["dayCredits"] == 0.0
+    assert qoder["burn"]["weekCredits"] == pytest.approx(1412.0)
+    assert qoder["fallbackModels"][0]["credits"] == pytest.approx(1412.0)
+    # A zero-token day on a token-metered tool never becomes credits.
+    copilot = rows["copilot"]
+    assert "creditMetered" not in copilot["burn"]
+    assert "credits" not in copilot["fallbackModels"][0]
+
+    # Token-bearing Qoder rows are priced normally, not converted.
+    today_tokens = {"period": "today", "tools": [tool("qoder", 5000, 1.0)]}
+    week_tokens = {"period": "week", "tools": [tool("qoder", 5000, 1.0)]}
+    (token_row,) = merge_provider_entries(
+        today_tokens, {"capacity": []}, {}, today_tokens, week_tokens)
+    assert "creditMetered" not in token_row["burn"]
+    assert "credits" not in token_row["models"][0]
+
+
+def _burn_tool(key, tokens, value=1.2, events=115):
+    return {"key": key, "name": key, "tokens": tokens, "valueUsd": value,
+            "events": events, "complete": True, "input": tokens, "cached": 0,
+            "writes": 0, "output": 0, "reasoning": None,
+            "models": [{"key": f"{key}:m", "name": "M", "tokens": tokens,
+                        "valueUsd": value, "events": events}]}
+
+
+def test_wealthfront_day_zero_requires_today_report():
+    """(a) Week fetched, today never fetched: today stays no reading."""
+    from spend_app.wealthfront_window import merge_provider_entries
+
+    week = {"period": "week", "tools": [
+        {"key": "minimax", "tokens": 15576091, "events": 115, "valueUsd": 1.2,
+         "models": [{"key": "minimax:minimax-m4", "tokens": 14438251, "valueUsd": 1.0}]},
+        _burn_tool("qoder", 0, 1412 * 20 / 1500, events=2400),
+    ]}
+    rows = {p["key"]: p for p in merge_provider_entries(
+        week, today_report=None, week_report=week)}
+    assert rows["minimax"]["burn"]["dayTokens"] is None
+    assert rows["minimax"]["burn"]["weekTokens"] == 15576091
+    assert rows["qoder"]["burn"]["dayTokens"] is None
+    assert "dayCredits" not in rows["qoder"]["burn"]
+    assert rows["qoder"]["burn"]["weekCredits"] == pytest.approx(1412.0)
+
+    # The quota-card path agrees (openrouter balance card, week only).
+    hud = {"capacity": [{"providerKey": "openrouter", "providerName": "OpenRouter",
+                         "plan": "PAYG", "isPayg": True, "fundsRemainingUsd": 23.06,
+                         "rows": [{"limitKey": "balance", "label": "Balance",
+                                   "unit": "usd", "used": 23.06}]}]}
+    week_router = {"period": "week", "tools": [_burn_tool("openrouter", 306156474, 2.9)]}
+    (row,) = merge_provider_entries(
+        week_router, hud, {}, None, week_router)
+    assert row["burn"]["dayTokens"] is None
+    assert row["burn"]["weekTokens"] == 306156474
+
+
+def test_wealthfront_week_zero_requires_week_report():
+    """(b) Today fetched, week never fetched: the week stays no reading."""
+    from spend_app.wealthfront_window import merge_provider_entries
+
+    today = {"period": "today", "tools": [
+        _burn_tool("minimax", 900, events=3),
+        _burn_tool("qoder", 0, 1412 * 20 / 1500, events=2400),
+    ]}
+    rows = {p["key"]: p for p in merge_provider_entries(
+        today, today_report=today, week_report=None)}
+    assert rows["minimax"]["burn"]["dayTokens"] == 900
+    assert rows["minimax"]["burn"]["weekTokens"] is None
+    assert rows["minimax"]["burn"]["weekBasis"] is None
+    assert "weekCredits" not in rows["qoder"]["burn"]
+    assert rows["qoder"]["burn"]["weekTokens"] is None
+    assert rows["qoder"]["burn"]["dayCredits"] == pytest.approx(1412.0)
+
+    hud = {"capacity": [{"providerKey": "openrouter", "providerName": "OpenRouter",
+                         "plan": "PAYG", "isPayg": True, "fundsRemainingUsd": 23.06,
+                         "rows": [{"limitKey": "balance", "label": "Balance",
+                                   "unit": "usd", "used": 23.06}]}]}
+    today_router = {"period": "today", "tools": [_burn_tool("openrouter", 5000, events=3)]}
+    (row,) = merge_provider_entries(today_router, hud, {}, today_router, None)
+    assert row["burn"]["dayTokens"] == 5000
+    assert row["burn"]["weekTokens"] is None
+
+
+def test_wealthfront_measured_zero_still_counts_when_both_reports_fetched():
+    """(c) Both reports fetched: absence is still a measured zero."""
+    from spend_app.wealthfront_window import merge_provider_entries
+
+    today = {"period": "today", "tools": []}
+    week = {"period": "week", "tools": [_burn_tool("minimax", 15576091)]}
+    (row,) = merge_provider_entries(today, today_report=today, week_report=week)
+    assert row["burn"]["dayTokens"] == 0
+    assert row["burn"]["weekTokens"] == 15576091
+    assert row["fallbackModels"]
+
+    today_used = {"period": "today", "tools": [_burn_tool("minimax", 900, events=3)]}
+    week_empty = {"period": "week", "tools": []}
+    (row,) = merge_provider_entries(today_used, today_report=today_used, week_report=week_empty)
+    assert row["burn"]["dayTokens"] == 900
+    assert row["burn"]["weekTokens"] == 0
+    assert row["burn"]["weekBasis"] == "rolling"
+    assert "fallbackModels" not in row
+
+
 @pytest.mark.parametrize(("label", "expected"), [
     ("Antigravity Gemini models · Five-hour remaining", "Gemini · Five-hour"),
     ("Antigravity Gemini models · Weekly remaining", "Gemini · Weekly"),

@@ -506,7 +506,8 @@ def test_unchanged_file_with_quarantined_records_is_not_reparsed(tmp_path: Path,
     # Regression: a transcript with a permanently unusable record (here, an
     # invalid JSON line) was never cached, so every pass re-read and
     # re-reconciled it. Large idle transcripts like that made the Claude pass
-    # take ~20 seconds. The cached pass must still report the file as partial.
+    # take ~20 seconds. The cached pass keeps the standing count for
+    # diagnostics, but only a pass that meets a new problem is partial.
     from spend_app.adapters import claude_local
 
     fixture = tmp_path / "claude.jsonl"
@@ -524,7 +525,142 @@ def test_unchanged_file_with_quarantined_records_is_not_reparsed(tmp_path: Path,
     assert calls == []
     assert second["filesSkippedUnchanged"] == 1
     assert "claude_partial_source_metadata" in first["issues"]
-    assert "claude_partial_source_metadata" in second["issues"]
+    assert "claude_partial_source_metadata" not in second["issues"]
     assert second["quarantined"] == first["quarantined"] >= 1
-    assert second["status"] == first["status"] == "partial"
+    assert first["status"] == "partial"
+    assert second["status"] == "success"
+    with connect(database) as connection:
+        standing = connection.execute(
+            "SELECT value FROM app_meta WHERE key='ingest.standing.v1:claude_local'"
+        ).fetchone()
+    assert standing is not None
+    items = json.loads(standing[0])
+    assert [(i["kind"], i["count"], i["files"]) for i in items] == [
+        ("quarantined_lines", first["quarantined"], 1)
+    ]
+    assert items[0]["firstSeenAt"].endswith("Z")
+    reset_file_cache()
+
+
+def test_appended_unreadable_line_is_partial_once_then_success(tmp_path: Path) -> None:
+    fixture = tmp_path / "claude.jsonl"
+    database = tmp_path / "spend.db"
+    pricing = PricingEngine.load(ROOT / "pricing")
+    write_fixture(fixture)
+    reset_file_cache()
+    clean = ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    assert clean["issues"] == [] and clean["status"] == "success"
+
+    with fixture.open("a", encoding="utf-8") as stream:
+        stream.write("{not json\n")
+    appended = ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    assert "claude_partial_source_metadata" in appended["issues"]
+    assert appended["status"] == "partial"
+
+    # The unreadable line is now a standing fact: no later pass is partial for it.
+    later = ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    assert later["filesSkippedUnchanged"] == 1
+    assert "claude_partial_source_metadata" not in later["issues"]
+    assert later["status"] == "success"
+    assert later["quarantined"] == 1
+    reset_file_cache()
+
+
+def test_standing_tally_is_written_once_on_the_final_flush(tmp_path: Path, monkeypatch) -> None:
+    """A mid-pass flush must not record a partial tally or restart its clock.
+
+    ``flush`` also runs when a batch reaches ``BATCH_EVENTS``. That batch has
+    only seen the files before it, so a tally written there could be lower, or
+    zero (deleting the row and restarting ``firstSeenAt``).
+    """
+    from datetime import UTC, datetime
+
+    from spend_app import ingest_standing
+    from spend_app.adapters import file_cache
+    from spend_app.db import initialize
+
+    clean = tmp_path / "a_clean.jsonl"
+    write_fixture(clean)
+    late = tmp_path / "b_late_bad.jsonl"
+    write_fixture(late)
+    with late.open("a", encoding="utf-8") as stream:
+        stream.write("{not json\n")
+    database = tmp_path / "spend.db"
+    pricing = PricingEngine.load(ROOT / "pricing")
+    reset_file_cache()
+    initialize(database)
+    seeded = datetime(2026, 11, 2, 9, 30, tzinfo=UTC)
+    with connect(database) as connection:
+        ingest_standing.note(
+            connection,
+            "claude_local",
+            ingest_standing.QUARANTINED_LINES,
+            1,
+            files=1,
+            now=seeded,
+        )
+
+    calls = []
+    original = ingest_standing.note
+
+    def counting(*args, **kwargs):
+        calls.append((args[3], kwargs.get("files")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_standing, "note", counting)
+    monkeypatch.setattr(file_cache, "BATCH_EVENTS", 1)
+    result = ingest(database_path=database, pricing=pricing, session_glob=str(tmp_path / "*.jsonl"))
+
+    # The first file's rows flushed mid-pass, before the quarantined file.
+    with connect(database) as connection:
+        runs = connection.execute(
+            "SELECT COUNT(*) FROM ingest_runs WHERE source='claude_local'"
+        ).fetchone()[0]
+        saved = ingest_standing.read(connection, "claude_local")
+    assert runs >= 2
+    assert calls == [(1, 1)], calls
+    assert saved == [
+        {
+            "kind": "quarantined_lines",
+            "count": 1,
+            "files": 1,
+            "firstSeenAt": "2026-11-02T09:30:00Z",
+        }
+    ]
+    assert result["status"] == "partial"
+    reset_file_cache()
+
+
+def test_diagnostics_shows_standing_quarantine_with_first_seen(tmp_path: Path) -> None:
+    from spend_app.diagnostics import source_reports
+
+    fixture = tmp_path / "claude.jsonl"
+    database = tmp_path / "spend.db"
+    pricing = PricingEngine.load(ROOT / "pricing")
+    write_fixture(fixture)
+    with fixture.open("a", encoding="utf-8") as stream:
+        stream.write("{not json\n")
+    reset_file_cache()
+    ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    with connect(database) as connection:
+        report = next(
+            row
+            for row in source_reports(connection, datetime.now(UTC))
+            if row["source"] == "claude_local"
+        )
+        recorded = connection.execute(
+            "SELECT value FROM app_meta WHERE key='ingest.standing.v1:claude_local'"
+        ).fetchone()[0]
+    assert report["state"] == "healthy"
+    first_seen = json.loads(recorded)[0]["firstSeenAt"]
+    assert report["standing"] == [
+        {
+            "kind": "quarantined_lines",
+            "count": 1,
+            "files": 1,
+            "firstSeenAt": first_seen,
+            "summary": f"1 line in 1 file could not be read since {first_seen[:10]}.",
+        }
+    ]
     reset_file_cache()

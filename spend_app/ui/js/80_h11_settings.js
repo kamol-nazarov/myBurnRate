@@ -21,6 +21,8 @@ const H11_HEALTH_BADGES = {
   waiting_activity: ["Waiting", "warn"],
   awaiting_ingest: ["Waiting", "warn"],
   not_detected: ["Not found", ""],
+  stalled: ["Not recording", "warn"],
+  store_gone: ["Folder gone", "warn"],
   not_checked: ["Not checked", ""],
   configuration_missing: ["Off", ""]
 };
@@ -132,6 +134,7 @@ function h11ScanBodyHtml(scan, prefix) {
         ${src.path ? `<div class="h11-health-meta">${esc(src.path)}</div>` : ""}
         ${detectedNote ? `<div class="h11-health-meta">${esc(detectedNote)}</div>` : ""}
         ${src.reason ? `<div class="h11-health-meta">${esc(src.reason)}</div>` : ""}
+        ${(Array.isArray(src.standing) ? src.standing : []).map(item => (item && item.summary ? `<div class="h11-health-meta">${esc(item.summary)}</div>` : "")).join("")}
         ${src.nextAction ? `<div class="h11-health-meta">${esc(src.nextAction)}</div>` : ""}
         <div class="h11-health-meta">${esc(attemptLine)}</div>
       </div>`;

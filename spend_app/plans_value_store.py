@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from spend_app.aggregate import _connection_identity
 from spend_app.db import connect_readonly, usage_cache_revision
-from spend_app.diagnostics import collection_stale_after, safe_reason
+from spend_app.diagnostics import is_stale, safe_reason
 from spend_app.plan_service import list_plans
 from spend_app.plans_value import (
     assemble_group_valuation,
@@ -367,14 +367,15 @@ def _freshness(
     source: str,
     last_success: datetime | None,
     as_of: datetime,
+    connection=None,
 ) -> dict:
     as_of_iso = iso_utc(as_of)
     if last_success is None or last_success > as_of:
         return {"state": "unknown", "ageSeconds": None, "asOf": as_of_iso}
     age = max(0.0, (as_of - last_success).total_seconds())
-    threshold = collection_stale_after(source)
+    # Judged against how often the local pass runs this source, where that is not the 15-second pass.
     return {
-        "state": "recent" if age <= threshold else "stale",
+        "state": "recent" if not is_stale(source, age, connection) else "stale",
         "ageSeconds": age,
         "asOf": as_of_iso,
     }
@@ -516,7 +517,7 @@ def load_source_health(connection, as_of: datetime | None = None) -> list[dict]:
         # Admin/charge-only lanes are visible at report scope but cannot prove
         # subscription collection for a plan group.
         comparable = source not in {"openai_admin", "anthropic_admin", "openrouter"}
-        freshness = _freshness(source, last_success, captured)
+        freshness = _freshness(source, last_success, captured, connection)
         capability_note = _usage_capability_note(source)
         coverage = (
             "Current attempt was partial; historical capture is unverified."

@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import importlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -17,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from spend_app import connection_paths, db_lock
+from spend_app import connection_paths, db_lock, schema_handoff, usage_codec
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -26,7 +27,7 @@ from spend_app.subscriptions import (
 )
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 class UserFacingError(ValueError):
@@ -516,6 +517,10 @@ def _is_symlink_or_surrogate(path: Path) -> bool:
 def connect(path: Path) -> Iterator[sqlite3.Connection]:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
+    if not is_memory:
+        # Once this process has seen the database at a newer schema, it never writes to it:
+        # the newer version owns these rows (see spend_app.schema_handoff).
+        schema_handoff.refuse_writes(db_path)
     lock = None if is_memory else _recovery_lock(db_path)
     if lock is not None:
         lock.acquire()
@@ -553,7 +558,7 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
 
 @contextmanager
 def connect_readonly(
-    path: Path, *, busy_timeout_ms: int = 15000
+    path: Path, *, busy_timeout_ms: int = 30000
 ) -> Iterator[sqlite3.Connection]:
     """Open an existing SQLite database strictly read-only without creating files or committing."""
     timeout_ms = max(0, int(busy_timeout_ms))
@@ -631,6 +636,264 @@ def maintenance_checkpoint_and_optimize(
         "walPages": log_pages,
         "checkpointedPages": checkpointed_pages,
     }
+
+
+# Space reclaim after the schema-14 usage_keys compaction. VACUUM rewrites
+# the whole file and holds the database lock for part of that time, so it
+# only runs when every production connection that could meet the lock waits
+# longer than the estimated VACUUM time. Inventory of live-database users
+# and their waits: connect() (all scheduler jobs, API/hub handlers, spoke
+# sync, collector worker) sets busy_timeout=30000; connect_readonly now
+# defaults to 30000 as well; the attention repository uses sqlite timeout=30.
+# The explicit short-timeout readonly probes (1-5 s in the desktop window
+# and diagnostics helpers) swallow sqlite errors instead of surfacing them,
+# except the diagnostics quick_check, raised to 30 s alongside this change.
+# The estimate assumes 50 MB/s: VACUUM measured ~100 MB/s on the 748 MB
+# snapshot database (7.5 s), a 2x margin, and the lock is held only during
+# VACUUM's copy-back part, not the whole run.
+_RECLAIM_ONE_SHOT_MIN_TABLE_BYTES = 64 * 1024 * 1024
+_RECLAIM_FREELIST_MIN_BYTES = 128 * 1024 * 1024
+_RECLAIM_FREELIST_MIN_FRACTION = 0.10
+_RECLAIM_RETRY_SECONDS = 3600.0
+_RECLAIM_MIN_INTERVAL_SECONDS = 30 * 86400.0
+_RECLAIM_EST_BYTES_PER_SEC = 50_000_000.0
+_RECLAIM_MIN_BUSY_WAIT_S = 30.0
+
+
+def _reclaim_marker(connection, key):
+    row = connection.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+    if row is None:
+        return None
+    try:
+        parsed = json.loads(row[0])
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _usage_keys_table_bytes(connection):
+    try:
+        row = connection.execute(
+            "SELECT SUM(pgsize) FROM dbstat WHERE name='usage_keys'"
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None or row[0] is None else int(row[0])
+
+
+def _reclaim_plan(db_path: Path) -> dict:
+    """Read-only eligibility check for space reclaim (no writes)."""
+    plan = {"eligible": False, "reason": "not_eligible"}
+    if str(db_path) == ":memory:":
+        plan["reason"] = "memory_database"
+        return plan
+    if _is_symlink_or_surrogate(db_path) or not db_path.is_file():
+        plan["reason"] = "missing_database"
+        return plan
+    with connect(db_path) as connection:
+        if not _table_exists(connection, "usage_keys") or not _table_exists(connection, "app_meta"):
+            plan["reason"] = "not_initialized"
+            return plan
+        if _reclaim_marker(connection, USAGE_KEYS_COMPACT_MARKER) is None:
+            plan["reason"] = "compaction_not_done"
+            return plan
+        now_epoch = time.time()
+        attempt = _reclaim_marker(connection, USAGE_KEYS_COMPACT_ATTEMPT_KEY)
+        if attempt is not None:
+            try:
+                if now_epoch - float(attempt.get("at_epoch", 0.0)) < _RECLAIM_RETRY_SECONDS:
+                    plan["reason"] = "throttled"
+                    return plan
+            except (TypeError, ValueError):
+                pass
+        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
+        freelist = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
+        reclaimed = _reclaim_marker(connection, USAGE_KEYS_COMPACT_RECLAIMED_KEY)
+        plan["freelist_bytes"] = freelist * page_size
+        plan["file_bytes"] = page_count * page_size
+        if reclaimed is None:
+            table_bytes = _usage_keys_table_bytes(connection)
+            plan["table_bytes"] = table_bytes
+            if table_bytes is not None and table_bytes < _RECLAIM_ONE_SHOT_MIN_TABLE_BYTES:
+                plan["reason"] = "table_too_small"
+                return plan
+            plan["one_shot"] = True
+        else:
+            if plan["freelist_bytes"] < _RECLAIM_FREELIST_MIN_BYTES:
+                plan["reason"] = "freelist_small"
+                return plan
+            if plan["file_bytes"] <= 0 or plan["freelist_bytes"] < (
+                _RECLAIM_FREELIST_MIN_FRACTION * plan["file_bytes"]
+            ):
+                plan["reason"] = "freelist_fraction_small"
+                return plan
+            try:
+                last_epoch = float(reclaimed.get("at_epoch", 0.0))
+            except (TypeError, ValueError):
+                last_epoch = 0.0
+            if now_epoch - last_epoch < _RECLAIM_MIN_INTERVAL_SECONDS:
+                plan["reason"] = "recently_reclaimed"
+                return plan
+        file_size = db_path.stat().st_size
+        plan["file_bytes"] = file_size
+        plan["estimated_vacuum_s"] = file_size / _RECLAIM_EST_BYTES_PER_SEC
+        if plan["estimated_vacuum_s"] >= _RECLAIM_MIN_BUSY_WAIT_S:
+            plan["reason"] = "vacuum_estimate_exceeds_busy_wait"
+            return plan
+        try:
+            free = shutil.disk_usage(db_path.parent).free
+        except OSError:
+            free = 0
+        if free < 2 * file_size + 64 * 1024 * 1024:
+            plan["reason"] = "disk_space"
+            return plan
+    plan["eligible"] = True
+    plan["reason"] = "eligible"
+    return plan
+
+
+def usage_keys_reclaim_due(path: Path) -> bool:
+    """True when a reclaim attempt is worth pausing the scheduler for."""
+    try:
+        return bool(_reclaim_plan(Path(path)).get("eligible"))
+    except Exception:
+        return False
+
+
+def _record_reclaim_attempt(db_path: Path) -> None:
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO app_meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (USAGE_KEYS_COMPACT_ATTEMPT_KEY, json.dumps({"at_epoch": time.time()})),
+        )
+
+
+def _checkpoint_truncate(connection) -> bool:
+    connection.execute("PRAGMA busy_timeout=100")
+    try:
+        for _attempt in range(20):
+            row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is not None and int(row[0]) == 0 and int(row[1]) == int(row[2]):
+                return True
+            time.sleep(0.1)
+        return False
+    finally:
+        connection.execute("PRAGMA busy_timeout=30000")
+
+
+def maybe_reclaim_space(path: Path) -> dict:
+    """VACUUM the database once compaction has shrunk usage_keys, safely.
+
+    Caller (scheduler maintenance) pauses every scheduler job first. Refuses
+    without a freshly verified backup, when the estimated VACUUM time could
+    outlast the busy_timeout of production connections (30 s), when free
+    disk cannot hold a backup plus the VACUUM copy, or when readers keep the
+    WAL checkpoint busy. Every refusal after eligibility is recorded as an
+    attempt (1 h throttle) and logged once at INFO; a completed reclaim
+    logs one INFO line with sizes, duration, and the backup path.
+    """
+    db_path = Path(path)
+    result = {"ran": False, "reason": "not_eligible", "backup": None}
+    try:
+        plan = _reclaim_plan(db_path)
+    except Exception as exc:  # unreadable DB: stay quiet, retry next cycle
+        result["reason"] = f"plan_failed:{type(exc).__name__}"
+        return result
+    result.update({k: plan.get(k) for k in ("one_shot", "file_bytes", "table_bytes", "freelist_bytes")})
+    result["reason"] = plan["reason"]
+    if plan["reason"] == "table_too_small":
+        with connect(db_path) as connection:
+            connection.execute(
+                "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
+                (
+                    USAGE_KEYS_COMPACT_RECLAIMED_KEY,
+                    json.dumps(
+                        {
+                            "at": utc_now(),
+                            "at_epoch": time.time(),
+                            "skipped": "table_too_small",
+                            "table_bytes": plan.get("table_bytes"),
+                        }
+                    ),
+                ),
+            )
+        return result
+    if not plan["eligible"]:
+        if plan["reason"] in ("vacuum_estimate_exceeds_busy_wait", "disk_space"):
+            _record_reclaim_attempt(db_path)
+            _LOG.info(
+                "usage_keys reclaim deferred (%s): estimated VACUUM %.1fs for %s-byte file",
+                plan["reason"],
+                float(plan.get("estimated_vacuum_s") or 0.0),
+                plan.get("file_bytes"),
+            )
+        return result
+    _record_reclaim_attempt(db_path)
+    backup = maybe_create_verified_backup(db_path, interval_seconds=0)
+    result["backup"] = None if backup is None else str(backup)
+    if backup is None:
+        _LOG.info("usage_keys reclaim deferred (no verified backup): %s", db_path)
+        result["reason"] = "no_verified_backup"
+        return result
+    file_before = db_path.stat().st_size
+    began = time.perf_counter()
+    # Follow maintenance_checkpoint_and_optimize: hold the recovery lock only
+    # while opening our own connection, never across the VACUUM itself.
+    with _recovery_lock(db_path):
+        connection = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    try:
+        connection.execute("PRAGMA busy_timeout=30000")
+        if not _checkpoint_truncate(connection):
+            _LOG.info("usage_keys reclaim deferred (WAL checkpoint busy): %s", db_path)
+            result["reason"] = "checkpoint_busy"
+            return result
+        connection.execute("VACUUM")
+        try:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.Error:
+            pass  # best effort; VACUUM already succeeded
+    except sqlite3.Error as exc:
+        _LOG.info(
+            "usage_keys reclaim deferred (VACUUM failed: %s): %s", type(exc).__name__, db_path
+        )
+        result["reason"] = f"vacuum_failed:{type(exc).__name__}"
+        return result
+    finally:
+        connection.close()
+    duration_s = time.perf_counter() - began
+    file_after = db_path.stat().st_size
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO app_meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (
+                USAGE_KEYS_COMPACT_RECLAIMED_KEY,
+                json.dumps(
+                    {
+                        "at": utc_now(),
+                        "at_epoch": time.time(),
+                        "file_before": file_before,
+                        "file_after": file_after,
+                        "duration_s": round(duration_s, 3),
+                        "backup": str(backup),
+                    }
+                ),
+            ),
+        )
+    _LOG.info(
+        "usage_keys reclaim complete: %s -> %s bytes in %.1fs (backup: %s)",
+        file_before,
+        file_after,
+        duration_s,
+        backup,
+    )
+    result.update(
+        ran=True, reason="reclaimed", duration_s=duration_s,
+        file_before=file_before, file_after=file_after,
+    )
+    return result
 
 
 def _remove_database_file(path: Path) -> None:
@@ -1007,6 +1270,7 @@ def _clear_database_caches(path: Path) -> None:
     with _USAGE_KEYS_LOCK:
         _USAGE_KEYS_READY.difference_update(targets)
         _USAGE_KEYS_DONE.difference_update(targets)
+        _USAGE_KEYS_COMPACT_DONE.difference_update(targets)
     with _RETIRED_USAGE_LOCK:
         _RETIRED_USAGE_CHECKED.difference_update(targets)
     with _GROK_DEDUPE_LOCK:
@@ -2351,12 +2615,28 @@ CREATE TABLE IF NOT EXISTS usage_keys (
 USAGE_KEY_PREFIXES = {"usage.alias.v1:": 0, "usage.identity.v1:": 1}
 USAGE_KEYS_MARKER = "usage_keys.migrated.v1"
 USAGE_KEYS_STEP_ROWS = 10000
-# JSON at least this long is stored zlib-compressed (identity records compress
-# about 2.7x; short alias values would not shrink).
+# Legacy threshold (pre-schema-14 JSON text at least this long was stored
+# zlib-compressed). Kept for callers/tests that reference it; the v2 codec in
+# spend_app.usage_codec chooses per value instead.
 USAGE_VALUE_COMPRESS_AT = 160
 _USAGE_KEYS_READY: set[str] = set()
 _USAGE_KEYS_DONE: set[str] = set()
 _USAGE_KEYS_LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
+
+# Schema 14 re-encodes every usage_keys value into the compact v2 codec
+# (spend_app.usage_codec) in short background steps, like the app_meta move
+# above. The cursor and done markers live in app_meta; the cursor advances
+# in the same transaction as the batch it records, so a crash rolls both
+# back together and the next step simply redoes or skips the batch.
+USAGE_KEYS_COMPACT_MARKER = "usage_keys.compact.v2"
+USAGE_KEYS_COMPACT_CURSOR_KEY = "usage_keys.compact.v2.cursor"
+USAGE_KEYS_COMPACT_RECLAIMED_KEY = "usage_keys.compact.v2.reclaimed"
+USAGE_KEYS_COMPACT_ATTEMPT_KEY = "usage_keys.compact.v2.reclaim_attempt"
+USAGE_KEYS_COMPACT_STEP_ROWS = 2000
+USAGE_KEYS_COMPACT_STEP_SECONDS = 0.12
+USAGE_KEYS_COMPACT_PASS_BUDGET_SECONDS = 1.5
+_USAGE_KEYS_COMPACT_DONE: set[str] = set()
 
 
 def split_usage_key(key: str) -> tuple[int, str, bytes] | None:
@@ -2373,19 +2653,12 @@ def split_usage_key(key: str) -> tuple[int, str, bytes] | None:
     return None
 
 
-def encode_usage_value(value) -> str | bytes:
-    import zlib
-
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"))
-    return zlib.compress(text.encode("utf-8"), 6) if len(text) >= USAGE_VALUE_COMPRESS_AT else text
+def encode_usage_value(value) -> bytes:
+    return usage_codec.encode(value)
 
 
 def decode_usage_value(stored):
-    import zlib
-
-    if isinstance(stored, bytes):
-        stored = zlib.decompress(stored).decode("utf-8")
-    return json.loads(stored)
+    return usage_codec.decode(stored)
 
 
 def migrate_usage_keys(path: Path) -> None:
@@ -2444,6 +2717,119 @@ def migrate_usage_keys_step(path: Path, limit: int = USAGE_KEYS_STEP_ROWS) -> in
             )
             _USAGE_KEYS_DONE.add(marker)
     return moved
+
+
+def _is_compact_usage_value(stored) -> bool:
+    return isinstance(stored, (bytes, bytearray)) and stored[:1] == b"\x00"
+
+
+def compact_usage_keys_step(
+    path: Path,
+    limit: int = USAGE_KEYS_COMPACT_STEP_ROWS,
+    deadline_s: float = USAGE_KEYS_COMPACT_STEP_SECONDS,
+) -> int:
+    """Re-encode up to ``limit`` legacy usage_keys values in one short transaction.
+
+    Returns how many rows the cursor advanced over (rewritten or already
+    v2); 0 once nothing is left (then the done marker is written and later
+    calls are free). Rows are visited in primary-key order after the cursor
+    persisted in app_meta, updated in the same transaction, so the step is
+    resumable and idempotent after a crash at any point. The UPDATE is
+    guarded by the exact old stored value, so a concurrent write_meta of a
+    newer value is never overwritten with the older decoded one. Processing
+    stops at ``deadline_s`` (checked every 128 rows) so one step holds the
+    write lock only briefly; the write lock is released between steps.
+    """
+    path = Path(path)
+    marker = str(path.resolve())
+    if marker in _USAGE_KEYS_COMPACT_DONE or not path.exists():
+        return 0
+    processed = 0
+    with connect(path) as connection:
+        if not _table_exists(connection, "usage_keys"):
+            return 0  # not initialized yet; nothing to compact
+        if connection.execute(
+            "SELECT 1 FROM app_meta WHERE key=?", (USAGE_KEYS_COMPACT_MARKER,)
+        ).fetchone():
+            _USAGE_KEYS_COMPACT_DONE.add(marker)
+            return 0
+        connection.execute("BEGIN IMMEDIATE")
+        cursor = None
+        cursor_row = connection.execute(
+            "SELECT value FROM app_meta WHERE key=?", (USAGE_KEYS_COMPACT_CURSOR_KEY,)
+        ).fetchone()
+        if cursor_row is not None:
+            try:
+                kind, source, digest_hex = json.loads(cursor_row[0])
+                cursor = (int(kind), str(source), bytes.fromhex(str(digest_hex)))
+            except (TypeError, ValueError):
+                cursor = None  # unreadable cursor: rescan (v2 rows are skipped)
+        if cursor is None:
+            rows = connection.execute(
+                "SELECT kind, source, digest, value FROM usage_keys "
+                "ORDER BY kind, source, digest LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT kind, source, digest, value FROM usage_keys "
+                "WHERE (kind, source, digest) > (?, ?, ?) "
+                "ORDER BY kind, source, digest LIMIT ?",
+                (*cursor, limit),
+            ).fetchall()
+        if not rows:
+            connection.execute(
+                "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
+                (USAGE_KEYS_COMPACT_MARKER, json.dumps({"at": utc_now()})),
+            )
+            _USAGE_KEYS_COMPACT_DONE.add(marker)
+            return 0
+        began = time.perf_counter()
+        updates = []
+        last = None
+        for index, (kind, source, digest, value) in enumerate(rows):
+            if index and index % 128 == 0 and time.perf_counter() - began > deadline_s:
+                break
+            processed += 1
+            last = (kind, source, digest)
+            if _is_compact_usage_value(value):
+                continue
+            updates.append(
+                (encode_usage_value(decode_usage_value(value)), kind, source, digest, value)
+            )
+        if updates:
+            connection.executemany(
+                "UPDATE usage_keys SET value=? WHERE kind=? AND source=? AND digest=? AND value=?",
+                updates,
+            )
+        connection.execute(
+            "INSERT INTO app_meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (
+                USAGE_KEYS_COMPACT_CURSOR_KEY,
+                json.dumps([last[0], last[1], last[2].hex()]),
+            ),
+        )
+    return processed
+
+
+def compact_usage_keys_steps(
+    path: Path, *, budget_s: float = USAGE_KEYS_COMPACT_PASS_BUDGET_SECONDS
+) -> int:
+    """Run compaction steps back to back within a per-pass time budget.
+
+    Each step is its own short transaction releasing the write lock between
+    steps; the loop stops at ``budget_s`` so a collection pass gains at most
+    roughly the budget (plus one step's check granularity). Returns the
+    number of rows compacted during this call.
+    """
+    deadline = time.monotonic() + max(0.0, float(budget_s))
+    total = 0
+    while True:
+        moved = compact_usage_keys_step(path)
+        total += moved
+        if moved == 0 or time.monotonic() >= deadline:
+            return total
 
 
 # Cursor usage duplicates SuperGrok usage, so BURNRATE neither collects nor
@@ -2885,6 +3271,43 @@ def _initialize_base(path: Path) -> None:
         )
 
 
+def schema_is_behind(path: Path, *, require_stored: bool = False) -> bool:
+    """True when this file's stored schema is older than this build's (an upgrade is pending).
+
+    Read-only, like ``_present_init_markers``: used only to tell a caller whether a
+    BURNRATE service that has bound its port but not answered yet really has schema work
+    to do. A file from a newer build is not behind (that is the hand-off case), and an
+    unreadable file says "unknown", which must not extend anybody's wait.
+
+    When ``require_stored`` is False (default), a missing or uninitialized file counts as
+    behind so start-up waiters protect a first install. When ``require_stored`` is True,
+    returns True only when the file exists and its stored ``schema_version`` is lower
+    than ``SCHEMA_VERSION`` (for user-facing "Updating your data" copy).
+    """
+    db_path = Path(path)
+    if str(db_path) == ":memory:":
+        return False
+    if not db_path.is_file():
+        return not require_stored
+    try:
+        with connect_readonly(db_path, busy_timeout_ms=2000) as connection:
+            row = connection.execute(
+                "SELECT value FROM app_meta WHERE key='schema_version'"
+            ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return not require_stored
+        return False
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return False
+    if row is None:
+        return not require_stored
+    try:
+        return int(row[0]) < SCHEMA_VERSION
+    except (TypeError, ValueError):
+        return False
+
+
 def initialize(path: Path) -> None:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
@@ -2909,6 +3332,15 @@ def initialize(path: Path) -> None:
 
         try:
             _initialize_steps(path)
+        except schema_handoff.DatabaseUpgradedError as exc:
+            # One handoff per process: one WARNING, no traceback, no more writes. The
+            # file is fine (just newer), so later calls skip the corruption probe and
+            # fail fast in the schema check instead.
+            schema_handoff.record(exc, db_path)
+            if resolved is not None:
+                with _RECOVERY_CHECKED_LOCK:
+                    _RECOVERY_CHECKED.add(resolved)
+            raise
         except sqlite3.DatabaseError as exc:
             if resolved is not None:
                 with _RECOVERY_CHECKED_LOCK:

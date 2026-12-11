@@ -381,6 +381,126 @@ def _default_provider_rank(key: str) -> tuple[int, str]:
         return (86, k)
     return (90, k)
 
+# Qoder credit-only rows store their pack list value as ``cost_usd``
+# (adapters/qoder_local.py: ``original_credits``, else ``credits``, at
+# $20/1,500 credits). Inverting that documented rate recovers the list
+# credits. Token-bearing Qoder rows are priced normally and never take
+# this path, and no other tool does either: a real zero-token day on a
+# token-metered tool must not turn into "credits".
+QODER_USD_PER_CREDIT = 20.0 / 1500.0
+# Mirrors limits.ANTIGRAVITY_TRANSIENT_DETAIL; legacy stored failure labels
+# collapse to this one note until the next CLI poll overwrites them.
+ANTIGRAVITY_TRANSIENT_DETAIL = "Antigravity quota is temporarily unavailable."
+
+
+def _is_qoder_key(key: str) -> bool:
+    text = str(key or "").lower()
+    return text == "qoder" or text.startswith("qoder-")
+
+
+def _entry_has_usage(entry: dict | None) -> bool:
+    if not entry:
+        return False
+    if int(entry.get("events") or 0) > 0:
+        return True
+    tokens = entry.get("tokens")
+    if isinstance(tokens, (int, float)) and not isinstance(tokens, bool) and tokens > 0:
+        return True
+    value = entry.get("valueUsd")
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and value > 0
+    )
+
+
+def _credits_for_entry(key: str, entry: dict | None) -> float | None:
+    """List credits for a credit-only Qoder entry, else None.
+
+    Exact by construction: the adapter stored
+    ``list_credits * (20/1500)`` as the row cost, so dividing the summed
+    value by the same rate gives the summed list credits back.
+    """
+    if not entry or not _is_qoder_key(key):
+        return None
+    tokens = entry.get("tokens")
+    value = entry.get("valueUsd")
+    if (
+        isinstance(tokens, (int, float))
+        and not isinstance(tokens, bool)
+        and float(tokens) == 0
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) > 0
+    ):
+        return round(float(value) / QODER_USD_PER_CREDIT, 4)
+    return None
+
+
+def _models_with_credits(key: str, models) -> list[dict]:
+    enriched: list[dict] = []
+    for model in models or []:
+        if not isinstance(model, dict):
+            continue
+        item = dict(model)
+        credits = _credits_for_entry(key, item)
+        if credits is not None:
+            item["credits"] = credits
+        enriched.append(item)
+    return enriched
+
+
+def _fallback_models(
+    key: str, *, period_is_today: bool, today_fetched: bool, today_entry, week_entry
+) -> list[dict]:
+    """Last-7-days model rows for a Today view with no usage today.
+
+    Requires today's report to have been fetched: without it, "no usage
+    today" is unknown, not measured.
+    """
+    if not period_is_today or not today_fetched:
+        return []
+    if _entry_has_usage(today_entry) or not _entry_has_usage(week_entry):
+        return []
+    return _models_with_credits(key, week_entry.get("models") or [])
+
+
+def _antigravity_quota_note(key: str, windows: list[dict]) -> str | None:
+    """The plain quota-unavailable note for Antigravity, when no window reads.
+
+    The note is the stored reason itself (update-the-CLI / sign-in /
+    temporarily-unavailable, as limits.py wrote it), with the exception
+    class name stripped from legacy labels and legacy failure wording
+    collapsed to the transient note.
+    """
+    text = str(key or "").lower()
+    if not (text == "antigravity" or text.startswith("antigravity-")):
+        return None
+    if not windows:
+        return None
+    for window in windows:
+        if (
+            window.get("remainingPct") is not None
+            or window.get("remainingUsd") is not None
+        ) and not window.get("unavailable") and window.get("unit") != "unavailable":
+            return None
+    for window in windows:
+        reason = str(window.get("reason") or "")
+        if not reason:
+            continue
+        if "quota lookup failed" in reason:
+            return ANTIGRAVITY_TRANSIENT_DETAIL
+        return _clean_antigravity_reason(reason)
+    return None
+
+
+def _clean_antigravity_reason(reason: str) -> str:
+    """Drop the exception class name from a legacy stored failure reason."""
+    return re.sub(r"quota lookup failed \(\w+\)\.", "quota lookup failed.", reason)
+
+
 def _usage_telemetry(
     entry: dict,
     *,
@@ -389,7 +509,10 @@ def _usage_telemetry(
     week_basis: str | None,
     session_tokens: int | None = None,
     has_session: bool = False,
+    day_credits: float | None = None,
+    week_credits: float | None = None,
 ) -> dict:
+    credit_metered = day_credits is not None or week_credits is not None
     return {
         "organization": bool(entry.get("organization")),
         "burn": {
@@ -398,6 +521,9 @@ def _usage_telemetry(
             "hasSession": has_session,
             "weekTokens": week_tokens,
             "weekBasis": week_basis,
+            **({"creditMetered": True} if credit_metered else {}),
+            **({"dayCredits": day_credits} if day_credits is not None else {}),
+            **({"weekCredits": week_credits} if week_credits is not None else {}),
         },
         "tokens": int(entry.get("tokens") or 0),
         "valueUsd": entry.get("valueUsd"),
@@ -476,6 +602,9 @@ def merge_provider_entries(
         for t in ((week_report or {}).get("tools") or [])
         if isinstance(t, dict) and t.get("key")
     }
+    period_is_today = (
+        str(period_report.get("period") or "") == "today" or period_report is today_report
+    )
 
     capacity_keys = {
         str(c.get("providerKey") or "").strip()
@@ -637,6 +766,23 @@ def merge_provider_entries(
                 }
             )
 
+        quota_note = _antigravity_quota_note(key, windows)
+        if quota_note is None and not windows and (key == "antigravity" or key.startswith("antigravity-")):
+            # The HUD capacity path already dropped Antigravity's
+            # unavailable windows and carries the same plain note on the
+            # card; keep showing it here instead of an idle placeholder.
+            carried = card.get("quotaNote")
+            if isinstance(carried, str) and carried.strip():
+                quota_note = carried
+        if quota_note is None and (key == "antigravity" or key.startswith("antigravity-")):
+            for window in windows:
+                if window.get("reason"):
+                    window["reason"] = _clean_antigravity_reason(str(window["reason"]))
+        if quota_note is not None:
+            # No quota can be read: the plain note replaces the dashed
+            # placeholder windows entirely.
+            windows = []
+
         # Hover token burn telemetry: Day, Session (5h), Weekly session
         has_session = any(w["limitKey"] in SESSION_KEYS for w in windows)
         session_readings = [
@@ -680,6 +826,33 @@ def merge_provider_entries(
         else:
             week_tokens = None
             week_basis = None
+        # Measured zero versus no reading: a fetched today report with no
+        # entry for a provider that does record usage in the shown period
+        # (or the week) means the tool simply was not used today; likewise
+        # the week cell needs the week report. Each cell's zero requires
+        # its own report: a failed fetch is no reading (None), never a
+        # measurement borrowed from the other report.
+        usage_source = (
+            _entry_has_usage(week_entry)
+            or _entry_has_usage(today_entry)
+            or _entry_has_usage(period_entry)
+        )
+        if day_tokens is None and today_report is not None and usage_source:
+            day_tokens = 0
+        if week_tokens is None and week_report is not None and usage_source:
+            week_tokens = 0
+            week_basis = "rolling"
+        day_credits = _credits_for_entry(key, today_entry)
+        week_credits = _credits_for_entry(key, week_entry)
+        if (
+            day_credits is None
+            and today_report is not None
+            and day_tokens == 0
+            and week_credits is not None
+        ):
+            day_credits = 0.0
+        if week_credits is None and week_tokens == 0 and day_credits is not None:
+            week_credits = 0.0
 
         # Primary Remaining Usage headline
         funds_usd = card.get("fundsRemainingUsd")
@@ -745,7 +918,9 @@ def merge_provider_entries(
                 "summary": summary,
             }
         else:
-            first_reason = next((w["reason"] for w in windows if w.get("reason")), "")
+            first_reason = quota_note or next(
+                (w["reason"] for w in windows if w.get("reason")), ""
+            )
             lower_reason = first_reason.lower()
             if "not been used recently" in lower_reason:
                 summary = "Meter wakes on next session"
@@ -805,15 +980,37 @@ def merge_provider_entries(
                 has_session=has_session,
                 week_tokens=week_tokens,
                 week_basis=week_basis,
+                day_credits=day_credits,
+                week_credits=week_credits,
             ),
         }
+        provider["models"] = _models_with_credits(key, provider["models"])
+        fallback = _fallback_models(
+            key,
+            period_is_today=period_is_today,
+            today_fetched=today_report is not None,
+            today_entry=today_entry,
+            week_entry=week_entry,
+        )
+        if fallback:
+            provider["fallbackModels"] = fallback
+            provider["fallbackPeriod"] = "Last 7 days"
+        if quota_note is not None:
+            provider["quotaNote"] = quota_note
         provider["urgency"] = compute_urgency(provider, now)
         providers.append(provider)
 
-    # Include any recorded-usage tools that do not have a quota card (e.g. Org API feeds)
-    for key, tool in period_tools.items():
+    # Include any recorded-usage tools that do not have a quota card (e.g. Org API feeds).
+    # On a Today view, a tool used only in the last 7 days still gets its
+    # card (with fallback models below) instead of vanishing entirely.
+    usage_loop_keys = list(period_tools)
+    if period_is_today:
+        usage_loop_keys.extend(k for k in week_tools if k not in period_tools)
+    for key in usage_loop_keys:
         if key in consumed_usage_keys or key in hidden:
             continue
+        period_tool = period_tools.get(key) or {}
+        tool = period_tool or (week_tools.get(key) or {})
         opencode_provider = key.startswith("opencode-provider:")
         is_extra_profile = any(key.startswith(pk + "-") for pk in _MULTI_PRIMARY_KEYS)
         store_prof = store_profiles.get(key)
@@ -844,11 +1041,33 @@ def merge_provider_entries(
             is_payg = False
         else:
             name = provider_tool_name(key) or raw_tool_name
-        today_value = (today_tools.get(key) or {}).get("tokens")
-        week_value = (week_tools.get(key) or {}).get("tokens")
+        today_entry = today_tools.get(key) or {}
+        week_entry = week_tools.get(key) or {}
+        today_value = today_entry.get("tokens")
+        week_value = week_entry.get("tokens")
         day_tok = int(today_value) if isinstance(today_value, (int, float)) else None
         week_tok = int(week_value) if isinstance(week_value, (int, float)) else None
-        val_usd = tool.get("valueUsd")
+        usage_source = (
+            _entry_has_usage(week_entry)
+            or _entry_has_usage(today_entry)
+            or _entry_has_usage(period_tool)
+        )
+        if day_tok is None and today_report is not None and usage_source:
+            day_tok = 0
+        if week_tok is None and week_report is not None and usage_source:
+            week_tok = 0
+        day_credits = _credits_for_entry(key, today_entry)
+        week_credits = _credits_for_entry(key, week_entry)
+        if (
+            day_credits is None
+            and today_report is not None
+            and day_tok == 0
+            and week_credits is not None
+        ):
+            day_credits = 0.0
+        if week_credits is None and week_tok == 0 and day_credits is not None:
+            week_credits = 0.0
+        val_usd = period_tool.get("valueUsd")
         has_val = isinstance(val_usd, (int, float)) and math.isfinite(float(val_usd))
         headline = f"${float(val_usd):,.2f}" if has_val else "Tracked"
         auth_error, source_key = _provider_auth_info(
@@ -883,12 +1102,25 @@ def merge_provider_entries(
             },
             "windows": [],
             **_usage_telemetry(
-                tool,
+                period_tool,
                 day_tokens=day_tok,
                 week_tokens=week_tok,
                 week_basis="rolling" if week_tok is not None else None,
+                day_credits=day_credits,
+                week_credits=week_credits,
             ),
         }
+        provider["models"] = _models_with_credits(key, provider["models"])
+        fallback = _fallback_models(
+            key,
+            period_is_today=period_is_today,
+            today_fetched=today_report is not None,
+            today_entry=today_entry,
+            week_entry=week_entry,
+        )
+        if fallback:
+            provider["fallbackModels"] = fallback
+            provider["fallbackPeriod"] = "Last 7 days"
         provider["urgency"] = compute_urgency(provider, now)
         providers.append(provider)
 

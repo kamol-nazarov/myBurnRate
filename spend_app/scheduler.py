@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -12,8 +13,10 @@ from pathlib import Path
 
 from apscheduler.executors.base import BaseExecutor, run_job
 from apscheduler.schedulers import SchedulerNotRunningError
+from apscheduler.schedulers.base import STATE_RUNNING
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from spend_app import schema_handoff
 from spend_app.aggregate import aggregate_summary_cached, data_clock, recently_requested_summaries
 from spend_app.config import Settings
 from spend_app.db import connect, connect_readonly, initialize, prune_ingest_runs
@@ -102,6 +105,11 @@ def _ingest_callable(spec: ProviderSpec):
     return spec.ingest
 
 
+def underlying_job_func(func):
+    """The job function itself, without ``CollectionScheduler``'s handoff guard."""
+    return getattr(func, "_burnrate_original_job", func)
+
+
 def _after_source_written(source: str, settings) -> None:
     """Web-process follow-up for a source that just wrote new usage."""
     quota_provider = _SOURCE_TO_QUOTA_PROVIDER.get(source)
@@ -179,12 +187,14 @@ class _BoundedDaemonExecutor(BaseExecutor):
         on_enter=None,
         on_exit=None,
         stopping: threading.Event | None = None,
+        handoff_active=None,
     ):
         super().__init__()
         self._max_workers = max(1, int(max_workers))
         self._on_enter = on_enter
         self._on_exit = on_exit
         self._stopping = stopping
+        self._handoff_active = handoff_active
         self._queue: queue.SimpleQueue[tuple | None] = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
         self._pool_lock = threading.Lock()
@@ -230,6 +240,10 @@ class _BoundedDaemonExecutor(BaseExecutor):
                 or not self._accepting
                 or (self._stopping is not None and self._stopping.is_set())
             ):
+                if self._handoff_active is not None and self._handoff_active():
+                    # A newer version owns the database: dropping the queued job IS the
+                    # handoff. Raising here would make APScheduler log a traceback.
+                    return
                 raise RuntimeError("Executor is stopping; refusing new job")
             if self._on_enter is not None:
                 self._on_enter()
@@ -279,6 +293,9 @@ class _BoundedDaemonExecutor(BaseExecutor):
 class CollectionScheduler(BackgroundScheduler):
     """Own the collector for the same lifetime as its scheduled jobs."""
 
+    # Set by create_scheduler: the SourceCadence deciding which sources each pass runs.
+    cadence = None
+
     def __init__(self, *, worker=None, database_path=None):
         self._jobs_lock = threading.Lock()
         self._active_jobs = 0
@@ -288,16 +305,76 @@ class CollectionScheduler(BackgroundScheduler):
         self._shutdown_started = False
         self._shutdown_done = threading.Event()
         self.collection_stopping = threading.Event()
+        self._reclaim_we_paused = False
         executor = _BoundedDaemonExecutor(
             max_workers=10,
             on_enter=self._job_started,
             on_exit=self._job_finished,
             stopping=self.collection_stopping,
+            handoff_active=lambda: schema_handoff.is_upgraded(database_path),
         )
         self._executor = executor
         super().__init__(timezone="UTC", executors={"default": executor})
         self.collector_worker = worker
         self.database_path = database_path
+
+    def add_job(self, func, *args, **kwargs):
+        """Register every job behind the newer-database guard.
+
+        A job that finds the database upgraded by a newer BURNRATE version must
+        end quietly: the guard records the handoff (one WARNING), stops admitting
+        jobs and returns instead of letting APScheduler log a traceback every
+        interval. See spend_app.schema_handoff.
+        """
+        return super().add_job(self._guarded_job(func), *args, **kwargs)
+
+    def _guarded_job(self, func):
+        if not callable(func) or getattr(func, "_burnrate_original_job", None):
+            return func
+
+        @functools.wraps(func)
+        def guarded(*args, **kwargs):
+            if schema_handoff.is_upgraded(self.database_path):
+                return None
+            try:
+                return func(*args, **kwargs)
+            except schema_handoff.DatabaseUpgradedError as exc:
+                schema_handoff.record(exc, self.database_path)
+                self._stop_for_handoff()
+                return None
+            except BaseException:
+                if schema_handoff.is_upgraded(self.database_path):
+                    # This job only failed because it met the upgraded database (a
+                    # collector that reports the failure as its own error, say).
+                    self._stop_for_handoff()
+                    return None
+                raise
+
+        guarded._burnrate_original_job = func
+        return guarded
+
+    def _stop_for_handoff(self) -> None:
+        """Stop this process's scheduled work for good.
+
+        ``collection_stopping`` and the executor's closed door already refuse new
+        work, and the jobs themselves are removed so a later ``resume()`` (another
+        maintenance step pauses and resumes the scheduler) has nothing to revive.
+        The holdoff is the process lifetime, not a pause.
+        """
+        self.collection_stopping.set()
+        try:
+            self._executor.stop_accepting()
+        except Exception:
+            logger.debug("Scheduler executor stop during handoff failed", exc_info=True)
+        try:
+            self.remove_all_jobs()
+        except Exception:
+            logger.debug("Scheduler job removal during handoff failed", exc_info=True)
+        try:
+            if self.running:
+                self.pause()
+        except Exception:
+            logger.debug("Scheduler pause during handoff failed", exc_info=True)
 
     def _job_started(self) -> None:
         with self._jobs_lock:
@@ -309,6 +386,59 @@ class CollectionScheduler(BackgroundScheduler):
             self._active_jobs = max(0, self._active_jobs - 1)
             if self._active_jobs == 0:
                 self._idle_event.set()
+
+    def pause_for_reclaim(self, timeout: float = 15.0) -> str:
+        """Pause every job and wait for running ones other than the caller to finish.
+
+        Used around the one-shot VACUUM space reclaim from inside the
+        local-ingest job: APScheduler stops submitting new job runs while
+        paused, and the executor's active count then drains to just the
+        maintenance job itself. Returns ``"drained"`` when the reclaim may
+        proceed, else ``"already_paused"`` (someone else paused or stopped
+        this scheduler first), ``"stopping"`` (shutdown owns the pause),
+        or ``"drain_timeout"``. Only a scheduler observed running is paused
+        here, and only that pause is ever resumed (see
+        ``resume_after_reclaim``): a reclaim never un-pauses a scheduler it
+        did not pause.
+        """
+        if self.collection_stopping.is_set():
+            return "stopping"
+        if self.state != STATE_RUNNING:
+            return "already_paused"
+        try:
+            self.pause()
+        except SchedulerNotRunningError:
+            return "already_paused"
+        self._reclaim_we_paused = True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self.collection_stopping.is_set():
+                # Shutdown is taking over and owns the pause from here.
+                self._reclaim_we_paused = False
+                return "stopping"
+            with self._jobs_lock:
+                active = self._active_jobs
+            if active <= 1:
+                return "drained"
+            if time.monotonic() >= deadline:
+                return "drain_timeout"
+            time.sleep(0.05)
+
+    def resume_after_reclaim(self) -> None:
+        """Resume only if this scheduler paused itself for the reclaim.
+
+        A pause owned by anyone else (an already-paused scheduler, or
+        shutdown in progress) is left exactly as found.
+        """
+        if not self._reclaim_we_paused:
+            return
+        self._reclaim_we_paused = False
+        if self.collection_stopping.is_set():
+            return
+        try:
+            self.resume()
+        except SchedulerNotRunningError:
+            pass
 
     def shutdown(self, wait=True, *, timeout: float | None = None):
         # Stop admission atomically BEFORE pause() and drain so APScheduler's
@@ -453,14 +583,45 @@ class PruneClock:
         return ran
 
 
+def _run_usage_keys_reclaim(scheduler, database_path) -> bool:
+    """Run the usage_keys space reclaim under a scheduler pause, when due.
+
+    Pauses ALL scheduler jobs (not just collection) and drains running ones
+    first. A scheduler already paused by someone else, or shutting down,
+    is left exactly as found and the reclaim is refused (one INFO line;
+    the reclaim attempt throttle in db is not charged). Returns True only
+    when the reclaim actually ran.
+    """
+    from spend_app.db import maybe_reclaim_space, usage_keys_reclaim_due
+
+    if not usage_keys_reclaim_due(database_path):
+        return False
+    outcome = scheduler.pause_for_reclaim()
+    try:
+        if outcome != "drained":
+            logger.info("usage_keys reclaim deferred (%s)", outcome)
+            return False
+        maybe_reclaim_space(database_path)
+        return True
+    finally:
+        scheduler.resume_after_reclaim()
+
+
 def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_active=None) -> BackgroundScheduler:
     # ``history_active`` is accepted for compatibility; collection no longer
     # waits on viewers (see HistoryDemand).
     from spend_app import collector
+    from spend_app.cadence import SourceCadence, last_writes
     # The windowless service reads transcripts in a worker process so a long
     # pass cannot starve the web server (see spend_app.collector).
     worker = collector.CollectorWorker(settings) if collector.enabled() else None
     scheduler = CollectionScheduler(worker=worker, database_path=settings.database_path)
+    # Which sources each pass runs. API handlers reach it through the scheduler (a refresh).
+    # A start reads back when each source last wrote, so a tool used an hour ago is not left idle.
+    scheduler.cadence = cadence = SourceCadence(
+        pass_seconds=settings.local_ingest_interval_seconds,
+        last_writes=lambda: last_writes(settings.database_path),
+    )
     last_maintenance_mono = float("-inf")
     in_process_passes = 0
     # Maintenance prunes scan whole tables (the usage_changes journal alone is 0.6 s at 1M events),
@@ -475,6 +636,20 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         "max_instances": 1,
         "misfire_grace_time": max(5, settings.local_ingest_interval_seconds * 2),
     }
+
+    def local_keys() -> tuple[tuple[str, ...], list[str]]:
+        """Registry sources, and the extra profile lanes by their cadence keys."""
+        from spend_app.adapters import profiles_local
+
+        sources = tuple(spec.key for spec in REGISTRY if spec.kind in {"local", "manual"})
+        try:
+            lanes = [
+                profiles_local.lane_key(profile)
+                for profile in profiles_local.lanes(settings.database_path)
+            ]
+        except Exception:
+            lanes = []  # unreadable settings: no lane can be matched this pass
+        return sources, lanes
 
     def local_ingest_jobs() -> None:
         nonlocal last_maintenance_mono, in_process_passes, prune_clock
@@ -491,12 +666,19 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
 
         errors: list[BaseException] = []
         timings: dict[str, float] = {}
+        results: dict[str, dict] = {}
+        # What the pass that ran wrote, by source and by profile lane; None when no pass ran.
+        observed: dict[str, dict] | None = None
         began = time.perf_counter()
-        pass_started()
+        pass_started(settings.database_path)
+        # Every source runs on the first pass and after a refresh. Afterwards each one runs at
+        # the cadence its own writes justify, so a quiet store is read every five minutes.
+        planned = cadence.plan((), ()) if is_central else cadence.plan(*local_keys())
         if not is_central and worker is not None:
             try:
-                reply = worker.run_pass()
+                reply = worker.run_pass(only=planned.due)
                 timings.update(reply.get("timings") or {})
+                results.update(reply.get("results") or {})
                 for source, summary in (reply.get("results") or {}).items():
                     if summary.get("written"):
                         try:
@@ -505,34 +687,70 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
                             pass
                 if reply.get("errors"):
                     errors.append(RuntimeError("; ".join(reply["errors"])))
+                observed = {**results, **(reply.get("lanes") or {})}
             except Exception as exc:
                 errors.append(exc)
         elif not is_central:
-            try:
-                from spend_app.db import migrate_usage_keys_step
-                migrate_usage_keys_step(settings.database_path)
-            except Exception as exc:
-                errors.append(exc)
-            from spend_app.collector import run_profile_pass
-            profile_errors: list[str] = []
-            run_profile_pass(settings, pricing, timings, {}, profile_errors)
-            errors.extend(RuntimeError(message) for message in profile_errors)
-            try:
-                _run_ingest_specs(
-                    [
-                        (spec, {})
-                        for spec in REGISTRY
-                        if spec.kind in {"local", "manual"}
-                    ],
-                    settings,
-                    pricing,
-                    timings=timings,
+            from spend_app.ingest import scheduled_pass
+
+            lane_results: dict[str, dict] = {}
+            with scheduled_pass():
+                try:
+                    from spend_app.db import compact_usage_keys_steps, migrate_usage_keys_step
+
+                    migrate_usage_keys_step(settings.database_path)
+                    compact_usage_keys_steps(settings.database_path)
+                except Exception as exc:
+                    errors.append(exc)
+                try:
+                    from spend_app.session_state import migrate_step
+
+                    # Compresses the per-session dedup state that is still stored as text.
+                    migrate_step(settings.database_path)
+                except Exception as exc:
+                    errors.append(exc)
+                from spend_app.collector import run_profile_pass
+                profile_errors: list[str] = []
+                run_profile_pass(
+                    settings, pricing, timings, results, profile_errors,
+                    only=planned.due, lane_results=lane_results,
                 )
-            except Exception as exc:
-                errors.append(exc)
+                errors.extend(RuntimeError(message) for message in profile_errors)
+                try:
+                    _run_ingest_specs(
+                        [
+                            (spec, {})
+                            for spec in REGISTRY
+                            if spec.kind in {"local", "manual"} and spec.key in planned.due
+                        ],
+                        settings,
+                        pricing,
+                        timings=timings,
+                        results=results,
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+            # The runner isolates source failures, so every due source ran unless the pass itself gave up.
+            observed = {**results, **lane_results}
+        if observed is not None:
+            cadence.observe(planned, observed)
+            cadence.flush(settings.database_path)
+        # A deferred source was not attempted: it spent no time and its last outcome still stands.
+        for key in planned.deferred:
+            if key in planned.sources:
+                timings[key] = 0.0
         if scheduler.collection_stopping.is_set():
             return
-        pass_finished(timings, _failed_sources(settings.database_path, timings), time.perf_counter() - began)
+        written = sum(int(summary.get("written") or 0) for summary in results.values() if isinstance(summary, dict))
+        pass_finished(
+            timings,
+            _failed_sources(settings.database_path, timings),
+            time.perf_counter() - began,
+            database_path=settings.database_path,
+            written=written,
+            planned=planned,
+            errored=bool(errors),
+        )
         now_mono = time.monotonic()
         try:
             if prune_clock is None:
@@ -558,6 +776,22 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
                 maybe_create_verified_backup(settings.database_path)
             except Exception:
                 logger.warning("Periodic verified SQLite backup failed", exc_info=True)
+            try:
+                # Hub safety net: the central server runs no local passes, so
+                # its (usually empty) compaction completes from here.
+                from spend_app.db import compact_usage_keys_steps
+
+                compact_usage_keys_steps(settings.database_path)
+            except Exception:
+                logger.warning("Periodic usage_keys compaction failed", exc_info=True)
+            try:
+                _run_usage_keys_reclaim(scheduler, settings.database_path)
+            except Exception:
+                logger.warning("Periodic usage_keys space reclaim failed", exc_info=True)
+                try:
+                    scheduler.resume_after_reclaim()
+                except Exception:
+                    pass
         warm_summaries()
         if not is_central:
             maybe_run_configured_spoke_sync(settings, pricing)

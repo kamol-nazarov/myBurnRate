@@ -132,6 +132,10 @@ PRICING_COMPUTE_CASES = [
     ("muse_ember_200k_over", "muse:muse-ember-1.0", "2026-11-09T12:00:00Z", 200_001, 200_001, 0, 0, 1_000, Decimal("0.003900012"), None),
     ("muse_spark", "muse:muse-spark-1.3", "2026-11-09T12:00:00Z", 100_000, 1_000, 0, 0, 1_000, Decimal("0.12815"), None),
     ("muse_wonder", "muse:muse-wonder-1.0", "2026-11-09T12:00:00Z", 100_000, 1_000, 0, 0, 1_000, Decimal("0.4162"), None),
+    # Launch-period rows (Sep 2 Spark 1.3 / Oct 12 Wonder 1.0) carry the same
+    # evidenced input/output rates as the 2026-11-09 verification rows.
+    ("muse_spark_launch", "muse:muse-spark-1.3", "2026-10-01T12:00:00Z", 100_000, 1_000, 0, 0, 1_000, Decimal("0.12815"), None),
+    ("muse_wonder_launch", "muse:muse-wonder-1.0", "2026-10-16T12:00:00Z", 100_000, 1_000, 0, 0, 1_000, Decimal("0.4162"), None),
     # DeepSeek: UTC weekday peak hours [1,4) & [6,10) 2x vs off-peak & Saturday
     ("ds_flash_off_0447", "opencode-go:deepseek-v4.1-flash", "2026-10-26T04:47:00Z", 13_655, 6_144, 0, 0, 80, Decimal("0.001193082"), None),
     ("ds_flash_peak_0700", "opencode-go:deepseek-v4.1-flash", "2026-10-26T07:00:00Z", 13_655, 6_144, 0, 0, 80, Decimal("0.002386164"), None),
@@ -231,8 +235,10 @@ PRICING_ALIAS_AND_BOUNDARY_CASES = [
     ("gemini-4-hydrogen", "2026-11-16T00:00:00Z", "antigravity:gemini-4-hydrogen", "google", False, None),
     ("antigravity:gemini-3.8-flash-tiered", "2026-11-11T00:00:00Z", "antigravity:gemini-3.8-flash", "google", False, None),
     ("muse:muse-ember-1.0", "2026-11-09T12:00:00Z", "muse:muse-ember-1.0", "meta", False, "2026-11-08T23:59:00Z"),
-    ("muse:muse-spark-1.3", "2026-11-09T12:00:00Z", "muse:muse-spark-1.3", "meta", False, "2026-11-08T23:59:00Z"),
-    ("muse:muse-wonder-1.0", "2026-11-09T12:00:00Z", "muse:muse-wonder-1.0", "meta", False, "2026-11-08T23:59:00Z"),
+    # Pre-launch instants moved from the 2026-11-09 verification floor to the
+    # evidenced launch dates (Spark 1.3: 2026-09-02, Wonder 1.0: 2026-10-12).
+    ("muse:muse-spark-1.3", "2026-11-09T12:00:00Z", "muse:muse-spark-1.3", "meta", False, "2026-09-01T23:59:00Z"),
+    ("muse:muse-wonder-1.0", "2026-11-09T12:00:00Z", "muse:muse-wonder-1.0", "meta", False, "2026-10-11T23:59:00Z"),
     ("opencode:inception/mercury-3", "2026-10-19T00:00:00Z", "inception:mercury-3", "inception", False, "2026-10-18T23:59:59.999999Z"),
     ("opencode:glm-5.3", "2026-09-21T00:00:00Z", "zcode:glm-5.3", "zai", False, None),
     ("opencode:glm-5.3-flash", "2026-09-10T00:00:00Z", "opencode:glm-5.3-flash", "zai", False, "2026-08-26T13:59:00Z"),
@@ -335,6 +341,55 @@ def test_pricing_unpriced_models_and_expired_promos_fail_loudly(pricing_engine: 
             cache_write_tokens=0,
             output_tokens=1,
         )
+
+
+def test_muse_launch_period_pricing(pricing_engine: PricingEngine) -> None:
+    # Spark 1.3 launched 2026-09-02 and Wonder 1.0 on 2026-10-12 at the same
+    # input/output rates the pricing page verified on 2026-11-09, so usage in
+    # the launch-to-verification window prices on the launch-period rows.
+    # (Wonder is exercised at 2026-10-16, after its launch; 2026-10-01
+    # precedes it and stays unpriced, pinned below.)
+    spark = pricing_engine.compute(
+        model_key="muse:muse-spark-1.3",
+        occurred_at=_ts("2026-10-01T12:00:00Z"),
+        input_tokens=100_000,
+        cached_input_tokens=1_000,
+        cache_write_tokens=0,
+        output_tokens=1_000,
+    )
+    assert spark == Decimal("0.12815")
+    wonder = pricing_engine.compute(
+        model_key="muse:muse-wonder-1.0",
+        occurred_at=_ts("2026-10-16T12:00:00Z"),
+        input_tokens=100_000,
+        cached_input_tokens=1_000,
+        cache_write_tokens=0,
+        output_tokens=1_000,
+    )
+    assert wonder == Decimal("0.4162")
+    launch_rows = {
+        (price.model_key, price.effective_from.isoformat()): price
+        for price in pricing_engine.prices
+        if price.model_key in ("muse:muse-spark-1.3", "muse:muse-wonder-1.0")
+    }
+    assert launch_rows[("muse:muse-spark-1.3", "2026-09-02T00:00:00+00:00")].source_url == (
+        "https://dev.meta.ai/resources/blog/build-with-muse-spark"
+    )
+    assert launch_rows[("muse:muse-wonder-1.0", "2026-10-12T00:00:00+00:00")].source_url == (
+        "https://dev.meta.ai/resources/blog/build-with-muse-wonder"
+    )
+    # Before each evidenced launch date the models stay unpriced, and Muse
+    # Wonder Full (subscription-only, no API token price) stays unpriced at
+    # every date.
+    for model_key, at_iso in (
+        ("muse:muse-spark-1.3", "2026-09-01T23:59:00Z"),
+        ("muse:muse-wonder-1.0", "2026-10-01T12:00:00Z"),
+        ("muse:muse-wonder-1.0", "2026-10-11T23:59:00Z"),
+        ("muse:muse-wonder-full-1.0", "2026-10-16T12:00:00Z"),
+        ("muse:muse-wonder-full-1.0", "2026-11-09T12:00:00Z"),
+    ):
+        with pytest.raises(UnpricedModelError):
+            pricing_engine.resolve(model_key, _ts(at_iso))
 
 
 def test_rejects_cached_input_above_total_input(pricing_engine: PricingEngine) -> None:

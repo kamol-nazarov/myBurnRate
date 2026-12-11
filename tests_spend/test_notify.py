@@ -126,7 +126,7 @@ def test_check_sends_what_is_due_and_respects_a_switched_off_kind(settings, monk
     assert sent == ["Claude Code: weekly window at 93%"] == [note["title"] for note in due]
     assert notify.check(settings, now=NOW + timedelta(minutes=1), send=lambda *a, **k: sent.append("again")) == []
     shown = notify.public_settings(settings.database_path)
-    assert {kind["key"]: kind["on"] for kind in shown["kinds"]} == {"threshold": True, "dry": True, "held": False, "sync": True}
+    assert {kind["key"]: kind["on"] for kind in shown["kinds"]} == {"threshold": True, "dry": True, "held": False, "sync": True, "source": True}
     with pytest.raises(ValueError):
         notify.save_kinds(settings.database_path, {"everything": True})
 

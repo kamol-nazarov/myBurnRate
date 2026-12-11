@@ -1254,6 +1254,7 @@ def test_low_grok_local_single_file_recovers_models_from_updates(tmp_path: Path)
 
 
 def test_low_claude_empty_session_quarantine_persists_on_cached_replay(tmp_path: Path) -> None:
+    """The quarantine count survives a cached replay; the issue does not repeat."""
     from spend_app.adapters import claude_local, file_cache
 
     settings = make_settings(tmp_path / "spend.db")
@@ -1279,7 +1280,8 @@ def test_low_claude_empty_session_quarantine_persists_on_cached_replay(tmp_path:
     assert first["quarantined"] >= 2
     assert "claude_partial_source_metadata" in first["issues"]
 
-    # In-memory cache hit preserves quarantine count and issue
+    # In-memory cache hit keeps the standing count without a new issue: the
+    # file never changed, so this pass met no new problem.
     second = claude_local.ingest(
         database_path=settings.database_path,
         pricing=pricing,
@@ -1287,7 +1289,8 @@ def test_low_claude_empty_session_quarantine_persists_on_cached_replay(tmp_path:
     )
     assert second["filesSkippedUnchanged"] == 1
     assert second["quarantined"] >= 2
-    assert "claude_partial_source_metadata" in second["issues"]
+    assert "claude_partial_source_metadata" not in second["issues"]
+    assert second["status"] == "success"
 
     # Cold process restart (SQLite file_cache warm) also preserves quarantine count
     claude_local._FILE_SIGNATURES.clear()
@@ -1302,7 +1305,8 @@ def test_low_claude_empty_session_quarantine_persists_on_cached_replay(tmp_path:
     )
     assert third["filesSkippedUnchanged"] == 1
     assert third["quarantined"] >= 2
-    assert "claude_partial_source_metadata" in third["issues"]
+    assert "claude_partial_source_metadata" not in third["issues"]
+    assert third["status"] == "success"
 
 
 def test_low_traycer_inspect_source_corrupt_db_raises_location_error(tmp_path: Path) -> None:

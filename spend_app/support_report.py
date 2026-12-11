@@ -27,6 +27,21 @@ def redact(text: str, home: Path | None = None) -> str:
     return _redact(text, home=home or Path.home())
 
 
+def _failed_run(source, status, started, finished, error) -> str:
+    """One failed run: when it was last attempted, and since when if that failure kept repeating.
+
+    A failure that repeats with nothing new in between keeps one row, whose start is when the
+    trouble began and whose finish is the last attempt.
+    """
+    since = ""
+    try:
+        began, last = datetime.fromisoformat(started), datetime.fromisoformat(finished)
+        since = f" (since {started})" if (last - began).total_seconds() > 60 else ""
+    except (TypeError, ValueError):
+        pass
+    return f"- {finished or started} {source}{since}: {redact(error or status)[:LINE_CHARS]}"
+
+
 def _age(seconds) -> str:
     if seconds is None:
         return "never"
@@ -61,7 +76,7 @@ def build_report(settings, *, now: datetime | None = None, log_dir: Path | None 
     with connect(settings.database_path) as connection:
         setup = read_setup_state(connection)
         failed = connection.execute(
-            "SELECT source, status, started_at, error FROM ingest_runs WHERE status='failed' "
+            "SELECT source, status, started_at, finished_at, error FROM ingest_runs WHERE status='failed' "
             "ORDER BY id DESC LIMIT ?", (FAILED_RUNS,)
         ).fetchall()
         meters = connection.execute(
@@ -100,7 +115,7 @@ def build_report(settings, *, now: datetime | None = None, log_dir: Path | None 
     out += ["", "## Sign-in reuse switches"]
     out += [f"- {item['label']}: {'on' if item.get('enabled') else 'off'}" for item in consent_state()]
     out += ["", f"## Recent failed runs ({len(failed)})"]
-    out += [f"- {started} {source}: {redact(error or status)[:LINE_CHARS]}" for source, status, started, error in failed]
+    out += [_failed_run(*row) for row in failed]
     if log_dir is None:
         from spend_app.service import log_dir as service_log_dir
 

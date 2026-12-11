@@ -145,7 +145,7 @@ def test_poll_cadences_match_the_documented_rate_table() -> None:
         "muse": (30, 300),
         "opencode-go": (30, 300),
         "grok": (30, 300),
-        "antigravity": (90, 300),
+        "antigravity": (300, 300),
     }
     for provider, (active, idle) in LANE_CADENCE.items():
         if provider == "codex":

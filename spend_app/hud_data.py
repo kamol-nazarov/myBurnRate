@@ -206,14 +206,90 @@ def _ingest_staleness(last_ingest: str | None, now: datetime) -> tuple[int | Non
     return age, age is not None and age > DATA_STALE_AFTER_SECONDS
 
 
+def _is_antigravity_key(key: str) -> bool:
+    text = str(key or "").lower()
+    return text == "antigravity" or text.startswith("antigravity-")
+
+
+def apply_antigravity_hud_quota(capacity: list[dict]) -> list[dict]:
+    """HUD capacity with no Antigravity windows when its quota cannot be read.
+
+    The provider cards already replace Antigravity's unavailable windows
+    with one plain note (``wealthfront.providers._antigravity_quota_note``);
+    the raw HUD capacity handed a standalone HUD the unavailable rows
+    instead, so it drew placeholder bars. An Antigravity card with no
+    measured row therefore loses its rows here and gains that same note
+    as the optional ``quotaNote`` field: a HUD that shows text shows the
+    note, one that only draws bars shows no Antigravity windows, and
+    older spokes ignore the extra field. A card with any measured row is
+    returned untouched, so the real agy windows keep the same labels,
+    percentages and resets on every surface. No other provider changes.
+    """
+    from spend_app.wealthfront.providers import (
+        ANTIGRAVITY_TRANSIENT_DETAIL,
+        _antigravity_quota_note,
+        _clean_window_label,
+    )
+
+    cleaned: list[dict] = []
+    for card in capacity or []:
+        key = str(card.get("providerKey") or "") if isinstance(card, dict) else ""
+        if not isinstance(card, dict) or not _is_antigravity_key(key):
+            cleaned.append(card)
+            continue
+        windows = []
+        for row in card.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            _label, reason = _clean_window_label(
+                str(row.get("label") or ""), str(row.get("limitKey") or "")
+            )
+            pct = row.get("pct")
+            windows.append(
+                {
+                    "remainingPct": (
+                        100.0 - float(pct)
+                        if isinstance(pct, (int, float)) and not isinstance(pct, bool)
+                        else None
+                    ),
+                    "remainingUsd": row.get("used") if row.get("unit") == "usd" else None,
+                    "unavailable": bool(row.get("unavailable"))
+                    or row.get("unit") == "unavailable",
+                    "unit": row.get("unit"),
+                    "reason": reason,
+                }
+            )
+        measured = any(
+            (w["remainingPct"] is not None or w["remainingUsd"] is not None)
+            and not w["unavailable"]
+            and w["unit"] != "unavailable"
+            for w in windows
+        )
+        if measured:
+            cleaned.append(card)
+            continue
+        carried = card.get("quotaNote")
+        cleaner = dict(card)
+        cleaner["rows"] = []
+        cleaner["quotaNote"] = (
+            _antigravity_quota_note(key, windows)
+            or (carried if isinstance(carried, str) and carried else None)
+            or ANTIGRAVITY_TRANSIENT_DETAIL
+        )
+        cleaned.append(cleaner)
+    return cleaned
+
+
 def live_snapshot(settings, *, now: datetime, machine: str = "all") -> dict:
     with connect_readonly(settings.database_path) as connection:
         machines = list_machines(connection, now=now)
         # Read once: it paces the forecasts and flags an old reading on a tool in use.
         active = active_provider_keys(connection, now)
-        capacity = aggregate._capacity_from_rows(
-            aggregate._load_quota_rows(connection, now=now), now=now, month_to_date={},
-            in_use=aggregate.providers_in_use(connection, now), active=active,
+        capacity = apply_antigravity_hud_quota(
+            aggregate._capacity_from_rows(
+                aggregate._load_quota_rows(connection, now=now), now=now, month_to_date={},
+                in_use=aggregate.providers_in_use(connection, now), active=active,
+            )
         )
         usage_pace = lane_usage_pace(connection, capacity, now=now, machine=machine)
         apply_forecasts(capacity, load_pace_samples(connection, now), now=now,
@@ -250,8 +326,10 @@ def recorded_usage(settings, pricing, *, now: datetime, machine: str = "all") ->
             mix.add_event(event)
         repos = repo_breakdown([event for event in recent if event["when"] >= today_start])
         last_import = _last_success_stamp(connection)
-        capacity = aggregate._capacity_from_rows(
-            aggregate._load_quota_rows(connection, now=now), now=now, month_to_date={}
+        capacity = apply_antigravity_hud_quota(
+            aggregate._capacity_from_rows(
+                aggregate._load_quota_rows(connection, now=now), now=now, month_to_date={}
+            )
         )
         window_tokens = window_burn(connection, capacity, now=now, today_start=today_start, machine=machine)
     last_import_age, is_stale = _ingest_staleness(last_import, now)

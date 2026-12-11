@@ -1,12 +1,14 @@
 """Desktop notifications from the running service.
 
-Four kinds, each sent once per episode:
+Five kinds, each sent once per episode:
 
 - ``threshold``: a plan window passes its alert level (90% unless set
   otherwise in the forecast preferences),
 - ``dry``: a window's forecast runs out before the window resets,
 - ``held``: a meter stuck on an old reading for over an hour,
-- ``sync``: hub sync failing for over 15 minutes.
+- ``sync``: hub sync failing for over 15 minutes,
+- ``source``: a tool is used but BURNRATE records nothing from it, or its
+  data folder disappears.
 
 A window's episode lasts until it resets; a held meter's or a failing sync's
 lasts until it recovers, so the next stretch notifies again. Quiet hours (the
@@ -51,6 +53,7 @@ KINDS = (
     ("dry", "A plan will run out before it resets"),
     ("held", "A meter stops updating for over an hour"),
     ("sync", "Hub sync keeps failing"),
+    ("source", "A tool stops being recorded"),
 )
 
 WINDOW_WORDS = {"5h": "5-hour window", "weekly": "weekly window", "monthly": "monthly window"}
@@ -205,13 +208,60 @@ def health_conditions(freshness: dict) -> list[dict]:
     return conditions
 
 
+def _clock(moment: datetime) -> str:
+    return moment.strftime("%I:%M %p").lstrip("0")
+
+
+def _when(moment: datetime, now: datetime) -> str:
+    if moment.date() == now.date():
+        return _clock(moment)
+    if (now.date() - moment.date()).days == 1:
+        return f"{_clock(moment)} yesterday"
+    return f"{moment.strftime('%b')} {moment.day} at {_clock(moment)}"
+
+
+def source_conditions(evaluations: list[dict], now: datetime, timezone_name: str = "UTC") -> list[dict]:
+    """Toast conditions from the shared usage-evidence evaluator."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo(timezone_name)
+    except Exception:  # noqa: BLE001 -- an unknown timezone falls back to UTC
+        zone = UTC
+    local_now = now.astimezone(zone)
+    conditions = []
+    for evaluation in evaluations:
+        label = evaluation.get("label") or evaluation.get("source") or "A tool"
+        if evaluation.get("state") == "stalled":
+            newest = evaluation.get("newest_input_at")
+            last = evaluation.get("last_recorded_at")
+            if newest is None or last is None:
+                continue
+            conditions.append({
+                "kinds": ["source"], "keys": [f"source|{evaluation.get('source')}|{_iso(last)}"],
+                "titles": {"source": f"{label} isn't being recorded"},
+                "body": (f"It was used at {_when(newest.astimezone(zone), local_now)}, but BURNRATE has recorded "
+                         f"nothing from it since {_when(last.astimezone(zone), local_now)}."),
+                "urgent": False})
+        elif evaluation.get("state") == "store_gone":
+            gone = evaluation.get("gone_since") or evaluation.get("last_attempt_at")
+            if gone is None:
+                continue
+            conditions.append({
+                "kinds": ["source"], "keys": [f"source|{evaluation.get('source')}|{_iso(gone)}"],
+                "titles": {"source": f"{label}'s data folder is gone"},
+                "body": f"Since {_when(gone.astimezone(zone), local_now)}, its usage is no longer being collected.",
+                "urgent": False})
+    return conditions
+
+
 # ---------- engine ----------
 
 def _prune(fired: dict, current: set[str], now: datetime) -> dict:
     kept = {}
     for key, at in fired.items():
         kind, _, rest = key.partition("|")
-        if kind in {"held", "sync"}:
+        if kind in {"held", "sync", "source"}:
             if key in current:  # the episode ends when the meter or sync recovers
                 kept[key] = at
             continue
@@ -261,8 +311,12 @@ def check(settings, *, now: datetime | None = None, send=None) -> list[dict]:
     initialize(settings.database_path)
     with connect(settings.database_path) as connection:
         preferences = forecast_state(connection)["preferences"]
+        from spend_app.usage_evidence import evaluate_all
+
+        evaluations = evaluate_all(connection, now=now, timezone_name=settings.timezone)
     conditions = plan_conditions(_cards(settings, now), preferences, now)
     conditions += health_conditions(report(settings, now, include_history=False))
+    conditions += source_conditions(evaluations, now, settings.timezone)
     quiet = in_quiet_hours(now, settings.timezone, preferences["quietStart"], preferences["quietEnd"])
     with connect(settings.database_path) as connection:
         state = load_state(connection)
