@@ -29,6 +29,23 @@ DB_QUERY_DEADLINE_MS = 750
 _LOCK = threading.Lock()
 _CACHE: dict[tuple, tuple[float, dict]] = {}
 
+# Only this computer's own collection counts as recording evidence. The hub stores
+# another computer's rows as ``m:<machine-id>:<raw_id>`` (sync.prefix_machine_id), and
+# they keep the other computer's source name, so a synced row can otherwise pass for a
+# local one and hide a local stall. The evidence indexes in
+# ``db.ensure_local_usage_history_indexes`` are partial on this exact predicate, so
+# repeating it here both counts local rows only and lets the planner seek them instead
+# of scanning the whole table once per source on every attention pass.
+LOCAL_EVIDENCE_SQL = "raw_id NOT LIKE 'm:%'"
+
+# Newest local row per source across both event tables, for one source name.
+_LAST_RECORDED_SQL = (
+    "SELECT MAX(t) FROM (SELECT MAX(ingested_at) AS t FROM usage_events "
+    f"WHERE source=? AND {LOCAL_EVIDENCE_SQL} "
+    "UNION ALL SELECT MAX(ingested_at) AS t FROM unpriced_usage_events "
+    f"WHERE source=? AND {LOCAL_EVIDENCE_SQL})"
+)
+
 # Read-only newest-row probes for SQLite-backed sources:
 # source -> (table, time column). Values are epoch milliseconds unless the
 # column holds ISO text, which the parser also accepts.
@@ -332,6 +349,18 @@ def _first(row, index=0):
         return None
 
 
+def _active_day_query(table: str) -> str:
+    """Recorded usage buckets for one local source, newest 14 days.
+
+    Local rows only, and the predicate matches the partial index exactly so the
+    window is an index range instead of a table scan.
+    """
+    return (
+        f"SELECT DISTINCT substr(ingested_at, 1, 13) FROM {table} "
+        f"WHERE source=? AND ingested_at>=? AND {LOCAL_EVIDENCE_SQL}"
+    )
+
+
 def _active_days(connection, source: str, now: datetime, tz_name: str) -> int:
     """Distinct service-timezone dates with recorded usage in the last 14 days."""
     try:
@@ -341,10 +370,7 @@ def _active_days(connection, source: str, now: datetime, tz_name: str) -> int:
     since = (now - ACTIVE_WINDOW - timedelta(days=1)).isoformat()
     days = set()
     for table in ("usage_events", "unpriced_usage_events"):
-        rows = connection.execute(
-            f"SELECT DISTINCT substr(ingested_at, 1, 13) FROM {table} WHERE source=? AND ingested_at>=?",
-            (source, since),
-        )
+        rows = connection.execute(_active_day_query(table), (source, since))
         for row in rows:
             bucket = _first(row)
             moment = _stamp(f"{bucket}:00:00+00:00") if bucket else None
@@ -413,11 +439,7 @@ def evaluate_source(
             last_attempt_at=attempt,
             latest_events_written=events_written,
         )
-        row = connection.execute(
-            "SELECT MAX(t) FROM (SELECT MAX(ingested_at) AS t FROM usage_events WHERE source=? "
-            "UNION ALL SELECT MAX(ingested_at) AS t FROM unpriced_usage_events WHERE source=?)",
-            (source, source),
-        ).fetchone()
+        row = connection.execute(_LAST_RECORDED_SQL, (source, source)).fetchone()
         last_recorded = _stamp(_first(row))
         result["last_recorded_at"] = last_recorded
         if last_recorded is None:
