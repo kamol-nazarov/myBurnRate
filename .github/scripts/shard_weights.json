@@ -203,6 +203,8 @@
   "tests_spend/test_ui_bundle_freshness.py": 1.15,
   "tests_spend/test_unpriced_promotion_equivalence.py": 17.94,
   "tests_spend/test_unpriced_session_index.py": 1.14,
+  "tests_spend/test_usage_codec.py": 5.0,
+  "tests_spend/test_usage_keys_compact.py": 5.0,
   "tests_spend/test_v4_surface.py": 1.1,
   "tests_spend/test_verified_sync_boundaries.py": 6.67,
   "tests_spend/test_watchdog.py": 3.83,
