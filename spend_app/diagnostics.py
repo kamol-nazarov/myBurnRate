@@ -113,9 +113,32 @@ def safe_reason(raw, source=""):
     return "The latest source attempt reported a problem; other sources continue independently."
 
 
-def collection_stale_after(source):
-    """Existing ingest-health freshness threshold, shared by read-only reports."""
-    return 3600 if source in SETTINGS else 180
+def collection_stale_after(source, interval=None):
+    """Existing ingest-health freshness threshold, shared by read-only reports.
+
+    ``interval`` is how often the local pass currently runs this source (``spend_app.cadence``).
+    A source it reads every five minutes is judged against that, not against the 15-second pass.
+    """
+    base = 3600 if source in SETTINGS else 180
+    return max(base, 2 * interval + 15) if interval else base
+
+
+def is_stale(source, age_seconds, connection) -> bool:
+    """Whether going ``age_seconds`` without a successful run leaves ``source`` stale.
+
+    A source's interval is read only inside the band where it can change the answer, between the
+    ordinary threshold and the longest one any cadence gives, so a healthy report adds no query.
+    """
+    from spend_app import cadence
+
+    if age_seconds is None:
+        return True
+    if age_seconds <= collection_stale_after(source):
+        return False
+    if age_seconds > collection_stale_after(source, cadence.IDLE_INTERVAL_SECONDS):
+        return True
+    interval = cadence.intervals(connection).get(source)
+    return age_seconds > collection_stale_after(source, interval)
 
 
 def _public_model_name(model):
@@ -185,7 +208,7 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
             state = "detected_without_history"
         elif not latest:
             state = "not_checked"
-        elif age is None or age > collection_stale_after(source):
+        elif is_stale(source, age, connection):
             state = "stale"
         else:
             state = "healthy"
