@@ -180,7 +180,7 @@ def seed(database_path: Path, *, now: datetime | None = None, days: int = 30) ->
         ):
             upsert_quota(
                 connection, provider_key="antigravity", limit_key=limit_key,
-                label=f"{label} — Antigravity doesn't share its quota with other apps right now. Usage is still recorded.",
+                label=f"{label} — Update the Antigravity CLI (agy) to see quota here.",
                 unit="unavailable", source="demo", polled_at=polled, is_payg=False,
             )
         for row in qoder_rows:
