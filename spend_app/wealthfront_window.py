@@ -820,6 +820,24 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
                 if self._refreshes_running == 0:
                     self._refresh_idle.set()
 
+    def service_start_state(self) -> dict:
+        """What the window may say while the tracker is starting (polled by the UI).
+
+        ``updating`` is true only when the desktop has positively identified its own
+        service as starting *and* the stored schema is older than this build's, so the
+        window never calls an ordinary slow load an update.
+        """
+        state_fn = getattr(self._client, "start_state", None)
+        if not callable(state_fn):
+            return {"waiting": False, "updating": False}
+        state = state_fn()
+        if not isinstance(state, dict):
+            return {"waiting": False, "updating": False}
+        return {
+            "waiting": bool(state.get("waiting")),
+            "updating": bool(state.get("updating")),
+        }
+
     def _wait_for_refresh(self, timeout: float) -> bool:
         """Block until no refresh is running (True), or ``timeout`` passes (False)."""
         return self._refresh_idle.wait(timeout)
