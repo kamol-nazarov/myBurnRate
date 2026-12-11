@@ -1102,10 +1102,8 @@ def test_wealthfront_today_is_measured_zero_with_week_fallback_and_quota_note():
     assert row["fallbackPeriod"] == "Last 7 days"
     assert [m["tokens"] for m in row["fallbackModels"]] == [1200]
     assert row["windows"] == []
-    assert row["quotaNote"] == (
-        "Antigravity doesn't share its quota with other apps right now. "
-        "Usage is still recorded."
-    )
+    # Legacy stored failure labels collapse to the plain transient note.
+    assert row["quotaNote"] == "Antigravity quota is temporarily unavailable."
     assert "RuntimeError" not in row["quotaNote"]
     assert row["urgency"]["level"] == "idle"
 

@@ -44,7 +44,9 @@ def test_every_provider_gets_a_unique_display_rank_and_the_list_order_is_unchang
     by_rank = sorted(items, key=lambda p: p["displayRank"])
     levels = [LEVEL_RANK[p["urgency"]["level"]] for p in by_rank]
     assert levels == sorted(levels)
-    assert [p["key"] for p in by_rank][:5] == ["claude-code", "codex", "opencode-go", "claude-code-work", "grok"]
+    # antigravity now reads real demo windows (ok), ranking ahead of the
+    # other ok/balance cards on its weekly reset.
+    assert [p["key"] for p in by_rank][:5] == ["claude-code", "codex", "opencode-go", "antigravity", "claude-code-work"]
 
 
 def test_the_reviewers_out_ok_soon_case_orders_out_soon_ok():
