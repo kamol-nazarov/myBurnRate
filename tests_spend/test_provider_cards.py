@@ -348,6 +348,47 @@ def test_not_used_today_qoder_credits_and_antigravity_quota_note_render(tmp_path
         assert "No reading available" not in row["text"]
 
 
+MISSING_TODAY_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-item').length >= 1);
+const c = document.querySelector('#providerList .provider-item');
+report({
+  burnCells: [...c.querySelectorAll('.burn-stat-val')].map(e => e.textContent),
+  burnNote: c.querySelector('.burn-note')?.textContent || null,
+  rows: [...c.querySelectorAll('.model-row')].map(e => e.textContent.replace(/\\s+/g, ' ').trim()),
+  text: c.textContent.replace(/\\s+/g, ' '),
+});
+"""
+
+
+@needs_chrome
+@browser
+def test_missing_today_reading_says_no_reading_not_not_used(tmp_path):
+    """Today's report was never fetched (dayTokens None): the drawer must
+    say there is no reading, never claim a measured "not used" zero."""
+    base = d2_report()
+    minimax = _provider("minimax", "MiniMax Agent", "API", [], level="ok", text="")
+    minimax["remaining"] = {"kind": "usage_only", "headline": "Tracked", "sub": "usage only",
+                            "barPct": 0.0, "tone": "muted", "resetsAt": None,
+                            "summary": "2 models recorded"}
+    minimax["burn"] = {"dayTokens": None, "sessionTokens": None, "hasSession": False,
+                       "weekTokens": 15576091, "weekBasis": "rolling"}
+    minimax["tokens"] = 15576091
+    minimax["valueUsd"] = 1.88
+    minimax["models"] = [
+        {"key": "minimax:minimax-m4", "name": "MiniMax M4",
+         "tokens": 14438251, "valueUsd": 1.86}
+    ]
+    base["providers"] = [minimax]
+    _rank(base, ["minimax"])
+    html = build_page(pref="light", report=base, probe=MISSING_TODAY_PROBE,
+                      extra_css=FAST, init={"period": "week"})
+    r = probe(html, 440, tmp_path, height=640)
+    assert r["burnCells"] == ["—", "15.6M"]
+    assert r["burnNote"] == "— No reading available for this period"
+    assert "Not used" not in r["text"]
+    assert any("MiniMax M4" in row for row in r["rows"])
+
+
 IDLE_USAGE_PROBE = """
 await until(() => document.querySelectorAll('#providerList .provider-item').length >= 3);
 const cards = [...document.querySelectorAll('#providerList .provider-item')];
