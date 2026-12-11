@@ -104,6 +104,7 @@
   "tests_spend/test_hud_window_tokens.py": 3.83,
   "tests_spend/test_incremental_sweeps_compat.py": 2.0,
   "tests_spend/test_incremental_sweeps_equivalence.py": 24.0,
+  "tests_spend/test_ingest_standing.py": 0.8,
   "tests_spend/test_io_ram_efficiency.py": 2.23,
   "tests_spend/test_limits.py": 0.44,
   "tests_spend/test_local_and_hub_boundaries.py": 49.1,

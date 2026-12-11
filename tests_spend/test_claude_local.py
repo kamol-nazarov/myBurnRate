@@ -506,7 +506,8 @@ def test_unchanged_file_with_quarantined_records_is_not_reparsed(tmp_path: Path,
     # Regression: a transcript with a permanently unusable record (here, an
     # invalid JSON line) was never cached, so every pass re-read and
     # re-reconciled it. Large idle transcripts like that made the Claude pass
-    # take ~20 seconds. The cached pass must still report the file as partial.
+    # take ~20 seconds. The cached pass keeps the standing count for
+    # diagnostics, but only a pass that meets a new problem is partial.
     from spend_app.adapters import claude_local
 
     fixture = tmp_path / "claude.jsonl"
@@ -524,7 +525,77 @@ def test_unchanged_file_with_quarantined_records_is_not_reparsed(tmp_path: Path,
     assert calls == []
     assert second["filesSkippedUnchanged"] == 1
     assert "claude_partial_source_metadata" in first["issues"]
-    assert "claude_partial_source_metadata" in second["issues"]
+    assert "claude_partial_source_metadata" not in second["issues"]
     assert second["quarantined"] == first["quarantined"] >= 1
-    assert second["status"] == first["status"] == "partial"
+    assert first["status"] == "partial"
+    assert second["status"] == "success"
+    with connect(database) as connection:
+        standing = connection.execute(
+            "SELECT value FROM app_meta WHERE key='ingest.standing.v1:claude_local'"
+        ).fetchone()
+    assert standing is not None
+    items = json.loads(standing[0])
+    assert [(i["kind"], i["count"], i["files"]) for i in items] == [
+        ("quarantined_lines", first["quarantined"], 1)
+    ]
+    assert items[0]["firstSeenAt"].endswith("Z")
+    reset_file_cache()
+
+
+def test_appended_unreadable_line_is_partial_once_then_success(tmp_path: Path) -> None:
+    fixture = tmp_path / "claude.jsonl"
+    database = tmp_path / "spend.db"
+    pricing = PricingEngine.load(ROOT / "pricing")
+    write_fixture(fixture)
+    reset_file_cache()
+    clean = ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    assert clean["issues"] == [] and clean["status"] == "success"
+
+    with fixture.open("a", encoding="utf-8") as stream:
+        stream.write("{not json\n")
+    appended = ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    assert "claude_partial_source_metadata" in appended["issues"]
+    assert appended["status"] == "partial"
+
+    # The unreadable line is now a standing fact: no later pass is partial for it.
+    later = ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    assert later["filesSkippedUnchanged"] == 1
+    assert "claude_partial_source_metadata" not in later["issues"]
+    assert later["status"] == "success"
+    assert later["quarantined"] == 1
+    reset_file_cache()
+
+
+def test_diagnostics_shows_standing_quarantine_with_first_seen(tmp_path: Path) -> None:
+    from spend_app.diagnostics import source_reports
+
+    fixture = tmp_path / "claude.jsonl"
+    database = tmp_path / "spend.db"
+    pricing = PricingEngine.load(ROOT / "pricing")
+    write_fixture(fixture)
+    with fixture.open("a", encoding="utf-8") as stream:
+        stream.write("{not json\n")
+    reset_file_cache()
+    ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    ingest(database_path=database, pricing=pricing, session_glob=str(fixture))
+    with connect(database) as connection:
+        report = next(
+            row
+            for row in source_reports(connection, datetime.now(UTC))
+            if row["source"] == "claude_local"
+        )
+        recorded = connection.execute(
+            "SELECT value FROM app_meta WHERE key='ingest.standing.v1:claude_local'"
+        ).fetchone()[0]
+    assert report["state"] == "healthy"
+    first_seen = json.loads(recorded)[0]["firstSeenAt"]
+    assert report["standing"] == [
+        {
+            "kind": "quarantined_lines",
+            "count": 1,
+            "files": 1,
+            "firstSeenAt": first_seen,
+            "summary": f"1 line in 1 file could not be read since {first_seen[:10]}.",
+        }
+    ]
     reset_file_cache()
