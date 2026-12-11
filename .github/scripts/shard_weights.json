@@ -102,6 +102,7 @@
   "tests_spend/test_hotkey_and_diagnostics_bundle.py": 13.22,
   "tests_spend/test_hub_account_remediation.py": 2.82,
   "tests_spend/test_hub_update.py": 11.6,
+  "tests_spend/test_hud_antigravity_windows.py": 1.02,
   "tests_spend/test_hud_loading.py": 7.48,
   "tests_spend/test_hud_only.py": 8.85,
   "tests_spend/test_hud_window_tokens.py": 3.83,
