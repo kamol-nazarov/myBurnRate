@@ -420,7 +420,7 @@ function getNormalizedProviders(data) {
 
 function paintHeroText(data, animate = true) {
   const heroSection = document.getElementById("heroSection");
-  heroSection.classList.remove("is-loading");
+  heroSection.classList.remove("is-loading", "is-first-start");
   heroSection.removeAttribute("aria-busy");
   const total = data.total || {};
   const unavailable = data.scope === "unavailable";

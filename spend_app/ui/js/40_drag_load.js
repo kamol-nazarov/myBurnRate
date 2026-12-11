@@ -355,6 +355,19 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     }
   }
   usageInFlight++;
+  // A first start after an update upgrades the data before the tracker answers.
+  // Say so instead of leaving a silent skeleton on screen.
+  let firstStartTimer = 0;
+  if (!state.report && !opts.background) {
+    firstStartTimer = window.setTimeout(() => {
+      if (state.report) return;
+      const hero = document.getElementById("heroSection");
+      const meta = document.getElementById("heroMeta");
+      if (!hero || !meta) return;
+      hero.classList.add("is-first-start");
+      meta.textContent = "Updating your data — this happens once after an update.";
+    }, 4000);
+  }
   try {
     if (apiAvailable()) {
       const res = await window.pywebview.api.fetch_usage(targetPeriod, targetMachine, restart);
@@ -388,6 +401,7 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     showToast("Refresh failed");
     showFirstLoadFailure("");
   } finally {
+    if (firstStartTimer) window.clearTimeout(firstStartTimer);
     usageInFlight = Math.max(0, usageInFlight - 1);
     if (request === usageRequest) {
       btn.classList.remove("spinning");
