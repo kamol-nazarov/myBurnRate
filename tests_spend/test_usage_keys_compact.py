@@ -303,3 +303,126 @@ def test_concurrent_vacuum_with_reader_and_writer(tmp_path: Path, monkeypatch):
         assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
         conn.close()
     assert total == writer_count[0]
+
+
+def _eligible_db(tmp_path: Path, monkeypatch) -> Path:
+    path = _make_db(tmp_path)
+    _seed(path, 4)
+    _finish_compaction(path)
+    monkeypatch.setattr(db, "_RECLAIM_ONE_SHOT_MIN_TABLE_BYTES", 0)
+    return path
+
+
+def test_reclaim_resumes_only_its_own_pause(tmp_path: Path, monkeypatch):
+    from apscheduler.schedulers.base import STATE_RUNNING
+
+    from spend_app.scheduler import CollectionScheduler, _run_usage_keys_reclaim
+
+    path = _eligible_db(tmp_path, monkeypatch)
+    sched = CollectionScheduler(database_path=path)
+    sched.start()
+    try:
+        assert _run_usage_keys_reclaim(sched, path) is True
+        assert sched.state == STATE_RUNNING  # our pause was resumed
+        with db.connect(path) as connection:
+            assert (
+                connection.execute(
+                    "SELECT 1 FROM app_meta WHERE key=?",
+                    (db.USAGE_KEYS_COMPACT_RECLAIMED_KEY,),
+                ).fetchone()
+                is not None
+            )
+    finally:
+        sched.shutdown(wait=True)
+
+
+def test_reclaim_preserves_preexisting_pause(
+    tmp_path: Path, monkeypatch, caplog: pytest.LogCaptureFixture
+):
+    from apscheduler.schedulers.base import STATE_PAUSED
+
+    from spend_app.scheduler import CollectionScheduler, _run_usage_keys_reclaim
+
+    path = _eligible_db(tmp_path, monkeypatch)
+    calls: list = []
+    monkeypatch.setattr(db, "maybe_reclaim_space", lambda p: calls.append(p))
+    sched = CollectionScheduler(database_path=path)
+    sched.start()
+    try:
+        sched.pause()  # paused by someone else (e.g. WS5 stop-all-jobs)
+        with caplog.at_level(logging.INFO, logger="spend_app.scheduler"):
+            assert _run_usage_keys_reclaim(sched, path) is False
+        assert sched.state == STATE_PAUSED  # never un-paused by the reclaim
+        assert calls == []  # no VACUUM ran
+        deferred = [
+            r
+            for r in caplog.records
+            if "usage_keys reclaim deferred (already_paused)" in r.getMessage()
+        ]
+        assert len(deferred) == 1
+        with db.connect(path) as connection:
+            # Refusal is not charged against the 1 h attempt throttle.
+            assert (
+                connection.execute(
+                    "SELECT 1 FROM app_meta WHERE key=?",
+                    (db.USAGE_KEYS_COMPACT_ATTEMPT_KEY,),
+                ).fetchone()
+                is None
+            )
+    finally:
+        sched.resume()
+        sched.shutdown(wait=True)
+
+
+def test_reclaim_shutdown_during_drain_leaves_scheduler_paused(
+    tmp_path: Path, monkeypatch
+):
+    from apscheduler.schedulers.base import STATE_PAUSED
+
+    from spend_app.scheduler import CollectionScheduler, _run_usage_keys_reclaim
+
+    path = _eligible_db(tmp_path, monkeypatch)
+    calls: list = []
+    monkeypatch.setattr(db, "maybe_reclaim_space", lambda p: calls.append(p))
+    sched = CollectionScheduler(database_path=path)
+    sched.start()
+    release = threading.Event()
+    entered = [threading.Event(), threading.Event()]
+
+    def blocker(index: int) -> None:
+        entered[index].set()
+        release.wait(timeout=10)
+
+    outcome: dict = {}
+    thread = None
+    try:
+        sched.add_job(blocker, args=[0], id="reclaim-blocker-1")
+        sched.add_job(blocker, args=[1], id="reclaim-blocker-2")
+        assert entered[0].wait(timeout=5) and entered[1].wait(timeout=5)
+
+        def run_helper() -> None:
+            outcome["ran"] = _run_usage_keys_reclaim(sched, path)
+
+        thread = threading.Thread(target=run_helper, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while sched.state != STATE_PAUSED and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert sched.state == STATE_PAUSED  # helper paused it and is draining
+        sched.collection_stopping.set()  # shutdown begins during the drain wait
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert outcome.get("ran") is False
+        assert calls == []  # no VACUUM ran
+        assert sched.state == STATE_PAUSED  # no resume once shutdown owns the pause
+        with db.connect(path) as connection:
+            assert (
+                connection.execute(
+                    "SELECT 1 FROM app_meta WHERE key=?",
+                    (db.USAGE_KEYS_COMPACT_ATTEMPT_KEY,),
+                ).fetchone()
+                is None
+            )
+    finally:
+        release.set()
+        sched.shutdown(wait=True)

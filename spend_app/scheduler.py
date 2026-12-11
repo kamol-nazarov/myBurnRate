@@ -12,6 +12,7 @@ from pathlib import Path
 
 from apscheduler.executors.base import BaseExecutor, run_job
 from apscheduler.schedulers import SchedulerNotRunningError
+from apscheduler.schedulers.base import STATE_RUNNING
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from spend_app.aggregate import aggregate_summary_cached, data_clock, recently_requested_summaries
@@ -288,6 +289,7 @@ class CollectionScheduler(BackgroundScheduler):
         self._shutdown_started = False
         self._shutdown_done = threading.Event()
         self.collection_stopping = threading.Event()
+        self._reclaim_we_paused = False
         executor = _BoundedDaemonExecutor(
             max_workers=10,
             on_enter=self._job_started,
@@ -310,30 +312,54 @@ class CollectionScheduler(BackgroundScheduler):
             if self._active_jobs == 0:
                 self._idle_event.set()
 
-    def pause_for_reclaim(self, timeout: float = 15.0) -> bool:
+    def pause_for_reclaim(self, timeout: float = 15.0) -> str:
         """Pause every job and wait for running ones other than the caller to finish.
 
         Used around the one-shot VACUUM space reclaim from inside the
         local-ingest job: APScheduler stops submitting new job runs while
         paused, and the executor's active count then drains to just the
-        maintenance job itself. Returns False (still paused; caller must
-        resume) if other jobs do not finish within ``timeout``.
+        maintenance job itself. Returns ``"drained"`` when the reclaim may
+        proceed, else ``"already_paused"`` (someone else paused or stopped
+        this scheduler first), ``"stopping"`` (shutdown owns the pause),
+        or ``"drain_timeout"``. Only a scheduler observed running is paused
+        here, and only that pause is ever resumed (see
+        ``resume_after_reclaim``): a reclaim never un-pauses a scheduler it
+        did not pause.
         """
+        if self.collection_stopping.is_set():
+            return "stopping"
+        if self.state != STATE_RUNNING:
+            return "already_paused"
         try:
             self.pause()
         except SchedulerNotRunningError:
-            return False
+            return "already_paused"
+        self._reclaim_we_paused = True
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
+            if self.collection_stopping.is_set():
+                # Shutdown is taking over and owns the pause from here.
+                self._reclaim_we_paused = False
+                return "stopping"
             with self._jobs_lock:
                 active = self._active_jobs
             if active <= 1:
-                return True
+                return "drained"
             if time.monotonic() >= deadline:
-                return False
+                return "drain_timeout"
             time.sleep(0.05)
 
     def resume_after_reclaim(self) -> None:
+        """Resume only if this scheduler paused itself for the reclaim.
+
+        A pause owned by anyone else (an already-paused scheduler, or
+        shutdown in progress) is left exactly as found.
+        """
+        if not self._reclaim_we_paused:
+            return
+        self._reclaim_we_paused = False
+        if self.collection_stopping.is_set():
+            return
         try:
             self.resume()
         except SchedulerNotRunningError:
@@ -482,6 +508,30 @@ class PruneClock:
         return ran
 
 
+def _run_usage_keys_reclaim(scheduler, database_path) -> bool:
+    """Run the usage_keys space reclaim under a scheduler pause, when due.
+
+    Pauses ALL scheduler jobs (not just collection) and drains running ones
+    first. A scheduler already paused by someone else, or shutting down,
+    is left exactly as found and the reclaim is refused (one INFO line;
+    the reclaim attempt throttle in db is not charged). Returns True only
+    when the reclaim actually ran.
+    """
+    from spend_app.db import maybe_reclaim_space, usage_keys_reclaim_due
+
+    if not usage_keys_reclaim_due(database_path):
+        return False
+    outcome = scheduler.pause_for_reclaim()
+    try:
+        if outcome != "drained":
+            logger.info("usage_keys reclaim deferred (%s)", outcome)
+            return False
+        maybe_reclaim_space(database_path)
+        return True
+    finally:
+        scheduler.resume_after_reclaim()
+
+
 def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_active=None) -> BackgroundScheduler:
     # ``history_active`` is accepted for compatibility; collection no longer
     # waits on viewers (see HistoryDemand).
@@ -598,21 +648,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
             except Exception:
                 logger.warning("Periodic usage_keys compaction failed", exc_info=True)
             try:
-                from spend_app.db import maybe_reclaim_space, usage_keys_reclaim_due
-
-                if usage_keys_reclaim_due(settings.database_path):
-                    # Pauses ALL scheduler jobs (not just collection) and
-                    # drains running ones before the reclaim's VACUUM.
-                    drained = scheduler.pause_for_reclaim()
-                    try:
-                        if drained:
-                            maybe_reclaim_space(settings.database_path)
-                        else:
-                            logger.info(
-                                "usage_keys reclaim deferred: scheduler jobs did not drain"
-                            )
-                    finally:
-                        scheduler.resume_after_reclaim()
+                _run_usage_keys_reclaim(scheduler, settings.database_path)
             except Exception:
                 logger.warning("Periodic usage_keys space reclaim failed", exc_info=True)
                 try:
