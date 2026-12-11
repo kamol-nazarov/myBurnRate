@@ -1634,6 +1634,77 @@ def demo_report(period="today", machine="all") -> dict:
         }
         row["models"] = [{**row, "key": key + ":sample", "name": "Example model"}]
         rows.append(row)
+    if period != "today":
+        # Not used today, but used in the last 7 days: the Today view shows
+        # a measured zero today plus these rows as the 7-day fallback.
+        # Qoder records credits only (tokens stay 0; value is the pack list
+        # value of its credits at $20 / 1,500 credits).
+        for extra in (
+            {
+                "key": "antigravity",
+                "name": "Antigravity",
+                "tokens": 92_400_000,
+                "valueUsd": 118.40,
+                "complete": True,
+                "events": 240,
+                "unpricedEvents": 0,
+                "organization": False,
+                "input": 72_000_000,
+                "cached": 12_000_000,
+                "writes": 0,
+                "output": 8_400_000,
+                "unclassified": 0,
+                "reasoning": None,
+                "reasoningComplete": False,
+                "models": [
+                    {"key": "antigravity:gemini-3.8-flash-high", "name": "Gemini 3.8 Flash High", "tokens": 61_200_000, "valueUsd": 79.10, "input": 48_000_000, "cached": 8_000_000, "writes": 0, "output": 5_200_000, "events": 160, "unpricedEvents": 0, "complete": True, "reasoning": None},
+                    {"key": "antigravity:claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "tokens": 31_200_000, "valueUsd": 39.30, "input": 24_000_000, "cached": 4_000_000, "writes": 0, "output": 3_200_000, "events": 80, "unpricedEvents": 0, "complete": True, "reasoning": None},
+                ],
+            },
+            {
+                "key": "openrouter",
+                "name": "OpenRouter",
+                "tokens": 18_600_000,
+                "valueUsd": 3.35,
+                "complete": True,
+                "events": 42,
+                "unpricedEvents": 0,
+                "organization": False,
+                "input": 14_000_000,
+                "cached": 2_600_000,
+                "writes": 0,
+                "output": 2_000_000,
+                "unclassified": 0,
+                "reasoning": None,
+                "reasoningComplete": False,
+                "models": [
+                    {"key": "openrouter:qwen/qwen4-35b-a3b", "name": "OpenRouter Qwen4 35B A3B", "tokens": 18_600_000, "valueUsd": 3.35, "input": 14_000_000, "cached": 2_600_000, "writes": 0, "output": 2_000_000, "events": 42, "unpricedEvents": 0, "complete": True, "reasoning": None},
+                ],
+            },
+            {
+                "key": "qoder",
+                "name": "Qoder",
+                "tokens": 0,
+                "valueUsd": 18.8267,
+                "complete": True,
+                "events": 96,
+                "unpricedEvents": 0,
+                "organization": False,
+                "input": 0,
+                "cached": 0,
+                "writes": 0,
+                "output": 0,
+                "unclassified": 0,
+                "reasoning": None,
+                "reasoningComplete": False,
+                "models": [
+                    {"key": "qoder:qwen4-max", "name": "Qoder Qwen4 Max", "tokens": 0, "valueUsd": 9.80, "input": 0, "cached": 0, "writes": 0, "output": 0, "events": 48, "unpricedEvents": 0, "complete": True, "reasoning": None},
+                    {"key": "qoder:minimax-m4", "name": "Qoder MiniMax M4", "tokens": 0, "valueUsd": 7.11, "input": 0, "cached": 0, "writes": 0, "output": 0, "events": 36, "unpricedEvents": 0, "complete": True, "reasoning": None},
+                    {"key": "qoder:mimo-v2.6-pro", "name": "Qoder MiMo V2.6 Pro", "tokens": 0, "valueUsd": 1.9167, "input": 0, "cached": 0, "writes": 0, "output": 0, "events": 12, "unpricedEvents": 0, "complete": True, "reasoning": None},
+                ],
+            },
+        ):
+            rows.append(extra)
     # Sample spans and a $200/month plan set give a plausible same-span ratio.
     span_hours = {"today": 10.0, "week": 168.0, "month": 312.0, "all": 1440.0}[period]
     accrued = round(200 / 30 * span_hours / 24, 2)
@@ -1949,6 +2020,38 @@ def demo_hud() -> dict:
                         "unit": "pct",
                         "resetsAt": in_4d,
                     }
+                ],
+            },
+            {
+                "providerKey": "antigravity",
+                "title": "Antigravity",
+                "plan": "Google AI",
+                "inUse": False,
+                "rows": [
+                    {
+                        "limitKey": "gemini-5h",
+                        "label": "Antigravity Gemini models · Five-hour remaining — Antigravity doesn't share its quota with other apps right now. Usage is still recorded.",
+                        "unit": "unavailable",
+                        "unavailable": True,
+                    },
+                    {
+                        "limitKey": "gemini-weekly",
+                        "label": "Antigravity Gemini models · Weekly remaining — Antigravity doesn't share its quota with other apps right now. Usage is still recorded.",
+                        "unit": "unavailable",
+                        "unavailable": True,
+                    },
+                    {
+                        "limitKey": "3p-5h",
+                        "label": "Antigravity Claude/GPT models · Five-hour remaining — Antigravity doesn't share its quota with other apps right now. Usage is still recorded.",
+                        "unit": "unavailable",
+                        "unavailable": True,
+                    },
+                    {
+                        "limitKey": "3p-weekly",
+                        "label": "Antigravity Claude/GPT models · Weekly remaining — Antigravity doesn't share its quota with other apps right now. Usage is still recorded.",
+                        "unit": "unavailable",
+                        "unavailable": True,
+                    },
                 ],
             },
         ],

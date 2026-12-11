@@ -253,6 +253,142 @@ def test_limits_without_readings_render_muted_bars_dash_headline_and_reason(tmp_
     assert r[2]["bars"][1]["title"] == "Weekly: Quota endpoint timed out"
 
 
+CARD_STATES_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-item').length >= 3);
+const cards = [...document.querySelectorAll('#providerList .provider-item')];
+report(cards.map(c => ({
+  key: c.dataset.key,
+  bars: c.querySelectorAll('.pc-bar').length,
+  note: c.querySelector('.pc-note')?.textContent || null,
+  burnCells: [...c.querySelectorAll('.burn-stat-val')].map(e => e.textContent),
+  burnNote: c.querySelector('.burn-note')?.textContent || null,
+  labels: [...c.querySelectorAll('.burn-section-label')].map(e => e.textContent),
+  rows: [...c.querySelectorAll('.model-row')].map(e => e.textContent.replace(/\\s+/g, ' ').trim()),
+  hover: c.querySelector('.provider-row')?.getAttribute('title'),
+  text: c.textContent.replace(/\\s+/g, ' '),
+})));
+"""
+
+
+@needs_chrome
+@browser
+def test_not_used_today_qoder_credits_and_antigravity_quota_note_render(tmp_path):
+    base = d2_report()
+    router = copy.deepcopy(base["providers"][4])
+    router["burn"] = {"dayTokens": 0, "sessionTokens": None, "hasSession": False,
+                      "weekTokens": 306156474, "weekBasis": "rolling"}
+    router["tokens"] = 0
+    router["valueUsd"] = None
+    router["models"] = []
+    router["fallbackModels"] = [
+        {"key": "openrouter:xiaomi/mimo-v2.6-pro", "name": "OpenRouter MiMo V2.6 Pro",
+         "tokens": 103364193, "valueUsd": 1.1196}
+    ]
+    router["fallbackPeriod"] = "Last 7 days"
+
+    qoder = _provider("qoder", "Qoder", "API", [], level="ok", text="")
+    qoder["remaining"] = {"kind": "usage_only", "headline": "Tracked", "sub": "usage only",
+                          "barPct": 0.0, "tone": "muted", "resetsAt": None,
+                          "summary": "3 models recorded"}
+    qoder["burn"] = {"dayTokens": 0, "sessionTokens": None, "hasSession": False,
+                     "weekTokens": 0, "weekBasis": "rolling", "creditMetered": True,
+                     "dayCredits": 0.0, "weekCredits": 1412.2753}
+    qoder["tokens"] = 0
+    qoder["valueUsd"] = None
+    qoder["models"] = []
+    qoder["fallbackModels"] = [
+        {"key": "qoder:qwen4-max", "name": "Qoder Qwen4 Max", "tokens": 0,
+         "valueUsd": 9.1326, "credits": 684.9414},
+        {"key": "qoder:minimax-m4", "name": "Qoder MiniMax M4", "tokens": 0,
+         "valueUsd": 7.8154, "credits": 586.1582},
+    ]
+    qoder["fallbackPeriod"] = "Last 7 days"
+
+    plain = ("Antigravity doesn't share its quota with other apps right now. "
+             "Usage is still recorded.")
+    antigravity = _provider("antigravity", "Antigravity", "Google AI", [],
+                            level="idle", text=plain)
+    antigravity["remaining"] = {"kind": "idle", "headline": "Idle", "sub": "Google AI",
+                                "barPct": 0.0, "tone": "muted", "resetsAt": None,
+                                "summary": plain}
+    antigravity["quotaNote"] = plain
+    antigravity["burn"] = {"dayTokens": 0, "sessionTokens": None, "hasSession": False,
+                           "weekTokens": 1366600525, "weekBasis": "rolling"}
+    antigravity["tokens"] = 0
+    antigravity["valueUsd"] = None
+    antigravity["models"] = []
+    antigravity["fallbackModels"] = [
+        {"key": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen",
+         "tokens": 1031460004, "valueUsd": 214.2076}
+    ]
+    antigravity["fallbackPeriod"] = "Last 7 days"
+
+    base["providers"] = [router, qoder, antigravity]
+    _rank(base, ["openrouter", "qoder", "antigravity"])
+    html = build_page(pref="light", report=base, probe=CARD_STATES_PROBE, extra_css=FAST)
+    r = {row["key"]: row for row in probe(html, 440, tmp_path, height=640)}
+
+    assert r["openrouter"]["burnCells"] == ["0", "306.2M"]
+    assert r["openrouter"]["burnNote"] == "— Not used today"
+    assert "Last 7 days" in r["openrouter"]["labels"]
+    assert any("OpenRouter MiMo V2.6 Pro" in row for row in r["openrouter"]["rows"])
+
+    assert r["qoder"]["labels"][0] == "Credits used"
+    assert r["qoder"]["burnCells"] == ["0", "1.4K"]
+    assert r["qoder"]["burnNote"] == "— Not used today"
+    assert r["qoder"]["hover"] == "No credits recorded today"
+    assert any("685 credits" in row and "≈ $9.13" in row for row in r["qoder"]["rows"])
+    assert any("586 credits" in row and "≈ $7.82" in row for row in r["qoder"]["rows"])
+
+    assert r["antigravity"]["bars"] == 0
+    assert r["antigravity"]["note"] == plain
+    assert r["antigravity"]["burnCells"] == ["0", "1.37B"]
+    assert "RuntimeError" not in r["antigravity"]["text"]
+    for row in r.values():
+        assert "No reading available" not in row["text"]
+
+
+MISSING_TODAY_PROBE = """
+await until(() => document.querySelectorAll('#providerList .provider-item').length >= 1);
+const c = document.querySelector('#providerList .provider-item');
+report({
+  burnCells: [...c.querySelectorAll('.burn-stat-val')].map(e => e.textContent),
+  burnNote: c.querySelector('.burn-note')?.textContent || null,
+  rows: [...c.querySelectorAll('.model-row')].map(e => e.textContent.replace(/\\s+/g, ' ').trim()),
+  text: c.textContent.replace(/\\s+/g, ' '),
+});
+"""
+
+
+@needs_chrome
+@browser
+def test_missing_today_reading_says_no_reading_not_not_used(tmp_path):
+    """Today's report was never fetched (dayTokens None): the drawer must
+    say there is no reading, never claim a measured "not used" zero."""
+    base = d2_report()
+    minimax = _provider("minimax", "MiniMax Agent", "API", [], level="ok", text="")
+    minimax["remaining"] = {"kind": "usage_only", "headline": "Tracked", "sub": "usage only",
+                            "barPct": 0.0, "tone": "muted", "resetsAt": None,
+                            "summary": "2 models recorded"}
+    minimax["burn"] = {"dayTokens": None, "sessionTokens": None, "hasSession": False,
+                       "weekTokens": 15576091, "weekBasis": "rolling"}
+    minimax["tokens"] = 15576091
+    minimax["valueUsd"] = 1.88
+    minimax["models"] = [
+        {"key": "minimax:minimax-m4", "name": "MiniMax M4",
+         "tokens": 14438251, "valueUsd": 1.86}
+    ]
+    base["providers"] = [minimax]
+    _rank(base, ["minimax"])
+    html = build_page(pref="light", report=base, probe=MISSING_TODAY_PROBE,
+                      extra_css=FAST, init={"period": "week"})
+    r = probe(html, 440, tmp_path, height=640)
+    assert r["burnCells"] == ["—", "15.6M"]
+    assert r["burnNote"] == "— No reading available for this period"
+    assert "Not used" not in r["text"]
+    assert any("MiniMax M4" in row for row in r["rows"])
+
+
 IDLE_USAGE_PROBE = """
 await until(() => document.querySelectorAll('#providerList .provider-item').length >= 3);
 const cards = [...document.querySelectorAll('#providerList .provider-item')];
