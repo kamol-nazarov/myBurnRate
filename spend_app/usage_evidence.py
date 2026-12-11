@@ -10,7 +10,6 @@ and cached; they never write to the source store.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import threading
 import time
@@ -104,10 +103,6 @@ def _home() -> Path:
     return Path.home()
 
 
-def _xdg_share() -> Path:
-    return Path(os.getenv("XDG_DATA_HOME") or _home() / ".local" / "share").expanduser()
-
-
 def _binding_root(source: str, binding: dict | None) -> Path | None:
     location = (binding or {}).get("location")
     if not location:
@@ -115,30 +110,33 @@ def _binding_root(source: str, binding: dict | None) -> Path | None:
     return Path(str(location)).expanduser()
 
 
-def _default_root(source: str) -> Path:
-    if source == "codex_local":
-        return Path(os.getenv("CODEX_HOME") or _home() / ".codex").expanduser()
-    if source == "claude_local":
-        return Path(os.getenv("CLAUDE_CONFIG_DIR") or _home() / ".claude").expanduser()
-    if source == "muse_local":
-        return _xdg_share() / "muse"
-    if source == "copilot_local":
-        return _home() / ".copilot"
-    if source == "qoder_local":
-        return _home() / ".qoder"
-    if source == "grok_local":
-        return Path(os.getenv("GROK_HOME") or _home() / ".grok").expanduser()
-    if source == "traycer_local":
-        return _home() / ".traycer"
-    if source == "opencode_local":
-        return _xdg_share() / "opencode" / "opencode.db"
-    if source == "zcode_local":
-        return _home() / ".zcode" / "cli" / "db" / "db.sqlite"
-    if source == "minimax_local":
-        return _home() / ".minimax" / "v2" / "sqlite" / "runtime-state.sqlite"
+def _registry_root(source: str) -> Path:
+    """Probe root derived from the registry's canonical default, never a second home path.
+
+    ``connections.default_location`` strips the connection suffix from
+    ``spec.connection.default()``, so the result is the folder (or database
+    file) the collector itself reads by default. Antigravity's default lane
+    reads T3 ACP conversation databases instead of its manual cache, so its
+    root comes from the registry's ACP glob.
+    """
+    from spend_app.providers import REGISTRY
+
     if source == "antigravity_local":
-        return _home() / ".t3" / "userdata" / "providers" / "antigravity"
-    return _home()
+        from spend_app.providers import default_t3_antigravity_acp_glob
+
+        parts = Path(default_t3_antigravity_acp_glob()).parts
+        keep = []
+        for part in parts:
+            if any(ch in part for ch in "*?["):
+                break
+            keep.append(part)
+        return Path(*keep) if keep else _home()
+    from spend_app.connections import default_location
+
+    spec = REGISTRY.get(source)
+    if spec is None:
+        return _home()
+    return Path(default_location(spec, None)).expanduser()
 
 
 def _walk_spec(source: str, root: Path, *, bound: bool):
@@ -162,11 +160,15 @@ def _walk_spec(source: str, root: Path, *, bound: bool):
         )
         return root, patterns, frozenset(), True, False
     if source == "copilot_local":
-        if root.name != "session-state" and (root / "session-state").is_dir():
+        if root.name != "session-state" and (
+            root.name == ".copilot" or (root / "session-state").is_dir()
+        ):
             root = root / "session-state"
         return root, ("**/events.jsonl",), frozenset(), False, False
     if source == "qoder_local":
-        if root.name != "projects" and (root / "projects").is_dir():
+        if root.name != "projects" and (
+            root.name == ".qoder" or (root / "projects").is_dir()
+        ):
             root = root / "projects"
         return root, ("**/*.jsonl",), frozenset(), False, False
     if source == "grok_local":
@@ -292,7 +294,7 @@ def probe_source(source: str, binding: dict | None = None) -> dict:
     """Cached evidence probe: {exists, newest_input_at, complete, probe_ms, root}."""
     started = time.perf_counter()
     bound = _binding_root(source, binding)
-    root = bound if bound is not None else _default_root(source)
+    root = bound if bound is not None else _registry_root(source)
     is_db = source in _TABLE_MAX
     if bound is not None and bound.is_file() and not is_db:
         root = bound.parent
@@ -307,6 +309,7 @@ def probe_source(source: str, binding: dict | None = None) -> dict:
             return result
     if is_db:
         result = _db_probe(source, root)
+        result["root"] = str(root)
     else:
         walk_root, patterns, skip_dirs, newest_first, exclude = _walk_spec(
             source, root, bound=bound is not None
@@ -422,9 +425,12 @@ def evaluate_source(
             return result
         result["active_days"] = _active_days(connection, source, now, timezone_name)
         if status == "skipped" and attempt is not None:
+            # WS1a coalesces repeated identical no-op runs into one row whose
+            # finished_at advances; started_at keeps when the state was first
+            # seen, so it is the stable disappearance time on both branches.
             row = connection.execute(
-                "SELECT MIN(finished_at) FROM ingest_runs WHERE source=? AND status='skipped' "
-                "AND finished_at>? AND (error LIKE '%not detected%' OR error LIKE '%not found%' "
+                "SELECT MIN(started_at) FROM ingest_runs WHERE source=? AND status='skipped' "
+                "AND started_at>? AND (error LIKE '%not detected%' OR error LIKE '%not found%' "
                 "OR error LIKE '%missing%')",
                 (source, last_recorded.isoformat()),
             ).fetchone()
@@ -460,7 +466,8 @@ def evaluate_source(
         and evidence.get("exists")
         and newest is not None
         and attempt is not None
-        and status in {"success", "skipped"}
+        # 'partial' included so a stall cannot hide behind WS4a's status redefinition.
+        and status in {"success", "partial", "skipped"}
         and not events_written
         and last_recorded is not None
         and attempt > newest

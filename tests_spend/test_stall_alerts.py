@@ -181,6 +181,29 @@ def test_store_gone_opens_once_and_closes_when_the_store_returns(db_path, monkey
     assert service.read()["history"][0]["reasonCode"] == "recovered"
 
 
+def test_store_gone_since_uses_first_coalesced_run_start(db_path, monkeypatch):
+    # WS1a coalesces repeated identical no-op runs: one row, started_at early,
+    # finished_at advancing. goneSince must stay at the first sighting.
+    seed_config(db_path, legacy=["traycer_local"])
+    first_seen = NOW - timedelta(days=1) + HOUR
+    add_run(db_path, "traycer_local", "success", NOW - 4 * timedelta(days=1))
+    for index, days_ago in enumerate((3, 2, 1)):
+        add_usage(
+            db_path, "traycer_local", NOW - days_ago * timedelta(days=1), f"g{index}"
+        )
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO ingest_runs(source, started_at, finished_at, status, events_written, error) "
+            "VALUES ('traycer_local', ?, ?, 'skipped', 0, 'Default local source was not detected.')",
+            (iso(first_seen), iso(NOW - timedelta(minutes=30))),
+        )
+        evaluation = usage_evidence.evaluate_source(
+            connection, "traycer_local", now=NOW, probe=fake_probe(exists=False)
+        )
+    assert evaluation["state"] == "store_gone"
+    assert evaluation["gone_since"] == first_seen
+
+
 def test_no_history_and_unused_tools_never_alert(db_path, monkeypatch):
     seed_config(db_path, legacy=["copilot_local"])
     add_run(db_path, "copilot_local", "success", NOW - HOUR)
@@ -366,4 +389,87 @@ def test_probe_cache_reuses_within_ttl(tmp_path, monkeypatch):
     first = usage_evidence.probe_source("copilot_local", binding)
     second = usage_evidence.probe_source("copilot_local", binding)
     assert first["exists"] and second["cached"] and second["probe_ms"] == 0.0
+    usage_evidence.clear_cache()
+
+
+def test_stall_detected_when_latest_run_is_partial_with_zero_rows(db_path, monkeypatch):
+    seed_config(db_path, legacy=["claude_local"])
+    t0 = NOW - 3 * HOUR
+    add_usage(db_path, "claude_local", t0, "cl1")
+    add_run(db_path, "claude_local", "success", t0, events=1)
+    add_run(
+        db_path,
+        "claude_local",
+        "partial",
+        NOW - timedelta(minutes=30),
+        error="claude_partial_source_metadata",
+    )
+    monkeypatch.setattr(usage_evidence, "probe_source", fake_probe(newest=t0 + HOUR))
+    service = service_for(db_path, [NOW])
+    assert service.evaluate()
+    assert [
+        item["evidence"]["source"] for item in items(service, "source_stalled")
+    ] == ["claude_local"]
+
+
+def test_source_toast_multi_day_wording():
+    day_one = NOW - timedelta(days=2)
+    stall = {
+        "source": "antigravity_local",
+        "label": "Antigravity",
+        "state": "stalled",
+        "newest_input_at": at(15, 40, day=NOW - timedelta(days=1)),
+        "last_recorded_at": at(14, 30, day=day_one),
+    }
+    [condition] = notify.source_conditions([stall], at(16, 30))
+    assert condition["body"] == (
+        "It was used at 3:40 PM yesterday, but BURNRATE has recorded "
+        "nothing from it since Dec 9 at 2:30 PM."
+    )
+
+
+def test_diagnostics_reason_uses_multi_day_wording(db_path, monkeypatch):
+    seed_config(db_path, legacy=["codex_local"])
+    last = at(14, 30, day=NOW - timedelta(days=2))
+    newest = at(15, 40, day=NOW - timedelta(days=1))
+    add_usage(db_path, "codex_local", last, "d1")
+    add_run(db_path, "codex_local", "success", last, events=1)
+    add_run(db_path, "codex_local", "success", at(11))
+    monkeypatch.setattr(usage_evidence, "probe_source", fake_probe(newest=newest))
+    with connect(db_path) as connection:
+        row = next(
+            r
+            for r in source_reports(connection, NOW, {"codex_local": True})
+            if r["source"] == "codex_local"
+        )
+    assert row["state"] == "stalled"
+    assert "changed at 3:40 PM yesterday" in row["reason"]
+    assert "since Dec 9 at 2:30 PM" in row["reason"]
+
+
+def test_every_local_probe_root_derives_from_the_registry_default(
+    tmp_path, monkeypatch
+):
+    from spend_app import connections, providers
+
+    usage_evidence.clear_cache()
+    root = tmp_path / "registry-root"
+    root.mkdir()
+    seen = []
+
+    def fake_default(spec, settings):
+        seen.append(spec.key)
+        return str(root)
+
+    monkeypatch.setattr(connections, "default_location", fake_default)
+    monkeypatch.setattr(
+        providers,
+        "default_t3_antigravity_acp_glob",
+        lambda: str(root / "*" / "antigravity-acp" / "conversations" / "*.db"),
+    )
+    local = providers.REGISTRY.local_ingest()
+    for spec in local:
+        result = usage_evidence.probe_source(spec.key)
+        assert result["root"] == str(root), spec.key
+    assert set(seen) == {spec.key for spec in local} - {"antigravity_local"}
     usage_evidence.clear_cache()
