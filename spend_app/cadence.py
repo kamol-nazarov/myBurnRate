@@ -15,9 +15,11 @@ writes. A failed run is not activity: a source that keeps failing retries on
 the cadence of its last successful write.
 
 The scheduler owns one ``SourceCadence`` and asks it to plan each pass. The
-state is in memory, so it is lost with the process, which only means the next
-start runs everything once. The freshness readers need the same intervals to
-judge a source, so the pass also stores them in ``app_meta`` (``KEY``).
+state is in memory and lost with the process, so a start runs everything once.
+It does not forget activity: the first plan reads back when each source last
+wrote, so a tool used an hour ago is still read every minute after a restart.
+The freshness readers need the same intervals to judge a source, so the pass
+also stores them in ``app_meta`` (``KEY``).
 """
 
 from __future__ import annotations
@@ -26,9 +28,11 @@ import json
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from spend_app.config import LOCAL_INGEST_INTERVAL_SECONDS
+from spend_app.timeutil import parse_utc
 
 ACTIVE_WINDOW_SECONDS = 10 * 60
 RECENT_WINDOW_SECONDS = 24 * 60 * 60
@@ -57,13 +61,16 @@ class PlannedPass:
 class SourceCadence:
     """Decides which sources each scheduled pass runs. One instance per scheduler."""
 
-    def __init__(self, *, clock=None, pass_seconds: int = LOCAL_INGEST_INTERVAL_SECONDS) -> None:
+    def __init__(self, *, clock=None, pass_seconds: int = LOCAL_INGEST_INTERVAL_SECONDS, last_writes=None) -> None:
         # The monotonic clock the tiers are measured on; tests replace it.
         self.clock = clock or time.monotonic
         self.pass_seconds = max(1, int(pass_seconds))
+        # Read once at the first plan: {key: when it last wrote a row, as a UTC datetime}.
+        self.last_writes = last_writes
         self._lock = threading.Lock()
         # The first pass after a start runs every source.
         self._forced = True
+        self._seeded = False
         # key -> (monotonic time of its last run, of its last run that wrote rows)
         self._runs: dict[str, tuple[float, float | None]] = {}
         self._intervals: dict[str, int] = {}
@@ -78,6 +85,9 @@ class SourceCadence:
         """The sources and profile lanes the pass starting now runs, and why the rest wait."""
         with self._lock:
             now = self.clock()
+            if not self._seeded:
+                self._seeded = True
+                self._seed(now)
             forced, self._forced = self._forced, False
             due: list[str] = []
             deferred: list[str] = []
@@ -132,6 +142,22 @@ class SourceCadence:
             self._saved = intervals
         return True
 
+    def _seed(self, now: float) -> None:
+        """Remember when each key last wrote before this process started.
+
+        That time is moved onto this clock: ``now`` minus how long ago the write was.
+        """
+        if self.last_writes is None:
+            return
+        try:
+            wrote = self.last_writes() or {}
+            moment = datetime.now(UTC)
+            for key, last in wrote.items():
+                if key not in self._runs:
+                    self._runs[key] = (now, now - max(0.0, (moment - last).total_seconds()))
+        except Exception:
+            pass  # a seed that cannot be read leaves its keys as they were: idle until they write
+
     def _schedule(self, key: str, now: float) -> tuple[int, str]:
         ran = self._runs.get(key)
         if ran is None:
@@ -161,6 +187,51 @@ def save(database_path, intervals: dict[str, int]) -> bool:
     except Exception:
         return False
     return True
+
+
+def last_writes(database_path) -> dict[str, datetime]:
+    """When each source, and each extra profile lane, last wrote a row: for a start that forgot.
+
+    A run that wrote rows keeps them (folding never touches such a row), so ``ingest_runs`` says
+    when a source last wrote. A run that wrote only rows with no price leaves ``events_written``
+    at 0, so the unpriced rows are read by source as well. A lane's rows carry the lane's own tool
+    key. Whatever cannot be read is left out; nothing here raises. Read once, at the first plan.
+    """
+    from spend_app.db import connect_readonly
+
+    found: dict[str, datetime] = {}
+
+    def keep(key, moment: datetime | None) -> None:
+        if moment is not None and (key not in found or moment > found[key]):
+            found[key] = moment
+
+    try:
+        with connect_readonly(database_path) as connection:
+            for source, finished in connection.execute(
+                "SELECT source, MAX(finished_at) FROM ingest_runs WHERE events_written > 0 GROUP BY source"
+            ):
+                keep(source, parse_utc(finished))
+            for source, ingested in connection.execute(
+                "SELECT source, MAX(ingested_at) FROM unpriced_usage_events "
+                "WHERE raw_id NOT LIKE 'm:%' GROUP BY source"
+            ):
+                keep(source, parse_utc(ingested))
+    except Exception:
+        pass  # no database yet, or one that cannot be read: as if nothing had ever been written
+    try:
+        from spend_app.adapters import profiles_local
+
+        with connect_readonly(database_path) as connection:
+            for lane in profiles_local.lanes(database_path):
+                for table in ("usage_events", "unpriced_usage_events"):
+                    row = connection.execute(
+                        f"SELECT MAX(ingested_at) FROM {table} WHERE tool_key=? AND raw_id NOT LIKE 'm:%'",
+                        (lane.tool_key,),
+                    ).fetchone()
+                    keep(profiles_local.lane_key(lane), parse_utc(row[0]) if row else None)
+    except Exception:
+        pass  # a lane the stored data does not identify starts as if it had never written
+    return found
 
 
 def intervals(connection) -> dict[str, int]:

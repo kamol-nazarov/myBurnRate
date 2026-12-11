@@ -460,13 +460,17 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     # ``history_active`` is accepted for compatibility; collection no longer
     # waits on viewers (see HistoryDemand).
     from spend_app import collector
-    from spend_app.cadence import SourceCadence
+    from spend_app.cadence import SourceCadence, last_writes
     # The windowless service reads transcripts in a worker process so a long
     # pass cannot starve the web server (see spend_app.collector).
     worker = collector.CollectorWorker(settings) if collector.enabled() else None
     scheduler = CollectionScheduler(worker=worker, database_path=settings.database_path)
     # Which sources each pass runs. API handlers reach it through the scheduler (a refresh).
-    scheduler.cadence = cadence = SourceCadence(pass_seconds=settings.local_ingest_interval_seconds)
+    # A start reads back when each source last wrote, so a tool used an hour ago is not left idle.
+    scheduler.cadence = cadence = SourceCadence(
+        pass_seconds=settings.local_ingest_interval_seconds,
+        last_writes=lambda: last_writes(settings.database_path),
+    )
     last_maintenance_mono = float("-inf")
     in_process_passes = 0
     # Maintenance prunes scan whole tables (the usage_changes journal alone is 0.6 s at 1M events),

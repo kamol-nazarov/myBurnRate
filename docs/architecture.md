@@ -70,7 +70,7 @@ Backups use SQLite's online backup API (`spend_app.db.backup_database()`); see [
 
 ## Scheduler & provider boundary
 
-- **Local ingest (a pass every 15 s, `max_instances=1`):** Runs serially across Codex, Claude Code, Traycer, OpenCode, ZCode, Grok Build, Antigravity, and Muse Code. Adapters skip unchanged files cheaply and isolate experimental failures. Each source, and each extra profile lane, runs on its own cadence: on every pass while it wrote rows in the last 10 minutes, every 60 s for a day after its last row, then every 5 minutes. The first pass after a start and the pass after a refresh run everything.
+- **Local ingest (a pass every 15 s, `max_instances=1`):** Runs serially across Codex, Claude Code, Traycer, OpenCode, ZCode, Grok Build, Antigravity, and Muse Code. Adapters skip unchanged files cheaply and isolate experimental failures. Each source, and each extra profile lane, runs on its own cadence: on every pass while it wrote rows in the last 10 minutes, every 60 s for a day after its last row, then every 5 minutes. The first pass after a start and the pass after a refresh run everything; a start also reads back when each source last wrote, so a tool used an hour ago is still read every minute.
 - **Admin ingest (every 15 m):** OpenAI and Anthropic org usage/cost APIs (7-day UTC revisit when keys are configured).
 - **Quota lanes (15 s tick, per-lane active/idle cadence):** Codex `15/15s`; OpenCode/Z.AI, OpenCode Go, Muse, Grok `30/300s`; OpenRouter, DeepSeek `60/300s`; Claude Code, Antigravity `90/300s` (with HTTP 429 and exponential failure backoff).
 - **Activity (every 4 s):** In-progress turn detection only.

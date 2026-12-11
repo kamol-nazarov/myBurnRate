@@ -227,6 +227,119 @@ def test_stored_intervals_and_the_thresholds_readers_derive_from_them(tmp_path):
     assert diagnostics.collection_stale_after("openai_admin", cadence.IDLE_INTERVAL_SECONDS) == 3600
 
 
+def _wrote(database, source: str, age_seconds: float, *, events: int = 1, moment: datetime | None = None) -> None:
+    """A successful run that wrote ``events`` rows ``age_seconds`` before ``moment`` (now by default)."""
+    finished = (moment or datetime.now(UTC)) - timedelta(seconds=age_seconds)
+    with spend_db.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO ingest_runs(source, started_at, finished_at, status, events_written) VALUES(?,?,?,'success',?)",
+            (source, _iso(finished - timedelta(seconds=2)), _iso(finished), events),
+        )
+
+
+def _restart(database):
+    """A scheduler that has just started against ``database``: it remembers only what the rows say."""
+    clock = [5000.0]
+    return clock, cadence.SourceCadence(clock=lambda: clock[0], last_writes=lambda: cadence.last_writes(database))
+
+
+class _FixedMeta(type):
+    def __instancecheck__(cls, value):
+        return isinstance(value, datetime)
+
+
+def test_a_start_remembers_when_each_source_last_wrote(tmp_path, monkeypatch):
+    database = tmp_path / "spend.db"
+    spend_db.initialize(database)
+    moment = NOW
+    for source, age in (("claude_local", 3600), ("codex_local", 600), ("muse_local", 120), ("grok_local", 2 * 86400)):
+        _wrote(database, source, age, moment=moment)
+    _wrote(database, "copilot_local", 120, events=0, moment=moment)  # a run that wrote nothing is not a write
+
+    class Clock(datetime, metaclass=_FixedMeta):  # the start happens at NOW
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz) if tz else moment
+
+    monkeypatch.setattr(cadence, "datetime", Clock)
+    keys = ("claude_local", "codex_local", "muse_local", "grok_local", "copilot_local")
+    clock, cadence_ = _restart(database)
+    first = cadence_.plan(keys)
+    assert first.forced and first.due == keys, "the first pass after a start still runs everything"
+    assert first.tiers == {"claude_local": "recent", "codex_local": "active", "muse_local": "active",
+                           "grok_local": "idle", "copilot_local": "active"}, "a source seen for the first time runs now"
+    cadence_.observe(first, {})  # and nothing new arrives on it
+    for _ in range(3):
+        clock[0] += PASS
+        planned = cadence_.plan(keys)
+        assert planned.due == ("muse_local",), "written two minutes ago: every pass"
+        assert planned.tiers["copilot_local"] == "idle", "one that never wrote waits five minutes"
+        cadence_.observe(planned, {})
+    clock[0] += PASS  # a minute after the restart's first pass
+    planned = cadence_.plan(keys)
+    assert planned.due == ("claude_local", "codex_local", "muse_local"), "used ten minutes or an hour ago: inside a minute"
+    cadence_.observe(planned, {})
+    for _ in range(15):  # until t+285 s: the two with nothing for over a day keep waiting
+        clock[0] += PASS
+        planned = cadence_.plan(keys)
+        assert "grok_local" not in planned.due and "copilot_local" not in planned.due
+        cadence_.observe(planned, {})
+    clock[0] += PASS  # five minutes on
+    assert set(cadence_.plan(keys).due) == set(keys)
+
+
+def test_a_seed_that_cannot_be_read_leaves_the_start_as_it_was(tmp_path):
+    clock = [5000.0]
+    for unreadable in (
+        lambda: (_ for _ in ()).throw(RuntimeError("database is locked")),
+        lambda: {"claude_local": "yesterday"},
+        lambda: None,
+        lambda: cadence.last_writes(tmp_path / "missing.db"),
+    ):
+        cadence_ = cadence.SourceCadence(clock=lambda: clock[0], last_writes=unreadable)
+        cadence_.observe(cadence_.plan(("claude_local",)), {})
+        clock[0] += PASS
+        planned = cadence_.plan(("claude_local",))
+        assert planned.due == () and planned.tiers["claude_local"] == "idle"
+    assert cadence.last_writes(tmp_path / "missing.db") == {}
+
+
+def test_a_start_remembers_when_a_profile_lane_last_wrote(tmp_path, isolated_sources):
+    home = isolated_sources
+    settings = settings_for(tmp_path)
+    pricing = PricingEngine.load(PRICING)
+    (home / ".claude-work" / "projects").mkdir(parents=True)
+    (home / ".claude-side" / "projects").mkdir(parents=True)
+    _write_v2_profiles(settings.database_path, {"claude_local": {
+        "default": _profile_record("claude_local", "default", home / ".claude" / "projects"),
+        "claude-code-work": _profile_record("claude_local", "claude-code-work", home / ".claude-work"),
+        "claude-code-side": _profile_record("claude_local", "claude-code-side", home / ".claude-side"),
+    }})
+    work, side = "claude_local:claude-code-work", "claude_local:claude-code-side"
+    persist_rows(database_path=settings.database_path, pricing=pricing, source="claude_local", usage_rows=[
+        UsageRow(source="claude_local", tool_key="claude-code-work", model_key="claude-opus-5",
+                 occurred_at=datetime.now(UTC) - timedelta(hours=3), session_id="s-work", project=None,
+                 input_tokens=100, cached_input_tokens=0, cache_write_tokens=0, cache_write_1h_tokens=0,
+                 output_tokens=10, reasoning_tokens=None, cost_usd=None, raw_id="work:1"),
+    ])
+    with spend_db.connect(settings.database_path) as connection:  # the lane's last row was an hour ago
+        connection.execute("UPDATE usage_events SET ingested_at=? WHERE tool_key='claude-code-work'",
+                           (_iso(datetime.now(UTC) - timedelta(seconds=3600)),))
+    remembered = cadence.last_writes(settings.database_path)
+    assert set(remembered) == {"claude_local", work}, "a lane is known by its own tool key; one without rows is not"
+    assert abs((datetime.now(UTC) - remembered[work]).total_seconds() - 3600) < 5
+
+    clock, cadence_ = _restart(settings.database_path)
+    first = cadence_.plan((), (work, side))
+    assert first.due == (work, side) and first.tiers[work] == "recent"
+    cadence_.observe(first, {})
+    clock[0] += PASS
+    planned = cadence_.plan((), (work, side))
+    assert planned.due == () and planned.tiers == {work: "recent", side: "idle"}
+    clock[0] += 45
+    assert cadence_.plan((), (work, side)).due == (work,), "the lane used an hour ago is read inside a minute"
+
+
 #---- the scheduled pass -----------------------------------------------------------------------
 
 def _quiet_scheduler_parts(monkeypatch):
@@ -326,6 +439,24 @@ def test_a_quiet_day_runs_an_idle_source_twelve_times_an_hour_and_adds_it_no_row
         ).fetchall()
     assert len(rows) == 1, "24 runs after the first moved the finish of the first run's row"
     assert datetime.fromisoformat(rows[0][1].replace("Z", "+00:00")) > datetime.fromisoformat(rows[0][0].replace("Z", "+00:00"))
+
+
+def test_after_a_restart_the_pass_still_reads_a_recent_source_every_minute(tmp_path, monkeypatch):
+    _quiet_scheduler_parts(monkeypatch)
+    passes = _recording_sources(monkeypatch)  # nothing writes in these passes
+    settings = settings_for(tmp_path)
+    _wrote(settings.database_path, "claude_local", 3600)  # an hour before this start
+    scheduler_ = scheduler.create_scheduler(settings, PricingEngine.load(settings.pricing_path))
+    clock = [5000.0]
+    job = _local_job(scheduler_, clock)
+    _pass(job, clock, 0)
+    assert set(passes[-1]) == set(registry_keys())
+    for _ in range(3):
+        _pass(job, clock)
+        assert passes[-1] == [], "a tool used an hour ago is not active: it waits a minute, not five"
+    _pass(job, clock)
+    assert passes[-1] == ["claude_local"], "read within a minute of a restart"
+    assert stored_intervals(settings.database_path)["claude_local"] == cadence.RECENT_INTERVAL_SECONDS
 
 
 def test_a_deferred_source_keeps_its_last_failure_and_does_not_re_log_it(tmp_path, monkeypatch, caplog):
