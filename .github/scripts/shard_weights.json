@@ -46,6 +46,7 @@
   "tests_spend/test_ci_shards.py": 1.84,
   "tests_spend/test_claude_accounts.py": 1.97,
   "tests_spend/test_claude_local.py": 26.89,
+  "tests_spend/test_claude_scan_cache.py": 6.0,
   "tests_spend/test_claude_session_lanes.py": 18.39,
   "tests_spend/test_claude_workflow_usage.py": 10.33,
   "tests_spend/test_cli.py": 7.09,
