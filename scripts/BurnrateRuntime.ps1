@@ -21,6 +21,9 @@ $script:BurnrateAppSpec = 'spend_app.api:app'
 $script:BurnrateLaunchModule = 'spend_app.service'
 $script:BurnrateRestartCount = 3
 $script:BurnrateRestartInterval = New-TimeSpan -Minutes 1
+# A first start after an update upgrades the database before health can answer.
+# Wait this long for it instead of reporting a failure or stopping it.
+$script:BurnrateStartupGraceSeconds = 600
 $script:BurnrateWatchdogTaskName = 'BURNRATE Watchdog'
 $script:BurnrateWatchdogModule = 'spend_app.watchdog'
 $script:BurnrateWatchdogInterval = New-TimeSpan -Minutes 5
@@ -643,7 +646,7 @@ function Start-BurnrateDashboard {
     Clear-BurnrateStopMarker
     $started = Start-BurnrateDashboardProcess -Launch $launch
     Write-BurnratePidFile -ProcessId $started.Id
-    Wait-BurnrateHealth
+    Wait-BurnrateHealth -Seconds $script:BurnrateStartupGraceSeconds
     Assert-BurnrateLoopbackBind
     Write-Host "BURNRATE dashboard listening on $($script:BurnrateHost):$($script:BurnratePort) (PID $($started.Id))"
 }
@@ -747,6 +750,24 @@ function Stop-BurnrateStartingInstance {
     Write-Host "Stopped unresponsive BURNRATE dashboard (PID $processId)"
 }
 
+function Test-BurnrateStartingInstance {
+    # A first start after an update upgrades the database before health can answer:
+    # the listener is bound and burnrate.pid names the verified service that owns it,
+    # so this is a start in progress, not a failed one. It must never be stopped.
+    param([int]$Seconds = $script:BurnrateStartupGraceSeconds)
+    $processId = Read-BurnratePidFile
+    if (-not $processId) { return $false }
+    $listener = @(Get-BurnrateListeners) | Where-Object { $_.OwningProcess -eq $processId } | Select-Object -First 1
+    if (-not $listener) { return $false }
+    $installedExecutable = Resolve-InstalledBurnrateExecutable
+    $owner = Get-BurnrateListenerOwner -Listener $listener -RecordedPid $processId -InstalledExecutable $installedExecutable
+    if (-not $owner) { return $false }
+    $created = $owner.Process.CreationDate
+    if (-not $created) { return $false }
+    $age = ([DateTime]::Now - [datetime]$created).TotalSeconds
+    return ($age -ge 0 -and $age -lt $Seconds)
+}
+
 function Restart-BurnrateDashboard {
     param(
         [string]$TaskName = $script:BurnrateTaskName,
@@ -788,10 +809,14 @@ function Restart-BurnrateDashboard {
     }
     Start-ScheduledTask -TaskName $TaskName
     try {
-        Wait-BurnrateHealth -Seconds 120
+        Wait-BurnrateHealth -Seconds $script:BurnrateStartupGraceSeconds
         Write-Host "Restarted BURNRATE dashboard through scheduled task '$TaskName'"
         return
     } catch {
+        if (Test-BurnrateStartingInstance) {
+            Write-Host "The dashboard started by '$TaskName' is still starting (updating data); leaving it to finish."
+            return
+        }
         Write-Host "The dashboard started by '$TaskName' did not answer; starting it directly."
     }
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

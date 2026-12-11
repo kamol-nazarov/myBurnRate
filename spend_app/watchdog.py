@@ -35,6 +35,9 @@ CONFIRM_DELAY_SECONDS = 20
 HEALTH_TIMEOUT_SECONDS = 10
 FRESHNESS_TIMEOUT_SECONDS = 45
 RESTART_TIMEOUT_SECONDS = 240
+# The first start after an update upgrades the database before health answers. A
+# service that wrote its pid file this recently is starting, not stuck.
+SERVICE_START_GRACE_SECONDS = 600
 CREATE_NO_WINDOW = 0x08000000
 
 LOG = logging.getLogger("burnrate.watchdog")
@@ -171,6 +174,34 @@ def restart_script() -> Path:
     return Path(__file__).resolve().parents[1] / "scripts" / "restart-burnrate.ps1"
 
 
+def service_is_starting(port: int) -> bool:
+    """True when the dashboard on ``port`` is a BURNRATE service that is still starting.
+
+    ``serve()`` writes ``run/burnrate.port`` and ``run/burnrate.pid`` after binding and
+    before uvicorn loads the app, and the first start after an update upgrades the
+    database in that window: health then times out while the process is healthy and
+    working. Restarting it would kill that upgrade, so a freshly started verified
+    service is left alone. An older pid file means a stuck service and today's restart
+    still applies.
+    """
+    from spend_app import native_desktop
+
+    if service.read_port() != port:
+        return False
+    file_pid = service.read_pid()
+    if file_pid is None or not native_desktop._pid_is_verified_burnrate_service(file_pid):
+        return False
+    if not native_desktop._pid_bind_host_allows_ipv4_loopback(file_pid):
+        return False
+    if native_desktop._windows_pid_listens_on_ipv4_loopback_port(file_pid, port) is False:
+        return False
+    try:
+        age = time.time() - service.pid_file().stat().st_mtime
+    except OSError:
+        return False
+    return 0 <= age < SERVICE_START_GRACE_SECONDS
+
+
 def _verified_recorded_port() -> int | None:
     recorded = service.read_port()
     if recorded is None or not (1 <= recorded <= 65535):
@@ -289,6 +320,9 @@ def check_once(*, port: int, dry_run: bool = False, token: str | None = None, sl
         return "recovered"
     if explicitly_stopped():
         return "stopped"
+    if service_is_starting(port):
+        LOG.info("dashboard %s; the service is still starting, leaving it alone", reason)
+        return "starting"
     moment = now or datetime.now(UTC)
     state_path = service.run_dir() / STATE_FILE
     state = _read_state(state_path)
@@ -333,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         LOG.exception("watchdog run failed")
         return 1
-    return 0 if outcome in {"ok", "stopped", "recovered", "restarted", "dry-run"} else 2
+    return 0 if outcome in {"ok", "stopped", "recovered", "restarted", "dry-run", "starting"} else 2
 
 
 if __name__ == "__main__":
