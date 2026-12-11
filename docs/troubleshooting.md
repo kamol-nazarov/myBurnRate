@@ -43,7 +43,7 @@ Read-only: it never creates or migrates `spend.db`, ingests, contacts providers 
 
 ### Empty HUD right after install
 
-Expected until a supported tool records a completed turn; opening an editor creates no events. Finish a turn, wait ~15 seconds (or refresh), and confirm detection in **Settings → Sources**.
+Expected until a supported tool records a completed turn; opening an editor creates no events. Finish a turn, wait ~15 seconds while the tool is in use (up to 5 minutes after a day without use; Refresh reads every source at once), and confirm detection in **Settings → Sources**.
 
 ### A meter is dimmed, held, or shows `—`
 

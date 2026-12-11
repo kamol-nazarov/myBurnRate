@@ -40,6 +40,7 @@
   "tests_spend/test_build_prompt_null_zero_approx.py": 2.8,
   "tests_spend/test_build_prompt_quota_activity.py": 0.89,
   "tests_spend/test_cache_savings.py": 2.8,
+  "tests_spend/test_cadence.py": 10.72,
   "tests_spend/test_capacity_forecast.py": 10.82,
   "tests_spend/test_check_prices.py": 0.02,
   "tests_spend/test_ci_fail_fast.py": 7.8,

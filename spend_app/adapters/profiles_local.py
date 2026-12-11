@@ -9,6 +9,9 @@ profiles apart while model keys and prices remain unchanged.
 
 Runs at the start of a pass, before the default collectors, so each default
 source's own run stays its latest health record.
+
+Each extra profile is its own lane to the collection cadence (``spend_app.cadence``):
+a profile that wrote nothing for a day is read every five minutes, not on every pass.
 """
 
 from __future__ import annotations
@@ -16,6 +19,31 @@ from __future__ import annotations
 from pathlib import Path
 
 NAME = "profiles_local"
+
+
+def lanes(database_path) -> list:
+    """The extra profiles this step runs, in order. Reading only: nothing is collected."""
+    from spend_app.profile_store import DEFAULT_TOOL_KEYS, enabled_profiles, supports_profiles
+    from spend_app.providers import REGISTRY
+
+    found = []
+    for profile in enabled_profiles(database_path):
+        if profile.key == "default" or not supports_profiles(profile.provider):
+            continue
+        if not profile.location or not profile.tool_key:
+            continue
+        spec = REGISTRY.get(profile.provider)
+        if spec is None or not spec.has_ingest or spec.connection is None:
+            continue
+        if not DEFAULT_TOOL_KEYS.get(profile.provider):
+            continue
+        found.append(profile)
+    return found
+
+
+def lane_key(profile) -> str:
+    """The cadence key of one extra profile: the provider it reads and the profile's own name."""
+    return f"{profile.provider}:{profile.key}"
 
 
 def _profile_folder_and_patterns(
@@ -68,32 +96,26 @@ def _has_local_tool_usage(database_path: Path, tool_key: str) -> bool:
     return False
 
 
-def ingest(*, database_path: Path, pricing) -> dict:
+def ingest(*, database_path: Path, pricing, only=None, lane_results=None, known=None) -> dict:
+    """Collect every extra profile, or only the lanes whose ``lane_key`` is in ``only``.
+
+    ``lane_results`` receives ``{lane key: {"written": rows, "status": ...}}`` for the lanes that ran.
+    ``known`` is the list ``lanes()`` returns, for a caller that has already read it.
+    """
     from spend_app.adapters.file_cache import merge_results
     from spend_app.connection_paths import MissingLocation, approved, normalize
     from spend_app.connections import Store, record_completion
     from spend_app.db import PRESERVE_EXISTING_TOOL_KEYS, TOOL_KEY_OVERRIDES
-    from spend_app.profile_store import (
-        DEFAULT_TOOL_KEYS,
-        enabled_profiles,
-        location_unchanged,
-        supports_profiles,
-    )
+    from spend_app.profile_store import DEFAULT_TOOL_KEYS, location_unchanged
     from spend_app.providers import REGISTRY
 
     store = Store(database_path)
     results: list[dict] = []
-    for profile in enabled_profiles(database_path):
-        if profile.key == "default" or not supports_profiles(profile.provider):
-            continue
-        if not profile.location or not profile.tool_key:
+    for profile in known if known is not None else lanes(database_path):
+        if only is not None and lane_key(profile) not in only:
             continue
         spec = REGISTRY.get(profile.provider)
-        if spec is None or spec.ingest is None or spec.connection is None:
-            continue
         default_tool_key = DEFAULT_TOOL_KEYS.get(profile.provider)
-        if not default_tool_key:
-            continue
 
         try:
             normalized = normalize(profile.location, spec.connection)
@@ -131,6 +153,8 @@ def ingest(*, database_path: Path, pricing) -> dict:
             )
             # Record the configured profile's failure without treating the
             # optional profiles step as a provider-wide ingest failure.
+            if lane_results is not None:
+                lane_results[lane_key(profile)] = {"written": 0, "status": "failed"}
             continue
         except Exception as exc:
             result = {
@@ -140,6 +164,11 @@ def ingest(*, database_path: Path, pricing) -> dict:
                 "eventsWritten": 0,
                 "unpricedEventsWritten": 0,
                 "issues": [f"{profile.key}:{type(exc).__name__}"],
+            }
+        if lane_results is not None:
+            lane_results[lane_key(profile)] = {
+                "written": (result.get("eventsWritten") or 0) + (result.get("unpricedEventsWritten") or 0),
+                "status": result.get("status"),
             }
         if result.get("status") != "skipped":
             completion = result

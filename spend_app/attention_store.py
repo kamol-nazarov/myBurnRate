@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
-from spend_app import codex_quota
+from spend_app import cadence, codex_quota
 from spend_app.attention_rules import initial, iso, stamp, identity, reduce, mutate, snapshot
 from spend_app.diagnostics import collection_stale_after
 from spend_app.connections import eligible as usage_eligible
@@ -183,6 +183,9 @@ def _condition_facts(connection, now, row, binding, base, timezone_name):
 
 def source_facts(connection, config, now, health=None, timezone_name="UTC"):
     out = []
+    # Failures whose evidence must stay usable until their source is next run: its interval is read
+    # once, and only when there is one.
+    breaches = []
     for row in (load_source_health(connection, as_of=now) if health is None else health):
         source = row["source"]
         spec = REGISTRY.get(source)
@@ -209,12 +212,25 @@ def source_facts(connection, config, now, health=None, timezone_name="UTC"):
                         "The source schema is incompatible with the supported format.":"source_schema",
                         "Source authentication failed.":"source_auth"}.get(row["reason"], "source_failed")
                 item.update(condition="breach", reasonCode=code)
+                breaches.append((item, source, when))
             elif not binding and row["status"] == "success":
                 item.update(condition="clear", reasonCode="recovered")
             if when:
-                item.update(eligibility="eligible", usableUntil=iso(when + timedelta(seconds=collection_stale_after(source))))
+                item.update(
+                    eligibility="eligible",
+                    usableUntil=iso(when + timedelta(seconds=collection_stale_after(source))),
+                )
         out.append(item)
         out.extend(_condition_facts(connection, now, row, binding, item, timezone_name))
+    if breaches:
+        # A source the pass reads every five minutes is not re-read for that long: its failure
+        # stays current evidence until a run would be overdue, not just for the 15-second pass.
+        intervals = cadence.intervals(connection)
+        for item, source, when in breaches:
+            if when:
+                item["usableUntil"] = iso(
+                    when + timedelta(seconds=collection_stale_after(source, intervals.get(source)))
+                )
     return out
 
 

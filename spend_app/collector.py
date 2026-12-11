@@ -10,6 +10,9 @@ quota lane nudges, the Hub proxy cache, live-update events and the heartbeat.
 
 Enabled by the windowless service (``BURNRATE_COLLECTOR_PROCESS=1``); tests and
 the CLI keep collecting in-process.
+
+The scheduler decides which sources and profile lanes a pass runs (see
+``spend_app.cadence``) and names them in the request; the worker runs those.
 """
 
 from __future__ import annotations
@@ -37,8 +40,11 @@ def enabled() -> bool:
     return os.getenv(ENV_FLAG, "").strip().lower() in {"1", "true", "yes"}
 
 
-def run_local_pass(settings, pricing) -> dict:
-    """One local collection pass; runs in the worker (or in-process for tests)."""
+def run_local_pass(settings, pricing, *, only=None) -> dict:
+    """One local collection pass; runs in the worker (or in-process for tests).
+
+    ``only`` names the sources and profile lanes the scheduler found due; None runs every one.
+    """
     from spend_app.db import compact_usage_keys_steps, migrate_usage_keys_step
     from spend_app.ingest_runner import run_ingest_specs
     from spend_app.providers import REGISTRY
@@ -55,6 +61,7 @@ def run_local_pass(settings, pricing) -> dict:
 
     timings: dict[str, float] = {}
     results: dict[str, dict] = {}
+    lane_results: dict[str, dict] = {}
     errors: list[str] = []
     try:
         # Moves identity records out of app_meta in small steps until done.
@@ -72,26 +79,50 @@ def run_local_pass(settings, pricing) -> dict:
         migrate_step(settings.database_path)
     except Exception as exc:
         errors.append(f"session state migration step failed ({type(exc).__name__})")
-    run_profile_pass(settings, pricing, timings, results, errors)
+    run_profile_pass(settings, pricing, timings, results, errors, only=only, lane_results=lane_results)
     try:
         runner(
-            [(spec, {}) for spec in REGISTRY if spec.kind in {"local", "manual"}],
+            [
+                (spec, {})
+                for spec in REGISTRY
+                if spec.kind in {"local", "manual"} and (only is None or spec.key in only)
+            ],
             settings, pricing, timings=timings, results=results, side_effects=False,
         )
     except Exception as exc:
         errors.append(str(exc) or type(exc).__name__)
-    return {"timings": timings, "results": results, "errors": errors}
+    return {"timings": timings, "results": results, "lanes": lane_results, "errors": errors}
 
 
-def run_profile_pass(settings, pricing, timings: dict, results: dict, errors: list) -> None:
-    """Usage from enabled non-default provider profiles (before the default collectors)."""
+def run_profile_pass(settings, pricing, timings: dict, results: dict, errors: list, *,
+                     only=None, lane_results: dict | None = None) -> None:
+    """Usage from enabled non-default provider profiles (before the default collectors).
+
+    With ``only``, just the profile lanes it names run, and ``lane_results`` says what each wrote.
+    """
     import time
 
     from spend_app.adapters import profiles_local
 
+    if only is not None:
+        try:
+            due_lanes = [
+                profile for profile in profiles_local.lanes(settings.database_path)
+                if profiles_local.lane_key(profile) in only
+            ]
+        except Exception:
+            due_lanes = []  # unreadable settings: nothing can be matched to a lane this pass
+        if not due_lanes:
+            return
     began = time.perf_counter()
     try:
-        result = profiles_local.ingest(database_path=settings.database_path, pricing=pricing)
+        if only is None:
+            result = profiles_local.ingest(database_path=settings.database_path, pricing=pricing)
+        else:
+            result = profiles_local.ingest(
+                database_path=settings.database_path, pricing=pricing,
+                only=only, lane_results=lane_results, known=due_lanes,
+            )
         written = (result.get("eventsWritten") or 0) + (result.get("unpricedEventsWritten") or 0)
         results[profiles_local.NAME] = {"written": written, "status": result.get("status")}
     except Exception as exc:
@@ -158,10 +189,19 @@ def _worker_main(connection, settings) -> None:
         op = message.get("op")
         if op == "pass":
             passes += 1
+            only = message.get("only")
             try:
-                reply = run_local_pass(settings, pricing)
+                from spend_app.ingest import scheduled_pass
+
+                with scheduled_pass():
+                    # A pass without a list runs everything, as the CLI and the tests call it.
+                    reply = (
+                        run_local_pass(settings, pricing)
+                        if only is None
+                        else run_local_pass(settings, pricing, only=only)
+                    )
             except Exception as exc:  # never leave the web process waiting
-                reply = {"timings": {}, "results": {}, "errors": [f"collector pass failed ({type(exc).__name__})"]}
+                reply = {"timings": {}, "results": {}, "lanes": {}, "errors": [f"collector pass failed ({type(exc).__name__})"]}
             written_total = sum(
                 int(item.get("written") or 0)
                 for item in (reply.get("results") or {}).values()
@@ -307,7 +347,9 @@ class CollectorWorker:
         finally:
             self._lock.release()
 
-    def run_pass(self, timeout: float = PASS_TIMEOUT_SECONDS) -> dict:
+    def run_pass(self, timeout: float = PASS_TIMEOUT_SECONDS, *, only=None) -> dict:
+        """Run one pass. ``only`` names the sources and profile lanes to run; None runs every one."""
+        payload = {"op": "pass", "only": None if only is None else sorted(only)}
         with self._lock:
             with self._state_lock:
                 was_alive = self._process is not None and self._process.is_alive()
@@ -333,12 +375,7 @@ class CollectorWorker:
                         self._close(connection)
                         connection = self._ensure()
             try:
-                return self._exchange_locked(
-                    connection,
-                    {"op": "pass"},
-                    timeout=timeout,
-                    label="pass",
-                )
+                return self._exchange_locked(connection, payload, timeout=timeout, label="pass")
             except (EOFError, OSError, TimeoutError, CollectorStopped):
                 # A dead or stuck worker is replaced on the next pass.
                 self._close(connection)

@@ -25,6 +25,9 @@ _PUBLIC_ACCOUNT_PATHS = {
 }
 
 _TEST_HOSTS = {"testserver", "test"}
+# Saving, adding or rechecking a connection leaves it awaiting its first import. The next pass
+# reads it now, together with every other source, instead of on an idle source's five-minute cadence.
+REFRESHING_OPERATIONS = frozenset({"connect", "reconnect", "recheck", "add_profile"})
 
 
 def central_server() -> bool:
@@ -195,7 +198,7 @@ async def payload(request):
     return body
 
 
-def connection_router(settings):
+def connection_router(settings, *, request_collection=None):
     router = APIRouter()
     service = Service(settings)
 
@@ -205,7 +208,7 @@ def connection_router(settings):
             return JSONResponse({"error": "Use the configured BURNRATE origin."}, status_code=403)
         return JSONResponse(service.list(), headers={"Cache-Control": "no-store"})
 
-    async def action(request, method, *, track_mutation=False):
+    async def action(request, method, *, track_mutation=False, refresh_when_saved=False):
         try:
             body = await payload(request)
             # Run bounded filesystem/vault calls outside the event loop using
@@ -225,6 +228,12 @@ def connection_router(settings):
                         verb = "update"
                     request.state.audit_action = "provider.connection." + verb
                     request.state.audit_target = source_spec(body.get("source")).key
+            if (
+                refresh_when_saved
+                and request_collection is not None
+                and body.get("operation", "connect") in REFRESHING_OPERATIONS
+            ):
+                request_collection()
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
@@ -251,6 +260,6 @@ def connection_router(settings):
 
     @router.post("/api/connections")
     async def mutate(request: Request):
-        return await action(request, service.mutate, track_mutation=True)
+        return await action(request, service.mutate, track_mutation=True, refresh_when_saved=True)
 
     return router
