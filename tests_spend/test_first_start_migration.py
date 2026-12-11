@@ -37,13 +37,32 @@ REAL_POPEN = subprocess.Popen
 # A stub service: it binds the port, writes the ownership files exactly like
 # ``service.serve()``, holds the database start-up lock while it "upgrades", and
 # only then answers /healthz. The lock is what the real ``initialize()`` holds.
+# The stub appends timestamped step markers to a progress file beside itself
+# (STUB_PROGRESS_NAME, keep the two in sync) so a hung stub names its last
+# finished step in _start_detection_report instead of timing out silently.
+STUB_PROGRESS_NAME = "stub-progress.log"
 STUB_SERVICE = '''
-import json, os, sys, time
+import json, os, socketserver, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_PROGRESS = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "stub-progress.log"
+)
+
+
+def _mark(step):
+    try:
+        with open(_PROGRESS, "a", encoding="utf-8") as stream:
+            stream.write(f"{time.time():.3f} {step}\\n")
+    except OSError:
+        pass
+
 
 sys.path.insert(0, os.environ["BURNRATE_TEST_REPO"])
 from spend_app import db_lock, service
 from spend_app.error_codes import HUB_PROTOCOL_VERSION
+
+_mark("imported")
 
 port = int(sys.argv[sys.argv.index("--port") + 1])
 delay = float(os.environ.get("BURNRATE_TEST_START_DELAY", "0"))
@@ -73,12 +92,29 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class _Server(ThreadingHTTPServer):
+    # HTTPServer.server_bind() calls socket.getfqdn(host), a reverse-DNS
+    # lookup that can take tens of seconds on CI runners before the stub
+    # ever writes its ownership files. This stub never needs a resolved
+    # server name, so bind exactly like HTTPServer but without getfqdn.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 service.ensure_directories()
-server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+_mark("ensure_directories done")
+server = _Server(("127.0.0.1", port), Handler)
+_mark("server bound")
 service.write_port(port)
+_mark("port written")
 service.write_pid()
+_mark("pid written")
 if hold_lock:
     with db_lock.exclusive(database):
+        _mark("lock taken")
         time.sleep(delay)
     if post_lock_delay > 0:
         time.sleep(post_lock_delay)
@@ -103,6 +139,121 @@ def _wait_for(predicate, timeout: float = 30.0) -> bool:
             return True
         time.sleep(0.01)
     return bool(predicate())
+
+
+def _start_detection_report(
+    settings,
+    port: int,
+    *,
+    client: NativeClient | None = None,
+    proc=None,
+    progress_path=None,
+) -> str:
+    """Every step of the verified-starting-service chain, for a failure message.
+
+    Read-only and never raises: each probe is recorded on its own so the
+    broken step is visible instead of masked by a secondary error. Built
+    only when a wait has already timed out, so a passing test never pays
+    for it and never sees it.
+    """
+    lines: list[str] = [f"start-detection chain (port={port}):"]
+
+    def probe(label: str, fn) -> None:
+        try:
+            value = fn()
+        except BaseException as exc:  # noqa: BLE001 - diagnostics must not raise
+            value = f"<raised {exc!r}>"
+        lines.append(f"  {label}: {value!r}")
+
+    run_dir = settings.database_path.parent / "run"
+    pid_path = run_dir / service.PID_NAME
+    port_path = run_dir / service.PORT_NAME
+
+    probe("sys.platform", lambda: sys.platform)
+    probe("sys.executable", lambda: sys.executable)
+    if proc is not None:
+        probe("stub pid", lambda: proc.pid)
+        probe("stub poll()", lambda: proc.poll())
+    if progress_path is not None:
+        probe(
+            "stub progress",
+            lambda: progress_path.read_text(encoding="utf-8", errors="replace")
+            if progress_path.exists()
+            else None,
+        )
+    probe("run dir entries", lambda: sorted(entry.name for entry in run_dir.iterdir()))
+    probe(
+        "port file raw",
+        lambda: port_path.read_bytes() if port_path.exists() else None,
+    )
+    probe("port file read_port", lambda: service.read_port(port_path))
+    probe("pid file raw", lambda: pid_path.read_bytes() if pid_path.exists() else None)
+    probe("pid file read_pid", lambda: service.read_pid(pid_path))
+    probe("pid file age seconds", lambda: time.time() - pid_path.stat().st_mtime)
+    try:
+        file_pid = service.read_pid(pid_path)
+    except BaseException:  # noqa: BLE001 - diagnostics must not raise
+        file_pid = None
+    if type(file_pid) is int:
+
+        def kill_zero() -> str:
+            os.kill(file_pid, 0)
+            return "alive"
+
+        def raw_ps():
+            done = subprocess.run(
+                ["ps", "-ww", "-p", str(file_pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return done.returncode, done.stdout, done.stderr
+
+        probe("os.kill(pid, 0)", kill_zero)
+        probe("_pid_is_running", lambda: native_desktop._pid_is_running(file_pid))
+        probe(
+            "_read_process_command_line",
+            lambda: native_desktop._read_process_command_line(file_pid),
+        )
+        probe("raw ps -ww -o command= (rc, stdout, stderr)", raw_ps)
+        probe(
+            "_is_burnrate_service_cmdline",
+            lambda: native_desktop._is_burnrate_service_cmdline(
+                native_desktop._read_process_command_line(file_pid)
+            ),
+        )
+        probe(
+            "_pid_bind_host_allows_ipv4_loopback",
+            lambda: native_desktop._pid_bind_host_allows_ipv4_loopback(file_pid),
+        )
+        probe(
+            "_pid_is_verified_burnrate_service",
+            lambda: native_desktop._pid_is_verified_burnrate_service(file_pid),
+        )
+    if client is not None:
+        probe(
+            "client._verified_starting_pid_on(port)",
+            lambda: client._verified_starting_pid_on(port),
+        )
+        probe(
+            "client._service_is_starting_on(port)",
+            lambda: client._service_is_starting_on(port),
+        )
+        probe("client.start_state()", lambda: client.start_state())
+    probe("db_lock.is_held", lambda: db_lock.is_held(settings.database_path))
+    probe("db.schema_is_behind", lambda: db.schema_is_behind(settings.database_path))
+    probe(
+        "db.schema_is_behind(require_stored=True)",
+        lambda: db.schema_is_behind(settings.database_path, require_stored=True),
+    )
+    return "\n".join(lines)
+
+
+def _wait_for_or_explain(predicate, *, timeout: float, report) -> None:
+    """Wait for a start-detection predicate; on timeout fail with the chain report."""
+    if not _wait_for(predicate, timeout=timeout):
+        raise AssertionError(report())
 
 
 def _write_stub(tmp_path: Path) -> Path:
@@ -207,12 +358,24 @@ def test_a_second_window_waits_for_the_starting_service(
     worker = threading.Thread(target=first.ensure_service)
     try:
         worker.start()
-        assert _wait_for(lambda: first._service_is_starting_on(port), timeout=20)
+        _wait_for_or_explain(
+            lambda: first._service_is_starting_on(port),
+            timeout=20,
+            report=lambda: _start_detection_report(
+                settings,
+                port,
+                client=first,
+                progress_path=stub.parent / STUB_PROGRESS_NAME,
+            ),
+        )
         started = time.monotonic()
         second.ensure_service()
         elapsed = time.monotonic() - started
         worker.join(timeout=30)
     finally:
+        # Let ensure_service finish first: terminating its child from
+        # under it leaves the worker polling a cleared process.
+        worker.join(timeout=35)
         first._terminate_spawned_child()
 
     assert not worker.is_alive()
@@ -250,13 +413,22 @@ def test_start_state_reports_updating_only_when_the_schema_is_behind(
         seen: list[dict] = []
         try:
             worker.start()
-            assert _wait_for(
+            _wait_for_or_explain(
                 lambda: bool(client.start_state().get("waiting")) or not worker.is_alive(),
                 timeout=20,
+                report=lambda: _start_detection_report(
+                    settings,
+                    port,
+                    client=client,
+                    progress_path=stub.parent / STUB_PROGRESS_NAME,
+                ),
             )
             seen.append(client.start_state())
             worker.join(timeout=30)
         finally:
+            # Let ensure_service finish first: terminating its child from
+            # under it leaves the worker polling a cleared process.
+            worker.join(timeout=35)
             client._terminate_spawned_child()
         assert outcome.get("ok") is True, outcome
         return seen, bool(seen and seen[0].get("updating"))
@@ -355,12 +527,28 @@ def test_a_verified_service_without_startup_work_keeps_today_fallback(
     client = NativeClient(settings, port=port, allow_port_fallback=True)
     starting_pid = None
     try:
-        assert _wait_for(
-            lambda: service.read_pid(run_dir / service.PID_NAME) is not None, timeout=20
+        _wait_for_or_explain(
+            lambda: service.read_pid(run_dir / service.PID_NAME) is not None,
+            timeout=20,
+            report=lambda: _start_detection_report(
+                settings,
+                port,
+                client=client,
+                proc=running,
+                progress_path=stub.parent / STUB_PROGRESS_NAME,
+            ),
         )
         starting_pid = service.read_pid(run_dir / service.PID_NAME)
         assert service.read_port(run_dir / service.PORT_NAME) == port
-        assert native_desktop._pid_is_verified_burnrate_service(starting_pid)
+        assert native_desktop._pid_is_verified_burnrate_service(starting_pid), (
+            _start_detection_report(
+                settings,
+                port,
+                client=client,
+                proc=running,
+                progress_path=stub.parent / STUB_PROGRESS_NAME,
+            )
+        )
         assert db_lock.is_held(settings.database_path) is False
         assert db.schema_is_behind(settings.database_path) is False
         # Verified listener, no start-up work: not "starting", so today's fallback runs.
@@ -1122,6 +1310,16 @@ def test_spawn_settle_survives_gap_past_shrunk_overall_deadline(
         started = time.monotonic()
         client.ensure_service()
         elapsed = time.monotonic() - started
+    except DesktopError as exc:
+        raise AssertionError(
+            "ensure_service gave up waiting for its starting child:\n"
+            + _start_detection_report(
+                settings,
+                port,
+                client=client,
+                progress_path=stub.parent / STUB_PROGRESS_NAME,
+            )
+        ) from exc
     finally:
         client._terminate_spawned_child()
 
@@ -1163,7 +1361,17 @@ def test_entry_wait_survives_gap_without_spawning(
     monkeypatch.setattr(native_desktop.subprocess, "Popen", _no_spawn)
     client = NativeClient(settings, port=port, allow_port_fallback=True)
     try:
-        assert _wait_for(lambda: client._service_is_starting_on(port), timeout=20)
+        _wait_for_or_explain(
+            lambda: client._service_is_starting_on(port),
+            timeout=20,
+            report=lambda: _start_detection_report(
+                settings,
+                port,
+                client=client,
+                proc=proc,
+                progress_path=stub.parent / STUB_PROGRESS_NAME,
+            ),
+        )
         started = time.monotonic()
         assert client._wait_for_starting_service(port) is True
         elapsed = time.monotonic() - started
@@ -1204,7 +1412,17 @@ def test_settle_ends_immediately_when_starting_pid_dies(
 
     worker = threading.Thread(target=waiter)
     try:
-        assert _wait_for(lambda: client._service_is_starting_on(port), timeout=20)
+        _wait_for_or_explain(
+            lambda: client._service_is_starting_on(port),
+            timeout=20,
+            report=lambda: _start_detection_report(
+                settings,
+                port,
+                client=client,
+                proc=proc,
+                progress_path=stub.parent / STUB_PROGRESS_NAME,
+            ),
+        )
         worker.start()
         assert _wait_for(lambda: not client._service_is_starting_on(port), timeout=20)
         killed_at = time.monotonic()
