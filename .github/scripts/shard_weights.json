@@ -83,6 +83,7 @@
   "tests_spend/test_enriched_usage_equivalence.py": 9.54,
   "tests_spend/test_error_codes_h1.py": 33.22,
   "tests_spend/test_error_redaction.py": 42.0,
+  "tests_spend/test_first_start_migration.py": 1.2,
   "tests_spend/test_fresh_init_equivalence.py": 4.3,
   "tests_spend/test_freshness.py": 8.03,
   "tests_spend/test_glass_fade.py": 0.01,

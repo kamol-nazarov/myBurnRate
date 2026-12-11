@@ -39,6 +39,11 @@ from spend_app.timeutil import parse_utc
 LOGGER = logging.getLogger(__name__)
 FALLBACK_PORT_START = 17332
 FALLBACK_PORT_END = 17350
+# A first start after an update upgrades the database inside the child before the
+# listener answers. Health checks time out after 2 s, so the window waits for its
+# own service (identified by run/burnrate.pid) for as long as this, never killing
+# it and never spawning a second one.
+FIRST_START_WAIT_SECONDS = 600
 
 PERIOD_LABELS = {
     "today": "Today",
@@ -1276,6 +1281,41 @@ class NativeClient:
                 return candidate
         return None
 
+    def _service_is_starting_on(self, port: int) -> bool:
+        """True when the listener on ``port`` is a BURNRATE service that is still starting.
+
+        Identification is the pair of ownership files the service itself writes after
+        ``bind_listen_sockets()`` has bound and started listening, before uvicorn loads
+        the app: ``run/burnrate.port`` naming this port, and ``run/burnrate.pid`` naming
+        a live process whose command line is BURNRATE's service. Where Windows knows
+        which process owns the listening socket, that process must be the same one.
+
+        The pid is deliberately not compared with ``self.process.pid``: a launcher such
+        as the managed runtime's ``pythonw.exe`` can start the service as its own child,
+        so the window's spawn pid is not the service pid. The port file, a verified
+        service pid, a fresh pid-file timestamp and listener ownership together prove
+        the listener is our own service, and none of them can be true for a foreign app.
+        """
+        from spend_app import service
+
+        if service.read_port(self._port_file()) != port:
+            return False
+        file_pid = service.read_pid(self._pid_file())
+        if file_pid is None or not _pid_is_verified_burnrate_service(file_pid):
+            return False
+        if not _pid_bind_host_allows_ipv4_loopback(file_pid):
+            return False
+        try:
+            # A service that wrote its pid file longer ago than the first-start window
+            # and still does not answer is not starting; leave it to today's fallback.
+            age = time.time() - self._pid_file().stat().st_mtime
+        except OSError:
+            return False
+        if not 0 <= age < FIRST_START_WAIT_SECONDS:
+            return False
+        listening = _windows_pid_listens_on_ipv4_loopback_port(file_pid, port)
+        return listening is not False
+
     def ensure_service(self) -> None:
         with self._lifecycle_lock:
             original_port = self.port
@@ -1343,7 +1383,21 @@ class NativeClient:
                 )
 
                 port_contested = False
-                while time.monotonic() < overall_deadline:
+                child_deadline: float | None = None
+                while True:
+                    now = time.monotonic()
+                    starting = self._service_is_starting_on(self.port)
+                    if starting and child_deadline is None:
+                        child_deadline = now + FIRST_START_WAIT_SECONDS
+                        LOGGER.info(
+                            "BURNRATE's own service %s is starting on port %s; waiting up to %s s",
+                            getattr(self.process, "pid", "?"),
+                            self.port,
+                            FIRST_START_WAIT_SECONDS,
+                        )
+                    deadline = child_deadline if starting and child_deadline else overall_deadline
+                    if now >= deadline:
+                        break
                     try:
                         if self._health_check(self.port):
                             return
@@ -1351,12 +1405,25 @@ class NativeClient:
                         if exc.code in {"APP-901", "APP-902"}:
                             self._terminate_spawned_child()
                             raise
-                        if self.allow_port_fallback:
+                        if self._service_is_starting_on(self.port):
+                            # The child we spawned is alive and owns the port; it is
+                            # starting, not a foreign service. Health answering slowly
+                            # (the 13->14 upgrade runs first) must never kill it.
+                            if child_deadline is None:
+                                child_deadline = time.monotonic() + FIRST_START_WAIT_SECONDS
+                                LOGGER.info(
+                                    "BURNRATE's own service %s is still starting on port %s; waiting up to %s s",
+                                    getattr(self.process, "pid", "?"),
+                                    self.port,
+                                    FIRST_START_WAIT_SECONDS,
+                                )
+                        elif self.allow_port_fallback:
                             foreign_error = exc
                             port_contested = True
                             break
-                        self._terminate_spawned_child()
-                        raise
+                        else:
+                            self._terminate_spawned_child()
+                            raise
                     exit_code = self.process.poll()
                     if exit_code is not None:
                         # A newer BURNRATE version upgraded the database: the service exited
@@ -1379,6 +1446,15 @@ class NativeClient:
                             raise
                         if self.allow_port_fallback and self._adopt_recorded_port():
                             return
+                        if self.allow_port_fallback and self._service_is_starting_on(
+                            self.port
+                        ):
+                            # Another BURNRATE service (a second window, a supervisor)
+                            # took this port and is still starting: wait for it instead
+                            # of spawning a second service or moving to a fallback port.
+                            if child_deadline is None:
+                                child_deadline = time.monotonic() + FIRST_START_WAIT_SECONDS
+                            continue
                         if self.allow_port_fallback and not self._is_loopback_port_available(
                             self.port
                         ):
