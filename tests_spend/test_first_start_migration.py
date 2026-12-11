@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 
 from spend_app import db, db_lock, native_desktop, service
-from spend_app.native_desktop import NativeClient
+from spend_app.native_desktop import DesktopError, NativeClient
 from tests_spend.test_api import make_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -376,6 +376,78 @@ def test_a_live_pid_file_for_a_non_burnrate_process_is_not_a_starting_service(
     finally:
         sleeper.kill()
         sleeper.wait(timeout=30)
+
+
+def test_health_check_reads_the_key_the_service_just_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first start creates the local key after the upgrade; a keyless request must retry."""
+    from spend_app.error_codes import HUB_PROTOCOL_VERSION
+    from spend_app.local_access import read_local_key as real_read_local_key
+
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    run_dir = settings.database_path.parent / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    port = _free_port()
+    service.write_port(port, run_dir / service.PORT_NAME)
+    service.write_pid(run_dir / service.PID_NAME)
+
+    class Response:
+        def __init__(self, status, payload):
+            self.status_code = status
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    payload = {
+        "application": "burnrate",
+        "status": "ok",
+        "pid": 4242,
+        "protocolVersion": HUB_PROTOCOL_VERSION,
+    }
+
+    class KeyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            auth = (kwargs.get("headers") or {}).get("Authorization")
+            if "?supervisor=1" in url:
+                if auth != "Bearer k1":
+                    return Response(401, {})
+                return Response(200, payload)
+            if url.endswith("/healthz"):
+                return Response(200, {"application": "burnrate", "status": "ok"})
+            if url.endswith("/api/hub/info"):
+                return Response(
+                    200, {"service": "burnrate", "protocolVersion": HUB_PROTOCOL_VERSION}
+                )
+            raise AssertionError(url)
+
+    monkeypatch.setattr(native_desktop.httpx, "Client", KeyClient)
+    monkeypatch.setattr(native_desktop, "_pid_is_verified_burnrate_service", lambda _pid: True)
+    monkeypatch.setattr(native_desktop, "_pid_bind_host_allows_ipv4_loopback", lambda _pid: True)
+    keys = iter([None, "k1"])
+    monkeypatch.setattr(
+        "spend_app.local_access.read_local_key", lambda _db: next(keys, "k1")
+    )
+    assert real_read_local_key is not None
+    client = NativeClient(settings, port=port)
+    assert client._health_check(port) is True
+
+    # A listener that keeps refusing without its own key stays foreign.
+    monkeypatch.setattr(
+        "spend_app.local_access.read_local_key", lambda _db: None
+    )
+    with pytest.raises(DesktopError, match="Another service"):
+        client._health_check(port)
 
 
 # ---------------------------------------------------------------------------

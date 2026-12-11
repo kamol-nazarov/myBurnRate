@@ -1101,25 +1101,34 @@ class NativeClient:
             with httpx.Client(
                 timeout=2, trust_env=False, follow_redirects=False
             ) as client:
-                if key:
-                    unauth, protocol = self._unauthenticated_burnrate_probe(
-                        client, port
-                    )
-                    if unauth is None:
-                        return None
-                    if not unauth:
-                        raise DesktopError(
-                            "Another service is using BURNRATE's local port."
+                for attempt in (1, 2):
+                    if key:
+                        unauth, protocol = self._unauthenticated_burnrate_probe(
+                            client, port
                         )
-                    self._validate_protocol_version(protocol)
-                    if not self._allow_bearer_for_port(port):
-                        raise DesktopError(
-                            "Another service is using BURNRATE's local port."
-                        )
-                    options = {"headers": {"Authorization": "Bearer " + key}}
-                else:
-                    options = {}
-                result = client.get(url, **options)
+                        if unauth is None:
+                            return None
+                        if not unauth:
+                            raise DesktopError(
+                                "Another service is using BURNRATE's local port."
+                            )
+                        self._validate_protocol_version(protocol)
+                        if not self._allow_bearer_for_port(port):
+                            raise DesktopError(
+                                "Another service is using BURNRATE's local port."
+                            )
+                        options = {"headers": {"Authorization": "Bearer " + key}}
+                    else:
+                        options = {}
+                    result = client.get(url, **options)
+                    if result.status_code == 401 and not key and attempt == 1:
+                        # The service creates its local key at the end of start-up, after a
+                        # first request may already have gone out without it. Read the file
+                        # again and retry once: this is our own service, not a foreign one.
+                        key = read_local_key(self.settings.database_path)
+                        if key:
+                            continue
+                    break
                 if result.status_code != 200:
                     raise DesktopError(
                         "Another service is using BURNRATE's local port."
@@ -1170,6 +1179,13 @@ class NativeClient:
                 else:
                     options = {}
                 result = client.get(url, **options)
+                if result.status_code == 401 and not key:
+                    # The key can appear between the read above and this request; one retry.
+                    key = read_local_key(self.settings.database_path)
+                    if key:
+                        result = client.get(
+                            url, headers={"Authorization": "Bearer " + key}
+                        )
                 if result.status_code != 200:
                     return None
                 data = result.json()
