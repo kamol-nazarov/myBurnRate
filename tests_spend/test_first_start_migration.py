@@ -115,10 +115,27 @@ def _write_stub(tmp_path: Path) -> Path:
     return stub
 
 
+def _is_service_spawn(cmd) -> bool:
+    """True for the one command these tests stub: the client's service spawn."""
+    return (
+        isinstance(cmd, (list, tuple))
+        and len(cmd) >= 4
+        and cmd[1] == "-I"
+        and list(cmd[2:4]) == ["-m", "spend_app.service"]
+    )
+
+
 def _stub_command(cmd: list[str], stub: Path, port: int) -> list[str]:
-    """Keep the spawn exactly as the client built it, only swapping the module."""
-    assert cmd[1] == "-I" and cmd[2:4] == ["-m", "spend_app.service"], cmd
-    return [cmd[0], "-I", str(stub), "--port", str(port)]
+    """Keep the spawn exactly as the client built it, only swapping the module.
+
+    Any other command passes through unchanged: on macOS the product reads
+    a pid's command line with ``ps`` through ``subprocess.run``, which
+    reaches the ``Popen`` stub below, and the real ``ps`` must still run.
+    """
+    cmd = list(cmd)
+    if _is_service_spawn(cmd):
+        return [cmd[0], "-I", str(stub), "--port", str(port)]
+    return cmd
 
 
 def _stub_env(tmp_path: Path) -> dict[str, str]:
@@ -150,7 +167,8 @@ def test_slow_first_start_waits_for_its_own_child_and_spawns_once(
     spawns: list[list[str]] = []
 
     def popen(cmd, **kwargs):
-        spawns.append(list(cmd))
+        if _is_service_spawn(cmd):
+            spawns.append(list(cmd))
         return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
@@ -179,7 +197,8 @@ def test_a_second_window_waits_for_the_starting_service(
     spawns: list[list[str]] = []
 
     def popen(cmd, **kwargs):
-        spawns.append(list(cmd))
+        if _is_service_spawn(cmd):
+            spawns.append(list(cmd))
         return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
@@ -327,7 +346,8 @@ def test_a_verified_service_without_startup_work_keeps_today_fallback(
     spawns: list[list[str]] = []
 
     def popen(cmd, **kwargs):
-        spawns.append(list(cmd))
+        if _is_service_spawn(cmd):
+            spawns.append(list(cmd))
         return REAL_POPEN(_stub_command(list(cmd), stub, fallback_port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
@@ -382,7 +402,8 @@ def test_slow_foreign_listener_still_falls_back(
     spawns: list[list[str]] = []
 
     def popen(cmd, **kwargs):
-        spawns.append(list(cmd))
+        if _is_service_spawn(cmd):
+            spawns.append(list(cmd))
         return REAL_POPEN(_stub_command(list(cmd), stub, fallback_port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
@@ -1058,7 +1079,8 @@ def test_spawn_settle_survives_gap_after_lock_release(
     spawns: list[list[str]] = []
 
     def popen(cmd, **kwargs):
-        spawns.append(list(cmd))
+        if _is_service_spawn(cmd):
+            spawns.append(list(cmd))
         return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
@@ -1090,7 +1112,8 @@ def test_spawn_settle_survives_gap_past_shrunk_overall_deadline(
     spawns: list[list[str]] = []
 
     def popen(cmd, **kwargs):
-        spawns.append(list(cmd))
+        if _is_service_spawn(cmd):
+            spawns.append(list(cmd))
         return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
@@ -1128,11 +1151,16 @@ def test_entry_wait_survives_gap_without_spawning(
         stderr=subprocess.DEVNULL,
     )
     spawns: list[list[str]] = []
-    monkeypatch.setattr(
-        native_desktop.subprocess,
-        "Popen",
-        lambda cmd, **kw: spawns.append(list(cmd)),
-    )
+
+    def _no_spawn(cmd, **kwargs):
+        # Record (and fail the spawns == [] assert) only a service spawn;
+        # anything else, like the macOS ``ps`` probe, must really run.
+        if _is_service_spawn(cmd):
+            spawns.append(list(cmd))
+            return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
+        return REAL_POPEN(cmd, **kwargs)
+
+    monkeypatch.setattr(native_desktop.subprocess, "Popen", _no_spawn)
     client = NativeClient(settings, port=port, allow_port_fallback=True)
     try:
         assert _wait_for(lambda: client._service_is_starting_on(port), timeout=20)
