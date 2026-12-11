@@ -108,7 +108,8 @@ def test_a_refresh_keeps_keyboard_focus_on_the_pill_refresh_and_card_actions(tmp
     assert out["afterPillRefresh"]["id"] == "pillMain"
     assert out["cardOpenAfter"] is True and out["headSpend"] == "$129.10"
     assert out["afterCardRefresh"]["open"] is True and out["cardStillOpen"] is True
-    assert out["restExpandedCount"] == 7
+    # 8 rest rows: the demo gained its Antigravity quota card.
+    assert out["restExpandedCount"] == 8
     assert out["refreshButtonAfter"]["id"] == "refresh"
 
 

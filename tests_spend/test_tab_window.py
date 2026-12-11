@@ -76,22 +76,23 @@ def test_demo_tab_is_an_option_4b_corner_pill_with_daily_spend_and_overview():
     assert data["spend"]["compact"] == "$127"
     assert data["spend"]["exact"] == "$127.34"
     assert "$12.73/h" in data["spend"]["meta"] and "56% cache" in data["spend"]["meta"]
-    # Resting pill shows #1 most-urgent limit + "+9" overflow pill
+    # Resting pill shows #1 most-urgent limit + "+10" overflow pill
+    # (the demo gained its Antigravity quota card).
     primary = data["primary"]
     assert primary["key"] == "claude-code"
     assert (primary["big"], primary["shortStatus"], primary["level"]) == ("54%", "~1h", "soon")
     assert [s["key"] for s in data["segments"]] == ["claude-code"]
-    assert data["more"]["count"] == 9
+    assert data["more"]["count"] == 10
     assert data["more"]["severity"] == "warn"  # Codex + OpenCode Go are warn; no 2nd out/soon
     assert data["urgentCount"] == 1
-    # Hover overview lists urgent/warn rows first and summarizes the 7 calm/balance providers
+    # Hover overview lists urgent/warn rows first and summarizes the 8 calm/balance providers
     ov = data["overview"]
     assert [s["key"] for s in ov["highlighted"]] == ["claude-code", "codex", "opencode-go"]
     assert ov["highlighted"][0]["cardStatus"] == "54% · dry ~1h"
     assert ov["highlighted"][1]["cardStatus"] == "62% · dry ~14h"
     assert ov["highlighted"][2]["cardStatus"] == "56% · dry ~32h"
-    assert len(ov["rest"]) == 7
-    assert ov["restSummary"] == "7 other providers healthy / balances"
+    assert len(ov["rest"]) == 8
+    assert ov["restSummary"] == "8 other providers healthy / balances"
     assert ov["restStatus"] == "All fine"
 
 
