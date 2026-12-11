@@ -1437,8 +1437,45 @@ def test_hero_shows_a_skeleton_not_a_measured_zero_while_loading(tmp_path):
     assert f["value"] == "Unavailable" and f["loading"] is False and f["busy"] is None
 
 
-NO_SERIES_PROBE = """
-await until(() => document.querySelector('.provider-row'));
+START_STATE_PROBE = """
+await wait(4500);
+const hero = document.getElementById('heroSection');
+report({ meta: document.getElementById('heroMeta').textContent,
+         firstStart: hero.classList.contains('is-first-start'),
+         loading: hero.classList.contains('is-loading') });
+"""
+
+PENDING_USAGE = "api.fetch_usage = function () { return new Promise(function () {}); };"
+
+
+@needs_chrome
+@browser
+def test_first_load_says_updating_only_when_the_desktop_reports_an_upgrade(tmp_path):
+    upgrading = "api.service_start_state = async function () { return { waiting: true, updating: true }; };"
+    r = probe(
+        build_page(pref="light", probe=START_STATE_PROBE, api_js=PENDING_USAGE + upgrading, extra_css=FAST),
+        380, tmp_path, height=700,
+    )
+    assert "Updating your data" in r["meta"] and r["firstStart"] is True
+
+    # A slow first load that is not an upgrade must keep the plain loading state: a slow
+    # spoke read is not an update, however long it takes.
+    waiting_only = "api.service_start_state = async function () { return { waiting: true, updating: false }; };"
+    n = probe(
+        build_page(pref="light", probe=START_STATE_PROBE, api_js=PENDING_USAGE + waiting_only, extra_css=FAST),
+        380, tmp_path, height=700,
+    )
+    assert "Updating your data" not in n["meta"] and n["firstStart"] is False and n["loading"] is True
+
+    # A host without the method (older desktop) also keeps the plain loading state.
+    old = probe(
+        build_page(pref="light", probe=START_STATE_PROBE, api_js=PENDING_USAGE, extra_css=FAST),
+        380, tmp_path, height=700,
+    )
+    assert "Updating your data" not in old["meta"] and old["firstStart"] is False
+
+
+NO_SERIES_PROBE = """await until(() => document.querySelector('.provider-row'));
 await wait(60);
 const wrap = document.getElementById('chartWrap');
 report({ noSeries: wrap.classList.contains('no-series'),

@@ -355,6 +355,28 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     }
   }
   usageInFlight++;
+  // While the first load waits for the tracker, ask the desktop whether it is really
+  // upgrading the data (it has identified its own service and the stored schema is
+  // behind). A slow spoke read is not an update, so never infer this from elapsed time.
+  let startStatePoll = 0;
+  if (!state.report && !opts.background && apiHas("service_start_state")) {
+    const showStartState = async () => {
+      let info = null;
+      try {
+        info = await window.pywebview.api.service_start_state();
+      } catch (err) {
+        return;
+      }
+      if (!info || !info.updating || state.report) return;
+      const hero = document.getElementById("heroSection");
+      const meta = document.getElementById("heroMeta");
+      if (!hero || !meta) return;
+      hero.classList.add("is-first-start");
+      meta.textContent = "Updating your data — this happens once after an update.";
+    };
+    showStartState();
+    startStatePoll = window.setInterval(showStartState, 1000);
+  }
   try {
     if (apiAvailable()) {
       const res = await window.pywebview.api.fetch_usage(targetPeriod, targetMachine, restart);
@@ -388,6 +410,7 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     showToast("Refresh failed");
     showFirstLoadFailure("");
   } finally {
+    if (startStatePoll) window.clearInterval(startStatePoll);
     usageInFlight = Math.max(0, usageInFlight - 1);
     if (request === usageRequest) {
       btn.classList.remove("spinning");

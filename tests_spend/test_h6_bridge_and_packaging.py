@@ -224,7 +224,7 @@ def test_desktop_bridge_public_method_allowlist_and_removed_setup_routes(
         "remove_computer", "remove_profile", "rename_profile", "restart_service",
         "publish_effective_theme", "run_diagnostics_health", "run_diagnostics_repair",
         "run_setup_scan", "save_analytics_window", "save_period", "save_provider_order",
-        "send_test_notification", "set_account_email",
+        "send_test_notification", "service_start_state", "set_account_email",
         "set_auto_fade", "set_close_to_tray", "set_close_to_tab", "set_glass_window",
         "set_hide_from_taskbar", "set_hud_density", "set_hud_mini",
         "set_idle_opacity", "set_low_quota_alerts", "set_notification_kind",

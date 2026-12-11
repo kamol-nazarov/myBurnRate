@@ -21,6 +21,11 @@ $script:BurnrateAppSpec = 'spend_app.api:app'
 $script:BurnrateLaunchModule = 'spend_app.service'
 $script:BurnrateRestartCount = 3
 $script:BurnrateRestartInterval = New-TimeSpan -Minutes 1
+# A first start after an update upgrades the database before health can answer.
+# Wait this long for it instead of reporting a failure or stopping it, and allow a
+# short settle window for the same verified PID after the start-up lock clears.
+$script:BurnrateStartupGraceSeconds = 600
+$script:BurnrateStartupSettleSeconds = 30
 $script:BurnrateWatchdogTaskName = 'BURNRATE Watchdog'
 $script:BurnrateWatchdogModule = 'spend_app.watchdog'
 $script:BurnrateWatchdogInterval = New-TimeSpan -Minutes 5
@@ -400,11 +405,38 @@ function Test-BurnrateHealth {
 }
 
 function Wait-BurnrateHealth {
+    # Wait for health, and while a verified BURNRATE service is really starting (it
+    # holds the database start-up lock during the 13->14 upgrade) keep waiting, up to
+    # the startup grace, plus a short pid-bound settle period after the lock releases
+    # so uvicorn can finish starting. A start that is not making progress still fails at $Seconds.
     param([int]$Seconds = 30)
-    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
-    while ([DateTime]::UtcNow -lt $deadline) {
+    $grace = [Math]::Max($Seconds, $script:BurnrateStartupGraceSeconds)
+    $hardDeadline = [DateTime]::UtcNow.AddSeconds($grace)
+    $baseDeadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $startingPid = $null
+    $lastStartingAt = $null
+    while ([DateTime]::UtcNow -lt $hardDeadline) {
         if (Test-BurnrateHealth) {
             return
+        }
+        $now = [DateTime]::UtcNow
+        $verifiedPid = Get-BurnrateVerifiedListenerPid
+        if ($verifiedPid -and (Test-BurnrateStartingInstance)) {
+            $startingPid = $verifiedPid
+            $lastStartingAt = $now
+        } elseif ($startingPid -and (-not $verifiedPid -or $verifiedPid -ne $startingPid)) {
+            $startingPid = $null
+            $lastStartingAt = $null
+        }
+        $inSettle = $false
+        if ($startingPid -and $lastStartingAt) {
+            $settleDeadline = $lastStartingAt.AddSeconds($script:BurnrateStartupSettleSeconds)
+            if ($now -lt $settleDeadline) {
+                $inSettle = $true
+            }
+        }
+        if ($now -ge $baseDeadline -and -not $inSettle) {
+            throw "Timed out waiting for $(Get-BurnrateHealthUri)"
         }
         Start-Sleep -Seconds 1
     }
@@ -747,6 +779,66 @@ function Stop-BurnrateStartingInstance {
     Write-Host "Stopped unresponsive BURNRATE dashboard (PID $processId)"
 }
 
+function Test-BurnrateLockHeld {
+    # The service holds <database>.init.lock while it probes and upgrades the schema
+    # (spend_app/db_lock.py). Take the same byte range non-blocking and drop it at once:
+    # db_lock retries every 20 ms for up to 600 s, so a probe this short can never make
+    # a starting service's initialize() fail. FileStream.Lock uses LockFile, the same
+    # byte-range lock msvcrt.locking takes, so the two see each other.
+    param([string]$LockPath)
+    if (-not $LockPath -or -not (Test-Path -LiteralPath $LockPath -PathType Leaf)) {
+        return $false
+    }
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+    } catch {
+        return $false
+    }
+    try {
+        try {
+            $stream.Lock(0, 1)
+        } catch [System.IO.IOException] {
+            return $true
+        } catch {
+            return $false
+        }
+        try {
+            $stream.Unlock(0, 1)
+        } catch {
+            # The handle closing below drops the range anyway.
+        }
+        return $false
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-BurnrateVerifiedListenerPid {
+    param([int]$Seconds = $script:BurnrateStartupGraceSeconds)
+    $processId = Read-BurnratePidFile
+    if (-not $processId) { return $null }
+    $listener = @(Get-BurnrateListeners) | Where-Object { $_.OwningProcess -eq $processId } | Select-Object -First 1
+    if (-not $listener) { return $null }
+    $installedExecutable = Resolve-InstalledBurnrateExecutable
+    $owner = Get-BurnrateListenerOwner -Listener $listener -RecordedPid $processId -InstalledExecutable $installedExecutable
+    if (-not $owner) { return $null }
+    $created = $owner.Process.CreationDate
+    if (-not $created) { return $null }
+    $age = ([DateTime]::Now - [datetime]$created).TotalSeconds
+    if ($age -lt 0 -or $age -ge $Seconds) { return $null }
+    return [int]$processId
+}
+
+function Test-BurnrateStartingInstance {
+    # A verified listener whose service really is starting: it owns the database
+    # start-up lock. Only then may a caller extend its wait; a service that hung
+    # for any other reason keeps today's behaviour.
+    param([int]$Seconds = $script:BurnrateStartupGraceSeconds)
+    if (-not (Get-BurnrateVerifiedListenerPid -Seconds $Seconds)) { return $false }
+    return (Test-BurnrateLockHeld -LockPath ((Get-BurnrateDbPath) + '.init.lock'))
+}
+
 function Restart-BurnrateDashboard {
     param(
         [string]$TaskName = $script:BurnrateTaskName,
@@ -792,6 +884,10 @@ function Restart-BurnrateDashboard {
         Write-Host "Restarted BURNRATE dashboard through scheduled task '$TaskName'"
         return
     } catch {
+        if (Test-BurnrateStartingInstance) {
+            Write-Host "The dashboard started by '$TaskName' is still starting (updating data); leaving it to finish."
+            return
+        }
         Write-Host "The dashboard started by '$TaskName' did not answer; starting it directly."
     }
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

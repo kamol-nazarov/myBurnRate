@@ -39,6 +39,13 @@ from spend_app.timeutil import parse_utc
 LOGGER = logging.getLogger(__name__)
 FALLBACK_PORT_START = 17332
 FALLBACK_PORT_END = 17350
+# A first start after an update upgrades the database inside the child before the
+# listener answers. Health checks time out after 2 s, so the window waits for its
+# own service (identified by run/burnrate.pid) for as long as this, never killing
+# it and never spawning a second one.
+FIRST_START_WAIT_SECONDS = 600
+FIRST_START_SETTLE_SECONDS = 30
+SERVICE_START_TIMEOUT_SECONDS = 45
 
 PERIOD_LABELS = {
     "today": "Today",
@@ -744,6 +751,83 @@ def _database_upgraded_error() -> DesktopError:
     return DesktopError(format_error(ERROR_CODE), 503, code=ERROR_CODE)
 
 
+class _StartSettleTracker:
+    """Tracks a positively identified starting service PID and its post-upgrade settle window."""
+
+    def __init__(self) -> None:
+        self.starting_pid: int | None = None
+        self.last_starting_at: float | None = None
+        self.hard_deadline: float | None = None
+        self.active_deadline: float | None = None
+        self.announced: bool = False
+        self.settled_announced: bool = False
+
+    def reset(self) -> None:
+        self.starting_pid = None
+        self.last_starting_at = None
+        self.hard_deadline = None
+        self.active_deadline = None
+        self.settled_announced = False
+
+    def update(self, client: NativeClient, port: int, *, now: float | None = None) -> bool:
+        """True while ``port`` has an actively starting or settling BURNRATE service."""
+        current = time.monotonic() if now is None else now
+        actively_starting = client._service_is_starting_on(port)
+        verified_pid = client._verified_starting_pid_on(port)
+
+        if actively_starting:
+            if self.hard_deadline is None:
+                self.hard_deadline = current + FIRST_START_WAIT_SECONDS
+            if current >= self.hard_deadline:
+                self.active_deadline = self.hard_deadline
+                return False
+            if verified_pid is not None:
+                self.starting_pid = verified_pid
+                self.last_starting_at = current
+            self.settled_announced = False
+            self.active_deadline = self.hard_deadline
+            if not self.announced:
+                self.announced = True
+                client._mark_starting()
+                LOGGER.info(
+                    "BURNRATE's own service %s is starting on port %s; waiting up to %s s",
+                    verified_pid if verified_pid is not None else getattr(client.process, "pid", "?"),
+                    port,
+                    FIRST_START_WAIT_SECONDS,
+                )
+            return True
+
+        if self.starting_pid is None or self.last_starting_at is None or self.hard_deadline is None:
+            return False
+
+        if verified_pid != self.starting_pid:
+            self.reset()
+            return False
+
+        if current >= self.hard_deadline:
+            self.active_deadline = self.hard_deadline
+            return False
+
+        settle_deadline = min(
+            self.last_starting_at + FIRST_START_SETTLE_SECONDS,
+            self.hard_deadline,
+        )
+        if current < settle_deadline:
+            self.active_deadline = settle_deadline
+            if not self.settled_announced:
+                self.settled_announced = True
+                LOGGER.info(
+                    "BURNRATE's own service %s finished start-up work on port %s; settling for up to %s s",
+                    self.starting_pid,
+                    port,
+                    FIRST_START_SETTLE_SECONDS,
+                )
+            return True
+
+        self.reset()
+        return False
+
+
 class NativeClient:
     def __init__(self, settings: Settings, port=17331, *, allow_port_fallback: bool = False):
         if type(port) is not int or not 1 <= port <= 65535:
@@ -757,6 +841,7 @@ class NativeClient:
         self._state_lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
+        self._start_state: dict | None = None
 
     def _set_port(self, port: int) -> None:
         if type(port) is not int or not 1 <= port <= 65535:
@@ -1095,25 +1180,34 @@ class NativeClient:
             with httpx.Client(
                 timeout=2, trust_env=False, follow_redirects=False
             ) as client:
-                if key:
-                    unauth, protocol = self._unauthenticated_burnrate_probe(
-                        client, port
-                    )
-                    if unauth is None:
-                        return None
-                    if not unauth:
-                        raise DesktopError(
-                            "Another service is using BURNRATE's local port."
+                for attempt in (1, 2):
+                    if key:
+                        unauth, protocol = self._unauthenticated_burnrate_probe(
+                            client, port
                         )
-                    self._validate_protocol_version(protocol)
-                    if not self._allow_bearer_for_port(port):
-                        raise DesktopError(
-                            "Another service is using BURNRATE's local port."
-                        )
-                    options = {"headers": {"Authorization": "Bearer " + key}}
-                else:
-                    options = {}
-                result = client.get(url, **options)
+                        if unauth is None:
+                            return None
+                        if not unauth:
+                            raise DesktopError(
+                                "Another service is using BURNRATE's local port."
+                            )
+                        self._validate_protocol_version(protocol)
+                        if not self._allow_bearer_for_port(port):
+                            raise DesktopError(
+                                "Another service is using BURNRATE's local port."
+                            )
+                        options = {"headers": {"Authorization": "Bearer " + key}}
+                    else:
+                        options = {}
+                    result = client.get(url, **options)
+                    if result.status_code == 401 and not key and attempt == 1:
+                        # The service creates its local key at the end of start-up, after a
+                        # first request may already have gone out without it. Read the file
+                        # again and retry once: this is our own service, not a foreign one.
+                        key = read_local_key(self.settings.database_path)
+                        if key:
+                            continue
+                    break
                 if result.status_code != 200:
                     raise DesktopError(
                         "Another service is using BURNRATE's local port."
@@ -1149,21 +1243,29 @@ class NativeClient:
         url = f"http://127.0.0.1:{port}/healthz?supervisor=1"
         try:
             key = read_local_key(self.settings.database_path)
-            if key and not self._allow_bearer_for_port(port):
-                return None
             with httpx.Client(
                 timeout=2, trust_env=False, follow_redirects=False
             ) as client:
-                if key:
-                    unauth = self._unauthenticated_burnrate_check(
-                        client, port, check_protocol=False
-                    )
-                    if unauth is not True:
-                        return None
-                    options = {"headers": {"Authorization": "Bearer " + key}}
-                else:
-                    options = {}
-                result = client.get(url, **options)
+                for attempt in (1, 2):
+                    if key:
+                        if not self._allow_bearer_for_port(port):
+                            return None
+                        unauth = self._unauthenticated_burnrate_check(
+                            client, port, check_protocol=False
+                        )
+                        if unauth is not True:
+                            return None
+                        options = {"headers": {"Authorization": "Bearer " + key}}
+                    else:
+                        options = {}
+                    result = client.get(url, **options)
+                    if result.status_code == 401 and not key and attempt == 1:
+                        # The key can appear between the read above and this request; one retry
+                        # routed back through the same verification gates as an early key.
+                        key = read_local_key(self.settings.database_path)
+                        if key:
+                            continue
+                    break
                 if result.status_code != 200:
                     return None
                 data = result.json()
@@ -1276,18 +1378,141 @@ class NativeClient:
                 return candidate
         return None
 
+    def _verified_starting_pid_on(self, port: int) -> int | None:
+        """Return the positively identified BURNRATE service pid starting on ``port``, else None.
+
+        Identification is the pair of ownership files the service itself writes after
+        ``bind_listen_sockets()`` has bound and started listening, before uvicorn loads
+        the app: ``run/burnrate.port`` naming this port, and ``run/burnrate.pid`` naming
+        a live process whose command line is BURNRATE's service. Where Windows knows
+        which process owns the listening socket, that process must be the same one.
+
+        The pid is deliberately not compared with ``self.process.pid``: a launcher such
+        as the managed runtime's ``pythonw.exe`` can start the service as its own child,
+        so the window's spawn pid is not the service pid.
+        """
+        from spend_app import service
+
+        if service.read_port(self._port_file()) != port:
+            return None
+        file_pid = service.read_pid(self._pid_file())
+        if file_pid is None or not _pid_is_verified_burnrate_service(file_pid):
+            return None
+        if not _pid_bind_host_allows_ipv4_loopback(file_pid):
+            return None
+        try:
+            # An old pid file means an old service: whatever it is doing, it is not a start.
+            age = time.time() - self._pid_file().stat().st_mtime
+        except OSError:
+            return None
+        if not 0 <= age < FIRST_START_WAIT_SECONDS:
+            return None
+        if _windows_pid_listens_on_ipv4_loopback_port(file_pid, port) is False:
+            return None
+        return file_pid
+
+    def _service_is_starting_on(self, port: int) -> bool:
+        """True when the listener on ``port`` is a BURNRATE service that is really starting.
+
+        A verified service is only "starting" while start-up work is really in progress:
+        it holds the database's start-up lock (``initialize`` holds it from the corruption
+        probe to the end of the schema work), or the stored schema is older than this
+        build's. A service that hung for an unrelated reason is neither, so it keeps
+        today's fallback behaviour.
+        """
+        from spend_app import db, db_lock
+
+        if self._verified_starting_pid_on(port) is None:
+            return False
+        database = self.settings.database_path
+        return db_lock.is_held(database) or db.schema_is_behind(database)
+
+    def start_state(self) -> dict:
+        """What the window may say while ``ensure_service`` waits (read from the UI thread)."""
+        with self._state_lock:
+            state = self._start_state
+        if not isinstance(state, dict):
+            return {"waiting": False, "updating": False}
+        return dict(state)
+
+    def _set_start_state(self, *, updating: bool) -> None:
+        with self._state_lock:
+            if self._start_state is None:
+                self._start_state = {"waiting": True, "updating": bool(updating)}
+            elif updating:
+                self._start_state = {"waiting": True, "updating": True}
+
+    def _clear_start_state(self) -> None:
+        with self._state_lock:
+            self._start_state = None
+
+    def _mark_starting(self) -> None:
+        """Record that the window is waiting on its own service, and whether it is upgrading."""
+        from spend_app import db
+
+        self._set_start_state(
+            updating=db.schema_is_behind(self.settings.database_path, require_stored=True)
+        )
+
+    def _wait_for_starting_service(
+        self, port: int, *, _tracker: "_StartSettleTracker | None" = None
+    ) -> bool:
+        """Wait while ``port`` serves a verified BURNRATE service that is starting or settling.
+
+        Returns True once health answers, False when nothing on the port is starting or
+        settling any more (the caller then keeps its adopt/spawn/fallback logic). Raises
+        when the service is still starting after ``FIRST_START_WAIT_SECONDS``.
+        """
+        tracker = _tracker if _tracker is not None else _StartSettleTracker()
+        while True:
+            now = time.monotonic()
+            if not tracker.update(self, port, now=now):
+                if tracker.hard_deadline is not None and now >= tracker.hard_deadline:
+                    self._clear_start_state()
+                    raise DesktopError(
+                        "The tracker is taking longer to start. Please retry shortly."
+                    )
+                self._clear_start_state()
+                return False
+            try:
+                if self._health_check(port):
+                    self._clear_start_state()
+                    return True
+            except DesktopError as exc:
+                if exc.code in {"APP-901", "APP-902"}:
+                    self._clear_start_state()
+                    raise
+            if tracker.hard_deadline is not None and time.monotonic() >= tracker.hard_deadline:
+                self._clear_start_state()
+                raise DesktopError(
+                    "The tracker is taking longer to start. Please retry shortly."
+                )
+            time.sleep(0.25)
+
     def ensure_service(self) -> None:
         with self._lifecycle_lock:
+            self._clear_start_state()
             original_port = self.port
             foreign_error: DesktopError | None = None
+            entry_tracker = _StartSettleTracker()
+            if self.allow_port_fallback:
+                entry_tracker.update(self, self.port)
             try:
                 if self._health_check(self.port):
+                    self._clear_start_state()
                     return
             except DesktopError as exc:
                 # Never fall back when an actual BURNRATE service has a protocol mismatch.
                 if exc.code in {"APP-901", "APP-902"} or not self.allow_port_fallback:
                     raise
                 foreign_error = exc
+
+            # A verified service that is still upgrading the data is not a foreign
+            # occupant: wait for it instead of spawning a second one.
+            if self.allow_port_fallback and self._wait_for_starting_service(
+                self.port, _tracker=entry_tracker
+            ):
+                return
 
             if self.allow_port_fallback and self._adopt_recorded_port():
                 return
@@ -1305,7 +1530,7 @@ class NativeClient:
                 )
                 self._set_port(candidate)
 
-            overall_deadline = time.monotonic() + 45
+            overall_deadline = time.monotonic() + SERVICE_START_TIMEOUT_SECONDS
             while True:
                 tried_ports.add(self.port)
                 env = dict(
@@ -1343,42 +1568,75 @@ class NativeClient:
                 )
 
                 port_contested = False
-                while time.monotonic() < overall_deadline:
+                tracker = _StartSettleTracker()
+                while True:
+                    now = time.monotonic()
+                    tracking = tracker.update(self, self.port, now=now)
+                    deadline = (
+                        tracker.active_deadline
+                        if tracking and tracker.active_deadline is not None
+                        else overall_deadline
+                    )
+                    if now >= deadline:
+                        break
                     try:
                         if self._health_check(self.port):
+                            self._clear_start_state()
                             return
                     except DesktopError as exc:
                         if exc.code in {"APP-901", "APP-902"}:
+                            self._clear_start_state()
                             self._terminate_spawned_child()
                             raise
-                        if self.allow_port_fallback:
+                        if tracker.update(self, self.port):
+                            # The child we spawned is alive and owns the port; it is
+                            # starting or settling, not a foreign service. Health answering
+                            # slowly (or uvicorn booting right after initialize()) must never kill it.
+                            pass
+                        elif self.allow_port_fallback:
                             foreign_error = exc
                             port_contested = True
                             break
-                        self._terminate_spawned_child()
-                        raise
+                        else:
+                            self._clear_start_state()
+                            self._terminate_spawned_child()
+                            raise
                     exit_code = self.process.poll()
                     if exit_code is not None:
                         # A newer BURNRATE version upgraded the database: the service exited
                         # with the handoff status. Never respawn or fall back — the window must
                         # show "BURNRATE was updated — restart to continue" instead.
                         if exit_code == schema_handoff.EXIT_CODE:
+                            self._clear_start_state()
                             self._terminate_spawned_child()
                             raise _database_upgraded_error()
                         # An existing service can have won its startup mutex.
                         try:
                             if self._health_check(self.port):
+                                self._clear_start_state()
                                 return
                         except DesktopError as exc:
                             if exc.code in {"APP-901", "APP-902"}:
+                                self._clear_start_state()
                                 raise
+                            if self.allow_port_fallback and tracker.update(self, self.port):
+                                time.sleep(0.25)
+                                continue
                             if self.allow_port_fallback:
                                 foreign_error = exc
                                 port_contested = True
                                 break
+                            self._clear_start_state()
                             raise
                         if self.allow_port_fallback and self._adopt_recorded_port():
+                            self._clear_start_state()
                             return
+                        if self.allow_port_fallback and tracker.update(self, self.port):
+                            # Another BURNRATE service (a second window, a supervisor)
+                            # took this port and is still starting or settling: wait for it
+                            # instead of spawning a second service or moving to a fallback port.
+                            time.sleep(0.25)
+                            continue
                         if self.allow_port_fallback and not self._is_loopback_port_available(
                             self.port
                         ):
@@ -1386,12 +1644,14 @@ class NativeClient:
                             break
                         if self.port != original_port:
                             self._set_port(original_port)
+                        self._clear_start_state()
                         raise DesktopError(
                             "The tracker could not start. See BURNRATE's dashboard.log."
                         )
                     time.sleep(0.25)
 
                 if port_contested and self.allow_port_fallback:
+                    self._clear_start_state()
                     self._terminate_spawned_child()
                     if time.monotonic() >= overall_deadline:
                         break
@@ -1414,6 +1674,7 @@ class NativeClient:
 
             if self.port != original_port:
                 self._set_port(original_port)
+            self._clear_start_state()
             raise DesktopError(
                 "The tracker is taking longer to start. Please retry shortly."
             )
@@ -1423,6 +1684,14 @@ class NativeClient:
         from spend_app.connection_paths import is_name_surrogate
 
         with self._lifecycle_lock:
+            self._clear_start_state()
+            try:
+                if self._wait_for_starting_service(self.port):
+                    # Asked to restart a service that is still upgrading the data: the
+                    # restart is already happening, so wait for it instead of killing it.
+                    return {"ok": True, "port": self.port}
+            except DesktopError as exc:
+                return {"ok": False, "error": str(exc)}
             live_health_pids: list[int] = []
             health_pid = self._read_supervisor_pid(self.port)
             if health_pid is not None:
