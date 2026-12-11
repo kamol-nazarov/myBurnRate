@@ -27,7 +27,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import os
+import stat as _stat_module
 import threading
+import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -36,7 +39,17 @@ from types import SimpleNamespace
 from spend_app.adapters.common import failed_result, persist_rows, public_error, stable_id
 from spend_app.adapters.event_identity import Observation
 from spend_app.adapters.local_common import open_binary_read_only, read_jsonl_records
-from spend_app.connection_paths import APPROVED_ROOT, adapter_files
+from spend_app.connection_paths import (
+    APPROVED_REVISION,
+    APPROVED_ROOT,
+    _entry_kind,
+    _extended_path,
+    _long_path_error,
+    _open_scandir,
+    _plain_path,
+    adapter_files,
+    is_junction,
+)
 from spend_app.db import initialize, upsert_session
 from spend_app.pricing import PricingEngine
 from spend_app.source_health import SourceHealth, parse_jsonl_record
@@ -89,13 +102,202 @@ def _is_workflow_journal(path: Path) -> bool:
     return path.name == "journal.jsonl" and run.parent.name == "workflows" and run.parent.parent.name == "subagents"
 
 
+# A cached folder listing is trusted only while its marker is unchanged, and
+# never longer than this: on volumes or sync clients whose directory mtime
+# does not move reliably, a created file can be missed only until this relist.
+_SCAN_FULL_RELIST_SECONDS = 300.0
+# A folder whose mtime is this close to the listing time can still gain an
+# entry with the same mtime tick; it is listed once more on the next pass.
+_SCAN_HOT_NS = 2_000_000_000
+_SCAN_LOCK = threading.Lock()
+# Per (glob, database, skip set) state: a directory listing cache and the
+# path -> ingest_file_cache key map that lets an unchanged pass skip the
+# per-file path resolution. Only this process holds it; nothing is persisted.
+_SCAN_BUCKETS: dict[tuple, dict] = {}
+
+
+def _scan_pattern(session_glob) -> tuple[str, str] | None:
+    """``(base directory, file suffix)`` for the ``<base>/**/*<suffix>`` globs Claude uses."""
+    text = str(session_glob).replace("\\", "/")
+    marker = text.rfind("/**/")
+    if marker <= 0 or not os.path.isabs(text[:marker]):
+        return None
+    tail = text[marker + 4 :]
+    if not tail.startswith("*") or any(ch in tail[1:] for ch in "*?["):
+        return None
+    suffix = tail[1:]
+    if not suffix or "/" in suffix:
+        return None
+    return os.fspath(Path(text[:marker])), suffix
+
+
+def _scan_bucket(database_path, session_glob, lanes, session_id_fn) -> dict:
+    """This pass's directory cache and key index, rebuilt when lanes or the root change."""
+    from spend_app.connection_paths import _database_identity
+
+    db_id = _database_identity(database_path)
+    revision = APPROVED_REVISION.get()
+    key = (str(session_glob), db_id, frozenset(_CLAUDE_SKIP_DIRS), bool(APPROVED_ROOT.get()), PARSER_VERSION)
+    with _SCAN_LOCK:
+        bucket = _SCAN_BUCKETS.get(key)
+        if bucket is None:
+            bucket = {
+                "db_id": db_id,
+                "lanes": dict(lanes),
+                "revision": revision,
+                "session_id_for_path": session_id_fn,
+                "dirs": {},
+                "index": {},
+            }
+            _SCAN_BUCKETS[key] = bucket
+            return bucket
+        if bucket["revision"] != revision:
+            bucket["revision"] = revision
+            bucket["index"] = {}
+        if bucket["lanes"] != lanes or bucket["session_id_for_path"] is not session_id_fn:
+            # A file can move lanes: its cache key (and rows) must be rebuilt.
+            bucket["lanes"] = dict(lanes)
+            bucket["session_id_for_path"] = session_id_fn
+            bucket["index"] = {}
+    return bucket
+
+
+def _scan_file_stat(name: str):
+    """A fresh stat of ``name``, with the same long-path retry as ``connection_paths.stat_path``.
+
+    Never use the size or mtime of a directory entry: on Windows both can lag
+    while another process holds the file open, even after it appended.
+    """
+    try:
+        return os.stat(name)
+    except OSError as exc:
+        if not _long_path_error(exc, name):
+            raise
+        return os.stat(_extended_path(name))
+
+
+def _directory_marker(directory: str, *, root: bool):
+    """Identity of a directory, or None when it is a link/reparse point to skip."""
+    try:
+        info = os.lstat(directory)
+    except OSError as exc:
+        if not _long_path_error(exc, directory):
+            raise
+        info = os.lstat(_extended_path(directory))
+    attrs = getattr(info, "st_file_attributes", None)
+    if not root:
+        if attrs is not None:
+            if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                return None
+        elif os.name == "nt" and is_junction(directory):
+            return None
+        if os.name != "nt" and _stat_module.S_ISLNK(info.st_mode):
+            return None
+    return (info.st_mtime_ns, getattr(info, "st_ino", 0), getattr(info, "st_ctime_ns", 0), info.st_size)
+
+
+def _list_scan_dir(directory: str, suffix: str):
+    """Child (kind, path) pairs of ``directory``, or None when it cannot be listed."""
+    children = []
+    try:
+        with _open_scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    kind = _entry_kind(entry)
+                except OSError:
+                    continue
+                if kind == "dir":
+                    if entry.name not in _CLAUDE_SKIP_DIRS:
+                        children.append(("d", _plain_path(entry.path)))
+                elif kind == "file" and entry.name.endswith(suffix):
+                    children.append(("f", _plain_path(entry.path)))
+    except OSError:
+        return None
+    return children
+
+
+def _scan_hot(mtime_ns: int, now_ns: int) -> bool:
+    """True when a folder changed close enough to list it once more on the next pass."""
+    return abs(now_ns - mtime_ns) < _SCAN_HOT_NS
+
+
+def _walk_scan_dirs(bucket: dict, base: str, suffix: str) -> list[str]:
+    """Every transcript under ``base``, reusing folder listings that provably did not change."""
+    directories = bucket["dirs"]
+    stack = [base]
+    seen: set[str] = set()
+    found: list[str] = []
+    while stack:
+        directory = stack.pop()
+        if directory in seen:
+            continue
+        seen.add(directory)
+        try:
+            marker = _directory_marker(directory, root=directory == base)
+        except OSError:
+            directories.pop(directory, None)
+            continue
+        now = time.monotonic()
+        cached = directories.get(directory) if marker is not None else None
+        if (
+            cached is None
+            or cached[0] != marker
+            or cached[2]
+            or now - cached[3] >= _SCAN_FULL_RELIST_SECONDS
+        ):
+            children = _list_scan_dir(directory, suffix) if marker is not None else None
+            if children is None:
+                directories.pop(directory, None)
+                continue
+            hot = _scan_hot(marker[0], time.time_ns())
+            cached = (marker, children, hot, now)
+            directories[directory] = cached
+        for kind, child in cached[1]:
+            if kind == "d":
+                stack.append(child)
+            else:
+                found.append(child)
+    return found
+
+
+def _scan_files(database_path, session_glob, lanes, session_id_fn, unreadable: list[str]):
+    """``(path, fresh stat)`` for every transcript this pass can read, plus its scan bucket."""
+    bucket = _scan_bucket(database_path, session_glob, lanes, session_id_fn)
+    pattern = _scan_pattern(session_glob)
+    if pattern is None or APPROVED_ROOT.get():
+        names = sorted(adapter_files(session_glob, skip_dirs=_CLAUDE_SKIP_DIRS, unreadable=unreadable))
+    else:
+        names = sorted(_walk_scan_dirs(bucket, *pattern))
+    scanned = []
+    for name in names:
+        try:
+            scanned.append((name, _scan_file_stat(name)))
+        except OSError:
+            continue
+    return scanned, bucket
+
+
+def _drop_scan_buckets(db_path: Path | str | None = None) -> None:
+    """Forget scan state for one database, or every database when ``db_path`` is None."""
+    from spend_app.connection_paths import _database_identity
+
+    with _SCAN_LOCK:
+        if db_path is None:
+            _SCAN_BUCKETS.clear()
+            return
+        db_id = _database_identity(db_path)
+        for key in [key for key, bucket in _SCAN_BUCKETS.items() if bucket["db_id"] == db_id]:
+            _SCAN_BUCKETS.pop(key, None)
+
+
 def clear_cache(db_path: Path | str | None = None) -> None:
-    """Clear in-memory file signature, count, quarantine, and tail caches without opening SQLite."""
+    """Clear in-memory file signature, count, quarantine, tail and scan caches without opening SQLite."""
     from spend_app.adapters import file_cache
 
     file_cache.evict_memory_caches(
         db_path, (_FILE_SIGNATURES, _FILE_COUNTS, _FILE_QUARANTINED, _TAIL_STATE), lock=_CACHE_LOCK
     )
+    _drop_scan_buckets(db_path)
 
 
 def reset_file_cache() -> None:
@@ -338,7 +540,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     from spend_app.adapters.event_identity import reconcile
     from spend_app.adapters.usage_repair import read_meta, write_meta
     from spend_app.claude_session_lanes import PRIMARY_KEY, remember, session_id_for_path, session_lanes
-    from spend_app.connection_paths import cache_identity, file_signature, stat_path
+    from spend_app.connection_paths import cache_identity, file_signature
     from spend_app.db import TOOL_KEY_OVERRIDES
 
     initialize(database_path)
@@ -446,45 +648,51 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     from spend_app.connection_paths import _resolve
 
     unreadable: list[str] = []
-    file_names = sorted(adapter_files(session_glob, skip_dirs=_CLAUDE_SKIP_DIRS, unreadable=unreadable))
+    scanned, scan_bucket = _scan_files(database_path, session_glob, lanes, session_id_for_path, unreadable)
     # A folder the scan had to skip makes the pass partial, in every batch it saves.
     issues.extend(f"claude_folder_{kind}" for kind in unreadable)
-    for file_name in file_names:
-        path = Path(file_name)
-        if _is_workflow_journal(path):
-            continue
-        try:
-            stat = stat_path(path)
-        except OSError:
-            continue
-        session_id = session_id_for_path(path)
-        tool_key = lanes.get(session_id, PRIMARY_KEY)
-        # Only a non-default lane enters the cache identity: a file that moves lanes is
-        # re-parsed once (its rows are updated in place), every other file keeps its cache.
-        if paths_resolved:
-            key_path = path
-            key_resolved = True
+    for file_name, stat in scanned:
+        session_id = None
+        path = None
+        if file_name.endswith("journal.jsonl"):
+            path = Path(file_name)
+            if _is_workflow_journal(path):
+                continue
+            path = None
+        entry = scan_bucket["index"].get(file_name)
+        if entry is None:
+            path = Path(file_name)
+            session_id = session_id_for_path(path)
+            tool_key = lanes.get(session_id, PRIMARY_KEY)
+            # Only a non-default lane enters the cache identity: a file that moves lanes is
+            # re-parsed once (its rows are updated in place), every other file keeps its cache.
+            if paths_resolved:
+                key_path = path
+                key_resolved = True
+            else:
+                parent = path.parent
+                resolved_parent = resolved_parents.get(parent)
+                if resolved_parent is None:
+                    resolved_parent = _resolve(parent, strict=False)
+                    resolved_parents[parent] = resolved_parent
+                key_path = resolved_parent / path.name
+                key_resolved = True
+            cache_key = cache_identity(
+                database_path,
+                key_path,
+                PARSER_VERSION if tool_key == PRIMARY_KEY else f"{PARSER_VERSION}+{tool_key}",
+                resolved=key_resolved,
+            )
+            scan_bucket["index"][file_name] = (cache_key, tool_key)
         else:
-            parent = path.parent
-            resolved_parent = resolved_parents.get(parent)
-            if resolved_parent is None:
-                resolved_parent = _resolve(parent, strict=False)
-                resolved_parents[parent] = resolved_parent
-            key_path = resolved_parent / path.name
-            key_resolved = True
-        cache_key = cache_identity(
-            database_path,
-            key_path,
-            PARSER_VERSION if tool_key == PRIMARY_KEY else f"{PARSER_VERSION}+{tool_key}",
-            resolved=key_resolved,
-        )
+            cache_key, tool_key = entry
         with _CACHE_LOCK:
             cached = _FILE_SIGNATURES.get(cache_key)
             cached_count = _FILE_COUNTS.get(cache_key, 0)
             cached_quarantined = _FILE_QUARANTINED.get(cache_key, 0)
             cached_tail = _TAIL_STATE.get(cache_key)
         try:
-            signature = cached if file_cache.unchanged(cached, stat) else file_signature(path, stat)
+            signature = cached if file_cache.unchanged(cached, stat) else file_signature(path or Path(file_name), stat)
         except OSError:
             issues.append("claude_file_unavailable")
             continue
@@ -495,6 +703,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
                 issues.append("claude_partial_source_metadata")
                 quarantined += cached_quarantined
             continue
+        path = path or Path(file_name)
         try:
             session, events, total_events, unusable, is_partial, raw_usage_lines, next_tail = _parse_for_ingest(
                 path, stat, cached_tail
@@ -511,6 +720,8 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
             continue
         parsed_files += 1
         if tool_key != PRIMARY_KEY:
+            if session_id is None:
+                session_id = session_id_for_path(path)
             attributed[session_id] = tool_key
         duplicates_removed += max(0, raw_usage_lines - len(events))
         parsed_events += len(events)
