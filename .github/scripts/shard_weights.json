@@ -136,6 +136,7 @@
   "tests_spend/test_page_math.py": 5.98,
   "tests_spend/test_parallel_quota_polling.py": 11.62,
   "tests_spend/test_parity_harness.py": 4.87,
+  "tests_spend/test_perf_integration.py": 0.96,
   "tests_spend/test_perf_optimizations.py": 6.85,
   "tests_spend/test_performance_phase3.py": 9.09,
   "tests_spend/test_plan_management.py": 15.11,
