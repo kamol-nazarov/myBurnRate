@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -473,3 +474,140 @@ def test_every_local_probe_root_derives_from_the_registry_default(
         assert result["root"] == str(root), spec.key
     assert set(seen) == {spec.key for spec in local} - {"antigravity_local"}
     usage_evidence.clear_cache()
+
+
+# ---- L5: evidence reads only this computer's rows, through the partial indexes ----
+
+
+def add_synced_usage(
+    db_path: Path, source: str, ingested: datetime, tag: str, *, machine="work-computer"
+) -> None:
+    """A row the hub copied from another computer; its raw_id carries that machine's prefix."""
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO usage_events(source, tool_key, model_key, occurred_at, input_tokens, "
+            "output_tokens, computed_cost_usd, raw_id, ingested_at) "
+            "VALUES (?, 'tool', 'model', ?, 10, 5, 0, ?, ?)",
+            (source, iso(ingested), f"m:{machine}:raw-{tag}", iso(ingested)),
+        )
+
+
+def add_synced_unpriced(
+    db_path: Path, source: str, ingested: datetime, tag: str, *, machine="work-computer"
+) -> None:
+    """The same, for the table that holds rows with no price yet."""
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO unpriced_usage_events(source, tool_key, model_key, occurred_at, "
+            "input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, raw_id, "
+            "ingested_at) VALUES (?, 'tool', 'model', ?, 10, 0, 0, 5, ?, ?)",
+            (source, iso(ingested), f"m:{machine}:raw-{tag}", iso(ingested)),
+        )
+
+
+def test_synced_rows_do_not_count_as_local_recording(db_path, monkeypatch):
+    # This computer last recorded 3 h ago and then went quiet; another computer
+    # synced its own claude usage 10 min ago. That row must not pass for ours,
+    # which would hide the local stall (now - last_recorded < STALL_AFTER).
+    seed_config(db_path, legacy=["claude_local"])
+    t0 = NOW - 3 * HOUR
+    add_usage(db_path, "claude_local", t0, "c1")
+    add_run(db_path, "claude_local", "success", t0, events=1)
+    add_run(db_path, "claude_local", "success", NOW - timedelta(minutes=30))
+    add_synced_usage(db_path, "claude_local", NOW - timedelta(minutes=10), "s1")
+    add_synced_unpriced(db_path, "claude_local", NOW - timedelta(minutes=9), "s2")
+    monkeypatch.setattr(usage_evidence, "probe_source", fake_probe(newest=t0 + HOUR))
+    service = service_for(db_path, [NOW])
+    assert service.evaluate()
+    [item] = items(service, "source_stalled")
+    assert item["evidence"]["lastRecordedAt"] == iso(t0)
+    with connect(db_path) as connection:
+        evaluation = usage_evidence.evaluate_source(
+            connection, "claude_local", now=NOW, probe=fake_probe(newest=t0 + HOUR)
+        )
+    assert evaluation["last_recorded_at"] == t0
+    assert evaluation["state"] == "stalled"
+
+
+def test_synced_days_do_not_satisfy_the_store_gone_history(db_path):
+    # Store-gone needs three days of local recording. Two local days plus three
+    # days only another computer recorded is not this computer's history.
+    seed_config(db_path, legacy=["muse_local"])
+    for index, days_ago in enumerate((9, 8)):
+        add_usage(
+            db_path, "muse_local", NOW - days_ago * timedelta(days=1), f"l{index}"
+        )
+    for index, days_ago in enumerate((3, 2, 1)):
+        add_synced_usage(
+            db_path, "muse_local", NOW - days_ago * timedelta(days=1), f"s{index}"
+        )
+    add_run(db_path, "muse_local", "success", NOW - 10 * timedelta(days=1))
+    add_run(
+        db_path,
+        "muse_local",
+        "skipped",
+        NOW - timedelta(minutes=30),
+        error="Default local source was not detected.",
+    )
+    with connect(db_path) as connection:
+        evaluation = usage_evidence.evaluate_source(
+            connection, "muse_local", now=NOW, probe=fake_probe(exists=False)
+        )
+    assert evaluation["active_days"] == 2
+    assert evaluation["state"] is None
+
+
+def test_evidence_queries_seek_the_local_history_indexes(db_path):
+    # The evidence indexes are partial on raw_id NOT LIKE 'm:%'. A query that omits
+    # that predicate cannot use them and scans both event tables once per source on
+    # every attention pass; pin the plan so a predicate change cannot lose it.
+    indexes = {
+        "usage_events": "idx_usage_events_local_source_ingested",
+        "unpriced_usage_events": "idx_unpriced_usage_local_source_ingested",
+    }
+    with connect(db_path) as connection:
+        for raw_id in ("raw-1", "m:work-computer:raw-2"):
+            connection.execute(
+                "INSERT INTO usage_events(source, tool_key, model_key, occurred_at, input_tokens, "
+                "output_tokens, computed_cost_usd, raw_id, ingested_at) VALUES "
+                "('codex_local', 'tool', 'model', ?, 10, 5, 0, ?, ?)",
+                (iso(NOW - HOUR), raw_id, iso(NOW - HOUR)),
+            )
+        cases = [
+            (
+                "last recorded",
+                usage_evidence._LAST_RECORDED_SQL,
+                ("codex_local", "codex_local"),
+                list(indexes),
+            )
+        ]
+        for table in indexes:
+            cases.append(
+                (
+                    f"active days {table}",
+                    usage_evidence._active_day_query(table),
+                    ("codex_local", iso(NOW - timedelta(days=15))),
+                    [table],
+                )
+            )
+        plans = [
+            (
+                label,
+                tables,
+                [
+                    row[3]
+                    for row in connection.execute("EXPLAIN QUERY PLAN " + sql, params)
+                ],
+            )
+            for label, sql, params, tables in cases
+        ]
+
+    for label, tables, plan in plans:
+        text = "\n".join(plan)
+        for table in tables:
+            assert f"SCAN {table}" not in text, (label, table, text)
+            # Wording varies by SQLite build: SEARCH <table> USING [COVERING] INDEX ...
+            assert re.search(
+                rf"SEARCH {table} USING (COVERING )?INDEX {indexes[table]} \(source=\?",
+                text,
+            ), (label, table, text)
