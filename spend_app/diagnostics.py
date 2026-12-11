@@ -2,6 +2,7 @@
 
 import os
 import re
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -118,6 +119,58 @@ def collection_stale_after(source):
     return 3600 if source in SETTINGS else 180
 
 
+def _stall_override(connection, source, now, timezone_name, binding, status, total):
+    """(state, reason, action) while a stall/store-gone condition holds, else None.
+
+    One small seam so diagnostics stays a thin display layer over the shared
+    usage-evidence evaluator (the same one behind attention and toasts).
+    """
+    if not total or status not in {"success", "skipped"}:
+        return None
+    if binding is not None and not binding.get("enabled"):
+        return None
+    if binding is None and isinstance(connection, sqlite3.Connection):
+        try:
+            from spend_app.profile_store import load_bindings_map
+
+            binding = load_bindings_map(connection).get(source)
+            if binding is not None and not binding.get("enabled"):
+                return None
+        except Exception:  # noqa: BLE001 -- unreadable bindings mean no override, never a wrong one
+            binding = None
+    try:
+        from spend_app.usage_evidence import evaluate_source
+
+        evaluation = evaluate_source(
+            connection, source, now=now, binding=binding, timezone_name=timezone_name
+        )
+    except Exception:  # noqa: BLE001 -- diagnostics never fails because of the stall check
+        return None
+    if evaluation.get("state") == "stalled":
+        last = (
+            evaluation["last_recorded_at"].isoformat()
+            if evaluation.get("last_recorded_at")
+            else "unknown"
+        )
+        return (
+            "stalled",
+            f"Its files changed, but BURNRATE recorded nothing from it since {last}.",
+            (
+                "Complete a supported turn and recheck. If it keeps happening, "
+                "the tool may have changed where it stores usage."
+            ),
+        )
+    if evaluation.get("state") == "store_gone":
+        gone = evaluation.get("gone_since") or evaluation.get("last_attempt_at")
+        since = gone.isoformat() if gone else "unknown"
+        return (
+            "store_gone",
+            f"Its local data folder has been missing since {since}.",
+            "Use the supported harness so its local usage store is recreated, then recheck.",
+        )
+    return None
+
+
 def _public_model_name(model):
     if (
         re.fullmatch(r"[A-Za-z0-9_./:\[\]-]{1,100}", model or "")
@@ -213,6 +266,17 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
             success = binding.get("lastImport")
             age = None
             action = "Open Connect harness to recheck, change location or disconnect."
+        override = _stall_override(
+            connection,
+            source,
+            now,
+            getattr(settings, "timezone", "UTC") or "UTC",
+            binding,
+            status,
+            total,
+        )
+        if override is not None:
+            state, reason, action = override
         models = [
             row[0]
             for row in connection.execute(
