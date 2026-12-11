@@ -9,6 +9,32 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.24] - 2026-12-11
+
+### Changed
+
+- **Collection does far less work.** Each source now has its own cadence. Active sources run on every pass, sources used in the last 24 h every 60 s, and idle sources every 5 minutes; Refresh, "Check again" and saving a connection still run a source at once. Repeated no-op runs share one `ingest_runs` row. Quiet passes log at DEBUG, with one INFO summary every 15 minutes. Projected from a real 24 h: 63,360 → 10,791 source runs a day. An unchanged Claude scan uses a folder-listing cache and a path index, but every known transcript is still stat'ed each pass and every folder fully re-listed at least every 5 minutes: 917 ms → 82 ms on real history, with the same rows.
+- **The database is smaller (schema 14).** `usage_keys` values are re-encoded in a compact lossless codec, in small steps after the upgrade. Then one verified backup and one VACUUM reclaim the space. The two per-session dedup families in `app_meta` are stored compressed, and identical writes are skipped. On a 748 MB real database: 546 MB afterwards (−27 %), with every value read back equal. Versions 0.6.23 and earlier refuse to open a schema-14 database.
+- **A pass's status describes that pass.** A pass is `partial` only for a problem it met. Records a source can never read become a standing tally, shown in diagnostics and on the Settings source card. `claude_local` and `opencode_local` no longer report a permanent `partial`.
+- **Read-only connections and the diagnostics `quick_check` wait up to 30 s** (were 15 s and 5 s), so they outlast the one-time reclaim pause.
+- **Muse Spark 1.3 (from 2026-09-02) and Muse Wonder 1.0 (from 2026-10-12) are priced from their launch dates**, at the rates in Meta's official launch posts and pricing page. Usage already stored is repriced on the next collection pass. Muse Wonder Full has no published API price and stays unpriced.
+
+### Added
+
+- **Stall and folder-gone alerts.** A source whose files change while nothing is recorded, or whose data folder disappears, alerts once per episode through attention, a toast and Settings ("Not recording", "Folder gone"), under a new notification kind that is on by default.
+- **Antigravity quota from the official CLI.** The Antigravity card, tab and HUD read the account quota (Gemini and Claude/GPT, weekly and five-hour) from `agy usage --json`, using the newest capable `agy` (1.5.28 or later) found on the machine. `agy` runs windowless, with auto-update off, from its own working folder, at most every 5 minutes. BURNRATE never reads, copies or passes an OAuth token file. When no capable `agy` is signed in, the card says how to fix it instead of showing empty bars.
+- **Qoder credits on the Qoder card.** Qoder logs only credits for its proxied models, so the card shows credits per model where tokens would be zero.
+
+### Fixed
+
+- **Tools you did not use today no longer look broken.** A card that has no usage today says "Not used today" and lists the models from the last 7 days, instead of empty model and usage data. A measured zero and a missing reading are now told apart everywhere. MiniMax and Qoder no longer drop off the Today view.
+- **Clean hand-off to a newer version.** When a newer version has upgraded the database, an older build logs one WARNING, stops its jobs, answers `503 APP-904` ("BURNRATE was updated — restart to continue."), refuses further writes and exits with status 75. Before, it produced hundreds of error tracebacks. The scheduled tasks, desktop shortcut and service launch pass `-I`, so a source checkout in the working folder is never imported instead of the installed app.
+- **The first start after an upgrade no longer loops.** The window used to give up on its own tracker after 2 s while the tracker was still upgrading the database. It then killed the tracker and moved to the next port, forever. Now the window, the watchdog and the PowerShell runtime recognise their own service while it holds the database start-up lock, or while the stored schema is behind, and wait for it (up to 10 minutes). The wait carries a short settle period, tied to the same process, for the moment between the upgrade finishing and the service answering. While it waits, the window says "Updating your data — this happens once after an update." A late local-key read is now sent only to a listener verified as BURNRATE.
+- **The standalone HUD no longer draws Antigravity placeholder bars.** When the quota cannot be read, `/api/spend/hud` drops Antigravity's unavailable windows and carries the card's plain note in a new optional `quotaNote` field. An updated computer reading an older hub drops them as well.
+- **The Quick-Peek hotkey works again.** Since 0.6.16 it never registered, and every start logged "Hotkey UI work failed … unhashable type", because the registry that keeps the window-subclass callback alive was a `set` of unhashable ctypes callbacks. The registry is now keyed by `id()`. It still holds the callback until the subclass is removed.
+- **On macOS and Linux, a timed-out `agy` no longer leaves its language server running.** `agy` now starts in its own process group, and that group is killed on timeout. On macOS, BURNRATE reads a process's full command line (`ps -ww`) when it checks its own service, so a narrow `COLUMNS` cannot hide the `--port` argument.
+- **Stall alerts are cheaper and count only this computer's rows.** The evidence queries use the local-history indexes. The attention job's write-lock hold fell from about 1.5 s to 55 ms on a 470k-event database. Rows synced from another computer no longer hide a local stall.
+
 ## [0.6.23] - 2026-12-09
 
 ### Added

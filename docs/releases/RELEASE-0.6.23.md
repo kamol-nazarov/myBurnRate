@@ -1,5 +1,0 @@
-# BURNRATE 0.6.23
-
-- **More local coding harnesses out of the box:** added read-only local collectors, badges, and filters for **GitHub Copilot CLI** (`~/.copilot/session-state`), **Qoder CLI / Desktop** (`~/.qoder/projects`, including zero-token credit-bearing proxied models), **MiniMax Agent** (`~/.minimax/v2/sqlite/runtime-state.sqlite`), and **T3 Code Antigravity ACP** (`~/.t3/userdata/providers/antigravity/.../antigravity-acp/conversations/*.db`).
-- **OpenCode v2 and OpenRouter fixes:** `session_v2` project attribution now works across default OpenCode and `~/.opencode-go-2` databases (including subagent sessions and databases without a legacy `session` table), and OpenRouter runs now count separately stored reasoning tokens in billed output.
-- **Complete pricing for active models:** added official rate cards and cross-harness aliases for **Muse Ember 1.1**, **Qwen4 35B A3B**, **MiniMax M4**, and **MAI Code 2 Flash** (`pricing/meta.yaml`, `pricing/openrouter.yaml`, `pricing/copilot.yaml`), plus Qoder and MiniMax aliases for **Qwen4 Max**, **MiMo V2.6 Pro**, and **MiniMax M3.1 Flash**.
