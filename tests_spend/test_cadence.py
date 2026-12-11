@@ -26,6 +26,7 @@ from spend_app.attention_store import source_facts
 from spend_app.config import Settings
 from spend_app.connection_api import connection_router
 from spend_app.pricing import PricingEngine
+from spend_app.support_report import build_report
 from tests_spend.local_client_fixture import local_client
 from tests_spend.test_p3_profile_collection import _profile_record, _write_claude_transcript, _write_v2_profiles
 
@@ -297,26 +298,34 @@ def test_the_pass_runs_each_source_on_its_own_cadence(tmp_path, monkeypatch):
 
 
 def test_a_quiet_day_runs_an_idle_source_twelve_times_an_hour_and_adds_it_no_row(tmp_path):
-    """The measured acceptance, a day simulated on the cadence's clock with the real run writer."""
+    """The measured acceptance: a day simulated on the cadence's clock, then the real run writer."""
     database = tmp_path / "spend.db"
     spend_db.initialize(database)
-    clock, cadence_ = driven()
-    runs = 0
-    for _ in range(24 * 3600 // PASS):  # one pass every 15 seconds for a day, nothing writing
-        clock[0] += PASS
-        planned = cadence_.plan(("copilot_local",))
-        cadence_.observe(planned, {})
-        if "copilot_local" in planned.due:
-            with ingest.scheduled_pass():
-                skipped_result(database_path=database, source="copilot_local", reason=IDLE_REASON)
-            runs += 1
-    assert runs == 288, "against 5,760 when every pass ran it: 12 an hour against 240"
+
+    def day(real_writer: bool) -> tuple[int, int]:
+        clock, cadence_ = driven()
+        runs = 0
+        hours: dict[int, int] = {}
+        for index in range(24 * 3600 // PASS):  # one pass every 15 seconds for a day, nothing writing
+            clock[0] += PASS
+            planned = cadence_.plan(("copilot_local",))
+            cadence_.observe(planned, {})
+            if "copilot_local" in planned.due:
+                runs += 1
+                hours[index // (3600 // PASS)] = hours.get(index // (3600 // PASS), 0) + 1
+                if real_writer and runs <= 24:  # the first two hours of runs, written for real
+                    with ingest.scheduled_pass():
+                        skipped_result(database_path=database, source="copilot_local", reason=IDLE_REASON)
+        return runs, max(hours.values())
+
+    assert day(real_writer=False) == (288, 12), "against 5,760 when every pass ran it: 12 an hour against 240"
+    assert day(real_writer=True) == (288, 12)
     with spend_db.connect(database) as connection:
-        row = connection.execute(
+        rows = connection.execute(
             "SELECT started_at, finished_at FROM ingest_runs WHERE source='copilot_local'"
         ).fetchall()
-    assert len(row) == 1, "every run after the first moved the finish of the first run's row"
-    assert datetime.fromisoformat(row[0][1].replace("Z", "+00:00")) > datetime.fromisoformat(row[0][0].replace("Z", "+00:00"))
+    assert len(rows) == 1, "24 runs after the first moved the finish of the first run's row"
+    assert datetime.fromisoformat(rows[0][1].replace("Z", "+00:00")) > datetime.fromisoformat(rows[0][0].replace("Z", "+00:00"))
 
 
 def test_a_deferred_source_keeps_its_last_failure_and_does_not_re_log_it(tmp_path, monkeypatch, caplog):
@@ -473,12 +482,14 @@ def test_a_scheduled_no_op_run_keeps_the_start_of_its_episode_and_moves_its_fini
     no_op()
     no_op()  # the CLI and the backfill keep one row per run
     assert len(rows()) == 2
-    with ingest.scheduled_pass():
-        no_op()  # the first scheduled run has no row of its own to fold into
-        episode = rows()[-1]
-        assert len(rows()) == 3 and episode[3] == "skipped"
-        time.sleep(0.01)
+    with ingest.scheduled_pass():  # the first scheduled pass: nothing of an earlier pass to fold into
         no_op()
+    episode = rows()[-1]
+    assert len(rows()) == 3 and episode[3] == "skipped"
+    time.sleep(0.01)
+    with ingest.scheduled_pass():  # the next pass changes nothing
+        no_op()
+    with ingest.scheduled_pass():
         no_op()
     after = rows()
     assert len(after) == 3, "nothing changed: the episode kept its row"
@@ -489,6 +500,11 @@ def test_a_scheduled_no_op_run_keeps_the_start_of_its_episode_and_moves_its_fini
     with ingest.scheduled_pass():
         no_op()
     assert len(rows()) == 4 and rows()[2] == after[2], "the earlier episode is untouched"
+    ingest.reset_state()
+    with ingest.scheduled_pass():  # each pass keeps its own record, even when a source reports twice
+        no_op()
+        no_op()
+    assert len(rows()) == 6
 
 
 def test_a_run_that_wrote_or_changed_its_outcome_starts_a_new_row(tmp_path):
@@ -507,16 +523,22 @@ def test_a_run_that_wrote_or_changed_its_outcome_starts_a_new_row(tmp_path):
             return [tuple(item) for item in connection.execute(
                 "SELECT status, events_written, error FROM ingest_runs WHERE source=? ORDER BY id", (source,))]
 
-    with ingest.scheduled_pass():
-        skipped_result(database_path=database, source="copilot_local", reason=IDLE_REASON)
-        failed_result(database_path=database, source="copilot_local", reason=GONE)
-        failed_result(database_path=database, source="copilot_local", reason=GONE)  # the same failure again: folded
-        failed_result(database_path=database, source="copilot_local", reason="A different fault.")
-        persist_rows(database_path=database, pricing=pricing, source="copilot_local", usage_rows=[row("copilot:1")])
-        persist_rows(database_path=database, pricing=pricing, source="copilot_local", usage_rows=[row("copilot:2")])
+    def passes(*runs):  # each run in a scheduled pass of its own
+        for run in runs:
+            with ingest.scheduled_pass():
+                run()
+
+    passes(
+        lambda: skipped_result(database_path=database, source="copilot_local", reason=IDLE_REASON),
+        lambda: failed_result(database_path=database, source="copilot_local", reason=GONE),
+        lambda: failed_result(database_path=database, source="copilot_local", reason=GONE),  # the same failure again
+        lambda: failed_result(database_path=database, source="copilot_local", reason="A different fault."),
+        lambda: persist_rows(database_path=database, pricing=pricing, source="copilot_local", usage_rows=[row("copilot:1")]),
+        lambda: persist_rows(database_path=database, pricing=pricing, source="copilot_local", usage_rows=[row("copilot:2")]),
+    )
     assert outcome() == [
         ("skipped", 0, IDLE_REASON),
-        ("failed", 0, GONE),
+        ("failed", 0, GONE),  # the second identical failure moved the first row's finish
         ("failed", 0, "A different fault."),
         ("success", 1, None),
         ("success", 1, None),
@@ -588,6 +610,23 @@ def test_readers_take_the_last_attempt_from_finished_at_and_since_when_from_star
 def _copilot_issue(settings) -> str | None:
     report = freshness.report(settings, NOW)
     return next((issue["state"] for issue in report["issues"] if issue["key"] == "copilot_local"), None)
+
+
+def test_the_support_report_dates_a_repeated_failure_by_its_last_attempt_and_says_since_when(tmp_path):
+    settings = settings_for(tmp_path)
+    with spend_db.connect(settings.database_path) as connection:
+        for source, started, finished, error in (
+            ("grok_local", _at(-2 * 86400), _at(-30), GONE),  # two days of the same failure: one row
+            ("codex_local", _at(-5), _at(-3), "A different fault."),
+        ):
+            connection.execute(
+                "INSERT INTO ingest_runs(source, started_at, finished_at, status, events_written, error) "
+                "VALUES(?,?,?,'failed',0,?)", (source, _iso(started), _iso(finished), error),
+            )
+    text = build_report(settings, now=NOW, log_dir=tmp_path / "logs")
+    failed = text.split("## Recent failed runs (2)")[1].splitlines()
+    assert f"- {_iso(_at(-30))} grok_local (since {_iso(_at(-2 * 86400))}): {GONE}" in failed
+    assert f"- {_iso(_at(-3))} codex_local: A different fault." in failed
 
 
 #---- liveness and the data clock --------------------------------------------------------------
