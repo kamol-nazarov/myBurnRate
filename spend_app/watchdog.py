@@ -1,6 +1,6 @@
 """Restart the dashboard when it stops answering or its collection stalls.
 
-The "BURNRATE Watchdog" scheduled task runs ``pythonw -m spend_app.watchdog``
+The "BURNRATE Watchdog" scheduled task runs ``pythonw -I -m spend_app.watchdog``
 every few minutes, windowless. Each run makes two loopback reads: ``/healthz``
 (is the web server up?) and the freshness heartbeat (has a local collection
 pass finished recently?). A failed check is confirmed once more before acting.

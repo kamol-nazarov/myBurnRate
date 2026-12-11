@@ -1,7 +1,7 @@
 # Shared helpers for the public BURNRATE dashboard lifecycle scripts.
 # Default bind is 127.0.0.1:17331. Self-heal has two parts: the dashboard task
 # RestartCount (3 restarts, 1 minute interval) covers a failed launch, and the
-# "BURNRATE Watchdog" task (pythonw -m spend_app.watchdog every 5 minutes)
+# "BURNRATE Watchdog" task (pythonw -I -m spend_app.watchdog every 5 minutes)
 # restarts a service that stopped answering or whose collection stalled.
 
 $ErrorActionPreference = 'Stop'
@@ -167,10 +167,14 @@ function Resolve-BurnratePythonw {
 }
 
 function Get-BurnrateArgumentList {
-    # Windowless autostart: pythonw -m spend_app (spend_app.service).
+    # Windowless autostart: pythonw -I -m spend_app (spend_app.service).
+    # -I keeps a source checkout in the working directory out of sys.path: the
+    # scheduled task must run the installed runtime's code, never whatever
+    # spend_app happens to sit in the folder it starts in.
     # Foreground equivalent: burnrate serve
     # --app spend_app.api:app is the process marker uninstall matches.
     @(
+        '-I',
         '-m', $script:BurnrateLaunchModule,
         '--host', $script:BurnrateHost,
         '--port', [string]$script:BurnratePort,
@@ -540,7 +544,9 @@ function Register-BurnrateWatchdogTask {
 
     $identity = Get-CurrentWindowsIdentityName
     # pythonw keeps every run windowless; powershell.exe would flash a console.
-    $action = New-ScheduledTaskAction -Execute $Launch.FilePath -Argument "-m $($script:BurnrateWatchdogModule)" -WorkingDirectory $Launch.WorkingDirectory
+    # -I keeps the task's working directory out of sys.path: a source checkout there
+    # must not shadow the installed runtime (an old detector against a new database).
+    $action = New-ScheduledTaskAction -Execute $Launch.FilePath -Argument "-I -m $($script:BurnrateWatchdogModule)" -WorkingDirectory $Launch.WorkingDirectory
     $trigger = New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddMinutes(1)) -RepetitionInterval $script:BurnrateWatchdogInterval
     $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet `
@@ -555,7 +561,7 @@ function Register-BurnrateWatchdogTask {
 
     if ($DryRun) {
         Write-Host "DryRun: would register scheduled task '$TaskName' (every $($script:BurnrateWatchdogInterval.TotalMinutes) minutes, Limited, Hidden)"
-        Write-Host "DryRun: action $($Launch.FilePath) -m $($script:BurnrateWatchdogModule)"
+        Write-Host "DryRun: action $($Launch.FilePath) -I -m $($script:BurnrateWatchdogModule)"
         return
     }
 

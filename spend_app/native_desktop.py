@@ -1313,6 +1313,7 @@ class NativeClient:
                     )
                     command = [
                         str(windowless if windowless.is_file() else python),
+                        "-I",
                         "-m",
                         "spend_app.service",
                         "--port",

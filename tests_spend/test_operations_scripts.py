@@ -387,7 +387,7 @@ def test_windows_lifecycle_preserves_python_collector(tmp_path: Path, verb: str)
     else:
         assert actions == [
             "stop:4242",
-            f"start:{python}|-m spend_app.service --host 127.0.0.1 --port 17425 --app spend_app.api:app",
+            f"start:{python}|-I -m spend_app.service --host 127.0.0.1 --port 17425 --app spend_app.api:app",
         ]
         assert (run / "burnrate.pid").read_text().strip() == "4243"
 
