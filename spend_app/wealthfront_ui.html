@@ -7297,13 +7297,27 @@ function loadErrorParts(res, fallback) {
 }
 
 /* APP-904: a newer BURNRATE version upgraded the database. Nothing here is broken and
-   no value is stale; the window only asks for a restart, in a plain neutral state. */
+   no value is stale; the window only asks for a restart, in a plain neutral state.
+   The state is latched: the service exits right after the handoff, so the next poll is
+   a network error and must not replace this with a generic error banner. */
+let upgradeStateMessage = null;
+
+function upgradeStateLatched() {
+  return upgradeStateMessage !== null;
+}
+
 function showUpgradeState(message) {
+  upgradeStateMessage = String(message || "").trim() || "BURNRATE was updated — restart to continue.";
   const banner = document.getElementById("errorBanner");
   banner.classList.add("is-upgraded");
-  banner.innerHTML = `<div class="err-banner-copy"><span>${esc(message || "BURNRATE was updated — restart to continue.")}</span></div>`;
+  banner.innerHTML = `<div class="err-banner-copy"><span>${esc(upgradeStateMessage)}</span></div>`;
   banner.hidden = false;
   document.getElementById("sectionStack").classList.remove("is-stale");
+}
+
+/* Only a live answer from the service (a newer BURNRATE is up) ends the restart state. */
+function clearUpgradeState() {
+  upgradeStateMessage = null;
 }
 
 function showLoadError(res, fallback) {
@@ -7312,6 +7326,7 @@ function showLoadError(res, fallback) {
     showUpgradeState(message);
     return;
   }
+  if (upgradeStateLatched()) return;
   const stale = !!state.report;
   const banner = document.getElementById("errorBanner");
   const restartBtn = code === "APP-901"
@@ -7324,6 +7339,7 @@ function showLoadError(res, fallback) {
 }
 
 function clearLoadError() {
+  if (upgradeStateLatched()) return;
   const banner = document.getElementById("errorBanner");
   banner.hidden = true;
   banner.classList.remove("is-upgraded");
@@ -9068,6 +9084,7 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
       if (request !== usageRequest) return;
       if (res && res.ok) {
         usageReportCache.set(cacheKey, { at: Date.now(), report: res.report });
+        clearUpgradeState();
         renderReport(res.report, !paintedFromCache && animateChart);
         checkSuggestedPlan();
         if (state.diagnosticsOpen) loadDiagnostics(true);
@@ -9078,8 +9095,9 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
         }
       } else {
         const errParts = loadErrorParts(res, "Could not refresh usage");
-        showToast((res && res.error) || "Could not refresh usage");
         showLoadError(res, "Could not refresh usage");
+        if (upgradeStateLatched()) return;
+        showToast((res && res.error) || "Could not refresh usage");
         document.getElementById("liveBadge").classList.remove("pending");
         document.getElementById("liveBadge").classList.add("warn");
         document.getElementById("liveText").textContent = "Unavailable";
@@ -9088,8 +9106,9 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     }
   } catch (err) {
     if (request !== usageRequest) return;
-    showToast("Refresh failed");
     showLoadError(null, "Could not refresh usage");
+    if (upgradeStateLatched()) return;
+    showToast("Refresh failed");
     showFirstLoadFailure("");
   } finally {
     usageInFlight = Math.max(0, usageInFlight - 1);
@@ -15117,10 +15136,10 @@ async function boot() {
   reportEffectiveTheme();
   await loadUsage(false, true);
   setInterval(() => {
-    if (!document.hidden) loadUsage(false, false, { background: true });
+    if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
   }, 15000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadUsage(false, false, { background: true });
+    if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
   });
 }
 
@@ -16116,6 +16135,10 @@ window.restartLocalService = async function(triggerBtn = null) {
       if (state.diagnosticsOpen) {
         try { await loadDiagnostics(false); } catch (err) {}
       }
+    } else if (res && res.code === "APP-904") {
+      // A newer BURNRATE version upgraded the database: restarting the old service
+      // cannot help, so show the same plain restart state instead of an error toast.
+      showLoadError({ code: res.code, error: res.error }, "Could not restart local service");
     } else {
       showToast((res && res.error) || "Could not restart local service");
     }

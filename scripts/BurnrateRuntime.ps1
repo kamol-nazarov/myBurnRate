@@ -983,7 +983,7 @@ function Install-BurnrateShortcuts {
         $launch = Get-BurnrateLaunchSpec -AllowMissingPython
         if ($launch.FilePath -and (Test-Path -LiteralPath $launch.FilePath)) {
             $targetPath = $launch.FilePath
-            $arguments = '-m spend_app.native_desktop'
+            $arguments = '-I -m spend_app.native_desktop'
         }
     }
     if (-not $targetPath) {
@@ -1101,7 +1101,8 @@ function Start-BurnrateDesktopWindow {
     if ($launch.FilePath -and (Test-Path -LiteralPath $launch.FilePath)) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $launch.FilePath
-        $psi.Arguments = "-m spend_app.native_desktop --port $($script:BurnratePort)"
+        # -I: the checkout in the working directory must not shadow the installed runtime.
+        $psi.Arguments = "-I -m spend_app.native_desktop --port $($script:BurnratePort)"
         $psi.WorkingDirectory = $launch.WorkingDirectory
         $psi.UseShellExecute = $false
         if ($OpenSetup) {

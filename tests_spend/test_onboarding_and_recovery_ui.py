@@ -1280,6 +1280,15 @@ def test_browser_recovery_hotkey_health_repair_and_export_controls(
     out.upgradeHasStale = !!upgradeBanner.querySelector('small');
     out.upgradeHasAction = !!upgradeBanner.querySelector('button');
     out.upgradeSectionStale = document.getElementById('sectionStack').classList.contains('is-stale');
+    // The service exits right after the handoff: the next polls fail with no response
+    // (or even APP-901) and must not replace the plain state.
+    showLoadError(null, 'Could not refresh usage');
+    showLoadError({ code: 'APP-901', error: 'Service down' }, 'Fallback');
+    clearLoadError();
+    out.upgradeSticky = upgradeBanner.classList.contains('is-upgraded') && upgradeBanner.hidden === false;
+    out.upgradeStickyHasAction = !!upgradeBanner.querySelector('button');
+    out.upgradeStickyText = upgradeBanner.textContent;
+    clearUpgradeState();
     clearLoadError();
     out.upgradeCleared = upgradeBanner.classList.contains('is-upgraded') === false;
 
@@ -1340,6 +1349,9 @@ def test_browser_recovery_hotkey_health_repair_and_export_controls(
     assert res["upgradeHasStale"] is False
     assert res["upgradeHasAction"] is False
     assert res["upgradeSectionStale"] is False
+    assert res["upgradeSticky"] is True
+    assert res["upgradeStickyHasAction"] is False
+    assert "BURNRATE was updated" in res["upgradeStickyText"]
     assert res["upgradeCleared"] is True
     assert res["hasProviderApiKeyBtn"] is True
     assert res["focusedInputId"] == "srcInput_openrouter"

@@ -175,7 +175,13 @@ def refuse_writes(path: Path | str) -> None:
         return
     found = latched_error(path)
     if found is not None:
-        raise found
+        # A fresh instance each time: re-raising the recorded one would grow its
+        # __traceback__ with every refusal.
+        raise DatabaseUpgradedError(
+            found.database_version,
+            found.supported_version,
+            path=found.path,
+        )
 
 
 def reset() -> None:

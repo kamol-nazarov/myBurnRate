@@ -225,7 +225,9 @@ def test_a_later_resume_cannot_revive_jobs_after_the_newer_schema_stop(
     # WS2's reclaim pauses and resumes around its work. resume() from PAUSED is
     # exactly the call that would revive a paused scheduler, so nothing may be left
     # to revive: the handoff removed the jobs, it did not park them.
-    scheduler._event = threading.Event()  # what start() would create; no loop thread here
+    scheduler._event = (
+        threading.Event()
+    )  # what start() would create; no loop thread here
     scheduler.state = STATE_PAUSED
     scheduler.resume()
     assert scheduler.state == STATE_RUNNING
@@ -455,7 +457,112 @@ def test_service_exits_with_the_handoff_status_when_start_up_meets_the_newer_sch
 
 
 # ---------------------------------------------------------------------------
-# 5. The window shows a plain restart state, not an error banner
+# 5. The desktop start path maps a service that exits 75 to APP-904
+# ---------------------------------------------------------------------------
+
+
+def _exiting_service_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A NativeClient whose spawned service exits with the handoff status at once."""
+    import httpx
+
+    from spend_app import native_desktop
+
+    data = tmp_path / "data"
+    monkeypatch.setenv("BURNRATE_DATA_ROOT", str(data))
+    database = data / "spend.db"
+    initialize(database)
+    settings = make_settings(database)
+    spawned: list[list[str]] = []
+
+    class NoServiceHttpClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, _url, **_kwargs):
+            raise httpx.ConnectError("no service")
+
+    class ExitedService:
+        def poll(self) -> int:
+            return schema_handoff.EXIT_CODE
+
+        def wait(self, timeout=None) -> int:
+            return schema_handoff.EXIT_CODE
+
+        def terminate(self) -> None:
+            pass
+
+    def fake_popen(command, **_kwargs):
+        spawned.append(list(command))
+        return ExitedService()
+
+    monkeypatch.setattr(native_desktop.httpx, "Client", NoServiceHttpClient)
+    monkeypatch.setattr(native_desktop.subprocess, "Popen", fake_popen)
+    client = native_desktop.NativeClient(settings, port=17331, allow_port_fallback=True)
+    return native_desktop, client, spawned
+
+
+def test_ensure_service_maps_a_service_that_exits_75_to_app_904(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native_desktop, client, spawned = _exiting_service_client(tmp_path, monkeypatch)
+
+    with pytest.raises(native_desktop.DesktopError) as raised:
+        client.ensure_service()
+
+    assert raised.value.code == "APP-904"
+    assert (
+        "updated" in str(raised.value).lower()
+        and "restart" in str(raised.value).lower()
+    )
+    # One spawn, no fallback port, no respawn.
+    assert len(spawned) == 1
+    assert client.port == 17331
+    assert client.process is None
+
+
+def test_restart_service_returns_app_904_when_the_service_exits_75(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, client, spawned = _exiting_service_client(tmp_path, monkeypatch)
+
+    result = client.restart_service()
+
+    assert result["ok"] is False
+    assert result["code"] == "APP-904"
+    assert "restart" in result["error"].lower()
+    assert len(spawned) == 1
+    assert client.port == 17331
+
+
+def test_window_stops_starting_the_service_once_it_was_upgraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After APP-904 every poll reports it without spawning or touching the network."""
+    from spend_app.wealthfront_window import DesktopBridge
+
+    _, client, spawned = _exiting_service_client(tmp_path / "start", monkeypatch)
+    bridge = DesktopBridge(client, preferences=tmp_path / "prefs.json")
+    bridge._database_upgraded = True
+
+    first = bridge.fetch_usage("today", "all")
+    second = bridge.fetch_usage("today", "all")
+
+    for result in (first, second):
+        assert result["ok"] is False
+        assert result["code"] == "APP-904"
+        assert "restart" in result["error"].lower()
+    assert spawned == []
+    assert bridge._service_ready is False
+
+
+# ---------------------------------------------------------------------------
+# 6. The window shows a plain restart state, not an error banner
 # ---------------------------------------------------------------------------
 
 
@@ -474,6 +581,7 @@ def test_window_shows_the_restart_state_for_app_904(tmp_path: Path) -> None:
         html: banner.innerHTML,
         stale: document.getElementById('sectionStack').classList.contains('is-stale'),
       };
+      clearUpgradeState();
       clearLoadError();
       out.cleared = banner.hidden === true && !banner.classList.contains('is-upgraded');
       showLoadError({ code: 'NET-001', error: 'Can\\'t reach your hub.' }, 'Fallback');
@@ -498,8 +606,57 @@ def test_window_shows_the_restart_state_for_app_904(tmp_path: Path) -> None:
     assert result["errorHasCode"] is True
 
 
+def test_window_restart_state_is_sticky_through_the_service_going_away(
+    tmp_path: Path,
+) -> None:
+    """The service exits ~1 s after the first 503; the next poll fails with no response.
+
+    That network failure (and any later APP-901) must not replace the plain restart
+    state with an error banner or a "Restart service" button.
+    """
+    from tests_spend.test_page_math import run_page
+
+    result = run_page(
+        tmp_path,
+        """
+      state.report = { totals: {} };
+      showLoadError({ code: 'APP-904', error: 'BURNRATE was updated — restart to continue. Error APP-904' }, 'Fallback');
+      // The service is gone: a thrown transport error, then a no-response result.
+      showLoadError(null, 'Could not refresh usage');
+      showLoadError({ code: '', error: 'Could not refresh usage' }, 'Fallback');
+      // Worst case: the window asks an older/misidentified service and gets APP-901.
+      showLoadError({ code: 'APP-901', error: 'Service down' }, 'Fallback');
+      clearLoadError();
+      const banner = document.getElementById('errorBanner');
+      const out = {
+        visible: banner.hidden === false,
+        upgraded: banner.classList.contains('is-upgraded'),
+        html: banner.innerHTML,
+        latched: typeof upgradeStateLatched === 'function' && upgradeStateLatched(),
+      };
+      // Only a live answer from a newer service ends the state.
+      clearUpgradeState();
+      out.cleared = !upgradeStateLatched();
+      clearLoadError();
+      out.hiddenAfterClear = banner.hidden === true;
+      return out;
+    """,
+    )
+
+    assert result["visible"] is True
+    assert result["upgraded"] is True
+    assert result["latched"] is True
+    assert "BURNRATE was updated" in result["html"]
+    assert "<button" not in result["html"]
+    assert "APP-901" not in result["html"]
+    assert "<code>" not in result["html"]
+    assert "<small>" not in result["html"]
+    assert result["cleared"] is True
+    assert result["hiddenAfterClear"] is True
+
+
 # ---------------------------------------------------------------------------
-# 6. Scheduled tasks run the installed runtime, not the working directory
+# 7. Scheduled tasks run the installed runtime, not the working directory
 # ---------------------------------------------------------------------------
 
 
@@ -528,3 +685,17 @@ def test_service_spawn_from_the_desktop_isolates_python() -> None:
     window = source[max(0, marker - 400) : marker]
     assert '"-I",' in window
     assert window.rindex('"-I",') < window.rindex('"-m",')
+
+
+def test_desktop_launches_isolate_python_from_the_working_directory() -> None:
+    script = (ROOT / "scripts" / "BurnrateRuntime.ps1").read_text(encoding="utf-8")
+    launches = [
+        line.strip()
+        for line in script.splitlines()
+        if "spend_app.native_desktop" in line
+    ]
+    assert launches, "the desktop launch command lines must still be found"
+    for line in launches:
+        # The shortcut and Start-BurnrateDesktopWindow both start the window from the
+        # working directory; -I keeps a checkout there out of sys.path.
+        assert "-I -m spend_app.native_desktop" in line, line
