@@ -42,6 +42,7 @@ def run_local_pass(settings, pricing) -> dict:
     from spend_app.db import compact_usage_keys_steps, migrate_usage_keys_step
     from spend_app.ingest_runner import run_ingest_specs
     from spend_app.providers import REGISTRY
+    from spend_app.session_state import migrate_step
 
     scheduler_mod = sys.modules.get("spend_app.scheduler")
     runner = (
@@ -66,6 +67,11 @@ def run_local_pass(settings, pricing) -> dict:
         compact_usage_keys_steps(settings.database_path)
     except Exception as exc:
         errors.append(f"usage key compaction failed ({type(exc).__name__})")
+    try:
+        # Compresses the per-session dedup state that is still stored as text.
+        migrate_step(settings.database_path)
+    except Exception as exc:
+        errors.append(f"session state migration step failed ({type(exc).__name__})")
     run_profile_pass(settings, pricing, timings, results, errors)
     try:
         runner(
