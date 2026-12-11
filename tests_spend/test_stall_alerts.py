@@ -1,0 +1,369 @@
+"""WS4b: silent stalls and vanished stores alert once per episode, on every surface."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from spend_app import notify, usage_evidence
+from spend_app.attention_store import Repository, Service
+from spend_app.db import connect, initialize
+from spend_app.diagnostics import source_reports
+
+NOW = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+
+
+def iso(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+class Prices:
+    prices = ()
+    _index = {}
+
+
+@pytest.fixture
+def db_path(tmp_path: Path) -> Path:
+    path = tmp_path / "spend.db"
+    initialize(path)
+    return path
+
+
+def seed_config(db_path: Path, *, legacy=(), bindings=None) -> None:
+    value = json.dumps({"legacy": list(legacy), "bindings": bindings or {}})
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO app_meta(key, value) VALUES('connections.v1', ?)",
+            (value,),
+        )
+
+
+def add_run(
+    db_path: Path, source: str, status: str, finished: datetime, *, events=0, error=None
+) -> None:
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO ingest_runs(source, started_at, finished_at, status, events_written, error) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (source, iso(finished), iso(finished), status, events, error),
+        )
+
+
+def add_usage(db_path: Path, source: str, ingested: datetime, tag: str) -> None:
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO usage_events(source, tool_key, model_key, occurred_at, input_tokens, "
+            "output_tokens, computed_cost_usd, raw_id, ingested_at) VALUES (?, 'tool', 'model', ?, 10, 5, 0, ?, ?)",
+            (source, iso(ingested), f"raw-{tag}", iso(ingested)),
+        )
+
+
+def fake_probe(*, exists=True, newest=None, complete=True):
+    def probe(source, binding=None):
+        return {
+            "exists": exists,
+            "newest_input_at": newest,
+            "complete": complete,
+            "probe_ms": 1.0,
+        }
+
+    return probe
+
+
+def service_for(db_path: Path, clock: list) -> Service:
+    return Service(Repository(db_path), Prices(), "UTC", lambda: clock[0])
+
+
+def items(service: Service, code: str) -> list[dict]:
+    return [item for item in service.read()["current"] if item["reasonCode"] == code]
+
+
+def stall_world(db_path: Path):
+    """codex recorded at T0, files changed at T0+1h, passes since record nothing."""
+    t0 = NOW - 3 * HOUR
+    add_usage(db_path, "codex_local", t0, "c1")
+    add_run(db_path, "codex_local", "success", t0, events=1)
+    add_run(db_path, "codex_local", "success", t0 + 2 * HOUR)
+    newest = t0 + HOUR
+    return t0, newest
+
+
+def test_stall_opens_once_stays_single_and_closes_on_recovery(db_path, monkeypatch):
+    seed_config(db_path, legacy=["codex_local"])
+    t0, newest = stall_world(db_path)
+    monkeypatch.setattr(usage_evidence, "probe_source", fake_probe(newest=newest))
+    clock = [NOW]
+    service = service_for(db_path, clock)
+    assert service.evaluate()
+    [item] = items(service, "source_stalled")
+    assert item["severity"] == 1 and item["evidence"]["source"] == "codex_local"
+    item_id = item["id"]
+    # Still stalled a minute later: same single item, no duplicate episode.
+    add_run(db_path, "codex_local", "success", NOW + timedelta(seconds=30))
+    clock[0] = NOW + timedelta(seconds=30)
+    assert service.evaluate()
+    assert [again["id"] for again in items(service, "source_stalled")] == [item_id]
+    # Recovery: a pass records usage again.
+    recovered = NOW + HOUR
+    add_usage(db_path, "codex_local", recovered, "c2")
+    add_run(db_path, "codex_local", "success", recovered, events=1)
+    clock[0] = recovered
+    assert service.evaluate()
+    assert items(service, "source_stalled") == []
+    assert service.read()["history"][0]["reasonCode"] == "recovered"
+
+
+def test_stall_guard_ignores_a_change_moments_after_the_last_record(
+    db_path, monkeypatch
+):
+    seed_config(db_path, legacy=["codex_local"])
+    t0, _newest = stall_world(db_path)
+    # Input changed 25 s after the last record (the Antigravity case), then silence.
+    monkeypatch.setattr(
+        usage_evidence, "probe_source", fake_probe(newest=t0 + timedelta(seconds=25))
+    )
+    service = service_for(db_path, [NOW])
+    assert service.evaluate()
+    assert items(service, "source_stalled") == []
+
+
+def gone_world(db_path: Path):
+    """traycer recorded on 3 recent days, then its store vanished."""
+    add_run(db_path, "traycer_local", "success", NOW - 4 * timedelta(days=1))
+    for index, days_ago in enumerate((3, 2, 1)):
+        add_usage(
+            db_path, "traycer_local", NOW - days_ago * timedelta(days=1), f"t{index}"
+        )
+    gone = NOW - timedelta(days=1) + HOUR
+    add_run(
+        db_path,
+        "traycer_local",
+        "skipped",
+        gone,
+        error="Default local source was not detected.",
+    )
+    add_run(
+        db_path,
+        "traycer_local",
+        "skipped",
+        NOW - timedelta(minutes=30),
+        error="Default local source was not detected.",
+    )
+    return gone
+
+
+def test_store_gone_opens_once_and_closes_when_the_store_returns(db_path, monkeypatch):
+    seed_config(db_path, legacy=["traycer_local"])
+    gone = gone_world(db_path)
+    probe = {"current": fake_probe(exists=False)}
+    monkeypatch.setattr(
+        usage_evidence, "probe_source", lambda s, b=None: probe["current"](s, b)
+    )
+    clock = [NOW]
+    service = service_for(db_path, clock)
+    assert service.evaluate()
+    [item] = items(service, "source_store_gone")
+    assert item["evidence"]["goneSince"] == iso(gone)
+    assert service.evaluate()
+    assert [again["id"] for again in items(service, "source_store_gone")] == [
+        item["id"]
+    ]
+    # The store comes back and a pass runs again.
+    probe["current"] = fake_probe(exists=True, newest=NOW)
+    add_run(db_path, "traycer_local", "success", NOW)
+    assert service.evaluate()
+    assert items(service, "source_store_gone") == []
+    assert service.read()["history"][0]["reasonCode"] == "recovered"
+
+
+def test_no_history_and_unused_tools_never_alert(db_path, monkeypatch):
+    seed_config(db_path, legacy=["copilot_local"])
+    add_run(db_path, "copilot_local", "success", NOW - HOUR)
+    monkeypatch.setattr(
+        usage_evidence, "probe_source", fake_probe(newest=NOW - 2 * HOUR)
+    )
+    service = service_for(db_path, [NOW])
+    assert service.evaluate()
+    assert (
+        items(service, "source_stalled") == []
+        and items(service, "source_store_gone") == []
+    )
+    with connect(db_path) as connection:
+        evaluation = usage_evidence.evaluate_source(
+            connection, "copilot_local", now=NOW
+        )
+    assert (
+        evaluation["known"]
+        and evaluation["state"] is None
+        and evaluation["last_recorded_at"] is None
+    )
+
+
+def test_disabled_binding_never_alerts(db_path, monkeypatch):
+    binding = {"enabled": False, "revision": 1, "state": "disabled", "location": ""}
+    seed_config(db_path, bindings={"muse_local": binding})
+    add_usage(db_path, "muse_local", NOW - timedelta(days=1), "m1")
+    add_run(
+        db_path,
+        "muse_local",
+        "skipped",
+        NOW - HOUR,
+        error="Default local source was not detected.",
+    )
+    monkeypatch.setattr(usage_evidence, "probe_source", fake_probe(exists=False))
+    service = service_for(db_path, [NOW])
+    assert service.evaluate()
+    assert items(service, "source_store_gone") == []
+
+
+def test_partial_walk_and_probe_errors_never_breach(db_path, monkeypatch):
+    seed_config(db_path, legacy=["codex_local"])
+    _t0, newest = stall_world(db_path)
+    with connect(db_path) as connection:
+        partial = usage_evidence.evaluate_source(
+            connection,
+            "codex_local",
+            now=NOW,
+            probe=fake_probe(newest=newest, complete=False),
+        )
+        assert partial["state"] is None
+
+        def boom(source, binding=None):
+            raise OSError("unreadable")
+
+        failed = usage_evidence.evaluate_source(
+            connection, "codex_local", now=NOW, probe=boom
+        )
+    assert failed["known"] is False and failed["state"] is None
+
+
+def at(hour: int, minute: int = 0, *, day: datetime = NOW) -> datetime:
+    return day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+
+def test_source_toast_wording_once_per_episode_quiet_and_switch():
+    stall = {
+        "source": "antigravity_local",
+        "label": "Antigravity",
+        "state": "stalled",
+        "newest_input_at": at(15, 40),
+        "last_recorded_at": at(14, 30),
+    }
+    [condition] = notify.source_conditions([stall], NOW)
+    assert condition["titles"]["source"] == "Antigravity isn't being recorded"
+    assert condition["body"] == (
+        "It was used at 3:40 PM, but BURNRATE has recorded "
+        "nothing from it since 2:30 PM."
+    )
+    state = notify._blank()
+    assert state["kinds"]["source"] is True
+    [note] = notify.decide([condition], state, now=NOW, quiet=False)
+    assert note["kind"] == "source"
+    assert notify.decide([condition], state, now=NOW, quiet=False) == []
+    # Recovery ends the episode; stalling again notifies again.
+    assert notify.decide([], state, now=NOW, quiet=False) == []
+    assert len(notify.decide([condition], state, now=NOW, quiet=False)) == 1
+    # Quiet hours hold it back without consuming the episode.
+    quiet_state = notify._blank()
+    assert notify.decide([condition], quiet_state, now=NOW, quiet=True) == []
+    assert quiet_state["fired"] == {}
+    # The Setup Check switch silences the kind.
+    off = notify._blank()
+    off["kinds"]["source"] = False
+    assert notify.decide([condition], off, now=NOW, quiet=False) == []
+
+
+def test_store_gone_toast_wording():
+    gone = {
+        "source": "traycer_local",
+        "label": "Traycer",
+        "state": "store_gone",
+        "gone_since": at(21, 30, day=NOW - timedelta(days=1)),
+        "last_attempt_at": at(9),
+    }
+    [condition] = notify.source_conditions([gone], at(9))
+    assert condition["titles"]["source"] == "Traycer's data folder is gone"
+    assert (
+        condition["body"]
+        == "Since 9:30 PM yesterday, its usage is no longer being collected."
+    )
+
+
+def test_diagnostics_states(db_path, monkeypatch):
+    seed_config(db_path, legacy=["codex_local", "traycer_local"])
+    _t0, newest = stall_world(db_path)
+    gone_world(db_path)
+    probes = {
+        "codex_local": fake_probe(newest=newest),
+        "traycer_local": fake_probe(exists=False),
+    }
+    monkeypatch.setattr(
+        usage_evidence,
+        "probe_source",
+        lambda s, b=None: probes.get(s, fake_probe())(s, b),
+    )
+    with connect(db_path) as connection:
+        reports = {
+            row["source"]: row
+            for row in source_reports(connection, NOW, {"codex_local": True})
+        }
+    assert reports["codex_local"]["state"] == "stalled"
+    assert "recorded nothing" in reports["codex_local"]["reason"]
+    assert reports["traycer_local"]["state"] == "store_gone"
+    assert "missing since" in reports["traycer_local"]["reason"]
+
+
+def test_walk_probe_and_table_max_probe(tmp_path):
+    root = tmp_path / "sessions"
+    root.mkdir()
+    older = root / "a.jsonl"
+    newer = root / "b.jsonl"
+    older.write_text("x", encoding="utf-8")
+    newer.write_text("y", encoding="utf-8")
+    stamp = NOW.timestamp()
+    import os
+
+    os.utime(older, (stamp - 7200, stamp - 7200))
+    os.utime(newer, (stamp - 3600, stamp - 3600))
+    walked = usage_evidence._walk_probe(
+        root, ("**/*.jsonl",), frozenset(), False, False
+    )
+    assert walked["exists"] and walked["complete"]
+    assert walked["newest_input_at"] == datetime.fromtimestamp(stamp - 3600, UTC)
+    assert (
+        usage_evidence._walk_probe(
+            tmp_path / "absent", ("**/*.jsonl",), frozenset(), False, False
+        )["exists"]
+        is False
+    )
+
+    store = tmp_path / "source.db"
+    with sqlite3.connect(store) as connection:
+        connection.execute(
+            "CREATE TABLE local_runtime_token_usage (id INTEGER, ts INTEGER)"
+        )
+        connection.execute(
+            "INSERT INTO local_runtime_token_usage VALUES (1, ?)",
+            (int((NOW - HOUR).timestamp() * 1000),),
+        )
+    assert (
+        usage_evidence._table_max(store, "local_runtime_token_usage", "ts")
+        == NOW - HOUR
+    )
+
+
+def test_probe_cache_reuses_within_ttl(tmp_path, monkeypatch):
+    root = tmp_path / "session-state"
+    root.mkdir()
+    (root / "events.jsonl").write_text("{}", encoding="utf-8")
+    usage_evidence.clear_cache()
+    binding = {"location": str(root)}
+    first = usage_evidence.probe_source("copilot_local", binding)
+    second = usage_evidence.probe_source("copilot_local", binding)
+    assert first["exists"] and second["cached"] and second["probe_ms"] == 0.0
+    usage_evidence.clear_cache()
