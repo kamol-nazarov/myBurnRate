@@ -271,11 +271,18 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
   const hasBurnReading = (v) => v !== null && v !== undefined;
   const anyBurnReading = hasBurnReading(dayValue) || hasBurnReading(weekValue);
   const notUsedText = {today: "Not used today", week: "Not used in the last 7 days", month: "Not used this month", all: "No usage recorded yet"}[state.period] || "Not used in this period";
-  const burnNote = !periodHasUsage && fallbackModels.length
+  /* A measured zero for the selected period says "not used"; a missing
+     day or week reading (its report was never fetched) is no reading at
+     all and must never be dressed up as a measured zero. */
+  const selectedCellValue = state.period === "today" ? dayValue : state.period === "week" ? weekValue : null;
+  const selectedMeasuredZero = (state.period === "today" || state.period === "week")
+    ? hasBurnReading(selectedCellValue) && Number(selectedCellValue) === 0
+    : anyBurnReading;
+  const burnNote = !periodHasUsage && fallbackModels.length && hasBurnReading(dayValue) && Number(dayValue) === 0
     ? "Not used today"
-    : !periodHasUsage && anyBurnReading
+    : !periodHasUsage && selectedMeasuredZero
       ? notUsedText
-      : !anyBurnReading
+      : !hasBurnReading(dayValue) || !hasBurnReading(weekValue)
         ? "No reading available for this period"
         : "";
   const chips = [];

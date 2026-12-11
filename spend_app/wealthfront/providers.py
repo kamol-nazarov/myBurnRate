@@ -453,9 +453,15 @@ def _models_with_credits(key: str, models) -> list[dict]:
     return enriched
 
 
-def _fallback_models(key: str, *, period_is_today: bool, today_entry, week_entry) -> list[dict]:
-    """Last-7-days model rows for a Today view with no usage today."""
-    if not period_is_today:
+def _fallback_models(
+    key: str, *, period_is_today: bool, today_fetched: bool, today_entry, week_entry
+) -> list[dict]:
+    """Last-7-days model rows for a Today view with no usage today.
+
+    Requires today's report to have been fetched: without it, "no usage
+    today" is unknown, not measured.
+    """
+    if not period_is_today or not today_fetched:
         return []
     if _entry_has_usage(today_entry) or not _entry_has_usage(week_entry):
         return []
@@ -812,24 +818,30 @@ def merge_provider_entries(
         else:
             week_tokens = None
             week_basis = None
-        # Measured zero versus no reading: a fetched today/week report with
-        # no entry for a provider that does record usage in the shown
-        # period (or the week) means the tool simply was not used then.
-        # Without any usage source for the provider, the value stays None.
+        # Measured zero versus no reading: a fetched today report with no
+        # entry for a provider that does record usage in the shown period
+        # (or the week) means the tool simply was not used today; likewise
+        # the week cell needs the week report. Each cell's zero requires
+        # its own report: a failed fetch is no reading (None), never a
+        # measurement borrowed from the other report.
         usage_source = (
             _entry_has_usage(week_entry)
             or _entry_has_usage(today_entry)
             or _entry_has_usage(period_entry)
         )
-        reports_fetched = today_report is not None or week_report is not None
-        if day_tokens is None and reports_fetched and usage_source:
+        if day_tokens is None and today_report is not None and usage_source:
             day_tokens = 0
         if week_tokens is None and week_report is not None and usage_source:
             week_tokens = 0
             week_basis = "rolling"
         day_credits = _credits_for_entry(key, today_entry)
         week_credits = _credits_for_entry(key, week_entry)
-        if day_credits is None and day_tokens == 0 and week_credits is not None:
+        if (
+            day_credits is None
+            and today_report is not None
+            and day_tokens == 0
+            and week_credits is not None
+        ):
             day_credits = 0.0
         if week_credits is None and week_tokens == 0 and day_credits is not None:
             week_credits = 0.0
@@ -968,6 +980,7 @@ def merge_provider_entries(
         fallback = _fallback_models(
             key,
             period_is_today=period_is_today,
+            today_fetched=today_report is not None,
             today_entry=today_entry,
             week_entry=week_entry,
         )
@@ -1031,13 +1044,18 @@ def merge_provider_entries(
             or _entry_has_usage(today_entry)
             or _entry_has_usage(period_tool)
         )
-        if day_tok is None and (today_report is not None or week_report is not None) and usage_source:
+        if day_tok is None and today_report is not None and usage_source:
             day_tok = 0
         if week_tok is None and week_report is not None and usage_source:
             week_tok = 0
         day_credits = _credits_for_entry(key, today_entry)
         week_credits = _credits_for_entry(key, week_entry)
-        if day_credits is None and day_tok == 0 and week_credits is not None:
+        if (
+            day_credits is None
+            and today_report is not None
+            and day_tok == 0
+            and week_credits is not None
+        ):
             day_credits = 0.0
         if week_credits is None and week_tok == 0 and day_credits is not None:
             week_credits = 0.0
@@ -1088,6 +1106,7 @@ def merge_provider_entries(
         fallback = _fallback_models(
             key,
             period_is_today=period_is_today,
+            today_fetched=today_report is not None,
             today_entry=today_entry,
             week_entry=week_entry,
         )
