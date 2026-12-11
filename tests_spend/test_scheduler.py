@@ -14,7 +14,7 @@ from spend_app.config import (
 from spend_app.pricing import PricingEngine
 from spend_app.providers import PROVIDERS, ProviderSpec, iter_local_ingest
 from spend_app.quotas import poll_activity, poll_quotas
-from spend_app.scheduler import create_scheduler
+from spend_app.scheduler import create_scheduler, underlying_job_func
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,8 +116,8 @@ def test_quota_and_activity_jobs_are_independent_interval_jobs(tmp_path: Path) -
     assert activity.max_instances == 1
     assert quota.coalesce is True
     assert activity.coalesce is True
-    assert quota.func is poll_quotas
-    assert activity.func is poll_activity
+    assert underlying_job_func(quota.func) is poll_quotas
+    assert underlying_job_func(activity.func) is poll_activity
     database = tmp_path / "spend.db"
     assert quota.kwargs["database_path"] == activity.kwargs["database_path"] == database
     assert quota.kwargs["settings"] == activity.kwargs["settings"] == make_settings(tmp_path)

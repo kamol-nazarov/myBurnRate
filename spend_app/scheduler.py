@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -14,6 +15,7 @@ from apscheduler.executors.base import BaseExecutor, run_job
 from apscheduler.schedulers import SchedulerNotRunningError
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from spend_app import schema_handoff
 from spend_app.aggregate import aggregate_summary_cached, data_clock, recently_requested_summaries
 from spend_app.config import Settings
 from spend_app.db import connect, connect_readonly, initialize, prune_ingest_runs
@@ -102,6 +104,11 @@ def _ingest_callable(spec: ProviderSpec):
     return spec.ingest
 
 
+def underlying_job_func(func):
+    """The job function itself, without ``CollectionScheduler``'s handoff guard."""
+    return getattr(func, "_burnrate_original_job", func)
+
+
 def _after_source_written(source: str, settings) -> None:
     """Web-process follow-up for a source that just wrote new usage."""
     quota_provider = _SOURCE_TO_QUOTA_PROVIDER.get(source)
@@ -179,12 +186,14 @@ class _BoundedDaemonExecutor(BaseExecutor):
         on_enter=None,
         on_exit=None,
         stopping: threading.Event | None = None,
+        handoff_active=None,
     ):
         super().__init__()
         self._max_workers = max(1, int(max_workers))
         self._on_enter = on_enter
         self._on_exit = on_exit
         self._stopping = stopping
+        self._handoff_active = handoff_active
         self._queue: queue.SimpleQueue[tuple | None] = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
         self._pool_lock = threading.Lock()
@@ -230,6 +239,10 @@ class _BoundedDaemonExecutor(BaseExecutor):
                 or not self._accepting
                 or (self._stopping is not None and self._stopping.is_set())
             ):
+                if self._handoff_active is not None and self._handoff_active():
+                    # A newer version owns the database: dropping the queued job IS the
+                    # handoff. Raising here would make APScheduler log a traceback.
+                    return
                 raise RuntimeError("Executor is stopping; refusing new job")
             if self._on_enter is not None:
                 self._on_enter()
@@ -293,11 +306,70 @@ class CollectionScheduler(BackgroundScheduler):
             on_enter=self._job_started,
             on_exit=self._job_finished,
             stopping=self.collection_stopping,
+            handoff_active=lambda: schema_handoff.is_upgraded(database_path),
         )
         self._executor = executor
         super().__init__(timezone="UTC", executors={"default": executor})
         self.collector_worker = worker
         self.database_path = database_path
+
+    def add_job(self, func, *args, **kwargs):
+        """Register every job behind the newer-database guard.
+
+        A job that finds the database upgraded by a newer BURNRATE version must
+        end quietly: the guard records the handoff (one WARNING), stops admitting
+        jobs and returns instead of letting APScheduler log a traceback every
+        interval. See spend_app.schema_handoff.
+        """
+        return super().add_job(self._guarded_job(func), *args, **kwargs)
+
+    def _guarded_job(self, func):
+        if not callable(func) or getattr(func, "_burnrate_original_job", None):
+            return func
+
+        @functools.wraps(func)
+        def guarded(*args, **kwargs):
+            if schema_handoff.is_upgraded(self.database_path):
+                return None
+            try:
+                return func(*args, **kwargs)
+            except schema_handoff.DatabaseUpgradedError as exc:
+                schema_handoff.record(exc, self.database_path)
+                self._stop_for_handoff()
+                return None
+            except BaseException:
+                if schema_handoff.is_upgraded(self.database_path):
+                    # This job only failed because it met the upgraded database (a
+                    # collector that reports the failure as its own error, say).
+                    self._stop_for_handoff()
+                    return None
+                raise
+
+        guarded._burnrate_original_job = func
+        return guarded
+
+    def _stop_for_handoff(self) -> None:
+        """Stop this process's scheduled work for good.
+
+        ``collection_stopping`` and the executor's closed door already refuse new
+        work, and the jobs themselves are removed so a later ``resume()`` (another
+        maintenance step pauses and resumes the scheduler) has nothing to revive.
+        The holdoff is the process lifetime, not a pause.
+        """
+        self.collection_stopping.set()
+        try:
+            self._executor.stop_accepting()
+        except Exception:
+            logger.debug("Scheduler executor stop during handoff failed", exc_info=True)
+        try:
+            self.remove_all_jobs()
+        except Exception:
+            logger.debug("Scheduler job removal during handoff failed", exc_info=True)
+        try:
+            if self.running:
+                self.pause()
+        except Exception:
+            logger.debug("Scheduler pause during handoff failed", exc_info=True)
 
     def _job_started(self) -> None:
         with self._jobs_lock:

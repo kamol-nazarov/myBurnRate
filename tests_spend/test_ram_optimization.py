@@ -410,5 +410,7 @@ def test_docker_and_compose_include_malloc_tuning() -> None:
 
 def test_ui_gates_polling_on_document_hidden_and_refreshes_on_visibilitychange() -> None:
     html = (ROOT / "spend_app" / "wealthfront_ui.html").read_text(encoding="utf-8")
-    assert "if (!document.hidden) loadUsage(false, false, { background: true });" in html
+    # Polling still stops while the page is hidden; the newer-database handoff adds a
+    # second gate so a window showing the restart state stops polling as well.
+    assert "if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });" in html
     assert 'document.addEventListener("visibilitychange"' in html

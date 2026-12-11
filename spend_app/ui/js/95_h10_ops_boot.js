@@ -65,10 +65,10 @@ async function boot() {
   reportEffectiveTheme();
   await loadUsage(false, true);
   setInterval(() => {
-    if (!document.hidden) loadUsage(false, false, { background: true });
+    if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
   }, 15000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadUsage(false, false, { background: true });
+    if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
   });
 }
 
@@ -1064,6 +1064,10 @@ window.restartLocalService = async function(triggerBtn = null) {
       if (state.diagnosticsOpen) {
         try { await loadDiagnostics(false); } catch (err) {}
       }
+    } else if (res && res.code === "APP-904") {
+      // A newer BURNRATE version upgraded the database: restarting the old service
+      // cannot help, so show the same plain restart state instead of an error toast.
+      showLoadError({ code: res.code, error: res.error }, "Could not restart local service");
     } else {
       showToast((res && res.error) || "Could not restart local service");
     }

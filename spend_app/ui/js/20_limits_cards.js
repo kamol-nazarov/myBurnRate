@@ -381,20 +381,53 @@ function loadErrorParts(res, fallback) {
   return parts;
 }
 
+/* APP-904: a newer BURNRATE version upgraded the database. Nothing here is broken and
+   no value is stale; the window only asks for a restart, in a plain neutral state.
+   The state is latched: the service exits right after the handoff, so the next poll is
+   a network error and must not replace this with a generic error banner. */
+let upgradeStateMessage = null;
+
+function upgradeStateLatched() {
+  return upgradeStateMessage !== null;
+}
+
+function showUpgradeState(message) {
+  upgradeStateMessage = String(message || "").trim() || "BURNRATE was updated — restart to continue.";
+  const banner = document.getElementById("errorBanner");
+  banner.classList.add("is-upgraded");
+  banner.innerHTML = `<div class="err-banner-copy"><span>${esc(upgradeStateMessage)}</span></div>`;
+  banner.hidden = false;
+  document.getElementById("sectionStack").classList.remove("is-stale");
+}
+
+/* Only a live answer from the service (a newer BURNRATE is up) ends the restart state. */
+function clearUpgradeState() {
+  upgradeStateMessage = null;
+}
+
 function showLoadError(res, fallback) {
   const { code, message } = loadErrorParts(res, fallback);
+  if (code === "APP-904") {
+    showUpgradeState(message);
+    return;
+  }
+  if (upgradeStateLatched()) return;
   const stale = !!state.report;
   const banner = document.getElementById("errorBanner");
   const restartBtn = code === "APP-901"
     ? `<button class="btn-secondary recovery-btn" id="errorRestartServiceBtn" type="button" data-recovery-action="restart_service">Restart service</button>`
     : "";
+  banner.classList.remove("is-upgraded");
   banner.innerHTML = `<div class="err-banner-copy"><span>${esc(message)}</span>${code ? `<code>${esc(code)}</code>` : ""}${stale ? `<small>Showing the last known values.</small>` : ""}</div>${restartBtn}`;
   banner.hidden = false;
   document.getElementById("sectionStack").classList.toggle("is-stale", stale);
 }
 
 function clearLoadError() {
-  document.getElementById("errorBanner").hidden = true;
+  if (upgradeStateLatched()) return;
+  const banner = document.getElementById("errorBanner");
+  banner.hidden = true;
+  banner.classList.remove("is-upgraded");
   document.getElementById("sectionStack").classList.remove("is-stale");
 }
 

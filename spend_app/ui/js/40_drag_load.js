@@ -361,6 +361,7 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
       if (request !== usageRequest) return;
       if (res && res.ok) {
         usageReportCache.set(cacheKey, { at: Date.now(), report: res.report });
+        clearUpgradeState();
         renderReport(res.report, !paintedFromCache && animateChart);
         checkSuggestedPlan();
         if (state.diagnosticsOpen) loadDiagnostics(true);
@@ -371,8 +372,9 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
         }
       } else {
         const errParts = loadErrorParts(res, "Could not refresh usage");
-        showToast((res && res.error) || "Could not refresh usage");
         showLoadError(res, "Could not refresh usage");
+        if (upgradeStateLatched()) return;
+        showToast((res && res.error) || "Could not refresh usage");
         document.getElementById("liveBadge").classList.remove("pending");
         document.getElementById("liveBadge").classList.add("warn");
         document.getElementById("liveText").textContent = "Unavailable";
@@ -381,8 +383,9 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     }
   } catch (err) {
     if (request !== usageRequest) return;
-    showToast("Refresh failed");
     showLoadError(null, "Could not refresh usage");
+    if (upgradeStateLatched()) return;
+    showToast("Refresh failed");
     showFirstLoadFailure("");
   } finally {
     usageInFlight = Math.max(0, usageInFlight - 1);

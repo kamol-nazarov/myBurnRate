@@ -28,6 +28,7 @@ import httpx
 _DEFAULT_HTTPX_CLIENT = httpx.Client
 
 from spend_app import native_theme as theme
+from spend_app import schema_handoff
 from spend_app.config import Settings, load_settings, load_user_env
 from spend_app.error_codes import HUB_PROTOCOL_VERSION, format_error, map_http_error
 from spend_app.native_frame import NativeFrame
@@ -732,6 +733,17 @@ def _mapped_service_error(response, data, path: str, token: str) -> DesktopError
     )
 
 
+def _database_upgraded_error() -> DesktopError:
+    """What the window shows when a newer version has upgraded the database.
+
+    The spawned service exits with ``schema_handoff.EXIT_CODE`` in that case; this is
+    the same 503 code the service itself answers, so the window shows one plain state.
+    """
+    from spend_app.schema_handoff import ERROR_CODE
+
+    return DesktopError(format_error(ERROR_CODE), 503, code=ERROR_CODE)
+
+
 class NativeClient:
     def __init__(self, settings: Settings, port=17331, *, allow_port_fallback: bool = False):
         if type(port) is not int or not 1 <= port <= 65535:
@@ -1313,6 +1325,7 @@ class NativeClient:
                     )
                     command = [
                         str(windowless if windowless.is_file() else python),
+                        "-I",
                         "-m",
                         "spend_app.service",
                         "--port",
@@ -1344,7 +1357,14 @@ class NativeClient:
                             break
                         self._terminate_spawned_child()
                         raise
-                    if self.process.poll() is not None:
+                    exit_code = self.process.poll()
+                    if exit_code is not None:
+                        # A newer BURNRATE version upgraded the database: the service exited
+                        # with the handoff status. Never respawn or fall back — the window must
+                        # show "BURNRATE was updated — restart to continue" instead.
+                        if exit_code == schema_handoff.EXIT_CODE:
+                            self._terminate_spawned_child()
+                            raise _database_upgraded_error()
                         # An existing service can have won its startup mutex.
                         try:
                             if self._health_check(self.port):
