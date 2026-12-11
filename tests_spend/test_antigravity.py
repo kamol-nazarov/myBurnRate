@@ -147,6 +147,48 @@ def test_antigravity_uses_the_live_process_token_when_the_current_startup_omits_
     assert "stale-log-secret" not in json.dumps(result)
 
 
+def test_antigravity_endpoint_unavailable_is_a_plain_permanent_state(monkeypatch) -> None:
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("Antigravity local quota endpoint is unavailable")
+
+    monkeypatch.setattr("spend_app.limits._antigravity_rpc_json", unavailable)
+    monkeypatch.setattr("spend_app.limits._antigravity_running", lambda: True)
+    result = _antigravity_limits_uncached()
+    assert result["status"] == "unavailable"
+    assert result["windows"] == []
+    assert result["detail"] == (
+        "Antigravity doesn't share its quota with other apps right now. "
+        "Usage is still recorded."
+    )
+    assert "RuntimeError" not in result["detail"]
+
+
+def test_antigravity_transient_failure_keeps_starting_copy_without_class_name(monkeypatch) -> None:
+    def timed_out(*_args, **_kwargs):
+        raise httpx.ReadTimeout("synthetic timeout")
+
+    monkeypatch.setattr("spend_app.limits._antigravity_rpc_json", timed_out)
+    monkeypatch.setattr("spend_app.limits._antigravity_running", lambda: True)
+    result = _antigravity_limits_uncached()
+    assert result["status"] == "error"
+    assert result["detail"] == (
+        "Antigravity is running but its quota lookup failed. It may still be starting."
+    )
+    assert "ReadTimeout" not in result["detail"]
+
+
+def test_antigravity_other_running_failure_never_names_the_exception(monkeypatch) -> None:
+    def malformed(*_args, **_kwargs):
+        raise RuntimeError("Antigravity quota response was malformed")
+
+    monkeypatch.setattr("spend_app.limits._antigravity_rpc_json", malformed)
+    monkeypatch.setattr("spend_app.limits._antigravity_running", lambda: True)
+    result = _antigravity_limits_uncached()
+    assert result["status"] == "error"
+    assert "RuntimeError" not in result["detail"]
+    assert "may still be starting" not in result["detail"]
+
+
 def test_antigravity_quota_samples_store_used_percent_and_real_resets() -> None:
     payload = {
         "status": "exact",

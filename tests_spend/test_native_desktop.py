@@ -1073,6 +1073,79 @@ def test_wealthfront_distinguishes_missing_and_zero_window_tokens():
     assert rolling["weekBasis"] == "rolling"
 
 
+def test_wealthfront_today_is_measured_zero_with_week_fallback_and_quota_note():
+    from spend_app.wealthfront_window import merge_provider_entries
+
+    reason = (
+        "Antigravity is running but its quota lookup failed (RuntimeError). "
+        "It may still be starting."
+    )
+    hud = {"capacity": [{"providerKey": "antigravity", "rows": [
+        {"limitKey": "gemini-5h", "unit": "unavailable",
+         "label": f"Antigravity Gemini models · Five-hour remaining — {reason}"},
+        {"limitKey": "gemini-weekly", "unit": "unavailable",
+         "label": f"Antigravity Gemini models · Weekly remaining — {reason}"},
+    ]}]}
+    today = {"period": "today", "tools": []}
+    week = {"period": "week", "tools": [{
+        "key": "antigravity", "name": "Antigravity", "tokens": 1200,
+        "valueUsd": 3.5, "events": 4, "complete": True,
+        "input": 900, "cached": 100, "writes": 0, "output": 200,
+        "reasoning": None,
+        "models": [{"key": "antigravity:gemini-4-neon", "name": "Gemini 4 Neon",
+                    "tokens": 1200, "valueUsd": 3.5, "events": 4}],
+    }]}
+    row = merge_provider_entries(today, hud, {"windowTokens": {}}, today, week)[0]
+    assert row["burn"]["dayTokens"] == 0
+    assert row["burn"]["weekTokens"] == 1200
+    assert row["models"] == []
+    assert row["fallbackPeriod"] == "Last 7 days"
+    assert [m["tokens"] for m in row["fallbackModels"]] == [1200]
+    assert row["windows"] == []
+    assert row["quotaNote"] == (
+        "Antigravity doesn't share its quota with other apps right now. "
+        "Usage is still recorded."
+    )
+    assert "RuntimeError" not in row["quotaNote"]
+    assert row["urgency"]["level"] == "idle"
+
+
+def test_wealthfront_qoder_credits_come_from_the_pack_rate_only():
+    from spend_app.wealthfront_window import merge_provider_entries
+
+    def tool(key, tokens, value):
+        return {"key": key, "name": key, "tokens": tokens, "valueUsd": value,
+                "events": 3, "complete": True, "input": tokens, "cached": 0,
+                "writes": 0, "output": 0, "reasoning": None,
+                "models": [{"key": f"{key}:m", "name": "M", "tokens": tokens,
+                            "valueUsd": value, "events": 3}]}
+
+    today = {"period": "today", "tools": []}
+    week = {"period": "week", "tools": [
+        tool("qoder", 0, 1412 * 20 / 1500),
+        tool("copilot", 0, 2.0),
+    ]}
+    rows = {p["key"]: p for p in merge_provider_entries(
+        today, {"capacity": []}, {}, today, week)}
+    qoder = rows["qoder"]
+    assert qoder["burn"]["creditMetered"] is True
+    assert qoder["burn"]["dayCredits"] == 0.0
+    assert qoder["burn"]["weekCredits"] == pytest.approx(1412.0)
+    assert qoder["fallbackModels"][0]["credits"] == pytest.approx(1412.0)
+    # A zero-token day on a token-metered tool never becomes credits.
+    copilot = rows["copilot"]
+    assert "creditMetered" not in copilot["burn"]
+    assert "credits" not in copilot["fallbackModels"][0]
+
+    # Token-bearing Qoder rows are priced normally, not converted.
+    today_tokens = {"period": "today", "tools": [tool("qoder", 5000, 1.0)]}
+    week_tokens = {"period": "week", "tools": [tool("qoder", 5000, 1.0)]}
+    (token_row,) = merge_provider_entries(
+        today_tokens, {"capacity": []}, {}, today_tokens, week_tokens)
+    assert "creditMetered" not in token_row["burn"]
+    assert "credits" not in token_row["models"][0]
+
+
 @pytest.mark.parametrize(("label", "expected"), [
     ("Antigravity Gemini models · Five-hour remaining", "Gemini · Five-hour"),
     ("Antigravity Gemini models · Weekly remaining", "Gemini · Weekly"),
