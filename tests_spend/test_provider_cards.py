@@ -304,8 +304,7 @@ def test_not_used_today_qoder_credits_and_antigravity_quota_note_render(tmp_path
     ]
     qoder["fallbackPeriod"] = "Last 7 days"
 
-    plain = ("Antigravity doesn't share its quota with other apps right now. "
-             "Usage is still recorded.")
+    plain = "Update the Antigravity CLI (agy) to see quota here."
     antigravity = _provider("antigravity", "Antigravity", "Google AI", [],
                             level="idle", text=plain)
     antigravity["remaining"] = {"kind": "idle", "headline": "Idle", "sub": "Google AI",

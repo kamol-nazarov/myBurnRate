@@ -3,13 +3,21 @@ from __future__ import annotations
 import ast
 import json
 import struct
+import subprocess
 from pathlib import Path
 
 import httpx
 import pytest
 
+from spend_app import limits as limits_module
 from spend_app.limits import _antigravity_limits_uncached, _antigravity_loopback_client
 from spend_app.quotas import antigravity_quota_samples
+
+
+def _rpc_only(monkeypatch) -> None:
+    """No agy CLI candidates: the localhost RPC fallback path alone."""
+    limits_module._reset_antigravity_quota_state()
+    monkeypatch.setattr(limits_module, "_agy_candidates", lambda: [])
 
 
 PAYLOAD = {
@@ -102,6 +110,7 @@ def test_antigravity_local_rpc_reads_grouped_quota_without_exposing_token(
         raise AssertionError("process command line is only for a startup that omitted the token")
 
     monkeypatch.setattr("spend_app.limits._antigravity_process_csrf_tokens", unexpected_process_lookup)
+    _rpc_only(monkeypatch)
     result = _antigravity_limits_uncached()
     assert result["status"] == "exact"
     assert result["key"] == "antigravity"
@@ -141,52 +150,219 @@ def test_antigravity_uses_the_live_process_token_when_the_current_startup_omits_
         assert headers["x-codeium-csrf-token"] == "live-process-secret"
 
     _mock_loopback_client(monkeypatch, framed, check_post)
+    _rpc_only(monkeypatch)
     result = _antigravity_limits_uncached()
     assert result["status"] == "exact"
     assert "live-process-secret" not in json.dumps(result)
     assert "stale-log-secret" not in json.dumps(result)
 
 
-def test_antigravity_endpoint_unavailable_is_a_plain_permanent_state(monkeypatch) -> None:
+def test_antigravity_without_capable_cli_says_update_with_no_class_name(monkeypatch) -> None:
     def unavailable(*_args, **_kwargs):
         raise RuntimeError("Antigravity local quota endpoint is unavailable")
 
+    _rpc_only(monkeypatch)
     monkeypatch.setattr("spend_app.limits._antigravity_rpc_json", unavailable)
-    monkeypatch.setattr("spend_app.limits._antigravity_running", lambda: True)
     result = _antigravity_limits_uncached()
     assert result["status"] == "unavailable"
     assert result["windows"] == []
-    assert result["detail"] == (
-        "Antigravity doesn't share its quota with other apps right now. "
-        "Usage is still recorded."
-    )
+    assert result["detail"] == "Update the Antigravity CLI (agy) to see quota here."
     assert "RuntimeError" not in result["detail"]
 
 
-def test_antigravity_transient_failure_keeps_starting_copy_without_class_name(monkeypatch) -> None:
+def test_antigravity_rpc_transient_failure_is_temporarily_unavailable(monkeypatch) -> None:
     def timed_out(*_args, **_kwargs):
         raise httpx.ReadTimeout("synthetic timeout")
 
+    _rpc_only(monkeypatch)
     monkeypatch.setattr("spend_app.limits._antigravity_rpc_json", timed_out)
-    monkeypatch.setattr("spend_app.limits._antigravity_running", lambda: True)
     result = _antigravity_limits_uncached()
-    assert result["status"] == "error"
-    assert result["detail"] == (
-        "Antigravity is running but its quota lookup failed. It may still be starting."
-    )
+    # No capable CLI at all: the update note governs, whatever RPC did.
+    assert result["status"] == "unavailable"
+    assert result["detail"] == "Update the Antigravity CLI (agy) to see quota here."
     assert "ReadTimeout" not in result["detail"]
 
 
-def test_antigravity_other_running_failure_never_names_the_exception(monkeypatch) -> None:
+def test_antigravity_rpc_other_failure_never_names_the_exception(monkeypatch) -> None:
     def malformed(*_args, **_kwargs):
         raise RuntimeError("Antigravity quota response was malformed")
 
+    _rpc_only(monkeypatch)
     monkeypatch.setattr("spend_app.limits._antigravity_rpc_json", malformed)
-    monkeypatch.setattr("spend_app.limits._antigravity_running", lambda: True)
+    result = _antigravity_limits_uncached()
+    assert result["status"] == "unavailable"
+    assert result["detail"] == "Update the Antigravity CLI (agy) to see quota here."
+    assert "RuntimeError" not in result["detail"]
+
+
+def _fake_agy(tmp_path: Path, body: str, name: str = "fake_agy.py") -> tuple[str, str]:
+    import sys
+
+    script = tmp_path / name
+    script.write_text(body, encoding="utf-8")
+    return (sys.executable, str(script))
+
+
+def _cli_only(monkeypatch, command) -> None:
+    limits_module._reset_antigravity_quota_state()
+    monkeypatch.setattr(limits_module, "_agy_candidates", lambda: [command])
+    monkeypatch.setattr(limits_module, "app_support_dir", lambda: Path(command[-1]).parent)
+
+
+def _no_rpc(monkeypatch) -> None:
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("Antigravity local quota endpoint is unavailable")
+
+    monkeypatch.setattr("spend_app.limits._antigravity_rpc_json", boom)
+
+
+_SUCCESS_STUB = '''
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.5.29")
+elif args == ["usage", "--help"]:
+    print("Usage: agy usage [flags]\\n\\nShow account quota usage", file=sys.stderr)
+elif args == ["usage", "--json"]:
+    payload = {
+        "response": {"text": "SECRET-SENTINEL response text", "usage": {"input_tokens": 999}},
+        "conversation_id": "SECRET-SENTINEL",
+        "command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.771, "reset_time": "2026-12-12T21:51:31Z"},
+                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.987, "reset_time": "2026-12-11T16:37:33Z"},
+                {"id": "unknown-bucket", "remaining_fraction": 0.5},
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+            ]},
+            {"name": "Mystery group", "buckets": [{"id": "mystery", "remaining_fraction": 0.25}]},
+        ]}},
+    }
+    print(json.dumps(payload))
+else:
+    print("unexpected args", args, file=sys.stderr); sys.exit(2)
+'''
+
+
+def test_antigravity_cli_success_maps_windows_and_ignores_the_rest(tmp_path, monkeypatch) -> None:
+    _cli_only(monkeypatch, _fake_agy(tmp_path, _SUCCESS_STUB))
+    _no_rpc(monkeypatch)
+    result = _antigravity_limits_uncached()
+    assert result["status"] == "exact"
+    by_key = {w["key"]: w for w in result["windows"]}
+    assert set(by_key) == {"gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"}
+    assert by_key["gemini-weekly"]["remainingPct"] == pytest.approx(77.1)
+    assert by_key["gemini-weekly"]["usedPct"] == pytest.approx(22.9)
+    assert by_key["gemini-weekly"]["label"] == "Gemini · Weekly"
+    assert by_key["gemini-weekly"]["windowMinutes"] == 10080
+    assert by_key["gemini-5h"]["label"] == "Gemini · Five-hour"
+    assert by_key["gemini-5h"]["windowMinutes"] == 300
+    assert by_key["gemini-5h"]["resetAt"] == "2026-12-11T16:37:33Z"
+    assert by_key["3p-weekly"]["remainingPct"] == 100
+    assert by_key["3p-weekly"]["resetAt"] is None
+    assert "SECRET-SENTINEL" not in json.dumps(result)
+
+
+def test_antigravity_cli_not_signed_in_note(tmp_path, monkeypatch) -> None:
+    body = _SUCCESS_STUB.replace(
+        'print(json.dumps(payload))',
+        'print("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.", file=sys.stderr); sys.exit(1)',
+    )
+    _cli_only(monkeypatch, _fake_agy(tmp_path, body))
+    _no_rpc(monkeypatch)
+    result = _antigravity_limits_uncached()
+    assert result["status"] == "unavailable"
+    assert result["detail"] == "Sign in to the Antigravity CLI (agy) to see quota here."
+    assert "Please sign in" not in result["detail"]
+
+
+def test_antigravity_cli_malformed_json_is_transient(tmp_path, monkeypatch) -> None:
+    body = _SUCCESS_STUB.replace("print(json.dumps(payload))", 'print("not json at all")')
+    _cli_only(monkeypatch, _fake_agy(tmp_path, body))
+    _no_rpc(monkeypatch)
     result = _antigravity_limits_uncached()
     assert result["status"] == "error"
-    assert "RuntimeError" not in result["detail"]
-    assert "may still be starting" not in result["detail"]
+    assert result["detail"] == "Antigravity quota is temporarily unavailable."
+
+
+def test_antigravity_cli_timeout_kills_the_spawned_tree(tmp_path, monkeypatch) -> None:
+    pid_file = tmp_path / "child.pid"
+    body = '''
+import subprocess, sys, time
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.5.29")
+elif args == ["usage", "--help"]:
+    print("Show account quota usage", file=sys.stderr)
+elif args == ["usage", "--json"]:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    with open(%r, "w") as fh:
+        fh.write(str(child.pid))
+    time.sleep(60)
+''' % str(pid_file)
+    _cli_only(monkeypatch, _fake_agy(tmp_path, body))
+    _no_rpc(monkeypatch)
+    monkeypatch.setattr(limits_module, "ANTIGRAVITY_CLI_TIMEOUT_SECONDS", 2.0)
+    result = _antigravity_limits_uncached()
+    assert result["status"] == "error"
+    assert result["detail"] == "Antigravity quota is temporarily unavailable."
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    listing = subprocess.run(
+        ["tasklist", "/FI", f"PID eq {child_pid}", "/FO", "CSV"],
+        capture_output=True, text=True, timeout=15,
+    ).stdout
+    assert str(child_pid) not in listing
+
+
+def test_resolve_agy_cli_picks_highest_capable_and_caches(monkeypatch) -> None:
+    limits_module._reset_antigravity_quota_state()
+    monkeypatch.setattr(
+        limits_module, "_agy_candidates",
+        lambda: [("gemini-old",), ("t3-mid",), ("t3-new",)],
+    )
+    responses = {
+        (("gemini-old",), ("--version",)): (0, b"1.5.5\n", b"", False),
+        (("gemini-old",), ("usage", "--help")): (0, b"", b"Usage of agy.exe:\n", False),
+        (("t3-mid",), ("--version",)): (0, b"1.5.28\n", b"", False),
+        (("t3-mid",), ("usage", "--help")): (0, b"", b"Show account quota usage\n", False),
+        (("t3-new",), ("--version",)): (0, b"1.5.29\n", b"", False),
+        (("t3-new",), ("usage", "--help")): (0, b"", b"Show account quota usage\n", False),
+    }
+    calls: list[tuple] = []
+
+    def fake_run(command, args, *, timeout):
+        calls.append((command, tuple(args)))
+        return responses[(command, tuple(args))]
+
+    monkeypatch.setattr(limits_module, "_run_agy", fake_run)
+    assert limits_module._resolve_agy_cli() == ("t3-new",)
+    count = len(calls)
+    assert limits_module._resolve_agy_cli() == ("t3-new",)
+    assert len(calls) == count
+
+
+def test_antigravity_probe_floor_limits_refreshes(monkeypatch) -> None:
+    import time as time_module
+
+    limits_module._reset_antigravity_quota_state()
+    probes = {"count": 0}
+
+    def counting_probe():
+        probes["count"] += 1
+        return {"key": "antigravity", "status": "exact", "windows": []}
+
+    monkeypatch.setattr(limits_module, "_antigravity_limits_probe", counting_probe)
+    _antigravity_limits_uncached()
+    _antigravity_limits_uncached()
+    assert probes["count"] == 1
+    monkeypatch.setattr(
+        limits_module, "_ANTIGRAVITY_LAST_PROBE_MONO",
+        time_module.monotonic() - 61,
+    )
+    _antigravity_limits_uncached()
+    assert probes["count"] == 2
 
 
 def test_antigravity_quota_samples_store_used_percent_and_real_resets() -> None:

@@ -151,7 +151,7 @@ LANE_CADENCE: dict[str, tuple[int, int]] = {
     "muse": (30, 300),
     "opencode-go": (30, 300),
     "grok": (30, 300),
-    "antigravity": (90, 300),
+    "antigravity": (300, 300),  # each agy usage probe starts a language server; 5-min cadence (FIX3)
 }
 QUOTA_ACTIVITY_WINDOW_SECONDS = 300
 THROTTLE_BACKOFF_MIN_SECONDS = 60
@@ -820,7 +820,7 @@ def antigravity_quota_samples(payload: dict, *, source: str) -> list[QuotaSample
         REQUIRED_LIMITS["antigravity"],
         source=source,
         unavailable_detail="Antigravity local model quota is unavailable.",
-        missing_template="Antigravity RPC omitted the {label} pool.",
+        missing_template="Antigravity quota omitted the {label} pool.",
     )
 
 
@@ -1424,7 +1424,6 @@ def default_quota_collectors(
     database_path: Path | str,
 ) -> dict[str, Callable[[], list[QuotaSample]]]:
     simple_lanes = (
-        ("antigravity", "antigravity_quota_poll", "_antigravity_limits_uncached", "antigravity_quota_samples", "antigravity_local_rpc"),
         ("opencode", "zai_quota_poll", "_zai_limits_uncached", "zai_quota_samples", "zai_quota_endpoint"),
         ("muse", "muse_quota_poll", "_muse_limits_uncached", "muse_quota_samples", "muse_quota_endpoint"),
         ("opencode-go", "opencode_go_quota_poll", "_opencode_go_limits_uncached", "opencode_go_quota_samples", "opencode_go_usage_endpoint"),
@@ -1436,6 +1435,14 @@ def default_quota_collectors(
         ))
         for provider, cache_key, loader_name, builder_name, source in simple_lanes
     }
+    # Antigravity goes through the official CLI (each probe spawns a
+    # language server), so its collector caches for the full 5-minute
+    # cadence instead of the usual 10 s; a manual Refresh wakes the lane
+    # and the loader's own 60 s floor still applies.
+    result["antigravity"] = lambda: _collect(
+        "antigravity_quota_poll", 300, _antigravity_limits_uncached,
+        antigravity_quota_samples, "antigravity_local_rpc",
+    )
     result.update({
         "codex": lambda: _codex_quota_collector(database_path),
         "claude-code": _claude_quota_collector,
