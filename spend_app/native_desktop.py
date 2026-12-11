@@ -179,12 +179,8 @@ def _read_process_command_line(pid: int) -> str | None:
         ]
         return " ".join(shlex.quote(part) for part in parts) if parts else None
     try:
-        # -ww: never truncate to terminal width; the service check below
-        # needs the full command line (script path, --port). COLUMNS is
-        # removed for the same reason: BSD ps honours it even when stdout
-        # is a pipe, which would cut the script path off the command.
-        ps_env = dict(os.environ)
-        ps_env.pop("COLUMNS", None)
+        # -ww: never truncate to terminal/COLUMNS width; the service
+        # check below needs the full command line (script path, --port).
         completed = subprocess.run(
             ["ps", "-ww", "-p", str(pid), "-o", "command="],
             capture_output=True,
@@ -192,25 +188,11 @@ def _read_process_command_line(pid: int) -> str | None:
             timeout=5,
             check=False,
             creationflags=NO_WINDOW,
-            env=ps_env,
         )
-        if not completed.stdout.strip():
-            # `args` is BSD ps's other name for the same field; a build
-            # that answers one spelling empty may answer the other.
-            completed = subprocess.run(
-                ["ps", "-ww", "-p", str(pid), "-o", "args="],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-                creationflags=NO_WINDOW,
-                env=ps_env,
-            )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    # macOS ps can exit nonzero after printing the command line; the
-    # printed text is kept either way, and the service check on it (not
-    # the exit code) decides whether this really is BURNRATE's service.
+    if completed.returncode != 0:
+        return None
     text = completed.stdout.strip()
     return text or None
 
