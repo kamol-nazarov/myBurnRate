@@ -117,17 +117,20 @@ def is_held(db_path: Path) -> bool:
         if lock_path.stat().st_size == 0:
             # A holder writes one byte before taking the lock, so an empty file is free.
             return False
-        handle = open(lock_path, "r+b")  # noqa: SIM115 - closed below or by the failure path
+        handle = open(lock_path, "r+b")  # noqa: SIM115 - always closed in finally
     except OSError:
         return False
     try:
-        took = _try_lock(handle)
-    except OSError:
+        try:
+            took = _try_lock(handle)
+        except OSError:
+            return False
+        if not took:
+            return True
+        _unlock(handle)
         return False
-    if not took:
-        return True
-    _unlock(handle)
-    return False
+    finally:
+        handle.close()
 
 
 @contextmanager

@@ -659,6 +659,51 @@ def test_lock_probe_cannot_break_a_starting_service(tmp_path: Path) -> None:
     assert _schema_version(path) == 14
 
 
+def test_lock_probe_closes_handle_on_every_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E3: db_lock.is_held must close its file handle even if _try_lock raises."""
+    import builtins
+
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    with db_lock.exclusive(path):
+        pass
+    lock_file = Path(f"{path}{db_lock.SUFFIX}")
+    assert lock_file.exists()
+
+    opened: list = []
+    real_open = builtins.open
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        if Path(file) == lock_file and mode == "r+b":
+            opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+
+    # 1) Lock free (_try_lock returns True)
+    assert db_lock.is_held(path) is False
+    assert len(opened) == 1 and opened[-1].closed
+
+    # 2) Lock held (_try_lock returns False)
+    with db_lock.exclusive(path):
+        assert db_lock.is_held(path) is True
+        assert len(opened) == 2 and opened[-1].closed
+
+    # 3) _try_lock raises OSError
+    monkeypatch.setattr(
+        db_lock, "_try_lock", lambda _handle: (_ for _ in ()).throw(OSError("probe error"))
+    )
+    assert db_lock.is_held(path) is False
+    assert len(opened) == 3 and opened[-1].closed
+
+    # On Windows, an unclosed handle blocks unlinking the lock file.
+    lock_file.unlink()
+    assert not lock_file.exists()
+
+
 # ---------------------------------------------------------------------------
 # T3: killing the service during the 13->14 upgrade is safe
 # ---------------------------------------------------------------------------
