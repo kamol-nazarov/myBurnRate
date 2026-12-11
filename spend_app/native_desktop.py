@@ -1362,7 +1362,9 @@ class NativeClient:
         """Record that the window is waiting on its own service, and whether it is upgrading."""
         from spend_app import db
 
-        self._set_start_state(updating=db.schema_is_behind(self.settings.database_path))
+        self._set_start_state(
+            updating=db.schema_is_behind(self.settings.database_path, require_stored=True)
+        )
 
     def _wait_for_starting_service(self, port: int) -> bool:
         """Wait while ``port`` serves a verified BURNRATE service that is really starting.

@@ -236,7 +236,15 @@ def test_start_state_reports_updating_only_when_the_schema_is_behind(
         assert outcome.get("ok") is True, outcome
         return seen, bool(seen and seen[0].get("updating"))
 
-    behind, updating_when_behind = observe(tmp_path / "behind" / "spend.db")
+    # E4: a missing database (fresh install) is waiting, never "updating".
+    fresh_waiting, updating_when_missing = observe(tmp_path / "fresh" / "spend.db")
+    assert fresh_waiting[0]["waiting"] is True
+    assert updating_when_missing is False
+
+    # Existing schema-13 database: waiting and updating.
+    behind_db = tmp_path / "behind" / "spend.db"
+    _make_v13_database(behind_db, rows=100)
+    behind, updating_when_behind = observe(behind_db)
     assert behind[0]["waiting"] is True
     assert updating_when_behind is True
 
@@ -247,6 +255,38 @@ def test_start_state_reports_updating_only_when_the_schema_is_behind(
     waiting, updating_when_current = observe(current)
     assert waiting[0]["waiting"] is True
     assert updating_when_current is False
+
+
+def test_schema_is_behind_distinguishes_fresh_install_from_upgrade(tmp_path: Path) -> None:
+    """E4: protective starting signal counts missing/empty DBs; updating requires older stored schema."""
+    missing = tmp_path / "missing.db"
+    assert db.schema_is_behind(missing) is True
+    assert db.schema_is_behind(missing, require_stored=True) is False
+
+    empty = tmp_path / "empty.db"
+    empty.write_bytes(b"")
+    assert db.schema_is_behind(empty) is True
+    assert db.schema_is_behind(empty, require_stored=True) is False
+
+    v13 = tmp_path / "v13.db"
+    _make_v13_database(v13, rows=10)
+    assert db.schema_is_behind(v13) is True
+    assert db.schema_is_behind(v13, require_stored=True) is True
+
+    v14 = tmp_path / "v14.db"
+    db.initialize(v14)
+    assert db.schema_is_behind(v14) is False
+    assert db.schema_is_behind(v14, require_stored=True) is False
+
+    newer = tmp_path / "newer.db"
+    db.initialize(newer)
+    with sqlite3.connect(newer) as conn:
+        conn.execute(
+            "UPDATE app_meta SET value=? WHERE key='schema_version'",
+            (str(db.SCHEMA_VERSION + 1),),
+        )
+    assert db.schema_is_behind(newer) is False
+    assert db.schema_is_behind(newer, require_stored=True) is False
 
 
 def test_a_verified_service_without_startup_work_keeps_today_fallback(
