@@ -837,6 +837,13 @@ def create_app(
             stale_seconds=HUD_HUB_STALE_SECONDS,
         )
         if hub is not None:
+            # An older hub still sends Antigravity's unavailable windows;
+            # drop them here too so this spoke's HUD never draws them.
+            # The field this adds (quotaNote) is optional for older readers.
+            if isinstance(hub.get("capacity"), list):
+                from spend_app.hud_data import apply_antigravity_hud_quota
+
+                hub = {**hub, "capacity": apply_antigravity_hud_quota(hub["capacity"])}
             scoped = {"scope": "all-computers" if machine == "all" else "computer", **hub}
             return _stamp_hub_age(scoped, now=current_now())
         return await _run_bounded_read(_spend_hud_live_sync, machine)

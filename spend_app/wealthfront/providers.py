@@ -767,6 +767,13 @@ def merge_provider_entries(
             )
 
         quota_note = _antigravity_quota_note(key, windows)
+        if quota_note is None and not windows and (key == "antigravity" or key.startswith("antigravity-")):
+            # The HUD capacity path already dropped Antigravity's
+            # unavailable windows and carries the same plain note on the
+            # card; keep showing it here instead of an idle placeholder.
+            carried = card.get("quotaNote")
+            if isinstance(carried, str) and carried.strip():
+                quota_note = carried
         if quota_note is None and (key == "antigravity" or key.startswith("antigravity-")):
             for window in windows:
                 if window.get("reason"):
