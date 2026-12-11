@@ -179,8 +179,10 @@ def _read_process_command_line(pid: int) -> str | None:
         ]
         return " ".join(shlex.quote(part) for part in parts) if parts else None
     try:
+        # -ww: never truncate to terminal/COLUMNS width; the service
+        # check below needs the full command line (script path, --port).
         completed = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
             capture_output=True,
             text=True,
             timeout=5,

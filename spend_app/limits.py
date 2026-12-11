@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import struct
@@ -490,6 +491,16 @@ def _kill_agy_tree(pid: int) -> None:
             return
         except (OSError, subprocess.TimeoutExpired):
             pass
+        return
+    # POSIX: _run_agy starts agy in its own session, so the child's
+    # process-group id is its pid. Kill exactly that group -- never
+    # pgid 0 (our own group) and never any other group.
+    if pid <= 0 or pid == os.getpgrp():
+        return
+    try:
+        os.killpg(pid, getattr(signal, "SIGKILL", 9))
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 def _run_agy(
@@ -507,6 +518,7 @@ def _run_agy(
             env=_agy_env(),
             shell=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            start_new_session=os.name != "nt",
         )
     except OSError:
         return (None, b"", b"", False)

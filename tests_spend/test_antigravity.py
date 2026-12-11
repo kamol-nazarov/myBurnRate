@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import signal
 import struct
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -287,6 +291,56 @@ def test_antigravity_cli_malformed_json_is_transient(tmp_path, monkeypatch) -> N
     assert result["detail"] == "Antigravity quota is temporarily unavailable."
 
 
+def _pid_is_gone(pid: int) -> bool:
+    """True when pid no longer runs; a zombie counts as gone."""
+    if os.name == "nt":
+        listing = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV"],
+            capture_output=True, text=True, timeout=15, check=False,
+        ).stdout
+        return str(pid) not in listing
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+    # The pid exists; a zombie is dead but not yet reaped.
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            return True  # vanished between the kill(pid, 0) probe and the read
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            fields = stat_text[rparen + 2 :].split()
+            if fields and fields[0] == "Z":
+                return True
+        return False
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    output = result.stdout.strip()
+    return not output or output.startswith("Z")
+
+
+def _wait_pid_gone(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _pid_is_gone(pid):
+            return True
+        time.sleep(0.1)
+    return _pid_is_gone(pid)
+
+
 def test_antigravity_cli_timeout_kills_the_spawned_tree(tmp_path, monkeypatch) -> None:
     pid_file = tmp_path / "child.pid"
     body = '''
@@ -309,11 +363,23 @@ elif args == ["usage", "--json"]:
     assert result["status"] == "error"
     assert result["detail"] == "Antigravity quota is temporarily unavailable."
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    listing = subprocess.run(
-        ["tasklist", "/FI", f"PID eq {child_pid}", "/FO", "CSV"],
-        capture_output=True, text=True, timeout=15,
-    ).stdout
-    assert str(child_pid) not in listing
+    try:
+        assert _wait_pid_gone(child_pid), (
+            f"grandchild {child_pid} survived the agy timeout kill"
+        )
+    finally:
+        # Never leak the sleeper if the kill missed it; only its own pid.
+        if not _pid_is_gone(child_pid):
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(child_pid), "/T", "/F"],
+                    capture_output=True, timeout=15, check=False,
+                )
+            else:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
 
 def test_resolve_agy_cli_picks_highest_capable_and_caches(monkeypatch) -> None:
