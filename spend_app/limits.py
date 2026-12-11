@@ -355,6 +355,11 @@ def _antigravity_from_quota_result(payload: dict) -> dict:
 
 
 ANTIGRAVITY_CLOSED_DETAIL = "Antigravity isn't running. Its meter is read from the app while it is open."
+ANTIGRAVITY_NOT_SHARED_DETAIL = "Antigravity doesn't share its quota with other apps right now. Usage is still recorded."
+ANTIGRAVITY_QUOTA_FAILED_DETAIL = "Antigravity is running but its quota lookup failed. It may still be starting."
+ANTIGRAVITY_QUOTA_ERROR_DETAIL = "Antigravity is running but its quota lookup failed. Usage is still recorded."
+_ANTIGRAVITY_ENDPOINT_UNAVAILABLE = "Antigravity local quota endpoint is unavailable"
+_ANTIGRAVITY_LOG_UNAVAILABLE = "Antigravity local runtime log is unavailable"
 
 
 def _antigravity_running() -> bool:
@@ -391,15 +396,31 @@ def _antigravity_limits_uncached() -> dict:
             _antigravity_rpc_json("RetrieveUserQuotaSummary", {}, timeout=8)
         )
     except Exception as exc:
-        closed = not _antigravity_running()
+        # Never show the exception class name to the user. The endpoint
+        # case (no localhost quota connection is exposed to other apps)
+        # is a permanent state, not a startup race.
+        if not _antigravity_running():
+            status = "error"
+            detail = ANTIGRAVITY_CLOSED_DETAIL
+        elif isinstance(exc, RuntimeError) and str(exc) in {
+            _ANTIGRAVITY_ENDPOINT_UNAVAILABLE,
+            _ANTIGRAVITY_LOG_UNAVAILABLE,
+        }:
+            status = "unavailable"
+            detail = ANTIGRAVITY_NOT_SHARED_DETAIL
+        elif isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+            status = "error"
+            detail = ANTIGRAVITY_QUOTA_FAILED_DETAIL
+        else:
+            status = "error"
+            detail = ANTIGRAVITY_QUOTA_ERROR_DETAIL
         return {
             "key": "antigravity",
             "name": "Antigravity",
             "plan": "Google AI",
-            "status": "error",
+            "status": status,
             "windows": [],
-            "detail": ANTIGRAVITY_CLOSED_DETAIL if closed
-            else f"Antigravity is running but its quota lookup failed ({type(exc).__name__}). It may still be starting.",
+            "detail": detail,
         }
 
 
