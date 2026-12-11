@@ -174,6 +174,7 @@
   "tests_spend/test_scheduler.py": 2.16,
   "tests_spend/test_security_hardening.py": 7.24,
   "tests_spend/test_security_runtime.py": 4.12,
+  "tests_spend/test_session_state.py": 4.0,
   "tests_spend/test_service_logging.py": 0.0,
   "tests_spend/test_setup_flow.py": 17.21,
   "tests_spend/test_share_card.py": 1.41,
