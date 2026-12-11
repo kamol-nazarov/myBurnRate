@@ -7,6 +7,8 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from spend_app.schema_handoff import DatabaseUpgradedError
+
 
 class _NeedsCreation(Exception):
     """The database is not current: the schema work must be done under the first-create lock."""
@@ -77,8 +79,8 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     ).fetchone()[0]
                 )
                 if inspected_version > SCHEMA_VERSION:
-                    raise RuntimeError(
-                        "Database uses a newer schema; upgrade this application before opening it"
+                    raise DatabaseUpgradedError(
+                        inspected_version, SCHEMA_VERSION, path=path
                     )
                 columns = {
                     row[1] for row in source.execute("PRAGMA table_info(subscriptions)")

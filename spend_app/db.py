@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from spend_app import connection_paths, db_lock
+from spend_app import connection_paths, db_lock, schema_handoff
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -516,6 +516,10 @@ def _is_symlink_or_surrogate(path: Path) -> bool:
 def connect(path: Path) -> Iterator[sqlite3.Connection]:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
+    if not is_memory:
+        # Once this process has seen the database at a newer schema, it never writes to it:
+        # the newer version owns these rows (see spend_app.schema_handoff).
+        schema_handoff.refuse_writes(db_path)
     lock = None if is_memory else _recovery_lock(db_path)
     if lock is not None:
         lock.acquire()
@@ -2909,6 +2913,15 @@ def initialize(path: Path) -> None:
 
         try:
             _initialize_steps(path)
+        except schema_handoff.DatabaseUpgradedError as exc:
+            # One handoff per process: one WARNING, no traceback, no more writes. The
+            # file is fine (just newer), so later calls skip the corruption probe and
+            # fail fast in the schema check instead.
+            schema_handoff.record(exc, db_path)
+            if resolved is not None:
+                with _RECOVERY_CHECKED_LOCK:
+                    _RECOVERY_CHECKED.add(resolved)
+            raise
         except sqlite3.DatabaseError as exc:
             if resolved is not None:
                 with _RECOVERY_CHECKED_LOCK:

@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
-from spend_app import __version__
+from spend_app import __version__, schema_handoff
 from spend_app.bounded_reads import BoundedReadExecutor, ReadCapacityExceeded
 from spend_app.build import build_id
 from spend_app.error_codes import HUB_PROTOCOL_VERSION, error_payload, error_response
@@ -411,13 +411,27 @@ def create_app(
         *,
         retry_after: str | None = None,
         code: str | None = None,
+        include_message: bool = False,
     ) -> JSONResponse:
         """Boundary rejections still carry the security headers."""
         headers = security_header_map(include_no_store=True)
         if retry_after is not None:
             headers["Retry-After"] = retry_after
-        payload = error_payload(code) if code is not None else {"error": message}
+        payload = (
+            error_payload(code, include_message=include_message)
+            if code is not None
+            else {"error": message}
+        )
         return JSONResponse(payload, status_code=status, headers=headers)
+
+    def database_upgraded_response() -> JSONResponse:
+        """The one answer an older process gives once a newer version owns the database."""
+        return boundary_error(
+            503,
+            "BURNRATE was updated — restart to continue.",
+            code=schema_handoff.ERROR_CODE,
+            include_message=True,
+        )
 
     # The local listener and the central hub have distinct credentials.
     _access_token = os.getenv("BURNRATE_ACCESS_TOKEN", "").strip()
@@ -433,6 +447,12 @@ def create_app(
 
     @app.middleware("http")
     async def access_boundary(request, call_next):
+        if request.url.path.startswith("/api/") and schema_handoff.is_upgraded(
+            settings.database_path
+        ):
+            # A newer BURNRATE version has upgraded the database: answer every API
+            # call with the one stable code instead of a 500 traceback per request.
+            return database_upgraded_response()
         from spend_app.auth_model import (
             COOKIE, LEGACY_COOKIE, Principal, authenticate_session, audit, break_glass_matches,
             scoped_machine_read,
@@ -559,6 +579,13 @@ def create_app(
         return await recorded(response, routed=True)
 
     app.exception_handler(StarletteHTTPException)(not_found_handler)
+
+    @app.exception_handler(schema_handoff.DatabaseUpgradedError)
+    async def database_upgraded_handler(_request, exc: schema_handoff.DatabaseUpgradedError):
+        # The request that first met the newer schema: record the one WARNING and
+        # answer with the stable code instead of an unhandled 500 traceback.
+        schema_handoff.record(exc, settings.database_path)
+        return database_upgraded_response()
 
     @app.exception_handler(ValueError)
     async def value_error_handler(_request, exc: ValueError):

@@ -112,6 +112,10 @@ ERROR_CATALOG: dict[str, dict[str, object]] = {
         "message": "This computer's keychain couldn't save your sign-in. Check OS keychain access and try again.",
         "status": 503,
     },
+    "APP-904": {
+        "message": "BURNRATE was updated — restart to continue.",
+        "status": 503,
+    },
 }
 
 
