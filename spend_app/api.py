@@ -282,6 +282,18 @@ def create_app(
             for job_id in ("local-ingest", "provider-admin"):
                 scheduler.modify_job(job_id, next_run_time=datetime.now(UTC))
 
+    def force_collection() -> None:
+        """A user asked for a refresh: every source runs on the next pass, which starts now."""
+        if scheduler is None:
+            return
+        cadence = getattr(scheduler, "cadence", None)
+        if cadence is not None:
+            cadence.request_refresh()
+        try:
+            scheduler.modify_job("local-ingest", next_run_time=datetime.now(UTC))
+        except Exception:
+            pass
+
     def collect_now():
         # The setup wizard's "check again": run the next collection pass and
         # quota poll now instead of waiting for their interval.
@@ -289,6 +301,9 @@ def create_app(
             return
         from spend_app.freshness import collection_resumed
 
+        cadence = getattr(scheduler, "cadence", None)
+        if cadence is not None:
+            cadence.request_refresh()  # a check again reads every source, however idle
         history_demand.touch()
         collection_resumed()
         for job_id in ("local-ingest", "quota-poll"):
@@ -384,7 +399,7 @@ def create_app(
     Store(settings.database_path).bootstrap()
     from spend_app.connection_api import central_server, connection_router
     _central = central_server()
-    app.include_router(connection_router(settings))
+    app.include_router(connection_router(settings, request_collection=force_collection))
     from spend_app.product_api import product_router
     app.include_router(product_router(settings, pricing=pricing))
     from spend_app.attention_api import attention_router
@@ -877,6 +892,8 @@ def create_app(
         if demo_mode():
             # The demo's meters are made up; polling would read this computer's accounts.
             return {"ok": True, "refreshedAt": stamp, "providersPolled": 0, "polledProviders": [], "syncResult": None}
+        # The window's Refresh button: local usage too, not only the meters.
+        force_collection()
         try:
             nudge_quota_lanes(database_path=settings.database_path, reset_failure_backoff=True)
         except Exception:

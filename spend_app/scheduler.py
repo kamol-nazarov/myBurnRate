@@ -279,6 +279,9 @@ class _BoundedDaemonExecutor(BaseExecutor):
 class CollectionScheduler(BackgroundScheduler):
     """Own the collector for the same lifetime as its scheduled jobs."""
 
+    # Set by create_scheduler: the SourceCadence deciding which sources each pass runs.
+    cadence = None
+
     def __init__(self, *, worker=None, database_path=None):
         self._jobs_lock = threading.Lock()
         self._active_jobs = 0
@@ -457,10 +460,13 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     # ``history_active`` is accepted for compatibility; collection no longer
     # waits on viewers (see HistoryDemand).
     from spend_app import collector
+    from spend_app.cadence import SourceCadence
     # The windowless service reads transcripts in a worker process so a long
     # pass cannot starve the web server (see spend_app.collector).
     worker = collector.CollectorWorker(settings) if collector.enabled() else None
     scheduler = CollectionScheduler(worker=worker, database_path=settings.database_path)
+    # Which sources each pass runs. API handlers reach it through the scheduler (a refresh).
+    scheduler.cadence = cadence = SourceCadence(pass_seconds=settings.local_ingest_interval_seconds)
     last_maintenance_mono = float("-inf")
     in_process_passes = 0
     # Maintenance prunes scan whole tables (the usage_changes journal alone is 0.6 s at 1M events),
@@ -475,6 +481,20 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         "max_instances": 1,
         "misfire_grace_time": max(5, settings.local_ingest_interval_seconds * 2),
     }
+
+    def local_keys() -> tuple[tuple[str, ...], list[str]]:
+        """Registry sources, and the extra profile lanes by their cadence keys."""
+        from spend_app.adapters import profiles_local
+
+        sources = tuple(spec.key for spec in REGISTRY if spec.kind in {"local", "manual"})
+        try:
+            lanes = [
+                profiles_local.lane_key(profile)
+                for profile in profiles_local.lanes(settings.database_path)
+            ]
+        except Exception:
+            lanes = []  # unreadable settings: no lane can be matched this pass
+        return sources, lanes
 
     def local_ingest_jobs() -> None:
         nonlocal last_maintenance_mono, in_process_passes, prune_clock
@@ -491,12 +511,19 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
 
         errors: list[BaseException] = []
         timings: dict[str, float] = {}
+        results: dict[str, dict] = {}
+        # What the pass that ran wrote, by source and by profile lane; None when no pass ran.
+        observed: dict[str, dict] | None = None
         began = time.perf_counter()
-        pass_started()
+        pass_started(settings.database_path)
+        # Every source runs on the first pass and after a refresh. Afterwards each one runs at
+        # the cadence its own writes justify, so a quiet store is read every five minutes.
+        planned = cadence.plan((), ()) if is_central else cadence.plan(*local_keys())
         if not is_central and worker is not None:
             try:
-                reply = worker.run_pass()
+                reply = worker.run_pass(only=planned.due)
                 timings.update(reply.get("timings") or {})
+                results.update(reply.get("results") or {})
                 for source, summary in (reply.get("results") or {}).items():
                     if summary.get("written"):
                         try:
@@ -505,34 +532,61 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
                             pass
                 if reply.get("errors"):
                     errors.append(RuntimeError("; ".join(reply["errors"])))
+                observed = {**results, **(reply.get("lanes") or {})}
             except Exception as exc:
                 errors.append(exc)
         elif not is_central:
-            try:
-                from spend_app.db import migrate_usage_keys_step
-                migrate_usage_keys_step(settings.database_path)
-            except Exception as exc:
-                errors.append(exc)
-            from spend_app.collector import run_profile_pass
-            profile_errors: list[str] = []
-            run_profile_pass(settings, pricing, timings, {}, profile_errors)
-            errors.extend(RuntimeError(message) for message in profile_errors)
-            try:
-                _run_ingest_specs(
-                    [
-                        (spec, {})
-                        for spec in REGISTRY
-                        if spec.kind in {"local", "manual"}
-                    ],
-                    settings,
-                    pricing,
-                    timings=timings,
+            from spend_app.ingest import scheduled_pass
+
+            lane_results: dict[str, dict] = {}
+            with scheduled_pass():
+                try:
+                    from spend_app.db import migrate_usage_keys_step
+                    migrate_usage_keys_step(settings.database_path)
+                except Exception as exc:
+                    errors.append(exc)
+                from spend_app.collector import run_profile_pass
+                profile_errors: list[str] = []
+                run_profile_pass(
+                    settings, pricing, timings, results, profile_errors,
+                    only=planned.due, lane_results=lane_results,
                 )
-            except Exception as exc:
-                errors.append(exc)
+                errors.extend(RuntimeError(message) for message in profile_errors)
+                try:
+                    _run_ingest_specs(
+                        [
+                            (spec, {})
+                            for spec in REGISTRY
+                            if spec.kind in {"local", "manual"} and spec.key in planned.due
+                        ],
+                        settings,
+                        pricing,
+                        timings=timings,
+                        results=results,
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+            # The runner isolates source failures, so every due source ran unless the pass itself gave up.
+            observed = {**results, **lane_results}
+        if observed is not None:
+            cadence.observe(planned, observed)
+            cadence.flush(settings.database_path)
+        # A deferred source was not attempted: it spent no time and its last outcome still stands.
+        for key in planned.deferred:
+            if key in planned.sources:
+                timings[key] = 0.0
         if scheduler.collection_stopping.is_set():
             return
-        pass_finished(timings, _failed_sources(settings.database_path, timings), time.perf_counter() - began)
+        written = sum(int(summary.get("written") or 0) for summary in results.values() if isinstance(summary, dict))
+        pass_finished(
+            timings,
+            _failed_sources(settings.database_path, timings),
+            time.perf_counter() - began,
+            database_path=settings.database_path,
+            written=written,
+            planned=planned,
+            errored=bool(errors),
+        )
         now_mono = time.monotonic()
         try:
             if prune_clock is None:

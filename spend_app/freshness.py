@@ -12,6 +12,7 @@ whose collection loop has stalled while its web server still answers.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -76,7 +77,17 @@ LANE_NAMES = {
 _STARTED_MONO = time.monotonic()
 _COLLECTION_RESUMED_MONO: float | None = None
 _LOCK = threading.Lock()
-_HEARTBEAT: dict = {"startedMono": None, "finishedAt": None, "seconds": None, "slowest": [], "failed": [], "passes": 0}
+# "database" (a local path) and "startedAt" (only meaningful while a pass runs) stay internal.
+_INTERNAL = ("database", "startedAt")
+_HEARTBEAT: dict = {
+    "startedMono": None, "startedAt": None, "finishedAt": None, "seconds": None, "slowest": [], "failed": [],
+    "passes": 0, "database": None,
+}
+# One summary line every so often, however quiet the passes are.
+SUMMARY_INTERVAL_SECONDS = 15 * 60
+# A pass slower than this is worth a line of its own even when it wrote nothing.
+SLOW_PASS_SECONDS = 5.0
+_SUMMARY: dict = {"since": None, "passes": 0, "written": 0, "seconds": [], "deferred": {}, "tiers": {}}
 _HUB_VERSION: dict = {"checkedMono": None, "version": None, "build": None, "refreshing": False}
 
 
@@ -85,13 +96,24 @@ def reset_state() -> None:
     with _LOCK:
         _STARTED_MONO = time.monotonic()
         _COLLECTION_RESUMED_MONO = None
-        _HEARTBEAT.update(startedMono=None, finishedAt=None, seconds=None, slowest=[], failed=[], passes=0)
+        _HEARTBEAT.update(startedMono=None, startedAt=None, finishedAt=None, seconds=None, slowest=[], failed=[],
+                          passes=0, database=None)
+        _SUMMARY.update(since=None, passes=0, written=0, seconds=[], deferred={}, tiers={})
         _HUB_VERSION.update(checkedMono=None, version=None, build=None, refreshing=False)
 
 
-def pass_started() -> None:
+def _database_key(database) -> str | None:
+    """One computer has one identity per database file; an in-memory database has none."""
+    text = os.fspath(database) if database is not None else ""
+    return os.path.normcase(os.path.abspath(text)) if text and text != ":memory:" else None
+
+
+def pass_started(database_path=None) -> None:
     with _LOCK:
         _HEARTBEAT["startedMono"] = time.monotonic()
+        _HEARTBEAT["startedAt"] = _iso(datetime.now(UTC))
+        if database_path is not None:
+            _HEARTBEAT["database"] = _database_key(database_path)
 
 
 def collection_resumed() -> None:
@@ -104,19 +126,96 @@ def collection_resumed() -> None:
         _COLLECTION_RESUMED_MONO = time.monotonic()
 
 
-def pass_finished(timings: dict[str, float], failed: list[str], seconds: float, now: datetime | None = None) -> None:
-    """Record a finished local ingest pass and log one compact timing line."""
+def pass_finished(timings: dict[str, float], failed: list[str], seconds: float, now: datetime | None = None, *,
+                  database_path=None, written: int = 0, planned=None, errored: bool = False) -> None:
+    """Record a finished local ingest pass and log it.
+
+    The pass gets a line of its own only when it wrote rows, took longer than
+    ``SLOW_PASS_SECONDS``, or a source it ran failed. Otherwise it is DEBUG, and
+    one INFO summary every ``SUMMARY_INTERVAL_SECONDS`` still shows the loop alive.
+    """
     global _COLLECTION_RESUMED_MONO
     slowest = sorted(((key, round(value, 1)) for key, value in timings.items() if value >= 0.5), key=lambda item: -item[1])[:4]
     with _LOCK:
         _COLLECTION_RESUMED_MONO = None
-        _HEARTBEAT.update(startedMono=None, finishedAt=_iso(now or datetime.now(UTC)), seconds=round(seconds, 1),
-                          slowest=[list(item) for item in slowest], failed=sorted(failed),
-                          passes=_HEARTBEAT["passes"] + 1)
+        _HEARTBEAT.update(startedMono=None, startedAt=None, finishedAt=_iso(now or datetime.now(UTC)),
+                          seconds=round(seconds, 1), slowest=[list(item) for item in slowest],
+                          failed=sorted(failed), passes=_HEARTBEAT["passes"] + 1)
+        if database_path is not None:
+            _HEARTBEAT["database"] = _database_key(database_path)
+    _log_pass(seconds, slowest, failed, written, planned, errored)
+
+
+def _log_pass(seconds: float, slowest: list, failed: list[str], written: int, planned, errored: bool) -> None:
     detail = ", ".join(f"{key} {value}s" for key, value in slowest) or "all sources under 0.5s"
     if failed:
         detail += "; failed: " + ", ".join(sorted(failed))
-    LOG.info("local ingest pass %.1fs (%s)", seconds, detail)
+    deferred = len(planned.deferred) if planned is not None else 0
+    detail += f"; {written} rows written, {deferred} deferred by cadence"
+    # A source that was deferred did not fail in this pass; its last failure was logged when it ran.
+    failed_now = planned is None or any(key in planned.due for key in failed)
+    if written or seconds > SLOW_PASS_SECONDS or errored or failed_now:
+        LOG.info("local ingest pass %.1fs (%s)", seconds, detail)
+    else:
+        LOG.debug("local ingest pass %.1fs (%s)", seconds, detail)
+    window = _close_summary(seconds, written, planned)
+    if window is not None:
+        ordered = sorted(window["seconds"])
+        skipped = ", ".join(
+            f"{key} x{count}" for key, count in sorted(window["deferred"].items(), key=lambda item: (-item[1], item[0]))
+        ) or "none"
+        tiers = window["tiers"]
+        LOG.info(
+            "local ingest %d min: %d passes, %d rows written, pass p50 %.2fs p95 %.2fs; "
+            "sources active %d, recent %d, idle %d; skipped by cadence: %s",
+            SUMMARY_INTERVAL_SECONDS // 60, window["passes"], window["written"],
+            ordered[len(ordered) // 2], ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))],
+            tiers.get("active", 0), tiers.get("recent", 0), tiers.get("idle", 0), skipped,
+        )
+
+
+def _close_summary(seconds: float, written: int, planned) -> dict | None:
+    """Fold the pass into the running window; return the window once SUMMARY_INTERVAL_SECONDS passed."""
+    clock = time.monotonic()
+    with _LOCK:
+        window = _SUMMARY
+        if window["since"] is None:
+            window["since"] = clock
+        window["passes"] += 1
+        window["written"] += int(written)
+        window["seconds"].append(float(seconds))
+        if planned is not None:
+            for key in planned.deferred:
+                window["deferred"][key] = window["deferred"].get(key, 0) + 1
+            window["tiers"] = planned.tier_counts()
+        if clock - window["since"] < SUMMARY_INTERVAL_SECONDS:
+            return None
+        closed = {
+            "passes": window["passes"], "written": window["written"], "seconds": window["seconds"],
+            "deferred": dict(window["deferred"]), "tiers": dict(window["tiers"]),
+        }
+        window.update(since=clock, passes=0, written=0, seconds=[], deferred={}, tiers={})
+        return closed
+
+
+def last_pass(database, now: datetime | None = None) -> datetime | None:
+    """When this process's collection loop last showed life for ``database``, if that was by ``now``.
+
+    A finished pass counts, and so does the start of one that is still running.
+    None before the first pass, for another database, or when ``now`` is not the
+    clock the pass ran on (an injected test time).
+    """
+    with _LOCK:
+        if _HEARTBEAT["database"] is None or _HEARTBEAT["database"] != _database_key(database):
+            return None
+        instants = [_HEARTBEAT["finishedAt"]]
+        if _HEARTBEAT["startedMono"] is not None:
+            instants.append(_HEARTBEAT["startedAt"])
+    moments = [
+        moment for moment in (_parse(value) for value in instants)
+        if moment is not None and (now is None or moment <= now)
+    ]
+    return max(moments) if moments else None
 
 
 def heartbeat(
@@ -124,7 +223,7 @@ def heartbeat(
 ) -> dict:
     now = now or datetime.now(UTC)
     with _LOCK:
-        beat = dict(_HEARTBEAT)
+        beat = {key: value for key, value in _HEARTBEAT.items() if key not in _INTERNAL}
         clock = time.monotonic()
         uptime = clock - _STARTED_MONO
         resumed = _COLLECTION_RESUMED_MONO
@@ -159,7 +258,7 @@ def heartbeat(
 
 
 def _source_issues(connection, now: datetime) -> list[dict]:
-    from spend_app.diagnostics import collection_stale_after, safe_reason
+    from spend_app.diagnostics import is_stale, safe_reason
 
     issues = []
     from spend_app.providers import RETIRED_SOURCES
@@ -185,7 +284,7 @@ def _source_issues(connection, now: datetime) -> list[dict]:
         if latest[0] == "failed":
             issues.append({"kind": "source", "key": source, "name": name, "short": name, "state": "failed", "severity": "warn",
                            "ageSeconds": age, "detail": safe_reason(latest[3], source) or "The latest collection failed."})
-        elif age is None or age > collection_stale_after(source):
+        elif is_stale(source, age, connection):
             issues.append({"kind": "source", "key": source, "name": name, "short": name, "state": "stale", "severity": "warn",
                            "ageSeconds": age, "detail": "No successful collection since the last pass."})
     return issues

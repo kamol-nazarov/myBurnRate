@@ -165,9 +165,17 @@ def data_clock(database_path: Path, cadence_seconds: int, now: datetime | None =
             ).fetchone()[0]
     except Exception:
         return moment
-    if not latest:
+    finished = _parse(latest) if latest else None
+    if now is None:
+        # A pass finishes every cadence whatever its sources wrote, and every row is committed
+        # by then, so the last finished pass is as good a clock as the last run that wrote one.
+        from spend_app import freshness
+
+        alive = freshness.last_pass(database_path)
+        if alive is not None and (finished is None or alive > finished):
+            finished = alive
+    if finished is None:
         return moment
-    finished = _parse(latest)
     fresh_within = timedelta(seconds=max(60, cadence_seconds * 4))
     if finished > moment or moment - finished > fresh_within:
         if now is None and os.getenv("BURNRATE_CENTRAL_SERVER", "").strip().lower() in {"1", "true", "yes"}:
@@ -2372,6 +2380,13 @@ def _ingest_status(connection, now: datetime, cadence_seconds: int) -> tuple[str
                         last_refresh = effective_dt
                 except Exception:
                     pass
+    # What keeps figures current is the loop finishing its passes. A pass that wrote nothing
+    # still committed every row, and a quiet source now goes minutes between successful runs.
+    from spend_app import freshness
+
+    alive = freshness.last_pass(_connection_identity(connection), now)
+    if alive is not None and (last_refresh is None or alive > last_refresh):
+        last_refresh = alive
     stale_minutes = max(0, int((now - last_refresh).total_seconds() // 60)) if last_refresh else None
     stale_after_seconds = max(60, cadence_seconds * 4)
     if has_remote:
@@ -3588,7 +3603,8 @@ def _health_state_fingerprint(connection) -> tuple:
     return (
         tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(ingested_at) FROM usage_events").fetchone()),
         tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(ingested_at) FROM unpriced_usage_events").fetchone()),
-        tuple(connection.execute("SELECT COUNT(*), MAX(id) FROM ingest_runs").fetchone()),
+        # A run that changed nothing only moves its row's finished_at.
+        tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(finished_at) FROM ingest_runs").fetchone()),
         tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(polled_at) FROM quotas").fetchone()),
         tuple(tuple(row) for row in connection.execute("SELECT model_key, occurrences FROM pricing_gaps ORDER BY model_key")),
         tuple(connection.execute("SELECT COUNT(*), MAX(id), COALESCE(SUM(cost_usd), 0) FROM provider_cost_buckets").fetchone()),
