@@ -104,7 +104,9 @@ def test_complete_payloads_and_query_counts_match_characterization():
     assert health["muse_local"]["freshness"]["ageSeconds"] == 86400
     assert health["grok_local"]["status"] == reports["grok_local"]["state"] == "partial"
     assert "claude_local_alt" not in health and "claude_local_alt" not in reports
-    assert result["queryCounts"] == [3, 62]
+    # 61 baseline + 1: one bounded app_meta read for the standing tally;
+    # + 4: the stall/store-gone evaluator's indexed latest-run and last-recorded lookups (codex success, grok partial).
+    assert result["queryCounts"] == [3, 66]
     assert "secret.txt" not in json.dumps(result)
 
 

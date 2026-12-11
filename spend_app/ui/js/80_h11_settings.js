@@ -21,6 +21,8 @@ const H11_HEALTH_BADGES = {
   waiting_activity: ["Waiting", "warn"],
   awaiting_ingest: ["Waiting", "warn"],
   not_detected: ["Not found", ""],
+  stalled: ["Not recording", "warn"],
+  store_gone: ["Folder gone", "warn"],
   not_checked: ["Not checked", ""],
   configuration_missing: ["Off", ""]
 };
