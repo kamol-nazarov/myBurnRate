@@ -38,6 +38,10 @@ RESTART_TIMEOUT_SECONDS = 240
 # The first start after an update upgrades the database before health answers. A
 # service that wrote its pid file this recently is starting, not stuck.
 SERVICE_START_GRACE_SECONDS = 600
+# After initialize() releases the start-up lock, uvicorn needs a brief moment to boot
+# before /healthz answers. Keep treating the same verified starting PID as starting
+# during this settle window so a late re-check does not restart it in the gap.
+START_SETTLE_SECONDS = 30
 CREATE_NO_WINDOW = 0x08000000
 
 LOG = logging.getLogger("burnrate.watchdog")
@@ -174,6 +178,29 @@ def restart_script() -> Path:
     return Path(__file__).resolve().parents[1] / "scripts" / "restart-burnrate.ps1"
 
 
+def _verified_starting_pid(port: int) -> int | None:
+    """Return the verified BURNRATE service pid on ``port`` within start grace, else None."""
+    from spend_app import native_desktop
+
+    if service.read_port() != port:
+        return None
+    file_pid = service.read_pid()
+    if file_pid is None or not native_desktop._pid_is_verified_burnrate_service(file_pid):
+        return None
+    if not native_desktop._pid_bind_host_allows_ipv4_loopback(file_pid):
+        return None
+    if native_desktop._windows_pid_listens_on_ipv4_loopback_port(file_pid, port) is False:
+        return None
+    try:
+        # An old pid file means an old service: whatever it is doing, it is not a start.
+        age = time.time() - service.pid_file().stat().st_mtime
+    except OSError:
+        return None
+    if not 0 <= age < SERVICE_START_GRACE_SECONDS:
+        return None
+    return file_pid
+
+
 def service_is_starting(port: int) -> bool:
     """True when the dashboard on ``port`` is a BURNRATE service that is really starting.
 
@@ -184,24 +211,10 @@ def service_is_starting(port: int) -> bool:
     schema work) or the stored schema is older than this build's. A service that hung
     for an unrelated reason is neither, so today's restart still applies to it.
     """
-    from spend_app import db, db_lock, native_desktop
+    from spend_app import db, db_lock
     from spend_app.config import default_database_path
 
-    if service.read_port() != port:
-        return False
-    file_pid = service.read_pid()
-    if file_pid is None or not native_desktop._pid_is_verified_burnrate_service(file_pid):
-        return False
-    if not native_desktop._pid_bind_host_allows_ipv4_loopback(file_pid):
-        return False
-    if native_desktop._windows_pid_listens_on_ipv4_loopback_port(file_pid, port) is False:
-        return False
-    try:
-        # An old pid file means an old service: whatever it is doing, it is not a start.
-        age = time.time() - service.pid_file().stat().st_mtime
-    except OSError:
-        return False
-    if not 0 <= age < SERVICE_START_GRACE_SECONDS:
+    if _verified_starting_pid(port) is None:
         return False
     database = default_database_path()
     return db_lock.is_held(database) or db.schema_is_behind(database)
@@ -312,13 +325,20 @@ def _configure_logging() -> None:
 
 def check_once(*, port: int, dry_run: bool = False, token: str | None = None, sleep=time.sleep,
                probe_fn=probe, restart_fn=restart, now=None) -> str:
-    """One watchdog run. Returns what it did: ok, stopped, recovered, rate-limited, restarted, failed, dry-run."""
+    """One watchdog run. Returns what it did: ok, stopped, recovered, rate-limited, restarted, failed, dry-run, starting."""
     if explicitly_stopped():
         return "stopped"
     healthy, reason = probe_fn(port, token=token)
     if healthy:
         return "ok"
+    starting_pid = _verified_starting_pid(port) if service_is_starting(port) else None
+    last_starting_at = time.monotonic() if starting_pid is not None else None
     sleep(CONFIRM_DELAY_SECONDS)
+    if service_is_starting(port):
+        current_pid = _verified_starting_pid(port)
+        if current_pid is not None:
+            starting_pid = current_pid
+            last_starting_at = time.monotonic()
     healthy, reason = probe_fn(port, token=token)
     if healthy:
         LOG.info("transient problem cleared on recheck")
@@ -328,6 +348,28 @@ def check_once(*, port: int, dry_run: bool = False, token: str | None = None, sl
     if service_is_starting(port):
         LOG.info("dashboard %s; the service is still starting, leaving it alone", reason)
         return "starting"
+    if starting_pid is not None and last_starting_at is not None:
+        settle_deadline = last_starting_at + START_SETTLE_SECONDS
+        while time.monotonic() < settle_deadline:
+            if explicitly_stopped():
+                return "stopped"
+            if _verified_starting_pid(port) != starting_pid:
+                break
+            if service_is_starting(port):
+                LOG.info("dashboard %s; the service is still starting, leaving it alone", reason)
+                return "starting"
+            remaining = settle_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            step = min(1.0, remaining)
+            before = time.monotonic()
+            sleep(step)
+            healthy, reason = probe_fn(port, token=token)
+            if healthy:
+                LOG.info("transient problem cleared while settling")
+                return "recovered"
+            if sleep is not time.sleep and step >= 0.05 and (time.monotonic() - before) < step * 0.1:
+                break
     moment = now or datetime.now(UTC)
     state_path = service.run_dir() / STATE_FILE
     state = _read_state(state_path)

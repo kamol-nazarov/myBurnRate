@@ -47,6 +47,8 @@ from spend_app.error_codes import HUB_PROTOCOL_VERSION
 
 port = int(sys.argv[sys.argv.index("--port") + 1])
 delay = float(os.environ.get("BURNRATE_TEST_START_DELAY", "0"))
+post_lock_delay = float(os.environ.get("BURNRATE_TEST_POST_LOCK_DELAY", "0"))
+exit_after_lock = os.environ.get("BURNRATE_TEST_EXIT_AFTER_LOCK", "0") == "1"
 hold_lock = os.environ.get("BURNRATE_TEST_HOLD_LOCK", "1") == "1"
 database = os.environ["SPEND_DATABASE_PATH"]
 
@@ -78,6 +80,10 @@ service.write_pid()
 if hold_lock:
     with db_lock.exclusive(database):
         time.sleep(delay)
+    if post_lock_delay > 0:
+        time.sleep(post_lock_delay)
+    if exit_after_lock:
+        os._exit(1)
 else:
     time.sleep(delay)
 server.serve_forever()
@@ -1031,3 +1037,365 @@ def test_watchdog_still_restarts_a_service_that_is_not_starting(
         lock=True,
         pid_age_seconds=3600,
     ) == {"outcome": "restarted", "restarts": 1}
+
+
+# ---------------------------------------------------------------------------
+# E2: settle period between "upgrade finished" and "health answers"
+# ---------------------------------------------------------------------------
+
+
+def test_spawn_settle_survives_gap_after_lock_release(
+    tmp_path: Path, stub_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2(a): after lock release + schema 14, health delay > 2.25s stays on 1 spawn and port."""
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    db.initialize(settings.database_path)
+    stub = _write_stub(tmp_path)
+    port = _free_port()
+    monkeypatch.setenv("BURNRATE_TEST_START_DELAY", "2.5")
+    monkeypatch.setenv("BURNRATE_TEST_POST_LOCK_DELAY", "2.5")
+    spawns: list[list[str]] = []
+
+    def popen(cmd, **kwargs):
+        spawns.append(list(cmd))
+        return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
+
+    monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
+    client = NativeClient(settings, port=port, allow_port_fallback=True)
+    try:
+        started = time.monotonic()
+        client.ensure_service()
+        elapsed = time.monotonic() - started
+    finally:
+        client._terminate_spawned_child()
+
+    assert len(spawns) == 1, spawns
+    assert client.port == port
+    assert elapsed >= 4.5
+
+
+def test_spawn_settle_survives_gap_past_shrunk_overall_deadline(
+    tmp_path: Path, stub_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2(b): start-up longer than overall_deadline + post-lock gap stays healthy."""
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    db.initialize(settings.database_path)
+    stub = _write_stub(tmp_path)
+    port = _free_port()
+    monkeypatch.setattr(native_desktop, "SERVICE_START_TIMEOUT_SECONDS", 2.0)
+    monkeypatch.setenv("BURNRATE_TEST_START_DELAY", "3.0")
+    monkeypatch.setenv("BURNRATE_TEST_POST_LOCK_DELAY", "2.5")
+    spawns: list[list[str]] = []
+
+    def popen(cmd, **kwargs):
+        spawns.append(list(cmd))
+        return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
+
+    monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
+    client = NativeClient(settings, port=port, allow_port_fallback=True)
+    try:
+        started = time.monotonic()
+        client.ensure_service()
+        elapsed = time.monotonic() - started
+    finally:
+        client._terminate_spawned_child()
+
+    assert len(spawns) == 1, spawns
+    assert client.port == port
+    assert elapsed >= 5.0
+
+
+def test_entry_wait_survives_gap_without_spawning(
+    tmp_path: Path, stub_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2(c): _wait_for_starting_service across the post-lock gap returns True and spawns nothing."""
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    db.initialize(settings.database_path)
+    stub = _write_stub(tmp_path)
+    port = _free_port()
+    env = dict(
+        _stub_env(tmp_path),
+        BURNRATE_TEST_START_DELAY="1.5",
+        BURNRATE_TEST_POST_LOCK_DELAY="2.5",
+    )
+    proc = REAL_POPEN(
+        [sys.executable, "-I", str(stub), "--port", str(port)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    spawns: list[list[str]] = []
+    monkeypatch.setattr(
+        native_desktop.subprocess,
+        "Popen",
+        lambda cmd, **kw: spawns.append(list(cmd)),
+    )
+    client = NativeClient(settings, port=port, allow_port_fallback=True)
+    try:
+        assert _wait_for(lambda: client._service_is_starting_on(port), timeout=20)
+        started = time.monotonic()
+        assert client._wait_for_starting_service(port) is True
+        elapsed = time.monotonic() - started
+        assert elapsed >= 3.0
+        assert spawns == []
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+
+
+def test_settle_ends_immediately_when_starting_pid_dies(
+    tmp_path: Path, stub_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2: if the identified starting PID dies during settle, today's behaviour resumes at once."""
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    db.initialize(settings.database_path)
+    stub = _write_stub(tmp_path)
+    port = _free_port()
+
+    # 1) _wait_for_starting_service returns False at once when the PID dies mid-settle.
+    env = dict(
+        _stub_env(tmp_path),
+        BURNRATE_TEST_START_DELAY="1.5",
+        BURNRATE_TEST_POST_LOCK_DELAY="20.0",
+    )
+    proc = REAL_POPEN(
+        [sys.executable, "-I", str(stub), "--port", str(port)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    client = NativeClient(settings, port=port, allow_port_fallback=True)
+    result: dict = {}
+
+    def waiter() -> None:
+        result["value"] = client._wait_for_starting_service(port)
+
+    worker = threading.Thread(target=waiter)
+    try:
+        assert _wait_for(lambda: client._service_is_starting_on(port), timeout=20)
+        worker.start()
+        assert _wait_for(lambda: not client._service_is_starting_on(port), timeout=20)
+        killed_at = time.monotonic()
+        proc.kill()
+        proc.wait(timeout=30)
+        worker.join(timeout=10)
+        end_elapsed = time.monotonic() - killed_at
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert not worker.is_alive()
+    assert result.get("value") is False
+    assert end_elapsed < 5.0, f"settle waited {end_elapsed:.2f}s after PID died"
+
+    # 2) Spawn loop also ends at once rather than waiting 30 s when the child dies mid-settle.
+    port2 = _free_port()
+    fallback_port = _free_port()
+    monkeypatch.setattr(native_desktop, "FALLBACK_PORT_START", fallback_port)
+    monkeypatch.setattr(native_desktop, "FALLBACK_PORT_END", fallback_port)
+    monkeypatch.setattr(native_desktop, "SERVICE_START_TIMEOUT_SECONDS", 3.0)
+    monkeypatch.setenv("BURNRATE_TEST_START_DELAY", "1.5")
+    monkeypatch.setenv("BURNRATE_TEST_POST_LOCK_DELAY", "2.5")
+    monkeypatch.setenv("BURNRATE_TEST_EXIT_AFTER_LOCK", "1")
+    monkeypatch.setattr(
+        native_desktop.subprocess,
+        "Popen",
+        lambda cmd, **kw: REAL_POPEN(_stub_command(list(cmd), stub, port2), **kw),
+    )
+    client2 = NativeClient(settings, port=port2, allow_port_fallback=True)
+    started = time.monotonic()
+    with pytest.raises(DesktopError):
+        client2.ensure_service()
+    spawn_elapsed = time.monotonic() - started
+    assert spawn_elapsed < 8.0, f"settle waited {spawn_elapsed:.2f}s after child died"
+
+
+def test_watchdog_settles_across_gap_and_restarts_if_pid_dies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2(e): watchdog.check_once settles across the post-lock gap for the same PID."""
+    from spend_app import watchdog
+
+    data_root = tmp_path / "data"
+    (data_root / "run").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("BURNRATE_DATA_ROOT", str(data_root))
+    monkeypatch.delenv("SPEND_DATABASE_PATH", raising=False)
+    monkeypatch.delenv("BURNRATE_PORT", raising=False)
+    database = data_root / "spend.db"
+    db.initialize(database)
+    service.write_port(17331)
+    service.write_pid()
+
+    pid_alive = {"value": True}
+    monkeypatch.setattr(
+        native_desktop,
+        "_pid_is_verified_burnrate_service",
+        lambda _pid: pid_alive["value"],
+    )
+    monkeypatch.setattr(native_desktop, "_pid_bind_host_allows_ipv4_loopback", lambda _pid: True)
+    monkeypatch.setattr(
+        native_desktop, "_windows_pid_listens_on_ipv4_loopback_port", lambda _pid, _port: True
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(watchdog.time, "monotonic", lambda: clock[0])
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    # Case 1: lock held at probe 1, released during sleep(CONFIRM_DELAY_SECONDS),
+    # probe 2 hits the gap (False), probe 3 during settle answers healthy -> recovered!
+    probe_calls = {"n": 0}
+    restarts: list[int] = []
+
+    def probe_gap(_port, token=None):
+        probe_calls["n"] += 1
+        if probe_calls["n"] == 1:
+            return False, "down (TimeoutError)"
+        if probe_calls["n"] == 2:
+            return False, "down (TimeoutError)"
+        return True, "ok"
+
+    monkeypatch.setattr(
+        db_lock, "is_held", lambda _p: probe_calls["n"] == 1
+    )
+    outcome = watchdog.check_once(
+        port=17331,
+        sleep=fake_sleep,
+        probe_fn=probe_gap,
+        restart_fn=lambda: (restarts.append(1) or True, "restarted"),
+    )
+    assert outcome == "recovered"
+    assert restarts == []
+    assert probe_calls["n"] == 3
+
+    # Case 2: PID dies during settle -> restarts immediately.
+    probe_calls["n"] = 0
+    restarts.clear()
+    clock[0] = 100.0
+
+    def probe_dead(_port, token=None):
+        probe_calls["n"] += 1
+        if probe_calls["n"] == 2:
+            pid_alive["value"] = False
+        return False, "down (ConnectionRefusedError)"
+
+    outcome2 = watchdog.check_once(
+        port=17331,
+        sleep=fake_sleep,
+        probe_fn=probe_dead,
+        restart_fn=lambda: (restarts.append(1) or True, "restarted"),
+    )
+    assert outcome2 == "restarted"
+    assert len(restarts) == 1
+
+    # Case 3: PID stays alive, settle expires with no health -> restarts after settle.
+    probe_calls["n"] = 0
+    restarts.clear()
+    pid_alive["value"] = True
+    clock[0] = 100.0
+    outcome3 = watchdog.check_once(
+        port=17331,
+        sleep=fake_sleep,
+        probe_fn=lambda _p, token=None: (
+            probe_calls.__setitem__("n", probe_calls["n"] + 1) or False,
+            "down (TimeoutError)",
+        ),
+        restart_fn=lambda: (restarts.append(1) or True, "restarted"),
+    )
+    assert outcome3 == "restarted"
+    assert len(restarts) == 1
+    assert clock[0] >= 100.0 + watchdog.START_SETTLE_SECONDS
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PowerShell runtime script is Windows-only")
+def test_ps1_wait_burnrate_health_settles_across_lock_release_gap(
+    tmp_path: Path,
+) -> None:
+    """E2(d): Wait-BurnrateHealth survives lock release + short health gap for the same PID."""
+    import shutil
+
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell is not available")
+    runtime = (ROOT / "scripts" / "BurnrateRuntime.ps1").read_text(encoding="utf-8")
+    run_dir = tmp_path / "data" / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "burnrate.pid").write_text("4242\n", encoding="ascii")
+    py_exe = str(tmp_path / "pythonw.exe")
+    Path(py_exe).touch()
+
+    harness = runtime + r"""
+$script:BurnrateStartupSettleSeconds = 6
+$script:pollTick = 0
+$script:lockReleasedAt = 2
+$script:healthAt = 4
+$script:pidAlive = $true
+function Get-BurnrateListeners {
+    if ($script:pidAlive) {
+        [pscustomobject]@{ OwningProcess = 4242; LocalAddress = '127.0.0.1'; LocalPort = [int]$script:BurnratePort }
+    }
+}
+function Get-CimInstance {
+    param($ClassName, $Filter)
+    if ($script:pidAlive) {
+        [pscustomobject]@{
+            ProcessId = 4242
+            CreationDate = [DateTime]::Now
+            ExecutablePath = $env:BR_TEST_EXE
+            CommandLine = ('"' + $env:BR_TEST_EXE + '" -I -m spend_app.service --port ' + $script:BurnratePort)
+        }
+    }
+}
+function Test-BurnrateLockHeld {
+    param([string]$LockPath)
+    return ($script:pollTick -le $script:lockReleasedAt)
+}
+function Test-BurnrateHealth {
+    $script:pollTick++
+    return ($script:pollTick -ge $script:healthAt)
+}
+Wait-BurnrateHealth -Seconds 1
+Write-Output ("SETTLED:" + $script:pollTick)
+
+# Now verify that if the starting PID disappears during settle, it throws promptly.
+$script:pollTick = 0
+$script:healthAt = 999
+$script:pidAlive = $true
+function Test-BurnrateHealth {
+    $script:pollTick++
+    if ($script:pollTick -ge 3) { $script:pidAlive = $false }
+    return $false
+}
+try {
+    Wait-BurnrateHealth -Seconds 1
+    throw 'Expected timeout after PID disappeared'
+} catch {
+    Write-Output ("DIED:" + $script:pollTick + ":" + $_.Exception.Message)
+}
+"""
+    script_path = tmp_path / "test_wait.ps1"
+    script_path.write_text(harness, encoding="utf-8")
+    env = {
+        **os.environ,
+        "BURNRATE_DATA_ROOT": str(tmp_path / "data"),
+        "BURNRATE_PORT": "17499",
+        "BURNRATE_PYTHON": py_exe,
+        "BR_TEST_EXE": py_exe,
+    }
+    completed = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(script_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    assert any(line == "SETTLED:4" for line in lines), lines
+    assert any(line.startswith("DIED:3:Timed out waiting") for line in lines), lines
