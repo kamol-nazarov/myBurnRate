@@ -583,3 +583,71 @@ def test_ingest_refines_unscoped_go_only_with_profile_message(tmp_path, monkeypa
         report = {"tools": [{"key": UNSCOPED_GO_TOOL, "name": UNSCOPED_GO_TOOL, "tokens": 154, "models": []}]}
         row = next(row for row in merge_provider_entries(report) if row["key"] == UNSCOPED_GO_TOOL)
         assert row["plan"] == "Recorded usage" and row["isPayg"] is False and row["windows"] == []
+
+
+def _turn(message_id, *, minute):
+    data = message("isoquant", message_id=message_id, model="glm-5")
+    stamp = int(datetime(2026, 12, 5, tzinfo=UTC).timestamp() * 1000) + minute * 60_000
+    data["time"] = {"created": stamp, "completed": stamp + 1000}
+    return data
+
+
+def test_coarse_scope_ambiguity_is_reported_once_then_success(tmp_path):
+    from spend_app import ingest_standing
+
+    source, dest = tmp_path / "source.db", tmp_path / "usage.db"
+    first_seen = int(datetime(2026, 12, 5, tzinfo=UTC).timestamp() * 1000) - 60_000
+    with sqlite3.connect(source) as db:
+        # Both halves of the real store: cumulative session totals (which the
+        # coarse history comes from) and per-message records.
+        db.execute(
+            "CREATE TABLE session(id TEXT,project_id TEXT,directory TEXT,path TEXT,model TEXT,"
+            "cost REAL,tokens_input INTEGER,tokens_output INTEGER,tokens_reasoning INTEGER,"
+            "tokens_cache_read INTEGER,tokens_cache_write INTEGER,time_updated INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO session VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "session", None, None, None,
+                json.dumps({"id": "glm-5", "providerID": "isoquant"}),
+                None, 10, 5, 2, 3, 1, first_seen,
+            ),
+        )
+        db.execute("CREATE TABLE message(id TEXT, session_id TEXT, data TEXT)")
+
+    def append(*turns):
+        with sqlite3.connect(source) as db:
+            for data in turns:
+                db.execute("INSERT INTO message VALUES(?,?,?)", (data["id"], "session", json.dumps(data)))
+
+    append(_turn("m1", minute=0))
+    initialize(dest)
+    pricing = PricingEngine.load(ROOT / "pricing")
+    first = ingest(database_path=dest, pricing=pricing, source_database=source)
+    assert first["status"] == "success", (first["issues"], first["unpricedModels"])
+
+    # The store now has a second provider for the same session (so its saved
+    # coarse history cannot be attributed) and has dropped its cumulative
+    # table, leaving the granular records alone.
+    with connect(dest) as db:
+        db.execute(
+            "INSERT INTO opencode_session_progress(session_id,provider_id,input_tokens,"
+            "cached_input_tokens,cache_write_tokens,output_tokens,reasoning_tokens,cost_usd,"
+            "model_id,observed_at) VALUES('session','other',1,0,0,1,NULL,NULL,'glm-5','2026-12-05T00:00:00Z')"
+        )
+    with sqlite3.connect(source) as db:
+        db.execute("DROP TABLE session")
+    append(_turn("m2", minute=1))
+    unchanged.reset_state()
+    second = ingest(database_path=dest, pricing=pricing, source_database=source)
+    assert "opencode_coarse_provider_scope_ambiguous" in second["issues"]
+    assert second["status"] == "partial"
+
+    append(_turn("m3", minute=2))
+    unchanged.reset_state()
+    third = ingest(database_path=dest, pricing=pricing, source_database=source)
+    assert "opencode_coarse_provider_scope_ambiguous" not in third["issues"]
+    assert third["status"] == "success", third["issues"]
+    with connect(dest) as db:
+        items = ingest_standing.read(db, "opencode_local")
+    assert [(item["kind"], item["count"]) for item in items] == [("ambiguous_sessions", 1)]
