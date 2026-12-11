@@ -119,13 +119,35 @@ def collection_stale_after(source):
     return 3600 if source in SETTINGS else 180
 
 
+def _when_text(moment, now, timezone_name):
+    """Clock time today, "9:30 PM yesterday", or "Dec 9 at 9:30 PM" in the service timezone."""
+    if moment is None:
+        return "unknown"
+    try:
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo(timezone_name)
+    except Exception:  # noqa: BLE001 -- an unknown timezone falls back to UTC
+        from datetime import UTC
+
+        zone = UTC
+    local = moment.astimezone(zone)
+    local_now = now.astimezone(zone)
+    clock = local.strftime("%I:%M %p").lstrip("0")
+    if local.date() == local_now.date():
+        return clock
+    if (local_now.date() - local.date()).days == 1:
+        return f"{clock} yesterday"
+    return f"{local.strftime('%b')} {local.day} at {clock}"
+
+
 def _stall_override(connection, source, now, timezone_name, binding, status, total):
     """(state, reason, action) while a stall/store-gone condition holds, else None.
 
     One small seam so diagnostics stays a thin display layer over the shared
     usage-evidence evaluator (the same one behind attention and toasts).
     """
-    if not total or status not in {"success", "skipped"}:
+    if not total or status not in {"success", "partial", "skipped"}:
         return None
     if binding is not None and not binding.get("enabled"):
         return None
@@ -147,14 +169,11 @@ def _stall_override(connection, source, now, timezone_name, binding, status, tot
     except Exception:  # noqa: BLE001 -- diagnostics never fails because of the stall check
         return None
     if evaluation.get("state") == "stalled":
-        last = (
-            evaluation["last_recorded_at"].isoformat()
-            if evaluation.get("last_recorded_at")
-            else "unknown"
-        )
+        last = _when_text(evaluation.get("last_recorded_at"), now, timezone_name)
+        newest = _when_text(evaluation.get("newest_input_at"), now, timezone_name)
         return (
             "stalled",
-            f"Its files changed, but BURNRATE recorded nothing from it since {last}.",
+            f"Its files changed at {newest}, but BURNRATE recorded nothing from it since {last}.",
             (
                 "Complete a supported turn and recheck. If it keeps happening, "
                 "the tool may have changed where it stores usage."
@@ -162,7 +181,7 @@ def _stall_override(connection, source, now, timezone_name, binding, status, tot
         )
     if evaluation.get("state") == "store_gone":
         gone = evaluation.get("gone_since") or evaluation.get("last_attempt_at")
-        since = gone.isoformat() if gone else "unknown"
+        since = _when_text(gone, now, timezone_name)
         return (
             "store_gone",
             f"Its local data folder has been missing since {since}.",
