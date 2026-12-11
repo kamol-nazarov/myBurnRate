@@ -61,7 +61,7 @@ On a paired spoke, HUD reads serve the cached hub snapshot immediately (up to `H
 | `sessions` | Opaque session metadata for local harnesses |
 | `quotas` | `used`, `allowance`, `unit`, `pct`, `resets_at`, `is_payg`, `source`, `polled_at` |
 | `agent_runs` | Active turn cards (fixed tool labels synced to hubs; local titles redacted) |
-| `ingest_runs` | Per-source status, event counts, redacted error |
+| `ingest_runs` | Per-source status, event counts, redacted error; a scheduled run that repeats a source's latest row only moves that row's `finished_at` |
 | `usage_changes` | Transactional change journal (Schema 12) for idempotent spoke → hub upserts, corrections, and deletions |
 | `subscriptions` / `subscription_daily_costs` | Effective-dated plans and materialized `Decimal` daily cache |
 | `pricing_gaps` / `coverage_gap_events` | Named unpriced/incomplete coverage gaps |
@@ -70,7 +70,7 @@ Backups use SQLite's online backup API (`spend_app.db.backup_database()`); see [
 
 ## Scheduler & provider boundary
 
-- **Local ingest (every 15 s, `max_instances=1`):** Runs serially across Codex, Claude Code, Traycer, OpenCode, ZCode, Grok Build, Antigravity, and Muse Code. Adapters skip unchanged files cheaply and isolate experimental failures.
+- **Local ingest (a pass every 15 s, `max_instances=1`):** Runs serially across Codex, Claude Code, Traycer, OpenCode, ZCode, Grok Build, Antigravity, and Muse Code. Adapters skip unchanged files cheaply and isolate experimental failures. Each source, and each extra profile lane, runs on its own cadence: on every pass while it wrote rows in the last 10 minutes, every 60 s for a day after its last row, then every 5 minutes. The first pass after a start and the pass after a refresh run everything.
 - **Admin ingest (every 15 m):** OpenAI and Anthropic org usage/cost APIs (7-day UTC revisit when keys are configured).
 - **Quota lanes (15 s tick, per-lane active/idle cadence):** Codex `15/15s`; OpenCode/Z.AI, OpenCode Go, Muse, Grok `30/300s`; OpenRouter, DeepSeek `60/300s`; Claude Code, Antigravity `90/300s` (with HTTP 429 and exponential failure backoff).
 - **Activity (every 4 s):** In-progress turn detection only.
