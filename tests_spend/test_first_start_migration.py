@@ -105,6 +105,113 @@ def _wait_for(predicate, timeout: float = 30.0) -> bool:
     return bool(predicate())
 
 
+def _start_detection_report(
+    settings,
+    port: int,
+    *,
+    client: NativeClient | None = None,
+    proc=None,
+) -> str:
+    """Every step of the verified-starting-service chain, for a failure message.
+
+    Read-only and never raises: each probe is recorded on its own so the
+    broken step is visible instead of masked by a secondary error. Built
+    only when a wait has already timed out, so a passing test never pays
+    for it and never sees it.
+    """
+    lines: list[str] = [f"start-detection chain (port={port}):"]
+
+    def probe(label: str, fn) -> None:
+        try:
+            value = fn()
+        except BaseException as exc:  # noqa: BLE001 - diagnostics must not raise
+            value = f"<raised {exc!r}>"
+        lines.append(f"  {label}: {value!r}")
+
+    run_dir = settings.database_path.parent / "run"
+    pid_path = run_dir / service.PID_NAME
+    port_path = run_dir / service.PORT_NAME
+
+    probe("sys.platform", lambda: sys.platform)
+    probe("sys.executable", lambda: sys.executable)
+    if proc is not None:
+        probe("stub pid", lambda: proc.pid)
+        probe("stub poll()", lambda: proc.poll())
+    probe("run dir entries", lambda: sorted(entry.name for entry in run_dir.iterdir()))
+    probe(
+        "port file raw",
+        lambda: port_path.read_bytes() if port_path.exists() else None,
+    )
+    probe("port file read_port", lambda: service.read_port(port_path))
+    probe("pid file raw", lambda: pid_path.read_bytes() if pid_path.exists() else None)
+    probe("pid file read_pid", lambda: service.read_pid(pid_path))
+    probe("pid file age seconds", lambda: time.time() - pid_path.stat().st_mtime)
+    try:
+        file_pid = service.read_pid(pid_path)
+    except BaseException:  # noqa: BLE001 - diagnostics must not raise
+        file_pid = None
+    if type(file_pid) is int:
+
+        def kill_zero() -> str:
+            os.kill(file_pid, 0)
+            return "alive"
+
+        def raw_ps():
+            done = subprocess.run(
+                ["ps", "-ww", "-p", str(file_pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return done.returncode, done.stdout, done.stderr
+
+        probe("os.kill(pid, 0)", kill_zero)
+        probe("_pid_is_running", lambda: native_desktop._pid_is_running(file_pid))
+        probe(
+            "_read_process_command_line",
+            lambda: native_desktop._read_process_command_line(file_pid),
+        )
+        probe("raw ps -ww -o command= (rc, stdout, stderr)", raw_ps)
+        probe(
+            "_is_burnrate_service_cmdline",
+            lambda: native_desktop._is_burnrate_service_cmdline(
+                native_desktop._read_process_command_line(file_pid)
+            ),
+        )
+        probe(
+            "_pid_bind_host_allows_ipv4_loopback",
+            lambda: native_desktop._pid_bind_host_allows_ipv4_loopback(file_pid),
+        )
+        probe(
+            "_pid_is_verified_burnrate_service",
+            lambda: native_desktop._pid_is_verified_burnrate_service(file_pid),
+        )
+    if client is not None:
+        probe(
+            "client._verified_starting_pid_on(port)",
+            lambda: client._verified_starting_pid_on(port),
+        )
+        probe(
+            "client._service_is_starting_on(port)",
+            lambda: client._service_is_starting_on(port),
+        )
+        probe("client.start_state()", lambda: client.start_state())
+    probe("db_lock.is_held", lambda: db_lock.is_held(settings.database_path))
+    probe("db.schema_is_behind", lambda: db.schema_is_behind(settings.database_path))
+    probe(
+        "db.schema_is_behind(require_stored=True)",
+        lambda: db.schema_is_behind(settings.database_path, require_stored=True),
+    )
+    return "\n".join(lines)
+
+
+def _wait_for_or_explain(predicate, *, timeout: float, report) -> None:
+    """Wait for a start-detection predicate; on timeout fail with the chain report."""
+    if not _wait_for(predicate, timeout=timeout):
+        raise AssertionError(report())
+
+
 def _write_stub(tmp_path: Path) -> Path:
     # ``spend_app/service.py`` is the script path BURNRATE's own service-cmdline check
     # accepts, so the stub is identified exactly like the real service is.
@@ -207,12 +314,19 @@ def test_a_second_window_waits_for_the_starting_service(
     worker = threading.Thread(target=first.ensure_service)
     try:
         worker.start()
-        assert _wait_for(lambda: first._service_is_starting_on(port), timeout=20)
+        _wait_for_or_explain(
+            lambda: first._service_is_starting_on(port),
+            timeout=20,
+            report=lambda: _start_detection_report(settings, port, client=first),
+        )
         started = time.monotonic()
         second.ensure_service()
         elapsed = time.monotonic() - started
         worker.join(timeout=30)
     finally:
+        # Let ensure_service finish first: terminating its child from
+        # under it leaves the worker polling a cleared process.
+        worker.join(timeout=35)
         first._terminate_spawned_child()
 
     assert not worker.is_alive()
@@ -250,13 +364,17 @@ def test_start_state_reports_updating_only_when_the_schema_is_behind(
         seen: list[dict] = []
         try:
             worker.start()
-            assert _wait_for(
+            _wait_for_or_explain(
                 lambda: bool(client.start_state().get("waiting")) or not worker.is_alive(),
                 timeout=20,
+                report=lambda: _start_detection_report(settings, port, client=client),
             )
             seen.append(client.start_state())
             worker.join(timeout=30)
         finally:
+            # Let ensure_service finish first: terminating its child from
+            # under it leaves the worker polling a cleared process.
+            worker.join(timeout=35)
             client._terminate_spawned_child()
         assert outcome.get("ok") is True, outcome
         return seen, bool(seen and seen[0].get("updating"))
@@ -355,12 +473,18 @@ def test_a_verified_service_without_startup_work_keeps_today_fallback(
     client = NativeClient(settings, port=port, allow_port_fallback=True)
     starting_pid = None
     try:
-        assert _wait_for(
-            lambda: service.read_pid(run_dir / service.PID_NAME) is not None, timeout=20
+        _wait_for_or_explain(
+            lambda: service.read_pid(run_dir / service.PID_NAME) is not None,
+            timeout=20,
+            report=lambda: _start_detection_report(
+                settings, port, client=client, proc=running
+            ),
         )
         starting_pid = service.read_pid(run_dir / service.PID_NAME)
         assert service.read_port(run_dir / service.PORT_NAME) == port
-        assert native_desktop._pid_is_verified_burnrate_service(starting_pid)
+        assert native_desktop._pid_is_verified_burnrate_service(starting_pid), (
+            _start_detection_report(settings, port, client=client, proc=running)
+        )
         assert db_lock.is_held(settings.database_path) is False
         assert db.schema_is_behind(settings.database_path) is False
         # Verified listener, no start-up work: not "starting", so today's fallback runs.
@@ -772,6 +896,61 @@ def test_lock_probe_closes_handle_on_every_path(
 
 
 # ---------------------------------------------------------------------------
+# The BSD/macOS ps reader behind service verification
+# ---------------------------------------------------------------------------
+
+
+def test_process_command_line_ps_branch_keeps_output_despite_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BSD ps may exit nonzero after printing; the printed command still counts."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    calls: list[list[str]] = []
+
+    class Completed:
+        returncode = 139
+        stdout = "/x/Python -I /y/spend_app/service.py --port 51234\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        assert "COLUMNS" not in kwargs["env"]
+        return Completed()
+
+    monkeypatch.setattr(native_desktop.subprocess, "run", fake_run)
+    text = native_desktop._read_process_command_line(4242)
+    assert text == "/x/Python -I /y/spend_app/service.py --port 51234"
+    assert calls and calls[0][:2] == ["ps", "-ww"]
+
+
+def test_process_command_line_ps_branch_falls_back_to_args_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty ``command=`` answer retries with BSD ps's ``args=`` spelling."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    class Completed:
+        def __init__(self, stdout: str) -> None:
+            self.returncode = 0
+            self.stdout = stdout
+            self.stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        if "command=" in cmd:
+            return Completed("")
+        assert "args=" in cmd
+        return Completed("/x/Python -I /y/spend_app/service.py --port 51234\n")
+
+    monkeypatch.setattr(native_desktop.subprocess, "run", fake_run)
+    assert native_desktop._read_process_command_line(4242) == (
+        "/x/Python -I /y/spend_app/service.py --port 51234"
+    )
+    assert native_desktop._is_burnrate_service_cmdline(
+        native_desktop._read_process_command_line(4242)
+    )
+
+
+# ---------------------------------------------------------------------------
 # T3: killing the service during the 13->14 upgrade is safe
 # ---------------------------------------------------------------------------
 
@@ -1122,6 +1301,11 @@ def test_spawn_settle_survives_gap_past_shrunk_overall_deadline(
         started = time.monotonic()
         client.ensure_service()
         elapsed = time.monotonic() - started
+    except DesktopError as exc:
+        raise AssertionError(
+            "ensure_service gave up waiting for its starting child:\n"
+            + _start_detection_report(settings, port, client=client)
+        ) from exc
     finally:
         client._terminate_spawned_child()
 
@@ -1163,7 +1347,13 @@ def test_entry_wait_survives_gap_without_spawning(
     monkeypatch.setattr(native_desktop.subprocess, "Popen", _no_spawn)
     client = NativeClient(settings, port=port, allow_port_fallback=True)
     try:
-        assert _wait_for(lambda: client._service_is_starting_on(port), timeout=20)
+        _wait_for_or_explain(
+            lambda: client._service_is_starting_on(port),
+            timeout=20,
+            report=lambda: _start_detection_report(
+                settings, port, client=client, proc=proc
+            ),
+        )
         started = time.monotonic()
         assert client._wait_for_starting_service(port) is True
         elapsed = time.monotonic() - started
@@ -1204,7 +1394,13 @@ def test_settle_ends_immediately_when_starting_pid_dies(
 
     worker = threading.Thread(target=waiter)
     try:
-        assert _wait_for(lambda: client._service_is_starting_on(port), timeout=20)
+        _wait_for_or_explain(
+            lambda: client._service_is_starting_on(port),
+            timeout=20,
+            report=lambda: _start_detection_report(
+                settings, port, client=client, proc=proc
+            ),
+        )
         worker.start()
         assert _wait_for(lambda: not client._service_is_starting_on(port), timeout=20)
         killed_at = time.monotonic()
