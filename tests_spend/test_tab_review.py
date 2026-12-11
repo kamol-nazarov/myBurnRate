@@ -308,7 +308,8 @@ def test_the_fit_ladder_shrinks_chip_then_status_then_spend_on_narrow_budgets():
     assert narrow["layout"]["mode"]["chip"] == "icon"
     assert narrow["layout"]["mode"]["showSpend"] is False
     assert narrow["spend"]["exact"] == "$127.34"  # still available in the hover card
-    assert narrow["primary"]["key"] == "claude-code" and narrow["more"]["count"] == 9
+    # 10 behind the primary: the demo gained its Antigravity quota card.
+    assert narrow["primary"]["key"] == "claude-code" and narrow["more"]["count"] == 10
 
 
 def test_a_chip_without_a_code_shows_only_its_icon_when_stale():

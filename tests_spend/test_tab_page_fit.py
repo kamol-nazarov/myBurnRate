@@ -113,6 +113,6 @@ def test_the_rendered_pill_chip_card_and_more_pill_fit_every_budget(tmp_path):
     assert "NET-001" in out["chip"]["aria"] and "Can't reach your hub" in out["chip"]["title"]
     assert out["card"]["left"] >= 0 and out["card"]["right"] <= max(card_payload["layout"]["width"], card_payload["layout"]["cardWidth"]) + 0.5
     assert card_payload["layout"]["cardWidth"] <= 260
-    assert out["calmMore"]["urgent"] is False and out["calmMore"]["text"] == "+9"
+    assert out["calmMore"]["urgent"] is False and out["calmMore"]["text"] == "+10"
     assert out["redMore"]["urgent"] is True and out["redMore"]["text"] == "+4"
     assert out["calmMore"]["bg"] != out["redMore"]["bg"]
