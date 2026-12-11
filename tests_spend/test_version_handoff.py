@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import threading
 from pathlib import Path
 
 import pytest
@@ -188,15 +189,62 @@ def test_scheduler_jobs_stop_quietly_when_the_job_meets_the_newer_schema(
 
     with caplog.at_level(logging.WARNING):
         scheduler.get_job("quota-poll").func()  # must not raise
-        scheduler.get_job("activity").func()  # still scheduled, must not run
 
     assert ran == []
     assert scheduler.collection_stopping.is_set()
+    # Every scheduled job is gone, not merely paused.
+    assert scheduler.get_jobs() == []
     assert len(handoff_warnings(caplog)) == 1
     assert tracebacks(caplog) == []
     assert [
         record for record in caplog.records if record.levelno >= logging.ERROR
     ] == []
+
+
+def test_a_later_resume_cannot_revive_jobs_after_the_newer_schema_stop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Another maintenance step pauses and resumes the scheduler; the handoff must survive it."""
+    from apscheduler.schedulers.base import STATE_PAUSED, STATE_RUNNING, STATE_STOPPED
+
+    database, newer, supported = upgraded_database(tmp_path)
+    ran: list[str] = []
+
+    def poll_quotas() -> None:
+        raise DatabaseUpgradedError(newer, supported, path=database)
+
+    def poll_activity() -> None:
+        ran.append("activity")
+
+    scheduler = CollectionScheduler(database_path=database)
+    scheduler.add_job(poll_quotas, "interval", seconds=15, id="quota-poll")
+    scheduler.add_job(poll_activity, "interval", seconds=4, id="activity")
+    with caplog.at_level(logging.WARNING):
+        scheduler.get_job("quota-poll").func()
+
+    # WS2's reclaim pauses and resumes around its work. resume() from PAUSED is
+    # exactly the call that would revive a paused scheduler, so nothing may be left
+    # to revive: the handoff removed the jobs, it did not park them.
+    scheduler._event = threading.Event()  # what start() would create; no loop thread here
+    scheduler.state = STATE_PAUSED
+    scheduler.resume()
+    assert scheduler.state == STATE_RUNNING
+    assert scheduler._pending_jobs == []
+    assert scheduler.get_jobs() == []
+
+    # Even a job added after the resume cannot run.
+    scheduler.state = STATE_STOPPED  # this scheduler has no started jobstores
+    scheduler.add_job(poll_activity, "interval", seconds=4, id="activity")
+    assert scheduler.get_job("activity").func() is None
+    assert ran == []
+
+    # A queued submission is still dropped without an APScheduler submit error.
+    class DummyJob:
+        id = "dummy"
+        _jobstore_alias = "default"
+
+    scheduler._executor._do_submit_job(DummyJob(), [])
+    assert ran == []
 
 
 def test_scheduler_swallows_an_aggregated_job_failure_that_only_reports_the_upgrade(

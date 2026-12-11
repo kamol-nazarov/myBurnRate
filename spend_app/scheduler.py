@@ -349,12 +349,22 @@ class CollectionScheduler(BackgroundScheduler):
         return guarded
 
     def _stop_for_handoff(self) -> None:
-        """Stop admitting work. The process owner (the service) closes the rest."""
+        """Stop this process's scheduled work for good.
+
+        ``collection_stopping`` and the executor's closed door already refuse new
+        work, and the jobs themselves are removed so a later ``resume()`` (another
+        maintenance step pauses and resumes the scheduler) has nothing to revive.
+        The holdoff is the process lifetime, not a pause.
+        """
         self.collection_stopping.set()
         try:
             self._executor.stop_accepting()
         except Exception:
             logger.debug("Scheduler executor stop during handoff failed", exc_info=True)
+        try:
+            self.remove_all_jobs()
+        except Exception:
+            logger.debug("Scheduler job removal during handoff failed", exc_info=True)
         try:
             if self.running:
                 self.pause()

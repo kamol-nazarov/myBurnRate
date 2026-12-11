@@ -280,7 +280,11 @@ def create_app(
 
             collection_resumed()
             for job_id in ("local-ingest", "provider-admin"):
-                scheduler.modify_job(job_id, next_run_time=datetime.now(UTC))
+                try:
+                    scheduler.modify_job(job_id, next_run_time=datetime.now(UTC))
+                except Exception:
+                    # A handoff removes the jobs; a viewer asking then must not 500.
+                    pass
 
     def collect_now():
         # The setup wizard's "check again": run the next collection pass and
