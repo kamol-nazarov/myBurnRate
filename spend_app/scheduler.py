@@ -310,6 +310,35 @@ class CollectionScheduler(BackgroundScheduler):
             if self._active_jobs == 0:
                 self._idle_event.set()
 
+    def pause_for_reclaim(self, timeout: float = 15.0) -> bool:
+        """Pause every job and wait for running ones other than the caller to finish.
+
+        Used around the one-shot VACUUM space reclaim from inside the
+        local-ingest job: APScheduler stops submitting new job runs while
+        paused, and the executor's active count then drains to just the
+        maintenance job itself. Returns False (still paused; caller must
+        resume) if other jobs do not finish within ``timeout``.
+        """
+        try:
+            self.pause()
+        except SchedulerNotRunningError:
+            return False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._jobs_lock:
+                active = self._active_jobs
+            if active <= 1:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    def resume_after_reclaim(self) -> None:
+        try:
+            self.resume()
+        except SchedulerNotRunningError:
+            pass
+
     def shutdown(self, wait=True, *, timeout: float | None = None):
         # Stop admission atomically BEFORE pause() and drain so APScheduler's
         # _main_loop cannot submit new jobs while we wait on _idle_event.
@@ -509,8 +538,10 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
                 errors.append(exc)
         elif not is_central:
             try:
-                from spend_app.db import migrate_usage_keys_step
+                from spend_app.db import compact_usage_keys_steps, migrate_usage_keys_step
+
                 migrate_usage_keys_step(settings.database_path)
+                compact_usage_keys_steps(settings.database_path)
             except Exception as exc:
                 errors.append(exc)
             from spend_app.collector import run_profile_pass
@@ -558,6 +589,36 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
                 maybe_create_verified_backup(settings.database_path)
             except Exception:
                 logger.warning("Periodic verified SQLite backup failed", exc_info=True)
+            try:
+                # Hub safety net: the central server runs no local passes, so
+                # its (usually empty) compaction completes from here.
+                from spend_app.db import compact_usage_keys_steps
+
+                compact_usage_keys_steps(settings.database_path)
+            except Exception:
+                logger.warning("Periodic usage_keys compaction failed", exc_info=True)
+            try:
+                from spend_app.db import maybe_reclaim_space, usage_keys_reclaim_due
+
+                if usage_keys_reclaim_due(settings.database_path):
+                    # Pauses ALL scheduler jobs (not just collection) and
+                    # drains running ones before the reclaim's VACUUM.
+                    drained = scheduler.pause_for_reclaim()
+                    try:
+                        if drained:
+                            maybe_reclaim_space(settings.database_path)
+                        else:
+                            logger.info(
+                                "usage_keys reclaim deferred: scheduler jobs did not drain"
+                            )
+                    finally:
+                        scheduler.resume_after_reclaim()
+            except Exception:
+                logger.warning("Periodic usage_keys space reclaim failed", exc_info=True)
+                try:
+                    scheduler.resume_after_reclaim()
+                except Exception:
+                    pass
         warm_summaries()
         if not is_central:
             maybe_run_configured_spoke_sync(settings, pricing)
