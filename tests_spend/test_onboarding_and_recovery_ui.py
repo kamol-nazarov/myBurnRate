@@ -1268,6 +1268,21 @@ def test_browser_recovery_hotkey_health_repair_and_export_controls(
     out.restarted = window.__rec.restarted;
     out.errHiddenAfterRestart = document.getElementById('errorBanner').hidden;
 
+    // 3b. APP-904 (a newer BURNRATE version upgraded the database) is a plain
+    // "restart to continue" state: no code chip, no stale note, no action button.
+    showLoadError({ code: 'APP-904', error: 'BURNRATE was updated — restart to continue. Error APP-904' }, 'Fallback');
+    await wait(20);
+    const upgradeBanner = document.getElementById('errorBanner');
+    out.upgradeVisible = upgradeBanner.hidden === false;
+    out.upgradeIsPlain = upgradeBanner.classList.contains('is-upgraded');
+    out.upgradeText = upgradeBanner.textContent;
+    out.upgradeHasCode = !!upgradeBanner.querySelector('code');
+    out.upgradeHasStale = !!upgradeBanner.querySelector('small');
+    out.upgradeHasAction = !!upgradeBanner.querySelector('button');
+    out.upgradeSectionStale = document.getElementById('sectionStack').classList.contains('is-stale');
+    clearLoadError();
+    out.upgradeCleared = upgradeBanner.classList.contains('is-upgraded') === false;
+
     // 4. Provider authError Update API key opens Settings->Sources focused on #srcInput_openrouter
     const apiKeyBtn = document.querySelector('[data-recovery-action="update_api_key"]');
     out.hasProviderApiKeyBtn = !!apiKeyBtn;
@@ -1318,6 +1333,14 @@ def test_browser_recovery_hotkey_health_repair_and_export_controls(
     assert res["hasRestartBtn"] is True
     assert res["restarted"] == 1
     assert res["errHiddenAfterRestart"] is True
+    assert res["upgradeVisible"] is True
+    assert res["upgradeIsPlain"] is True
+    assert "BURNRATE was updated" in res["upgradeText"]
+    assert res["upgradeHasCode"] is False
+    assert res["upgradeHasStale"] is False
+    assert res["upgradeHasAction"] is False
+    assert res["upgradeSectionStale"] is False
+    assert res["upgradeCleared"] is True
     assert res["hasProviderApiKeyBtn"] is True
     assert res["focusedInputId"] == "srcInput_openrouter"
     assert res["needsAttentionWarnClass"] is True
