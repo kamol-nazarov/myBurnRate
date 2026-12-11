@@ -450,6 +450,172 @@ def test_health_check_reads_the_key_the_service_just_created(
         client._health_check(port)
 
 
+def test_401_retry_never_sends_bearer_to_non_burnrate_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E1: a listener answering 401 to everything must never receive Authorization on retry."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from spend_app.local_access import ensure_local_key, key_path
+
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    received: list[tuple[str, str | None]] = []
+
+    class Foreign401Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            received.append((self.path, self.headers.get("Authorization")))
+            # Simulate the key file appearing after the initial keyless probe.
+            if not key_path(settings.database_path).exists():
+                ensure_local_key(settings.database_path)
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Foreign401Handler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = NativeClient(settings, port=port)
+    try:
+        # 1) No ownership files: neither _read_supervisor_pid nor _health_check_pid sends Bearer.
+        assert client._read_supervisor_pid(port) is None
+        assert received, "expected at least one request"
+        assert all(auth is None for _, auth in received), received
+
+        received.clear()
+        key_path(settings.database_path).unlink(missing_ok=True)
+        with pytest.raises(DesktopError, match="Another service"):
+            client._health_check_pid(port)
+        assert received, "expected at least one request"
+        assert all(auth is None for _, auth in received), received
+
+        # 2) Even if pid/port files look verified, the unauthenticated BURNRATE probe
+        # fails on the 401 /healthz answer so Authorization is still never sent.
+        run_dir = settings.database_path.parent / "run"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        service.write_port(port, run_dir / service.PORT_NAME)
+        (run_dir / service.PID_NAME).write_text("4242", encoding="ascii")
+        monkeypatch.setattr(native_desktop, "_pid_is_verified_burnrate_service", lambda pid: pid == 4242)
+        monkeypatch.setattr(native_desktop, "_pid_bind_host_allows_ipv4_loopback", lambda pid: pid == 4242)
+        monkeypatch.setattr(
+            native_desktop,
+            "_windows_pid_listens_on_ipv4_loopback_port",
+            lambda pid, p: pid == 4242 and p == port,
+        )
+
+        received.clear()
+        key_path(settings.database_path).unlink(missing_ok=True)
+        assert client._read_supervisor_pid(port) is None
+        assert received and all(auth is None for _, auth in received), received
+
+        received.clear()
+        key_path(settings.database_path).unlink(missing_ok=True)
+        with pytest.raises(DesktopError, match="Another service"):
+            client._health_check_pid(port)
+        assert received and all(auth is None for _, auth in received), received
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_401_retry_happy_path_real_listener_returns_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E1 happy path: our verified service creates the key late, one retry returns pid."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from spend_app.error_codes import HUB_PROTOCOL_VERSION
+    from spend_app.local_access import ensure_local_key, key_path
+
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    run_dir = settings.database_path.parent / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    received: list[tuple[str, str | None]] = []
+    expected_key = {"value": None}
+
+    class OwnServiceHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            auth = self.headers.get("Authorization")
+            received.append((self.path, auth))
+            if self.path == "/healthz":
+                body = json.dumps({"application": "burnrate", "status": "ok"}).encode()
+                status = 200
+            elif self.path == "/api/hub/info":
+                body = json.dumps(
+                    {"service": "burnrate", "protocolVersion": HUB_PROTOCOL_VERSION}
+                ).encode()
+                status = 200
+            elif self.path == "/healthz?supervisor=1":
+                if expected_key["value"] is None:
+                    expected_key["value"] = ensure_local_key(settings.database_path)
+                    body = b""
+                    status = 401
+                elif auth == f"Bearer {expected_key['value']}":
+                    body = json.dumps(
+                        {
+                            "application": "burnrate",
+                            "status": "ok",
+                            "pid": 4242,
+                            "protocolVersion": HUB_PROTOCOL_VERSION,
+                        }
+                    ).encode()
+                    status = 200
+                else:
+                    body = b""
+                    status = 401
+            else:
+                body = b""
+                status = 404
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), OwnServiceHandler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    service.write_port(port, run_dir / service.PORT_NAME)
+    (run_dir / service.PID_NAME).write_text("4242", encoding="ascii")
+    monkeypatch.setattr(native_desktop, "_pid_is_verified_burnrate_service", lambda pid: pid == 4242)
+    monkeypatch.setattr(native_desktop, "_pid_bind_host_allows_ipv4_loopback", lambda pid: pid == 4242)
+    monkeypatch.setattr(
+        native_desktop,
+        "_windows_pid_listens_on_ipv4_loopback_port",
+        lambda pid, p: pid == 4242 and p == port,
+    )
+    client = NativeClient(settings, port=port)
+    try:
+        assert client._read_supervisor_pid(port) == 4242
+        supervisor_auths = [
+            auth for path, auth in received if path == "/healthz?supervisor=1"
+        ]
+        assert supervisor_auths == [None, f"Bearer {expected_key['value']}"]
+
+        received.clear()
+        expected_key["value"] = None
+        key_path(settings.database_path).unlink(missing_ok=True)
+        assert client._health_check_pid(port) == 4242
+        supervisor_auths = [
+            auth for path, auth in received if path == "/healthz?supervisor=1"
+        ]
+        assert supervisor_auths == [None, f"Bearer {expected_key['value']}"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # ---------------------------------------------------------------------------
 # The start-up lock is the signal, and probing it must be harmless
 # ---------------------------------------------------------------------------

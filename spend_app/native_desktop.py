@@ -1164,28 +1164,29 @@ class NativeClient:
         url = f"http://127.0.0.1:{port}/healthz?supervisor=1"
         try:
             key = read_local_key(self.settings.database_path)
-            if key and not self._allow_bearer_for_port(port):
-                return None
             with httpx.Client(
                 timeout=2, trust_env=False, follow_redirects=False
             ) as client:
-                if key:
-                    unauth = self._unauthenticated_burnrate_check(
-                        client, port, check_protocol=False
-                    )
-                    if unauth is not True:
-                        return None
-                    options = {"headers": {"Authorization": "Bearer " + key}}
-                else:
-                    options = {}
-                result = client.get(url, **options)
-                if result.status_code == 401 and not key:
-                    # The key can appear between the read above and this request; one retry.
-                    key = read_local_key(self.settings.database_path)
+                for attempt in (1, 2):
                     if key:
-                        result = client.get(
-                            url, headers={"Authorization": "Bearer " + key}
+                        if not self._allow_bearer_for_port(port):
+                            return None
+                        unauth = self._unauthenticated_burnrate_check(
+                            client, port, check_protocol=False
                         )
+                        if unauth is not True:
+                            return None
+                        options = {"headers": {"Authorization": "Bearer " + key}}
+                    else:
+                        options = {}
+                    result = client.get(url, **options)
+                    if result.status_code == 401 and not key and attempt == 1:
+                        # The key can appear between the read above and this request; one retry
+                        # routed back through the same verification gates as an early key.
+                        key = read_local_key(self.settings.database_path)
+                        if key:
+                            continue
+                    break
                 if result.status_code != 200:
                     return None
                 data = result.json()
