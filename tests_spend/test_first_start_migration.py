@@ -5,6 +5,11 @@
 inside ``initialize()`` with no HTTP answer. The desktop health check times out
 after 2 s, and treating that timeout as "another service is on the port" killed
 the child mid-upgrade and walked the fallback ports forever.
+
+"Starting" is only believed when the work is really in progress: the service
+holds the database's start-up lock (``spend_app.db_lock``) or the stored schema
+is older than this build's. A service that hung for any other reason keeps the
+old fallback and restart behaviour.
 """
 
 from __future__ import annotations
@@ -15,30 +20,35 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from spend_app import db, native_desktop, service
+from spend_app import db, db_lock, native_desktop, service
 from spend_app.native_desktop import NativeClient
 from tests_spend.test_api import make_settings
 
 ROOT = Path(__file__).resolve().parents[1]
+# Captured before any test replaces `subprocess.Popen`: monkeypatch would otherwise nest.
+REAL_POPEN = subprocess.Popen
 
 # A stub service: it binds the port, writes the ownership files exactly like
-# ``service.serve()``, then waits before answering /healthz. The wait stands in
-# for the schema upgrade that runs between binding and the first answer.
+# ``service.serve()``, holds the database start-up lock while it "upgrades", and
+# only then answers /healthz. The lock is what the real ``initialize()`` holds.
 STUB_SERVICE = '''
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.environ["BURNRATE_TEST_REPO"])
-from spend_app import service
+from spend_app import db_lock, service
 from spend_app.error_codes import HUB_PROTOCOL_VERSION
 
 port = int(sys.argv[sys.argv.index("--port") + 1])
 delay = float(os.environ.get("BURNRATE_TEST_START_DELAY", "0"))
+hold_lock = os.environ.get("BURNRATE_TEST_HOLD_LOCK", "1") == "1"
+database = os.environ["SPEND_DATABASE_PATH"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -65,7 +75,11 @@ service.ensure_directories()
 server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 service.write_port(port)
 service.write_pid()
-time.sleep(delay)
+if hold_lock:
+    with db_lock.exclusive(database):
+        time.sleep(delay)
+else:
+    time.sleep(delay)
 server.serve_forever()
 '''
 
@@ -74,6 +88,15 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+def _wait_for(predicate, timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
 
 
 def _write_stub(tmp_path: Path) -> Path:
@@ -90,6 +113,15 @@ def _stub_command(cmd: list[str], stub: Path, port: int) -> list[str]:
     """Keep the spawn exactly as the client built it, only swapping the module."""
     assert cmd[1] == "-I" and cmd[2:4] == ["-m", "spend_app.service"], cmd
     return [cmd[0], "-I", str(stub), "--port", str(port)]
+
+
+def _stub_env(tmp_path: Path) -> dict[str, str]:
+    return dict(
+        os.environ,
+        BURNRATE_TEST_REPO=str(ROOT),
+        BURNRATE_DATA_ROOT=str(tmp_path / "data"),
+        SPEND_DATABASE_PATH=str(tmp_path / "data" / "spend.db"),
+    )
 
 
 @pytest.fixture()
@@ -110,11 +142,10 @@ def test_slow_first_start_waits_for_its_own_child_and_spawns_once(
     port = _free_port()
     monkeypatch.setenv("BURNRATE_TEST_START_DELAY", "3")
     spawns: list[list[str]] = []
-    real_popen = subprocess.Popen
 
     def popen(cmd, **kwargs):
         spawns.append(list(cmd))
-        return real_popen(_stub_command(list(cmd), stub, port), **kwargs)
+        return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
     client = NativeClient(settings, port=port, allow_port_fallback=True)
@@ -129,6 +160,157 @@ def test_slow_first_start_waits_for_its_own_child_and_spawns_once(
     assert client.port == port, "must not move to a fallback port"
     assert elapsed >= 3.0, f"health answered in {elapsed:.2f}s, the stub delay was 3s"
     assert spawns[0][spawns[0].index("--port") + 1] == str(port)
+
+
+def test_a_second_window_waits_for_the_starting_service(
+    tmp_path: Path, stub_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1/R3: a client that did not spawn the service waits for it too, and never spawns."""
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    stub = _write_stub(tmp_path)
+    port = _free_port()
+    monkeypatch.setenv("BURNRATE_TEST_START_DELAY", "3")
+    spawns: list[list[str]] = []
+
+    def popen(cmd, **kwargs):
+        spawns.append(list(cmd))
+        return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
+
+    monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
+    first = NativeClient(settings, port=port, allow_port_fallback=True)
+    second = NativeClient(settings, port=port, allow_port_fallback=True)
+    worker = threading.Thread(target=first.ensure_service)
+    try:
+        worker.start()
+        assert _wait_for(lambda: first._service_is_starting_on(port), timeout=20)
+        started = time.monotonic()
+        second.ensure_service()
+        elapsed = time.monotonic() - started
+        worker.join(timeout=30)
+    finally:
+        first._terminate_spawned_child()
+
+    assert not worker.is_alive()
+    assert len(spawns) == 1, spawns
+    assert second.port == port
+    assert elapsed >= 1.0, "the second window answered before the service did"
+
+
+def test_start_state_reports_updating_only_when_the_schema_is_behind(
+    tmp_path: Path, stub_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1: the update wording comes from stored state, never from elapsed time."""
+    monkeypatch.setenv("BURNRATE_TEST_START_DELAY", "3")
+
+    def observe(database: Path) -> tuple[list[dict], bool]:
+        settings = make_settings(database)
+        stub = _write_stub(database.parent)
+        port = _free_port()
+    
+        def popen(cmd, **kwargs):
+            return REAL_POPEN(_stub_command(list(cmd), stub, port), **kwargs)
+
+        monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
+        client = NativeClient(settings, port=port, allow_port_fallback=True)
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                client.ensure_service()
+                outcome["ok"] = True
+            except BaseException as exc:  # noqa: BLE001 - reported by the assertion
+                outcome["error"] = repr(exc)
+
+        worker = threading.Thread(target=run)
+        seen: list[dict] = []
+        try:
+            worker.start()
+            assert _wait_for(
+                lambda: bool(client.start_state().get("waiting")) or not worker.is_alive(),
+                timeout=20,
+            )
+            seen.append(client.start_state())
+            worker.join(timeout=30)
+        finally:
+            client._terminate_spawned_child()
+        assert outcome.get("ok") is True, outcome
+        return seen, bool(seen and seen[0].get("updating"))
+
+    behind, updating_when_behind = observe(tmp_path / "behind" / "spend.db")
+    assert behind[0]["waiting"] is True
+    assert updating_when_behind is True
+
+    current = tmp_path / "current" / "spend.db"
+    current.parent.mkdir(parents=True, exist_ok=True)
+    db.initialize(current)
+    assert db.schema_is_behind(current) is False
+    waiting, updating_when_current = observe(current)
+    assert waiting[0]["waiting"] is True
+    assert updating_when_current is False
+
+
+def test_a_verified_service_without_startup_work_keeps_today_fallback(
+    tmp_path: Path, stub_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3: a verified listener that is not upgrading anything must not be waited for."""
+    settings = make_settings(tmp_path / "data" / "spend.db")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    db.initialize(settings.database_path)
+    stub = _write_stub(tmp_path)
+    port = _free_port()
+    env = dict(
+        _stub_env(tmp_path),
+        BURNRATE_TEST_START_DELAY="30",
+        BURNRATE_TEST_HOLD_LOCK="0",
+    )
+    running = subprocess.Popen(
+        [sys.executable, "-I", str(stub), "--port", str(port)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    fallback_port = _free_port()
+    monkeypatch.setattr(native_desktop, "FALLBACK_PORT_START", fallback_port)
+    monkeypatch.setattr(native_desktop, "FALLBACK_PORT_END", fallback_port)
+    monkeypatch.setattr(
+        NativeClient,
+        "_is_loopback_port_available",
+        staticmethod(lambda candidate: candidate == fallback_port),
+    )
+    monkeypatch.setenv("BURNRATE_TEST_START_DELAY", "0")
+    spawns: list[list[str]] = []
+
+    def popen(cmd, **kwargs):
+        spawns.append(list(cmd))
+        return REAL_POPEN(_stub_command(list(cmd), stub, fallback_port), **kwargs)
+
+    monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
+    run_dir = settings.database_path.parent / "run"
+    client = NativeClient(settings, port=port, allow_port_fallback=True)
+    starting_pid = None
+    try:
+        assert _wait_for(
+            lambda: service.read_pid(run_dir / service.PID_NAME) is not None, timeout=20
+        )
+        starting_pid = service.read_pid(run_dir / service.PID_NAME)
+        assert service.read_port(run_dir / service.PORT_NAME) == port
+        assert native_desktop._pid_is_verified_burnrate_service(starting_pid)
+        assert db_lock.is_held(settings.database_path) is False
+        assert db.schema_is_behind(settings.database_path) is False
+        # Verified listener, no start-up work: not "starting", so today's fallback runs.
+        assert client._service_is_starting_on(port) is False
+        client.ensure_service()
+        assert client.port == fallback_port
+        assert len(spawns) == 1
+    finally:
+        client._terminate_spawned_child()
+        fallback_pid = service.read_pid(run_dir / service.PID_NAME)
+        if fallback_pid is not None and fallback_pid != starting_pid:
+            native_desktop._terminate_verified_pid(fallback_pid, timeout=5.0)
+        if starting_pid is not None:
+            native_desktop._terminate_verified_pid(starting_pid, timeout=5.0)
+        running.kill()
+        running.wait(timeout=30)
 
 
 def test_slow_foreign_listener_still_falls_back(
@@ -152,11 +334,10 @@ def test_slow_foreign_listener_still_falls_back(
     listener.listen(8)
     foreign_port = listener.getsockname()[1]
     spawns: list[list[str]] = []
-    real_popen = subprocess.Popen
 
     def popen(cmd, **kwargs):
         spawns.append(list(cmd))
-        return real_popen(_stub_command(list(cmd), stub, fallback_port), **kwargs)
+        return REAL_POPEN(_stub_command(list(cmd), stub, fallback_port), **kwargs)
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
     client = NativeClient(settings, port=foreign_port, allow_port_fallback=True)
@@ -195,6 +376,49 @@ def test_a_live_pid_file_for_a_non_burnrate_process_is_not_a_starting_service(
     finally:
         sleeper.kill()
         sleeper.wait(timeout=30)
+
+
+# ---------------------------------------------------------------------------
+# The start-up lock is the signal, and probing it must be harmless
+# ---------------------------------------------------------------------------
+
+
+def test_lock_probe_sees_a_held_startup_lock(tmp_path: Path) -> None:
+    path = tmp_path / "spend.db"
+    db.initialize(path)
+    assert db_lock.is_held(path) is False
+    with db_lock.exclusive(path):
+        assert db_lock.is_held(path) is True
+    assert db_lock.is_held(path) is False
+    assert db_lock.is_held(tmp_path / "missing.db") is False
+
+
+def test_lock_probe_cannot_break_a_starting_service(tmp_path: Path) -> None:
+    """A probe holds the same byte range for microseconds; ``initialize`` just retries."""
+    path = tmp_path / "spend.db"
+    _make_v13_database(path, rows=2000)
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", "from pathlib import Path; import sys; from spend_app.db import initialize; initialize(Path(sys.argv[1]))", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    probes: list[bool] = []
+    try:
+        # Hold the lock while the child wants it, then release: it retries every 20 ms.
+        with db_lock.exclusive(path):
+            time.sleep(0.3)
+        deadline = time.monotonic() + 60
+        while child.poll() is None and time.monotonic() < deadline:
+            probes.append(db_lock.is_held(path))
+            time.sleep(0.02)
+        code = child.wait(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)
+    assert code == 0, child.stderr.read().decode("utf-8", "replace")
+    assert probes, "the probe never ran while the child was initializing"
+    assert _schema_version(path) == 14
 
 
 # ---------------------------------------------------------------------------
@@ -277,15 +501,6 @@ def _make_v13_database(path: Path, rows: int = 4000) -> list[str]:
     return keys
 
 
-def _wait_until(predicate, timeout: float = 60.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.01)
-    return bool(predicate())
-
-
 def test_killing_the_upgrade_keeps_schema_13_and_the_next_start_migrates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -303,7 +518,7 @@ def test_killing_the_upgrade_keeps_schema_13_and_the_next_start_migrates(
         env=dict(os.environ),
     )
     try:
-        assert _wait_until(marker.is_file), "the child never entered the upgrade"
+        assert _wait_for(marker.is_file), "the child never entered the upgrade"
     finally:
         child.kill()
         child.wait(timeout=30)
@@ -358,10 +573,14 @@ def test_a_failed_upgrade_batch_rolls_back_every_row(tmp_path: Path) -> None:
         assert connection.execute("SELECT COUNT(*) FROM usage_keys").fetchone()[0] == len(keys)
 
 
+# ---------------------------------------------------------------------------
+# R3: the old 45 s attempt deadline must not abandon our own starting child
+# ---------------------------------------------------------------------------
+
+
 def test_a_first_start_more_than_45_seconds_keeps_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R3: the old 45 s attempt deadline must not abandon our own starting child."""
     settings = make_settings(tmp_path / "data" / "spend.db")
     clock = [1000.0]
     monkeypatch.setattr(native_desktop.time, "monotonic", lambda: clock[0])
@@ -385,7 +604,9 @@ def test_a_first_start_more_than_45_seconds_keeps_waiting(
 
     monkeypatch.setattr(native_desktop.subprocess, "Popen", popen)
     monkeypatch.setattr(NativeClient, "_adopt_recorded_port", lambda self: False)
-    monkeypatch.setattr(NativeClient, "_service_is_starting_on", lambda self, port: True)
+    # Not starting before the spawn (the entry check must not short-circuit), starting
+    # while the spawned child is alive: that is what a first start looks like.
+    monkeypatch.setattr(NativeClient, "_service_is_starting_on", lambda self, port: bool(spawns))
     client = NativeClient(settings, port=17331, allow_port_fallback=True)
     monkeypatch.setattr(client, "_health_check", health)
 
@@ -396,24 +617,37 @@ def test_a_first_start_more_than_45_seconds_keeps_waiting(
 
 
 # ---------------------------------------------------------------------------
-# R4: the watchdog must not restart a service that is still starting
+# R4: the watchdog must not restart a service that is really starting
 # ---------------------------------------------------------------------------
 
 
-def _watchdog_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fresh_pid_file: bool = True
+def _watchdog_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    schema: int,
+    lock: bool,
+    pid_age_seconds: float = 0.0,
 ) -> dict:
     from spend_app import watchdog
 
     data_root = tmp_path / "data"
     (data_root / "run").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BURNRATE_DATA_ROOT", str(data_root))
+    monkeypatch.delenv("SPEND_DATABASE_PATH", raising=False)
     monkeypatch.delenv("BURNRATE_PORT", raising=False)
+    database = data_root / "spend.db"
+    db.initialize(database)
+    if schema != db.SCHEMA_VERSION:
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                "UPDATE app_meta SET value=? WHERE key='schema_version'", (str(schema),)
+            )
     service.write_port(17331)
     service.write_pid()
-    if not fresh_pid_file:
-        stale = time.time() - 3600
-        os.utime(service.pid_file(), (stale, stale))
+    if pid_age_seconds:
+        old = time.time() - pid_age_seconds
+        os.utime(data_root / "run" / service.PID_NAME, (old, old))
     monkeypatch.setattr(native_desktop, "_pid_is_verified_burnrate_service", lambda _pid: True)
     monkeypatch.setattr(native_desktop, "_pid_bind_host_allows_ipv4_loopback", lambda _pid: True)
     monkeypatch.setattr(
@@ -425,24 +659,52 @@ def _watchdog_state(
         restarts.append(1)
         return True, "restarted"
 
-    outcome = watchdog.check_once(
-        port=17331,
-        sleep=lambda _seconds: None,
-        probe_fn=lambda port, token=None: (False, "down (ReadTimeout)"),
-        restart_fn=restart,
-    )
-    return {"outcome": outcome, "restarts": len(restarts)}
+    def check() -> dict:
+        outcome = watchdog.check_once(
+            port=17331,
+            sleep=lambda _seconds: None,
+            probe_fn=lambda port, token=None: (False, "down (ReadTimeout)"),
+            restart_fn=restart,
+        )
+        return {"outcome": outcome, "restarts": len(restarts)}
+
+    if lock:
+        with db_lock.exclusive(database):
+            return check()
+    return check()
 
 
-def test_watchdog_leaves_a_freshly_started_service_alone(
+def test_watchdog_leaves_a_service_that_is_upgrading_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result = _watchdog_state(tmp_path, monkeypatch)
-    assert result == {"outcome": "starting", "restarts": 0}
+    # Schema behind (upgrade pending) and the lock held: starting.
+    assert _watchdog_case(tmp_path, monkeypatch, schema=db.SCHEMA_VERSION - 1, lock=True) == {
+        "outcome": "starting",
+        "restarts": 0,
+    }
+    # Current schema but the lock held: initialize is still running.
+    assert _watchdog_case(
+        tmp_path / "lock-only", monkeypatch, schema=db.SCHEMA_VERSION, lock=True
+    ) == {"outcome": "starting", "restarts": 0}
+    # Schema behind, lock not yet taken: an upgrade is pending.
+    assert _watchdog_case(
+        tmp_path / "behind", monkeypatch, schema=db.SCHEMA_VERSION - 1, lock=False
+    ) == {"outcome": "starting", "restarts": 0}
 
 
-def test_watchdog_still_restarts_a_service_whose_pid_file_is_old(
+def test_watchdog_still_restarts_a_service_that_is_not_starting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result = _watchdog_state(tmp_path, monkeypatch, fresh_pid_file=False)
-    assert result == {"outcome": "restarted", "restarts": 1}
+    """No lock, schema current: a hung service keeps today's restart."""
+    assert _watchdog_case(tmp_path, monkeypatch, schema=db.SCHEMA_VERSION, lock=False) == {
+        "outcome": "restarted",
+        "restarts": 1,
+    }
+    # A stale pid file is never a start, even while a lock is held elsewhere.
+    assert _watchdog_case(
+        tmp_path / "old",
+        monkeypatch,
+        schema=db.SCHEMA_VERSION - 1,
+        lock=True,
+        pid_age_seconds=3600,
+    ) == {"outcome": "restarted", "restarts": 1}

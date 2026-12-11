@@ -98,6 +98,38 @@ def _unlock(handle) -> None:
         pass
 
 
+def is_held(db_path: Path) -> bool:
+    """True when a process holds the database's start-up lock right now.
+
+    ``initialize`` holds it from the corruption probe to the end of the schema work, so
+    a held lock means a process really is initializing or upgrading this file. The probe
+    takes the same byte range non-blocking and drops it again at once: ``exclusive`` and
+    ``_take`` retry every 20 ms for up to ``TIMEOUT_SECONDS``, so a lock held for the few
+    microseconds between ``_try_lock`` and ``_unlock`` cannot make ``initialize`` fail.
+
+    A caller reads this as "starting", never as "busy": it is a read-only observation.
+    """
+    path = Path(db_path)
+    if str(path) == ":memory:":
+        return False
+    lock_path = Path(f"{path}{SUFFIX}")
+    try:
+        if lock_path.stat().st_size == 0:
+            # A holder writes one byte before taking the lock, so an empty file is free.
+            return False
+        handle = open(lock_path, "r+b")  # noqa: SIM115 - closed below or by the failure path
+    except OSError:
+        return False
+    try:
+        took = _try_lock(handle)
+    except OSError:
+        return False
+    if not took:
+        return True
+    _unlock(handle)
+    return False
+
+
 @contextmanager
 def exclusive(db_path: Path, *, timeout: float | None = None):
     """Hold the database's start-up lock. Waits for another process; raises ``TimeoutError`` if it never frees.

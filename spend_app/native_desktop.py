@@ -762,6 +762,7 @@ class NativeClient:
         self._state_lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
+        self._start_state: dict | None = None
 
     def _set_port(self, port: int) -> None:
         if type(port) is not int or not 1 <= port <= 65535:
@@ -1282,7 +1283,7 @@ class NativeClient:
         return None
 
     def _service_is_starting_on(self, port: int) -> bool:
-        """True when the listener on ``port`` is a BURNRATE service that is still starting.
+        """True when the listener on ``port`` is a BURNRATE service that is really starting.
 
         Identification is the pair of ownership files the service itself writes after
         ``bind_listen_sockets()`` has bound and started listening, before uvicorn loads
@@ -1292,11 +1293,15 @@ class NativeClient:
 
         The pid is deliberately not compared with ``self.process.pid``: a launcher such
         as the managed runtime's ``pythonw.exe`` can start the service as its own child,
-        so the window's spawn pid is not the service pid. The port file, a verified
-        service pid, a fresh pid-file timestamp and listener ownership together prove
-        the listener is our own service, and none of them can be true for a foreign app.
+        so the window's spawn pid is not the service pid.
+
+        A verified service is only "starting" while start-up work is really in progress:
+        it holds the database's start-up lock (``initialize`` holds it from the corruption
+        probe to the end of the schema work), or the stored schema is older than this
+        build's. A service that hung for an unrelated reason is neither, so it keeps
+        today's fallback behaviour.
         """
-        from spend_app import service
+        from spend_app import db, db_lock, service
 
         if service.read_port(self._port_file()) != port:
             return False
@@ -1306,18 +1311,81 @@ class NativeClient:
         if not _pid_bind_host_allows_ipv4_loopback(file_pid):
             return False
         try:
-            # A service that wrote its pid file longer ago than the first-start window
-            # and still does not answer is not starting; leave it to today's fallback.
+            # An old pid file means an old service: whatever it is doing, it is not a start.
             age = time.time() - self._pid_file().stat().st_mtime
         except OSError:
             return False
         if not 0 <= age < FIRST_START_WAIT_SECONDS:
             return False
-        listening = _windows_pid_listens_on_ipv4_loopback_port(file_pid, port)
-        return listening is not False
+        if _windows_pid_listens_on_ipv4_loopback_port(file_pid, port) is False:
+            return False
+        database = self.settings.database_path
+        return db_lock.is_held(database) or db.schema_is_behind(database)
+
+    def start_state(self) -> dict:
+        """What the window may say while ``ensure_service`` waits (read from the UI thread)."""
+        with self._state_lock:
+            state = self._start_state
+        if not isinstance(state, dict):
+            return {"waiting": False, "updating": False}
+        return dict(state)
+
+    def _set_start_state(self, *, updating: bool) -> None:
+        with self._state_lock:
+            if self._start_state is None:
+                self._start_state = {"waiting": True, "updating": bool(updating)}
+            elif updating:
+                self._start_state = {"waiting": True, "updating": True}
+
+    def _clear_start_state(self) -> None:
+        with self._state_lock:
+            self._start_state = None
+
+    def _mark_starting(self) -> None:
+        """Record that the window is waiting on its own service, and whether it is upgrading."""
+        from spend_app import db
+
+        self._set_start_state(updating=db.schema_is_behind(self.settings.database_path))
+
+    def _wait_for_starting_service(self, port: int) -> bool:
+        """Wait while ``port`` serves a verified BURNRATE service that is really starting.
+
+        Returns True once health answers, False when nothing on the port is starting any
+        more (the caller then keeps its adopt/spawn/fallback logic). Raises when the
+        service is still starting after ``FIRST_START_WAIT_SECONDS``; a verified service
+        that is starting is never answered with a second spawn or an error.
+        """
+        from spend_app import db
+
+        deadline = time.monotonic() + FIRST_START_WAIT_SECONDS
+        announced = False
+        while True:
+            if not self._service_is_starting_on(port):
+                self._clear_start_state()
+                return False
+            if not announced:
+                announced = True
+                LOGGER.info(
+                    "BURNRATE's own service is starting on port %s; waiting for it", port
+                )
+                self._mark_starting()
+            try:
+                if self._health_check(port):
+                    return True
+            except DesktopError as exc:
+                if exc.code in {"APP-901", "APP-902"}:
+                    self._clear_start_state()
+                    raise
+            if time.monotonic() >= deadline:
+                self._clear_start_state()
+                raise DesktopError(
+                    "The tracker is taking longer to start. Please retry shortly."
+                )
+            time.sleep(0.25)
 
     def ensure_service(self) -> None:
         with self._lifecycle_lock:
+            self._clear_start_state()
             original_port = self.port
             foreign_error: DesktopError | None = None
             try:
@@ -1328,6 +1396,11 @@ class NativeClient:
                 if exc.code in {"APP-901", "APP-902"} or not self.allow_port_fallback:
                     raise
                 foreign_error = exc
+
+            # A verified service that is still upgrading the data is not a foreign
+            # occupant: wait for it instead of spawning a second one.
+            if self.allow_port_fallback and self._wait_for_starting_service(self.port):
+                return
 
             if self.allow_port_fallback and self._adopt_recorded_port():
                 return
@@ -1389,6 +1462,7 @@ class NativeClient:
                     starting = self._service_is_starting_on(self.port)
                     if starting and child_deadline is None:
                         child_deadline = now + FIRST_START_WAIT_SECONDS
+                        self._mark_starting()
                         LOGGER.info(
                             "BURNRATE's own service %s is starting on port %s; waiting up to %s s",
                             getattr(self.process, "pid", "?"),
@@ -1411,6 +1485,7 @@ class NativeClient:
                             # (the 13->14 upgrade runs first) must never kill it.
                             if child_deadline is None:
                                 child_deadline = time.monotonic() + FIRST_START_WAIT_SECONDS
+                                self._mark_starting()
                                 LOGGER.info(
                                     "BURNRATE's own service %s is still starting on port %s; waiting up to %s s",
                                     getattr(self.process, "pid", "?"),
@@ -1468,6 +1543,7 @@ class NativeClient:
                     time.sleep(0.25)
 
                 if port_contested and self.allow_port_fallback:
+                    self._clear_start_state()
                     self._terminate_spawned_child()
                     if time.monotonic() >= overall_deadline:
                         break
@@ -1490,6 +1566,7 @@ class NativeClient:
 
             if self.port != original_port:
                 self._set_port(original_port)
+            self._clear_start_state()
             raise DesktopError(
                 "The tracker is taking longer to start. Please retry shortly."
             )
@@ -1499,6 +1576,14 @@ class NativeClient:
         from spend_app.connection_paths import is_name_surrogate
 
         with self._lifecycle_lock:
+            self._clear_start_state()
+            try:
+                if self._wait_for_starting_service(self.port):
+                    # Asked to restart a service that is still upgrading the data: the
+                    # restart is already happening, so wait for it instead of killing it.
+                    return {"ok": True, "port": self.port}
+            except DesktopError as exc:
+                return {"ok": False, "error": str(exc)}
             live_health_pids: list[int] = []
             health_pid = self._read_supervisor_pid(self.port)
             if health_pid is not None:

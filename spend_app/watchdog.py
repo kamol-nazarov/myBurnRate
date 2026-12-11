@@ -175,16 +175,17 @@ def restart_script() -> Path:
 
 
 def service_is_starting(port: int) -> bool:
-    """True when the dashboard on ``port`` is a BURNRATE service that is still starting.
+    """True when the dashboard on ``port`` is a BURNRATE service that is really starting.
 
-    ``serve()`` writes ``run/burnrate.port`` and ``run/burnrate.pid`` after binding and
-    before uvicorn loads the app, and the first start after an update upgrades the
-    database in that window: health then times out while the process is healthy and
-    working. Restarting it would kill that upgrade, so a freshly started verified
-    service is left alone. An older pid file means a stuck service and today's restart
-    still applies.
+    The service writes ``run/burnrate.port`` and ``run/burnrate.pid`` after binding and
+    before uvicorn loads the app, so those files identify it positively. It is only
+    "starting" while start-up work is really in progress: it holds the database's
+    start-up lock (``initialize`` holds it from the corruption probe to the end of the
+    schema work) or the stored schema is older than this build's. A service that hung
+    for an unrelated reason is neither, so today's restart still applies to it.
     """
-    from spend_app import native_desktop
+    from spend_app import db, db_lock, native_desktop
+    from spend_app.config import default_database_path
 
     if service.read_port() != port:
         return False
@@ -196,10 +197,14 @@ def service_is_starting(port: int) -> bool:
     if native_desktop._windows_pid_listens_on_ipv4_loopback_port(file_pid, port) is False:
         return False
     try:
+        # An old pid file means an old service: whatever it is doing, it is not a start.
         age = time.time() - service.pid_file().stat().st_mtime
     except OSError:
         return False
-    return 0 <= age < SERVICE_START_GRACE_SECONDS
+    if not 0 <= age < SERVICE_START_GRACE_SECONDS:
+        return False
+    database = default_database_path()
+    return db_lock.is_held(database) or db.schema_is_behind(database)
 
 
 def _verified_recorded_port() -> int | None:

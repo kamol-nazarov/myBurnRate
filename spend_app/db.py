@@ -3271,6 +3271,36 @@ def _initialize_base(path: Path) -> None:
         )
 
 
+def schema_is_behind(path: Path) -> bool:
+    """True when this file's stored schema is older than this build's (an upgrade is pending).
+
+    Read-only, like ``_present_init_markers``: used only to tell a caller whether a
+    BURNRATE service that has bound its port but not answered yet really has schema work
+    to do. A file from a newer build is not behind (that is the hand-off case), and an
+    unreadable file says "unknown", which must not extend anybody's wait.
+    """
+    db_path = Path(path)
+    if str(db_path) == ":memory:":
+        return False
+    if not db_path.is_file():
+        return True
+    try:
+        with connect_readonly(db_path, busy_timeout_ms=2000) as connection:
+            row = connection.execute(
+                "SELECT value FROM app_meta WHERE key='schema_version'"
+            ).fetchone()
+    except sqlite3.OperationalError as exc:
+        return "no such table" in str(exc).lower()
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return False
+    if row is None:
+        return True
+    try:
+        return int(row[0]) < SCHEMA_VERSION
+    except (TypeError, ValueError):
+        return False
+
+
 def initialize(path: Path) -> None:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
