@@ -132,6 +132,7 @@ function h11ScanBodyHtml(scan, prefix) {
         ${src.path ? `<div class="h11-health-meta">${esc(src.path)}</div>` : ""}
         ${detectedNote ? `<div class="h11-health-meta">${esc(detectedNote)}</div>` : ""}
         ${src.reason ? `<div class="h11-health-meta">${esc(src.reason)}</div>` : ""}
+        ${(Array.isArray(src.standing) ? src.standing : []).map(item => (item && item.summary ? `<div class="h11-health-meta">${esc(item.summary)}</div>` : "")).join("")}
         ${src.nextAction ? `<div class="h11-health-meta">${esc(src.nextAction)}</div>` : ""}
         <div class="h11-health-meta">${esc(attemptLine)}</div>
       </div>`;

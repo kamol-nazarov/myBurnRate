@@ -50,8 +50,9 @@ _FILE_COUNTS = {}
 _FILE_SIGNATURES: dict[str, tuple[int, int]] = {}
 # Quarantined-record count of a cached file whose content has permanently
 # unusable records (older revisions, conflicting cache durations). Re-reading
-# identical bytes cannot change that, so the file is cached like a clean one
-# and its count is replayed so the pass still reports it as partial.
+# identical bytes cannot change that, so the file is cached like a clean one.
+# The count is replayed for the source's standing tally, never as this pass's
+# issue: only a file that gained unusable records makes a pass partial.
 _FILE_QUARANTINED: dict = {}
 # Bounded in-memory tail state for large active append-only transcripts (>= 256 KiB).
 # Lets a 15-second pass read and reconcile only newly appended turns instead of
@@ -122,6 +123,25 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[Observation], SourceH
 
 
 _DEFAULT_PARSE_FILE_WITH_HEALTH = parse_file_with_health
+
+
+def _note_standing(connection, files: dict) -> None:
+    """Record this source's standing quarantine tally for diagnostics.
+
+    ``files`` holds the files this pass saw whose records it could not read,
+    with their counts, so a transcript that disappears stops being counted and
+    nothing here needs a scan of history. 25 files with 7,110 unreadable lines
+    are one small ``app_meta`` row, not a status.
+    """
+    from spend_app import ingest_standing
+
+    ingest_standing.note(
+        connection,
+        SOURCE,
+        ingest_standing.QUARANTINED_LINES,
+        sum(files.values()),
+        files=len(files),
+    )
 
 
 def _build_tail_state(
@@ -364,6 +384,11 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     duplicates_removed = 0
     skipped_files = 0
     quarantined = 0
+    # Files this pass saw with records it could never read, for the standing
+    # tally in diagnostics. Only the default lane writes it: profile runs read
+    # other accounts' folders and would replace the main store's count.
+    standing: dict = {}
+    write_standing = not TOOL_KEY_OVERRIDES.get()
     batch: dict[str, list] = {"usage_rows": [], "observations": [], "session_rows": [], "pending": [], "tails": []}
     attributed: dict[str, str] = {}
     results: list[dict] = []
@@ -416,6 +441,8 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
                 )
             remember(connection, moved)
             file_cache.save(connection, SOURCE, pending)
+            if write_standing:
+                _note_standing(connection, standing)
 
         results.append(persist_rows(
             database_path=database_path, pricing=pricing, source=SOURCE, usage_rows=usage_rows,
@@ -492,19 +519,25 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
             skipped_files += 1
             confirmed_events += cached_count
             if cached_quarantined:
-                issues.append("claude_partial_source_metadata")
                 quarantined += cached_quarantined
+                standing[cache_key] = cached_quarantined
             continue
         try:
-            session, events, total_events, unusable, is_partial, raw_usage_lines, next_tail = _parse_for_ingest(
+            session, events, total_events, unusable, _partial_history, raw_usage_lines, next_tail = _parse_for_ingest(
                 path, stat, cached_tail
             )
         except OSError:
             issues.append("claude_file_unavailable")
             continue
-        if is_partial:
+        if unusable > cached_quarantined:
+            # Only records this file never had before are this pass's problem.
+            # Records it always had stay in the standing tally (diagnostics).
             issues.append("claude_partial_source_metadata")
         quarantined += unusable
+        if unusable:
+            standing[cache_key] = unusable
+        else:
+            standing.pop(cache_key, None)
         if not session:
             batch["pending"].append((cache_key, signature, 0, unusable))
             batch["tails"].append((cache_key, next_tail))

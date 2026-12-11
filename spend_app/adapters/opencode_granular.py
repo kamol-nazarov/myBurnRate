@@ -14,6 +14,8 @@ from spend_app.opencode_providers import GO_PROVIDER, UNSCOPED_GO_TOOL, tool_key
 
 
 CUMULATIVE_PROVIDER_RETAG = "opencode.providers.retag:v1"
+COARSE_SCOPE_ISSUE = "opencode_coarse_provider_scope_ambiguous"
+START_EVIDENCE_ISSUE = "opencode_start_evidence_missing_overlap_unresolved"
 _CACHE_UPSERT_SQL = (
     "INSERT OR REPLACE INTO ingest_file_cache(source, cache_key, signature, events, quarantined) VALUES(?,?,?,?,0)"
 )
@@ -67,9 +69,22 @@ def read_source(path):
     return chosen, cumulative, issues, sorted(formats)
 
 
-def reconcile_messages(connection, messages, issues):
-    """Executed inside persist_rows' existing transaction."""
+def reconcile_messages(connection, messages, issues, *, new_issues=None, known=()):
+    """Executed inside persist_rows' existing transaction.
+
+    ``issues`` receives every problem this reconciliation can see, which is
+    what the session's saved record keeps. ``new_issues`` (the pass's status)
+    receives only the codes this session had not already raised: a condition a
+    session has carried for weeks is a standing fact, not this pass's finding.
+    """
     from spend_app.adapters.opencode_local import BASELINE_ISSUE, DELTA_ISSUE
+
+    def flag(code):
+        if code not in issues:
+            issues.append(code)
+        if new_issues is not None and code not in known and code not in new_issues:
+            new_issues.append(code)
+
     grouped = {}
     for message in messages:
         grouped.setdefault((message.row.session_id, message.provider), []).append(message)
@@ -88,7 +103,7 @@ def reconcile_messages(connection, messages, issues):
             records.extend(dict(row) for row in connection.execute(f"SELECT e.* FROM {table} e LEFT JOIN coverage_gap_events g ON g.raw_id=e.raw_id WHERE e.source='opencode_local' AND e.session_id=? AND (e.raw_id=? OR g.issue IN (?,?))", (session, legacy_id, BASELINE_ISSUE, DELTA_ISSUE)))
         records = [row for row in records if not row["raw_id"].startswith("opencode-source-") or row["tool_key"] == tool]
         if records and providers != [provider] and any(row["raw_id"] != legacy_id for row in records):
-            issues.append("opencode_coarse_provider_scope_ambiguous")
+            flag(COARSE_SCOPE_ISSUE)
             # Preserve the existing coarse history; only clearly later usage
             # is independent of its historical observation interval.
             cutoff = max(parse_iso_time(row["occurred_at"]) for row in records)
@@ -102,7 +117,7 @@ def reconcile_messages(connection, messages, issues):
                 continue
             started = message.started_at or parse_iso_time(state.get("starts", {}).get(message.row.raw_id))
             if started is None and any(message.row.occurred_at > parse_iso_time(record["occurred_at"]) for record in records):
-                issues.append("opencode_start_evidence_missing_overlap_unresolved")
+                flag(START_EVIDENCE_ISSUE)
                 continue
             message = replace(message, started_at=started)
             accepted.append(message)
@@ -270,6 +285,25 @@ def _scoped_session_key(scope: str, sid: str) -> str:
     return f"{scope}:{sid}" if scope else sid
 
 
+def _ambiguous_session_count(connection) -> int:
+    """Sessions whose saved record names the coarse-provider ambiguity.
+
+    One indexed read of the session records (a few thousand small rows), never
+    a history scan. The same session key is used by both record kinds, so the
+    union counts it once; only rows that already carry the code are returned.
+    """
+    keys = set()
+    for source in (SESSION_RECORD, SESSION_WATERMARK_RECORD):
+        keys.update(
+            str(row[0])
+            for row in connection.execute(
+                "SELECT cache_key FROM ingest_file_cache WHERE source=? AND signature LIKE ?",
+                (source, f"%{COARSE_SCOPE_ISSUE}%"),
+            )
+        )
+    return len(keys)
+
+
 def _watermark_digest(file_identity: str, table_marks: dict, pricing, snapshots_for_session=()) -> str:
     import hashlib
     from spend_app.adapters.opencode_schema import PARSER_VERSION
@@ -321,14 +355,29 @@ def _legacy_wrote(legacy_results: list[dict]) -> bool:
 
 
 def apply_retained_repairs(connection, pricing, issues: list[str], repaired_sessions: set, history: dict) -> None:
+    from spend_app import ingest_standing
     from spend_app.adapters.opencode_cumulative_repair import repair_retained_provider_switches
 
     corrected, repaired, unresolved, pending = repair_retained_provider_switches(connection, pricing)
     repaired_sessions.update(repaired)
     history["historicalCorrections"] = history.get("historicalCorrections", 0) + corrected
     if unresolved:
-        issues.append("opencode_retained_provider_switches_could_not_be_verified")
         history["retainedHistoricalUnresolved"] = unresolved
+        # Unverifiable history is a standing fact: report the pass that finds
+        # more of it, not every later pass that still knows about it.
+        known = next(
+            (
+                int(item.get("count") or 0)
+                for item in ingest_standing.read(connection, "opencode_local")
+                if item["kind"] == ingest_standing.UNVERIFIED_SWITCHES
+            ),
+            0,
+        )
+        if unresolved > known:
+            issues.append("opencode_retained_provider_switches_could_not_be_verified")
+    ingest_standing.note(
+        connection, "opencode_local", ingest_standing.UNVERIFIED_SWITCHES, unresolved
+    )
     if pending:
         history["historicalRepairPending"] = True
 
@@ -394,8 +443,14 @@ def _persist_granular_sessions(
         if records.get(_scoped_session_key(scope, sid), (None,))[0] == fp
     }
     skipped_messages = extra_skipped_messages + sum(fingerprints[sid][1] for sid in unchanged_fp)
-    for sid in unchanged_fp:
-        issues.extend(records[_scoped_session_key(scope, sid)][1])
+    # A session's saved issues are standing facts: they were found when the
+    # session was first read and are re-shown in diagnostics, not re-reported
+    # as this pass's status.
+    known_issues = {}
+    for sid in fingerprints:
+        saved = records.get(_scoped_session_key(scope, sid))
+        if saved:
+            known_issues[sid] = set(saved[1])
     changed = [m for m in messages if m.row.session_id not in unchanged_fp]
     session_issues: dict = {}
     historical: dict = {}
@@ -412,8 +467,15 @@ def _persist_granular_sessions(
             by_session.setdefault(message.row.session_id, []).append(message)
         for session, group in by_session.items():
             found = session_issues.setdefault(session, [])
-            outputs.extend(reconcile_messages(connection, group, found))
-            issues.extend(found)
+            outputs.extend(
+                reconcile_messages(
+                    connection,
+                    group,
+                    found,
+                    new_issues=issues,
+                    known=known_issues.get(session, ()),
+                )
+            )
         return outputs
 
     def finalize(connection):
@@ -439,6 +501,14 @@ def _persist_granular_sessions(
             on_finalize(connection, unchanged_fp, records, session_issues)
         if sessions_written or repaired_sessions:
             reconcile_opencode_mirrors(connection, sessions_written | repaired_sessions)
+        from spend_app import ingest_standing
+
+        ingest_standing.note(
+            connection,
+            "opencode_local",
+            ingest_standing.AMBIGUOUS_SESSIONS,
+            _ambiguous_session_count(connection),
+        )
 
     result = persist_rows(
         database_path=database_path,
@@ -521,8 +591,6 @@ def _try_collect_watermarked(*, database_path, pricing, path, min_rows: int | No
         issues.append("opencode_equal_revision_conflict")
 
     wm_skipped_messages = sum(prior_wms[_scoped_session_key(scope, sid)][2] for sid in unchanged_wm)
-    for sid in unchanged_wm:
-        issues.extend(prior_wms[_scoped_session_key(scope, sid)][1])
 
     def write_watermarks(connection, unchanged_fp, records, session_issues):
         # Only cache watermarks for clean dirty sessions (no malformed/ambiguous issues in batch).

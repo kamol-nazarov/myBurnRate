@@ -720,6 +720,11 @@ def build_setup_scan_data(client, *, demo: bool = False) -> dict:
             "lastSuccess": item.get("lastSuccess"),
             "reason": item.get("reason"),
             "detected_without_history": item.get("state") == "detected_without_history",
+            **(
+                {"standing": item["standing"]}
+                if isinstance(item.get("standing"), list) and item["standing"]
+                else {}
+            ),
         }
         for item in sources
     }

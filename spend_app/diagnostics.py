@@ -128,6 +128,31 @@ def _public_model_name(model):
     return "unidentified model"
 
 
+def _standing_reports(items) -> list[dict]:
+    """Standing facts (what a source could never read) for one source.
+
+    A pass reports ``partial`` only for a problem it met itself, so these are
+    the ones the status no longer carries: shown here with their first-seen
+    time instead, so a permanently unreadable transcript stays visible.
+    """
+    if not items:
+        return []
+    from spend_app.ingest_standing import describe
+
+    reports = []
+    for item in items:
+        report = {
+            "kind": item.get("kind"),
+            "count": int(item.get("count") or 0),
+            "firstSeenAt": item.get("firstSeenAt"),
+            "summary": describe(item),
+        }
+        if isinstance(item.get("files"), int):
+            report["files"] = item["files"]
+        reports.append(report)
+    return reports
+
+
 def source_reports(connection, now, detected=None, settings=None, *, pricing=None):
     detected = detected or {}
     bindings = {}
@@ -144,6 +169,12 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
         from spend_app.pricing_audit import coverage_by_source
 
         coverage = coverage_by_source(connection, pricing, now=now)
+    try:
+        from spend_app.ingest_standing import read_all
+
+        standing = read_all(connection)
+    except Exception:  # noqa: BLE001 -- guidance must survive an unavailable tally
+        standing = {}
     from spend_app.providers import RETIRED_SOURCES
 
     sources = set(LOCAL_PATHS) | set(SETTINGS)
@@ -247,31 +278,33 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
                 ],
             }
         models = [_public_model_name(model) for model in models]
-        reports.append(
-            {
-                "source": source,
-                "path": source_path_hint(source),
-                "state": state,
-                "lastAttempt": (latest["finished_at"] or latest["started_at"])
-                if latest
-                else None,
-                "lastSuccess": success,
-                "freshnessSeconds": age,
-                "measurements": (
-                    ["input/output tokens", "cache components"]
-                    if counts[0]
-                    else ["partial token totals"]
-                    if total
-                    else []
-                ),
-                "reason": reason,
-                "nextAction": action,
-                "pricingMissing": models,
-                **(
-                    {"pricingCoverage": pricing_coverage} if pricing is not None else {}
-                ),
-                "experimental": source in EXPERIMENTAL,
-                "documentation": HELP_URL,
-            }
-        )
+        report = {
+            "source": source,
+            "path": source_path_hint(source),
+            "state": state,
+            "lastAttempt": (latest["finished_at"] or latest["started_at"])
+            if latest
+            else None,
+            "lastSuccess": success,
+            "freshnessSeconds": age,
+            "measurements": (
+                ["input/output tokens", "cache components"]
+                if counts[0]
+                else ["partial token totals"]
+                if total
+                else []
+            ),
+            "reason": reason,
+            "nextAction": action,
+            "pricingMissing": models,
+            **({"pricingCoverage": pricing_coverage} if pricing is not None else {}),
+            "experimental": source in EXPERIMENTAL,
+            "documentation": HELP_URL,
+        }
+        standing_reports = _standing_reports(standing.get(source))
+        if standing_reports:
+            # Present only when there is something standing, so the usual
+            # report is byte-identical to earlier releases.
+            report["standing"] = standing_reports
+        reports.append(report)
     return reports
