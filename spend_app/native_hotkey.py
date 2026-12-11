@@ -109,7 +109,29 @@ class _Win32:
         return int(self.ctypes.get_last_error() or 0)
 
 
-_ACTIVE_THUNKS: set = set()
+class _ThunkRegistry(dict):
+    """Strong references to installed subclass thunks, keyed by ``id(thunk)``.
+
+    A ``ctypes`` function pointer cannot be hashed, so a ``set`` cannot hold the
+    ``SubclassProc`` thunk: both ``add`` and ``discard`` raise ``TypeError``.
+    Windows may call a thunk at any moment while it is installed, so it must stay
+    referenced from just before ``SetWindowSubclass`` until
+    ``RemoveWindowSubclass`` has succeeded or the window is gone. Keying by
+    ``id()`` keeps that strong reference without ever hashing the callback;
+    membership is asked with the thunk itself (``thunk in _ACTIVE_THUNKS``).
+    """
+
+    def add(self, thunk: object) -> None:
+        self[id(thunk)] = thunk
+
+    def discard(self, thunk: object) -> None:
+        self.pop(id(thunk), None)
+
+    def __contains__(self, thunk: object) -> bool:
+        return dict.__contains__(self, id(thunk))
+
+
+_ACTIVE_THUNKS: dict[int, object] = _ThunkRegistry()
 _ACTIVE_THUNKS_LOCK = threading.Lock()
 
 
