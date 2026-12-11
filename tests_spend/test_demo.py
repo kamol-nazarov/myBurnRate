@@ -84,7 +84,8 @@ def test_seed_shows_not_used_today_antigravity_qoder_credits_and_quota_note(seed
     assert qoder[0] == 48 and qoder[1] == 0 and qoder[2] > 0
     assert antigravity_week == 36 and antigravity_today == 0
     assert len(quota) == 4 and all(unit == "unavailable" for unit, _label in quota)
-    assert all("doesn't share its quota" in label for _unit, label in quota)
+    assert all("Update the Antigravity CLI (agy) to see quota here." in label
+               for _unit, label in quota)
 
 
 def test_desktop_demo_fixtures_carry_the_same_states() -> None:
@@ -98,7 +99,9 @@ def test_desktop_demo_fixtures_carry_the_same_states() -> None:
         card for card in demo_hud()["capacity"] if card["providerKey"] == "antigravity"
     )
     assert len(antigravity["rows"]) == 4
-    assert all("doesn't share its quota" in row["label"] for row in antigravity["rows"])
+    assert {row["limitKey"]: row["pct"] for row in antigravity["rows"]} == {
+        "gemini-weekly": 23.0, "gemini-5h": 1.0, "3p-weekly": 0.0, "3p-5h": 0.0,
+    }
     assert all("RuntimeError" not in row["label"] for row in antigravity["rows"])
 
 

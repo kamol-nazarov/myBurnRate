@@ -388,10 +388,9 @@ def _default_provider_rank(key: str) -> tuple[int, str]:
 # this path, and no other tool does either: a real zero-token day on a
 # token-metered tool must not turn into "credits".
 QODER_USD_PER_CREDIT = 20.0 / 1500.0
-ANTIGRAVITY_NOT_SHARED_DETAIL = (
-    "Antigravity doesn't share its quota with other apps right now. "
-    "Usage is still recorded."
-)
+# Mirrors limits.ANTIGRAVITY_TRANSIENT_DETAIL; legacy stored failure labels
+# collapse to this one note until the next CLI poll overwrites them.
+ANTIGRAVITY_TRANSIENT_DETAIL = "Antigravity quota is temporarily unavailable."
 
 
 def _is_qoder_key(key: str) -> bool:
@@ -471,9 +470,10 @@ def _fallback_models(
 def _antigravity_quota_note(key: str, windows: list[dict]) -> str | None:
     """The plain quota-unavailable note for Antigravity, when no window reads.
 
-    Recognises the current not-shared detail and the legacy stored label
-    that named the exception class, so a card stops showing either as
-    soon as the merged providers are built.
+    The note is the stored reason itself (update-the-CLI / sign-in /
+    temporarily-unavailable, as limits.py wrote it), with the exception
+    class name stripped from legacy labels and legacy failure wording
+    collapsed to the transient note.
     """
     text = str(key or "").lower()
     if not (text == "antigravity" or text.startswith("antigravity-")):
@@ -488,10 +488,11 @@ def _antigravity_quota_note(key: str, windows: list[dict]) -> str | None:
             return None
     for window in windows:
         reason = str(window.get("reason") or "")
-        if "doesn't share its quota" in reason:
-            return ANTIGRAVITY_NOT_SHARED_DETAIL
-        if "quota lookup failed (RuntimeError)" in reason:
-            return ANTIGRAVITY_NOT_SHARED_DETAIL
+        if not reason:
+            continue
+        if "quota lookup failed" in reason:
+            return ANTIGRAVITY_TRANSIENT_DETAIL
+        return _clean_antigravity_reason(reason)
     return None
 
 
