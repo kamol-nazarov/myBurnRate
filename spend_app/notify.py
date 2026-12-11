@@ -240,8 +240,8 @@ def source_conditions(evaluations: list[dict], now: datetime, timezone_name: str
             conditions.append({
                 "kinds": ["source"], "keys": [f"source|{evaluation.get('source')}|{_iso(last)}"],
                 "titles": {"source": f"{label} isn't being recorded"},
-                "body": (f"It was used at {_clock(newest.astimezone(zone))}, but BURNRATE has recorded "
-                         f"nothing from it since {_clock(last.astimezone(zone))}."),
+                "body": (f"It was used at {_when(newest.astimezone(zone), local_now)}, but BURNRATE has recorded "
+                         f"nothing from it since {_when(last.astimezone(zone), local_now)}."),
                 "urgent": False})
         elif evaluation.get("state") == "store_gone":
             gone = evaluation.get("gone_since") or evaluation.get("last_attempt_at")
