@@ -666,6 +666,13 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
                 compact_usage_keys_steps(settings.database_path)
             except Exception as exc:
                 errors.append(exc)
+            try:
+                from spend_app.session_state import migrate_step
+
+                # Compresses the per-session dedup state that is still stored as text.
+                migrate_step(settings.database_path)
+            except Exception as exc:
+                errors.append(exc)
             from spend_app.collector import run_profile_pass
             profile_errors: list[str] = []
             run_profile_pass(settings, pricing, timings, {}, profile_errors)
