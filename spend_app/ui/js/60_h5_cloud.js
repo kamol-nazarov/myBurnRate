@@ -58,7 +58,7 @@ function h5RenderErrBanner(errObj, opts = {}) {
   const allowSyncActions = !!(opts && opts.allowSyncActions);
   const allowRestart = !(opts && opts.allowRestart === false);
   const code = String(errObj.code || "").trim();
-  const msg = String(errObj.message || "").trim();
+  const msg = h5NormalizeErr(errObj).message;
   const rawError = String(errObj.rawError || "").trim();
   const guide = typeof errObj.guidance === "string" ? errObj.guidance : h5ErrorGuidance(code);
   const tail = code ? `${guide ? guide + " " : ""}Error ${code}` : guide;
@@ -74,10 +74,44 @@ function h5RenderErrBanner(errObj, opts = {}) {
   }
   return `
     <div class="h5-err" role="alert">
-      <b>${esc(errObj.message || "Something went wrong.")}</b>
+      <b>${esc(msg)}</b>
       ${tail ? `<span>${esc(tail)}</span>` : ""}
       ${actionHtml ? `<div class="h5-err-actions">${actionHtml}</div>` : ""}
     </div>`;
+}
+
+// Only a fresh collector response may supersede a transport error. Keep
+// rejected credentials, in-flight requests and newer failures visible.
+function reconcileCloudSync(sync) {
+  if (!sync || sync.role !== "spoke" || sync.failing || sync.circuitOpen ||
+      sync.lastError || sync.lastSyncError || sync.usageRefused) return;
+  const success = Date.parse(sync.lastSyncAt || sync.lastSuccessAt || "");
+  if (!Number.isFinite(success)) return;
+  const data = state.settingsData;
+  const spoke = data?.setup?.spokeConfig;
+  const previous = data?.syncState;
+  if (!spoke?.enabled || spoke.requiresHubSignIn || previous?.status === "syncing") return;
+  if (spoke.lastSyncError && !["hub_unreachable", "sync_failed"].includes(spoke.lastSyncError)) return;
+  if (previous?.code && !["NET-001", "NET-002", "SYNC-201"].includes(previous.code)) return;
+  if (!spoke.lastSyncError && previous?.status !== "error" && !spoke.circuitOpen) return;
+  const last = Date.parse(spoke.lastSyncAt || "");
+  const failed = Date.parse(previous?.failedAt || "");
+  if (previous?.status === "error" && !Number.isFinite(failed)) return;
+  if (success <= Math.max(last || 0, failed || 0)) return;
+  Object.assign(spoke, {
+    lastSyncAt: sync.lastSyncAt || sync.lastSuccessAt, lastSyncError: null,
+    circuitOpen: false, nextRetrySeconds: null, pendingEvents: sync.pendingEvents ?? spoke.pendingEvents,
+  });
+  data.syncState = { status: "ok", code: null, message: null };
+  // Never re-create a password, pairing or account form while it is open.
+  const card = document.getElementById("h5AccountCard");
+  const badge = card?.querySelector('[data-cloud-signed-in="1"] .state-badge');
+  const detail = card?.querySelector('[data-cloud-slot="sync"]');
+  if (badge && detail) {
+    badge.classList.replace("warn", "ok");
+    badge.textContent = "Syncing";
+    detail.innerHTML = spoke.pendingEvents > 0 ? syncBackoffBadgeHtml(h5AccountContextData()) : "";
+  }
 }
 
 function h5AccountContextData() {
@@ -505,8 +539,7 @@ function h5HubAccountHtml(context = "settings") {
       </div>
       <div class="h5-hint" data-cloud-slot="email">Signed in as ${esc(info.email || "account owner")}</div>
       ${isCloud && !pwAuthed ? '<div class="h5-hint">Paired device — sign in with your password to change email, password, or delete account.</div>' : ""}
-      ${syncBanner}
-      ${backoffBadges}
+      <div data-cloud-slot="sync">${syncBanner}${backoffBadges}</div>
       <div data-cloud-slot="err">${errBanner}</div>
       ${showEmailMigrate ? `
         <form autocomplete="off" novalidate onsubmit="event.preventDefault();submitAccountEmail()" class="h5-pw-form">

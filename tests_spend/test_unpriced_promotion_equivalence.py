@@ -852,3 +852,30 @@ def test_no_index_else_branch_equivalence(tmp_path: Path) -> None:
     assert [r["raw_id"] for r in snap_fake["usage_events"]] == ["else-valid"]
     assert snap_fake["coverage_gap_events"] == []
     assert snap_fake["pricing_gap_events"] == []
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_paged_promotion_preserves_order_across_deletes(tmp_path, monkeypatch, tracked):
+    from spend_app.adapters import common
+
+    monkeypatch.setattr(common, "_PROMOTION_PAGE_SIZE", 3)
+    path = tmp_path / "promotions.db"
+    initialize(path)
+    pricing = _build_pricing()
+    with connect(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if tracked:
+            promote_priced_unpriced_events(conn, pricing, only_pending=True)
+        expected, retained = [], []
+        for i in range(23):
+            raw = f"row-{22-i}"
+            eligible = i % 4 != 2
+            _insert_unpriced_row(
+                conn, raw_id=raw, model_key="model-open",
+                occurred_at="2026-07-01T00:00:00Z" if eligible else "2025-01-01T00:00:00Z",
+            )
+            (expected if eligible else retained).append(raw)
+        assert promote_priced_unpriced_events(conn, pricing, only_pending=tracked) == len(expected)
+        assert [r[0] for r in conn.execute("SELECT raw_id FROM usage_events ORDER BY id")] == expected
+        assert [r[0] for r in conn.execute("SELECT raw_id FROM unpriced_usage_events ORDER BY id")] == retained
+        assert promote_priced_unpriced_events(conn, pricing, only_pending=tracked) == 0

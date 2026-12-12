@@ -106,6 +106,9 @@ def run_profile_pass(settings, pricing, timings: dict, results: dict, errors: li
     from spend_app.ingest_runner import usage_writes
 
     if only is not None:
+        # Registry keys never contain the provider/profile separator.
+        if not any(":" in key for key in only):
+            return
         try:
             due_lanes = [
                 profile for profile in profiles_local.lanes(settings.database_path)

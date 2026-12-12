@@ -654,7 +654,8 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         except Exception:
             profiles = []  # unreadable settings: no lane can be matched this pass
         lanes = [profiles_local.lane_key(profile) for profile in profiles]
-        return cadence.plan(sources, lanes, changed=signals.take_changes(settings, profiles))
+        changed = signals.take_changes(settings, profiles)
+        return cadence.plan(sources, lanes, changed=changed, quiet=signals.quiet)
 
     def local_ingest_jobs() -> None:
         nonlocal last_maintenance_mono, in_process_passes, prune_clock
@@ -679,7 +680,11 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         # Every source runs on the first pass and after a refresh. Afterwards each one runs at
         # the cadence its own writes justify, so a quiet store is read every five minutes.
         planned = cadence.plan((), ()) if is_central else local_plan()
-        if not is_central and worker is not None:
+        if not is_central and not planned.due and worker is not None:
+            # No IPC or worker wake-up for a heartbeat-only pass. The parent
+            # still records freshness, syncs, runs maintenance and publishes.
+            observed = {}
+        elif not is_central and worker is not None:
             try:
                 reply = worker.run_pass(only=planned.due)
                 timings.update(reply.get("timings") or {})

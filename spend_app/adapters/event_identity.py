@@ -254,8 +254,12 @@ def guard_counter_fragments(connection, observations, issues):
     replacements, ignored = {}, set()
     for key, group in grouped.items():
         ranges = states.setdefault(key, read_meta(connection, key, {}))
+        # A chain may only continue at its exact previous endpoint. Avoid
+        # scanning every incoming record for each interval already on disk.
+        by_start = defaultdict(list)
         for item in group:
             details = dict(item.components)
+            by_start[details["counter_start"]].append((details["counter_end"], item))
             alias = details.get("request_equivalent_counter")
             if alias in ranges and ranges[alias] == [details["counter_start"], details["counter_end"]]:
                 ranges[item.row.raw_id] = ranges.pop(alias)
@@ -263,14 +267,12 @@ def guard_counter_fragments(connection, observations, issues):
             cursor, chain = span[0], []
             while cursor < span[1]:
                 choices = {}
-                for observation in group:
-                    details = dict(observation.components)
-                    interval = [details["counter_start"], details["counter_end"]]
-                    if interval == span or interval[0] != cursor or interval[1] > span[1]:
+                for end, observation in by_start.get(cursor, ()):
+                    if end <= cursor or end > span[1] or [cursor, end] == span:
                         continue
-                    previous = choices.get(interval[1])
+                    previous = choices.get(end)
                     if previous is None or observation.revision > previous.revision:
-                        choices[interval[1]] = observation
+                        choices[end] = observation
                 if len(choices) != 1:
                     break
                 cursor, observation = next(iter(choices.items()))
@@ -301,6 +303,10 @@ def guard_counter_fragments(connection, observations, issues):
                 details = dict(item.components)
                 if [details["counter_start"], details["counter_end"]] == span:
                     ignored.add(id(item))
+    # A high-water bound can only prove absence of overlap. Replayed,
+    # corrected or interleaved intervals still get the full evidence check.
+    bounds = {key: max((span[1] for span in ranges.values()), default=0)
+              for key, ranges in states.items()}
     observations = [replacements.get(id(item), item) for item in observations if id(item) not in ignored]
     observations.sort(key=lambda item: (dict(item.components).get("counter_scope", ""), dict(item.components).get("counter_end", 0), -dict(item.components).get("counter_start", 0)))
     for observation in observations:
@@ -324,11 +330,12 @@ def guard_counter_fragments(connection, observations, issues):
                 issues.append("codex_legacy_fragment_requires_full_replay")
                 continue
         interval = [start, end]
-        overlap = any(max(start, known[0]) < min(end, known[1]) and interval != known for known in ranges.values())
+        overlap = start < bounds[key] and any(max(start, known[0]) < min(end, known[1]) and interval != known for known in ranges.values())
         if overlap:
             issues.append("codex_overlapping_counter_fragment_requires_complete_history")
             continue
         ranges[observation.row.raw_id] = interval
+        bounds[key] = max(bounds[key], end)
         accepted.append(observation)
     for key, ranges in states.items():
         write_meta(connection, key, ranges)

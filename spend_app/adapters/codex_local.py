@@ -42,8 +42,9 @@ _FILE_SIGNATURES: dict[str, tuple[int, int]] = {}
 
 def clear_cache(db_path: Path | str | None = None) -> None:
     """Clear in-memory file signature/count caches without opening SQLite."""
-    from spend_app.adapters import file_cache
+    from spend_app.adapters import codex_append, file_cache
 
+    codex_append.clear(db_path)
     file_cache.evict_memory_caches(db_path, (_FILE_SIGNATURES, _FILE_COUNTS))
 
 
@@ -72,6 +73,9 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[Observation], SourceH
         fallback = path.stem
     session, observations = reduce_records(records, health, fallback)
     return session, observations, health
+
+
+_DEFAULT_PARSE = parse_file_with_health
 
 
 def ingest(
@@ -117,6 +121,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         counts=_FILE_COUNTS,
         parse_file=parse_file_with_health,
         codex_archives=True,
+        codex_append=parse_file_with_health is _DEFAULT_PARSE,
         batched=True,
         resolve_parents=True,
         use_reconcile=True,

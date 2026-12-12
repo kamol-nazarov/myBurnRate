@@ -751,6 +751,7 @@ function applySyncResultToCachedState(res) {
       state.settingsData.syncState = {
         status: "error",
         code: res.code || "SYNC-201",
+        failedAt: new Date().toISOString(),
         message: res.error || "Sync failed.",
       };
       if (!hasNonEmptySetup && res.rawError && state.settingsData.setup && state.settingsData.setup.spokeConfig && typeof state.settingsData.setup.spokeConfig === "object") {
