@@ -133,6 +133,8 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     and "end_date" in plan_columns
                     and "request_id" in mutation_columns
                     and "cost_decimal" in daily_columns
+                    and "usage_rows_changed"
+                    in {c[1] for c in source.execute("PRAGMA table_info(ingest_runs)")}
                     and all(
                         "credit_usage"
                         in {c[1] for c in source.execute(f"PRAGMA table_info({table})")}

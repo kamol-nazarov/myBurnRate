@@ -4,7 +4,7 @@ Overview waits to load detailed Spend charts until you need them. Spend keeps yo
 
 The tracker can pick up changes from a quiet source on the next scheduled pass. Automatic checks still run when file notifications are unavailable. Sync runs before optional dashboard preparation.
 
-Open **Diagnostics → What was counted?** to check this computer's recorded usage over the last week. The optional `burnrate coverage` command previews pricing and can compare a selected local source against recorded calls without modifying history.
+Open **Diagnostics → What was counted?** to check this computer's recorded usage over the last week. The most recent Copilot and Qoder reads show corrected calls and removed duplicates. The optional `burnrate coverage` command previews pricing and can compare a selected local source against recorded calls without modifying history.
 
 The tracker reads compressed Codex rollouts, prices GPT-6.3 Astra from December 11, and reconciles partial Copilot and Qoder records. Qoder credit readings now distinguish list value from billed credits when the source provides both.
 

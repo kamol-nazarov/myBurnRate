@@ -20,6 +20,7 @@ import threading
 from pathlib import Path
 
 from spend_app.db import connect
+from spend_app.ingest_runner import usage_writes
 
 TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS ingest_file_cache (
@@ -344,4 +345,6 @@ def merge_results(results: list[dict]) -> dict:
                 merged[key] = sorted(set(merged.get(key, [])) | set(value))
             else:
                 merged[key] = merged.get(key, 0) + value
+    if "usageRowsChanged" in merged:
+        merged["usageRowsChanged"] = sum(map(usage_writes, results))
     return merged

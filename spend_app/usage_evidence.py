@@ -417,7 +417,7 @@ def evaluate_source(
         error = None
         if latest is None:
             row = connection.execute(
-                "SELECT status, finished_at, started_at, events_written, error FROM ingest_runs "
+                "SELECT status, finished_at, started_at, COALESCE(usage_rows_changed,events_written), error FROM ingest_runs "
                 "WHERE source=? ORDER BY id DESC LIMIT 1",
                 (source,),
             ).fetchone()
@@ -432,7 +432,7 @@ def evaluate_source(
             status = latest.get("status")
             attempt = _stamp(latest.get("lastAttemptAt") or latest.get("finished_at"))
             events_written = (
-                latest.get("eventsWritten", latest.get("events_written", 0)) or 0
+                latest.get("usageRowsChanged", latest.get("eventsWritten", latest.get("events_written", 0))) or 0
             )
             error = latest.get("reason") or latest.get("error")
         result.update(

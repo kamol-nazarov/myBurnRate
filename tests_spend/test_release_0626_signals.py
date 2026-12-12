@@ -154,3 +154,174 @@ def test_target_limit_and_close(tmp_path):
     signals.close()
     signals.poll([_target("source", paths[0])])
     assert not signals._signals and not signals._targets
+
+
+def test_only_observed_usage_wakes_a_source(tmp_path, pricing_engine, monkeypatch):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from spend_app import db, ingest, ingest_runner
+    from spend_app.adapters.common import UsageRow, persist_rows
+    from spend_app.pricing import PricingEngine
+
+    path = tmp_path / "activity.db"
+    event = UsageRow(
+        "codex_local",
+        "codex",
+        "gpt-6.3-astra",
+        datetime(2026, 12, 11, 14, tzinfo=UTC),
+        "s",
+        None,
+        1000,
+        100,
+        0,
+        0,
+        12,
+        None,
+        None,
+        "codex:a",
+    )
+    older = PricingEngine(
+        [p for p in pricing_engine.prices if p.model_key != event.model_key]
+    )
+
+    def run(rows=(), *, source=event.source, pricing=pricing_engine, **kwargs):
+        with ingest.scheduled_pass():
+            return persist_rows(
+                database_path=path,
+                pricing=pricing,
+                source=source,
+                usage_rows=rows,
+                **kwargs,
+            )
+
+    unpriced = run([event], pricing=older)
+    assert unpriced["usageRowsChanged"] == unpriced["unpricedEventsWritten"] == 1
+    quiet = run(source="claude_local")
+    assert quiet["usageRowsChanged"] == 0
+    assert quiet["eventsWritten"] == quiet["repricedEvents"] == 1
+    assert run([event])["usageRowsChanged"] == 0
+    correction = replace(event, output_tokens=23)
+    changed = run([correction, correction])
+    assert changed["usageRowsChanged"] == 1 and changed["eventsWritten"] == 0
+    assert run([correction])["usageRowsChanged"] == 0
+    assert run([correction])["usageRowsChanged"] == 0
+    with db.connect_readonly(path) as conn:
+        records = conn.execute(
+            "SELECT source,events_written,usage_rows_changed FROM ingest_runs ORDER BY id"
+        )
+        assert [tuple(r) for r in records] == [
+            ("codex_local", 0, 1),
+            ("claude_local", 1, 0),
+            ("codex_local", 0, 0),
+            ("codex_local", 0, 1),
+            ("codex_local", 0, 0),
+        ]
+    assert set(cadence.last_writes(path)) == {"codex_local"}
+    observed = {}
+    wakeups = []
+    results = {"codex_local": changed, "claude_local": quiet}
+    monkeypatch.setattr(
+        connections, "execute", lambda _s, _p, spec, *_: results[spec.key]
+    )
+    ingest_runner.run_ingest_specs(
+        [(SimpleNamespace(key=k, ingest=object()), {}) for k in results],
+        settings=SimpleNamespace(database_path=path),
+        results=observed,
+        on_source_written=lambda key, *_: wakeups.append(key),
+    )
+    assert wakeups == ["codex_local"]
+    assert [r["written"] for r in observed.values()] == [1, 0]
+
+
+def test_journal_includes_table_moves_and_final_repairs_once(tmp_path, pricing_engine):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from spend_app import db
+    from spend_app.adapters.common import UsageRow, persist_rows
+    from spend_app.pricing import PricingEngine
+
+    path = tmp_path / "edits.db"
+    row = UsageRow(
+        "codex_local",
+        "codex",
+        "gpt-6.3-astra",
+        datetime(2026, 12, 11, 14, tzinfo=UTC),
+        "s",
+        None,
+        1000,
+        100,
+        0,
+        0,
+        12,
+        None,
+        None,
+        "keep",
+    )
+    old = PricingEngine(
+        [p for p in pricing_engine.prices if p.model_key != row.model_key]
+    )
+    shared = {"source": row.source, "database_path": path}
+    incomplete = persist_rows(
+        **shared,
+        pricing=pricing_engine,
+        usage_rows=[replace(row, telemetry_complete=False)],
+    )
+    assert incomplete["usageRowsChanged"] == incomplete["coverageGapsWritten"] == 1
+    persist_rows(**shared, pricing=old, usage_rows=[replace(row, raw_id="price")])
+    persist_rows(**shared, pricing=old, usage_rows=[replace(row, raw_id="stale")])
+
+    def prepare(c, rows):
+        c.execute("DELETE FROM unpriced_usage_events WHERE raw_id='stale'")
+        return rows
+
+    def finalize(c):
+        c.execute("UPDATE usage_events SET output_tokens=88 WHERE raw_id='keep'")
+        c.execute("DELETE FROM usage_events WHERE raw_id='other'")
+
+    result = persist_rows(
+        **shared,
+        pricing=pricing_engine,
+        usage_rows=[row, replace(row, raw_id="other")],
+        prepare=prepare,
+        finalize=finalize,
+    )
+    assert result["repricedEvents"] == 1
+    assert result["usageRowsChanged"] == 3
+    with db.connect_readonly(path) as c:
+        assert [
+            r[0] for r in c.execute("SELECT raw_id FROM usage_events ORDER BY raw_id")
+        ] == ["keep", "price"]
+
+
+def test_mixed_batch_results_and_replayed_counters(tmp_path):
+    from spend_app import db, ingest_runner
+    from spend_app.adapters import file_cache, opencode_granular, unchanged
+
+    path = tmp_path / "replay.db"
+    db.initialize(path)
+    merged = [
+        {
+            "status": "success",
+            "eventsWritten": 9,
+            "usageRowsChanged": 0,
+            "repricedEvents": 9,
+        },
+        {
+            "status": "success",
+            "eventsWritten": 1,
+            "unpricedEventsWritten": 2,
+            "coverageGapsWritten": 1,
+        },
+        {"status": "success", "eventsWritten": 0, "usageRowsChanged": 2},
+    ]
+    for merge in (file_cache.merge_results, opencode_granular.combine_results):
+        record = merge(merged)
+        assert record["eventsWritten"] == 10 and record["repricedEvents"] == 9
+        assert ingest_runner.usage_writes(record) == 6
+    key = (str(path), "sample")
+    unchanged.remember(path, "grok_local", key, (), record)
+    replay = unchanged.replay(path, "grok_local", key, ())
+    assert replay["unchanged"] and replay["repricedEvents"] == 0
+    assert ingest_runner.usage_writes(replay) == 0

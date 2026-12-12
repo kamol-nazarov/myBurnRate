@@ -47,7 +47,7 @@ A **custom** or disabled binding suppresses the default-profile quota and activi
 
 ## Check what was counted
 
-Open **Diagnostics → What was counted?** for seven days of usage on this computer. Each source shows its latest read and recorded event, incomplete readings and any models awaiting a rate. The most recent changed-file read for Copilot or Qoder also shows how many observations described the same call. These read counts cover the files parsed in that pass. They are separate from the seven-day event totals. Claude shows a breakdown of historical read issues as files are parsed. Older counts may be unclassified until the next read.
+Open **Diagnostics → What was counted?** for seven days of usage on this computer. Each source shows its latest read and recorded event, incomplete readings and any models awaiting a rate. For Copilot and Qoder, the last changed-file read also separates new and corrected calls, repeated observations, and previously stored duplicates removed. These read counts cover the files parsed in that pass. They are separate from the seven-day event totals. Claude shows a breakdown of historical read issues as files are parsed. Older counts may be unclassified until the next read.
 
 For a read-only preview, use the following commands. They never start collection, reprice history or push data. Use `--database` to specify a different existing tracker database.
 

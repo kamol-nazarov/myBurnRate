@@ -71,6 +71,7 @@ def test_price_upgrade_promotes_captured_events_once_without_reparsing(
     assert collect(db, old, tmp_path)["unpricedEventsWritten"] == 2
     promoted = collect(db, pricing_engine, tmp_path)
     assert promoted["filesSkippedUnchanged"] == 1 and promoted["eventsWritten"] == 2
+    assert promoted["usageRowsChanged"] == 0 and promoted["repricedEvents"] == 2
     assert collect(db, pricing_engine, tmp_path)["eventsWritten"] == 0
     with connect(db) as c:
         assert not c.execute("SELECT 1 FROM pricing_gaps").fetchone()

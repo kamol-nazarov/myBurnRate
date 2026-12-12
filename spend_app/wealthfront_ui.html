@@ -15922,6 +15922,8 @@ async function loadLocalCoverage() {
       const read = row.lastChangedRead;
       const activity = read ? ["Read " + fmtDiagTimestamp(read.at), read.observations ? fmt(read.observations) + " records" : "",
         read.calls ? fmt(read.calls) + " calls" : "", read.merged ? fmt(read.merged) + " repeats merged" : "",
+        read.newCalls ? fmt(read.newCalls) + " new" : "", read.correctedCalls ? fmt(read.correctedCalls) + " corrected" : "",
+        read.duplicateRows ? fmt(read.duplicateRows) + (read.duplicateRows === 1 ? " stored duplicate removed" : " stored duplicates removed") : "",
         read.unresolved ? fmt(read.unresolved) + " unresolved" : "", read.readIssues ? fmt(read.readIssues) + " read issues" : ""
       ].filter(Boolean).join(" · ") : "";
       const lines = [row.events ? counts(row) : "No recorded usage in this window", last, success, newest, activity, ...rates,

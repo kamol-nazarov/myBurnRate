@@ -22,6 +22,9 @@ READ_FIELDS = (
     "calls",
     "merged",
     "unresolved",
+    "newCalls",
+    "correctedCalls",
+    "duplicateRows",
     "ignoredFiles",
     "readIssues",
 )

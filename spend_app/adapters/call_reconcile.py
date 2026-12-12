@@ -310,7 +310,11 @@ def reconcile_calls(
             calls=len(groups),
             merged=accepted - len(groups),
             unresolved=len(calls) - accepted,
+            newCalls=0,
+            correctedCalls=0,
+            duplicateRows=0,
         )
+    changes = preview if preview is not None else counts
     rows = []
     for owner, incoming in groups.items():
         combined = list(incoming)
@@ -344,15 +348,15 @@ def reconcile_calls(
         result = replace(best.row, raw_id=primary)
         if not result.telemetry_complete:
             issues.append(f"{source.removesuffix('_local')}_incomplete_usage")
-        if preview is not None:
-            saved = combined[len(incoming) :]
+        saved = combined[len(incoming) :]
+        if changes is not None:
             if not saved:
-                preview["newCalls"] += 1
+                changes["newCalls"] += 1
             elif saved[0].row != result:
-                preview["correctedCalls"] += 1
-            preview["duplicateRows"] += max(0, len(saved) - 1)
-        elif connection is not None:
-            for old in combined[len(incoming) :]:
+                changes["correctedCalls"] += 1
+            changes["duplicateRows"] += max(0, len(saved) - 1)
+        if preview is None and connection is not None:
+            for old in saved:
                 if old.row.raw_id != primary:
                     delete_event(connection, old.row.raw_id)
                 elif not old.row.telemetry_complete and result.telemetry_complete:

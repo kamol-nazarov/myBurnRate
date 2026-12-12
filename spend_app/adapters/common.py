@@ -502,6 +502,31 @@ def _preserve_existing_tool_keys(
         for row in usage_rows
     )
 
+def _usage_mark(connection: sqlite3.Connection) -> int:
+    return connection.execute("SELECT COALESCE(MAX(seq),0) FROM usage_changes").fetchone()[0]
+
+
+def _usage_delta(connection: sqlite3.Connection, start: int, end: int, *, resumed: int | None) -> int:
+    """Count local identities changed in this batch, including corrections and deletions.
+
+    The run insert holds the SQLite writer lock, so both journal ranges belong to
+    this transaction. A move between tables is one identity. Exclude the global
+    price sweep, then include any adapter-specific repairs made by finalize.
+    """
+    if resumed is None:
+        if start == end:
+            return 0
+        return connection.execute(
+            "SELECT COUNT(DISTINCT raw_id) FROM usage_changes WHERE seq>? AND seq<=?",
+            (start, end),
+        ).fetchone()[0]
+    return connection.execute(
+        "SELECT COUNT(*) FROM (SELECT raw_id FROM usage_changes WHERE seq>? AND seq<=? "
+        "UNION SELECT raw_id FROM usage_changes WHERE seq>?)",
+        (start, end, resumed),
+    ).fetchone()[0]
+
+
 def persist_rows(
     *,
     database_path: Path,
@@ -527,6 +552,7 @@ def persist_rows(
     observed_rows = len(usage_rows)
     cost_rows = tuple(cost_rows)
     unpriced: set[str] = set()
+    priced_written = 0
     unpriced_written = 0
     coverage_written = 0
     cost_buckets_written = 0
@@ -539,6 +565,7 @@ def persist_rows(
         sync_model_prices(connection, pricing)
         run = IngestRun.start(connection, source)
         try:
+            start = _usage_mark(connection)
             if prepare is not None:
                 usage_rows = tuple(prepare(connection, usage_rows))
             from spend_app.db import PRESERVE_EXISTING_TOOL_KEYS, TOOL_KEY_OVERRIDES
@@ -663,7 +690,7 @@ def persist_rows(
                         credit_usage=row.credit_usage,
                     ),
                 ):
-                    run.events_written += 1
+                    priced_written += 1
                 if row.source in ORGANIZATION_SOURCES:
                     connection.execute(
                         "DELETE FROM coverage_gap_events WHERE raw_id=? AND issue=?",
@@ -686,11 +713,17 @@ def persist_rows(
                     ),
                 ):
                     cost_buckets_written += 1
+            end = _usage_mark(connection)
             promoted = promote_priced_unpriced_events(connection, pricing, only_pending=True)
-            run.events_written += promoted
             resolve_pricing_gaps(connection, pricing, tracked=True)
+            resumed = None
             if finalize is not None:
+                resumed = _usage_mark(connection)
                 finalize(connection)
+                if resumed == _usage_mark(connection):
+                    resumed = None
+            run.events_written = priced_written + promoted
+            run.usage_rows_changed = _usage_delta(connection, start, end, resumed=resumed)
             error = f"Unpriced models: {', '.join(sorted(unpriced))}" if unpriced else None
             if quarantined and error is None:
                 error = f"Quarantined malformed rows: {quarantined}"
@@ -709,7 +742,11 @@ def persist_rows(
         "source": source,
         "eventsSeen": observed_rows,
         "eventsAccepted": max(0, len(usage_rows) - quarantined),
+        # Preserve the original insertion counter and separate the work
+        # performed by this adapter from the database-wide price sweep.
         "eventsWritten": run.events_written,
+        "usageRowsChanged": run.usage_rows_changed,
+        "repricedEvents": promoted,
         "unpricedEventsWritten": unpriced_written,
         "coverageGapsWritten": coverage_written,
         "costBucketsSeen": len(cost_rows),

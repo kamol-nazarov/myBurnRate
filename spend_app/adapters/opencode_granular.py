@@ -10,6 +10,7 @@ from spend_app.adapters.opencode_schema import merge_messages, parse_message, re
 from spend_app.adapters.usage_repair import COUNTS, coarse_remainder, delete_event, read_meta, write_meta
 from spend_app.connection_paths import confined, opencode_files
 from spend_app.db import TOOL_KEY_OVERRIDES, connect
+from spend_app.ingest_runner import usage_writes
 from spend_app.opencode_providers import GO_PROVIDER, UNSCOPED_GO_TOOL, tool_key_for_provider
 
 
@@ -234,9 +235,11 @@ def combine_results(results, *, issues=(), formats=()):
     result = dict(results[0]) if len(results) == 1 else {"source": "opencode_local"}
     result.setdefault("source", "opencode_local")
     counters = ("eventsSeen", "eventsAccepted", "eventsWritten", "unpricedEventsWritten", "coverageGapsWritten",
-                "costBucketsSeen", "costBucketsWritten", "quarantined", "files",
+                "costBucketsSeen", "costBucketsWritten", "quarantined", "files", "repricedEvents",
                 "historicalCorrections", "historicalUnresolved")
     if len(results) != 1:
+        if any("usageRowsChanged" in child for child in results):
+            result["usageRowsChanged"] = sum(map(usage_writes, results))
         for name in counters:
             if any(name in child for child in results):
                 result[name] = sum(child.get(name, 0) for child in results)
@@ -351,7 +354,7 @@ def _load_cache_records(database_path, source: str, *, include_events: bool = Fa
 
 
 def _legacy_wrote(legacy_results: list[dict]) -> bool:
-    return any((r.get("eventsWritten") or 0) + (r.get("unpricedEventsWritten") or 0) for r in legacy_results)
+    return any(map(usage_writes, legacy_results))
 
 
 def apply_retained_repairs(connection, pricing, issues: list[str], repaired_sessions: set, history: dict) -> None:

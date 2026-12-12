@@ -1708,12 +1708,13 @@ def test_recover_corrupt_database_paths_equivalence(
             assert norm_old == norm_new
             expected = _snapshot_db(old_dir / "spend.db")
             if mode == "reinit_fresh":
-                # Schema 15 adds precisely one nullable credit field on each
-                # empty event table. A verified restore must stay byte-compatible.
+                # Only the empty tables in a fresh recovery gain the nullable
+                # credit and activity fields. A verified restore must stay byte-compatible.
                 for index, (kind, name, table, sql) in enumerate(expected["sqlite_master"]):
-                    if kind == "table" and name in ("usage_events", "unpriced_usage_events"):
+                    if kind == "table" and name in ("usage_events", "unpriced_usage_events", "ingest_runs"):
                         assert sql.endswith(")") and expected["tables"][name] == []
-                        expected["sqlite_master"][index] = (kind, name, table, sql[:-1] + ", credit_usage TEXT)")
+                        added = "usage_rows_changed INTEGER" if name == "ingest_runs" else "credit_usage TEXT"
+                        expected["sqlite_master"][index] = (kind, name, table, sql[:-1] + f", {added})")
             assert expected == _snapshot_db(new_dir / "spend.db")
             # Compare the schema stamp and new field explicitly above. Every
             # other file in the tree must still match byte for byte.
@@ -1786,8 +1787,8 @@ def test_recover_corrupt_database_failed_staging_and_quarantine_rollback_equival
 # ---------------------------------------------------------------------------
 
 
-def _credit_migration_trace(statements, *, expect_alter):
-    """Compare every prior statement, accounting only for the two schema-15 ALTERs.
+def _usage_migration_trace(statements, *, expect_alter, activity_probes):
+    """Check the schema 15 and 16 additions and compare every prior statement.
 
     The shared upgrade runs after both initializers. In the new build the
     first initializer already adds the columns. In the frozen base the
@@ -1795,8 +1796,11 @@ def _credit_migration_trace(statements, *, expect_alter):
     """
     expected = [f"ALTER TABLE {t} ADD COLUMN credit_usage TEXT"
                 for t in ("usage_events", "unpriced_usage_events")]
+    expected.append("ALTER TABLE ingest_runs ADD COLUMN usage_rows_changed INTEGER")
+    probe = "PRAGMA table_info('ingest_runs')"
+    assert statements.count(probe) == activity_probes
     assert [s for s in statements if s in expected] == (expected if expect_alter else [])
-    return [s for s in statements if s not in expected]
+    return [s for s in statements if s not in expected and s != probe]
 
 
 def test_statement_level_sql_equivalence_path_functions(
@@ -1818,7 +1822,9 @@ def test_statement_level_sql_equivalence_path_functions(
         if sql.startswith("INSERT OR IGNORE INTO unpriced_usage_events(") else sql
         for sql in sql_init_old
     ]
-    assert _credit_migration_trace(expected, expect_alter=True) == _credit_migration_trace(sql_init_new, expect_alter=True)
+    assert _usage_migration_trace(expected, expect_alter=True, activity_probes=1) == _usage_migration_trace(
+        sql_init_new, expect_alter=True, activity_probes=2
+    )
 
     _, sql_noop_old = _run_with_sql_trace(monkeypatch, lambda: old_db._initialize_steps(old_v8))
     _, sql_noop_new = _run_with_sql_trace(monkeypatch, lambda: new_db._initialize_steps(new_v8))
@@ -1882,7 +1888,9 @@ def test_statement_level_sql_equivalence_path_functions(
     _, sql_rec_new = _run_with_sql_trace(
         monkeypatch, lambda: new_db.recover_corrupt_database(tmp_path / "rec_new" / "spend.db", allow_fresh_reinit=True)
     )
-    assert _credit_migration_trace(sql_rec_old, expect_alter=False) == _credit_migration_trace(sql_rec_new, expect_alter=True)
+    assert _usage_migration_trace(sql_rec_old, expect_alter=False, activity_probes=0) == _usage_migration_trace(
+        sql_rec_new, expect_alter=True, activity_probes=1
+    )
 
     # 7. maybe_create_verified_backup SQL trace
     monkeypatch.setattr(old_db.uuid, "uuid4", _make_deterministic_uuid_fn())

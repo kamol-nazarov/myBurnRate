@@ -3511,6 +3511,11 @@ def migrate_release_a(connection: sqlite3.Connection) -> None:
         ):
             if key not in columns:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {key} {sql_type}")
+    # Older runs keep their original insertion count. A NULL delta means
+    # this run did not distinguish source changes from global price sweeps.
+    run_columns = {row[1] for row in connection.execute("PRAGMA table_info('ingest_runs')")}
+    if run_columns and "usage_rows_changed" not in run_columns:
+        connection.execute("ALTER TABLE ingest_runs ADD COLUMN usage_rows_changed INTEGER")
     cost_columns = {row[1] for row in connection.execute("PRAGMA table_info('provider_cost_buckets')")}
     if cost_columns and "organization_scope" not in cost_columns:
         connection.execute("ALTER TABLE provider_cost_buckets ADD COLUMN organization_scope TEXT")

@@ -73,6 +73,7 @@ class IngestRun:
     id: int
     events_written: int = 0
     started_at: str | None = None
+    usage_rows_changed: int | None = None
 
     @classmethod
     def start(cls, connection: sqlite3.Connection, source: str) -> "IngestRun":
@@ -88,14 +89,15 @@ class IngestRun:
         finished_at = utc_now()
         database = _database_file(self.connection) if _foldable(self.source) else None
         own = _EARLIER_RUNS.get((database, self.source)) if database is not None else None
-        if own is not None and self.events_written == 0 and self._repeats(own, status, clean_error):
+        if (own is not None and not self.events_written and not self.usage_rows_changed
+                and self._repeats(own, status, clean_error)):
             self.connection.execute("DELETE FROM ingest_runs WHERE id=?", (self.id,))
             self.connection.execute("UPDATE ingest_runs SET finished_at=? WHERE id=?", (finished_at, own))
             self.id = own
             return
         self.connection.execute(
-            "UPDATE ingest_runs SET finished_at=?, status=?, events_written=?, error=? WHERE id=?",
-            (finished_at, status, self.events_written, clean_error, self.id),
+            "UPDATE ingest_runs SET finished_at=?, status=?, events_written=?, error=?, usage_rows_changed=? WHERE id=?",
+            (finished_at, status, self.events_written, clean_error, self.usage_rows_changed, self.id),
         )
         if database is not None:
             _THIS_PASS.get()[(database, self.source)] = self.id
@@ -103,7 +105,7 @@ class IngestRun:
     def _repeats(self, own: int, status: str, clean_error: str | None) -> bool:
         """True when this run says exactly what our latest row, still the source's latest, says."""
         latest = self.connection.execute(
-            "SELECT id, status, error, events_written FROM ingest_runs "
+            "SELECT id, status, error, events_written, usage_rows_changed FROM ingest_runs "
             "WHERE source=? AND id<>? ORDER BY id DESC LIMIT 1",
             (self.source, self.id),
         ).fetchone()
@@ -113,4 +115,5 @@ class IngestRun:
             and latest[1] == status
             and latest[2] == clean_error
             and not latest[3]
+            and not latest[4]
         )

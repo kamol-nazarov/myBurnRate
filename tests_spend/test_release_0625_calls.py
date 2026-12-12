@@ -249,7 +249,22 @@ def test_legacy_pair_repair_and_sync_tombstone(tmp_path, pricing_engine):
 
     cursor = send(None)
     assert len(events(hub)) == 2
-    ingest(path, pricing_engine, qoder, qod(req=None, original=0.5, credits=0.5), qod())
+    result = ingest(
+        path, pricing_engine, qoder, qod(req=None, original=0.5, credits=0.5), qod()
+    )
+    assert result["usageRowsChanged"] == 2 and result["eventsWritten"] == 0
+    from spend_app.usage_coverage import local_coverage
+
+    with db.connect_readonly(path) as conn:
+        sources = local_coverage(conn, now=NOW)["sources"]
+        read = next(s for s in sources if s["source"] == "qoder_local")[
+            "lastChangedRead"
+        ]
+        assert (read["newCalls"], read["correctedCalls"], read["duplicateRows"]) == (
+            0,
+            1,
+            1,
+        )
     assert len(events(path)) == 1
     send(cursor)
     (row,) = events(hub)
