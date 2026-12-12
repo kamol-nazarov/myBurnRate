@@ -10,7 +10,7 @@ myBurnRate reads the usage your tools already record on your computer, prices it
 [![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4c566a)](#install)
 
-> **Current release:** `v0.6.27` (unreleased) · [Release notes](docs/releases/RELEASE-0.6.27.md) · [Changelog](CHANGELOG.md)
+> **Current release:** `v0.6.27` · [Release notes](docs/releases/RELEASE-0.6.27.md) · [Changelog](CHANGELOG.md)
 
 **Start here:** [connect a provider](docs/providers.md#connecting-sources) · [where a number came from](docs/pricing.md#methodology) · [stale or missing data](docs/troubleshooting.md)
 

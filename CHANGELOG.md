@@ -9,7 +9,7 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
-## [0.6.27] - Unreleased
+## [0.6.27] - 2026-12-12
 
 ### Changed
 
@@ -20,7 +20,7 @@ This project is licensed under Apache-2.0.
 - Compact windows keep the theme controls reachable. Charts, long names and screen reader tables stay inside the report. A failed computer or range change offers a retry without showing values from a different selection.
 - Published rates and unpriced usage have distinct labels. A single-profile filter no longer includes other accounts. OpenCode Go usage stays separate from the OpenCode and ZCode plan comparison.
 
-## [0.6.26] - Unreleased
+## [0.6.26] - Included in 0.6.27
 
 ### Changed
 
@@ -35,7 +35,7 @@ This project is licensed under Apache-2.0.
 - Large upgrade backups use a temporary verification cache. Removing the unused project index preserves all project names and releases pages for reuse.
 - An interrupted first launch can resume a recognized partial schema. A collector waiting for a restore cannot create a blank database during the swap. Restarting after an interrupted restore preserves the original files until a replacement is verified.
 
-## [0.6.25] - Unreleased
+## [0.6.25] - Included in 0.6.27
 
 ### Added
 
