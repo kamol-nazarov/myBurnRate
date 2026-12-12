@@ -163,7 +163,7 @@ def _unpriced_from_row(row: UsageRow) -> UnpricedUsageEvent:
         output_tokens=row.output_tokens,
         reasoning_tokens=row.reasoning_tokens,
         unclassified_tokens=row.unclassified_tokens,
-        telemetry_complete=row.telemetry_complete,
+        telemetry_complete=row.telemetry_complete and not row.unclassified_tokens,
         grok_turn_elapsed_ms=row.grok_turn_elapsed_ms,
         credit_usage=row.credit_usage,
         cost_usd=row.cost_usd,
@@ -201,8 +201,13 @@ def promote_priced_unpriced_events(
     if digest is None or token is None:
         return _promote_scan(connection, pricing, pending_only=False)
     state = _read_sweep_state(connection, PROMOTE_STATE_KEY)
-    promoted = _promote_scan(connection, pricing, pending_only=state == [digest, token])
+    deferred = []
+    promoted = _promote_scan(connection, pricing, pending_only=state == [digest, token], deferred=deferred)
     connection.execute("DELETE FROM unpriced_pending")
+    if deferred:
+        # The priced copy may be withdrawn without a change to the staged
+        # copy. Keep just those older candidates eligible for the next sweep.
+        connection.executemany("INSERT INTO unpriced_pending(uid) VALUES(?)", deferred)
     _write_sweep_state(connection, PROMOTE_STATE_KEY, [digest, token])
     return promoted
 
@@ -235,7 +240,7 @@ def _tracking_token(connection) -> str | None:
         return None
 
 
-def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> int:
+def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool, deferred=None) -> int:
     promoted = 0
     pending_sql = " AND id IN (SELECT uid FROM unpriced_pending)" if pending_only else ""
     earliest: dict[str, datetime] = {}
@@ -275,7 +280,9 @@ def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> 
             "SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0"
         ).fetchall()
     for row in rows:
-        if not row["telemetry_complete"]:
+        # Older stores may have marked a row complete despite a residual
+        # count. The priced table cannot retain that measurement.
+        if not row["telemetry_complete"] or row["unclassified_tokens"]:
             continue
         occurred = _parse_occurred(row["occurred_at"])
         first_card = earliest.get(row["model_key"])
@@ -293,6 +300,17 @@ def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> 
                 **admin_row_pricing_args(dict(row)),
             )
         except (UnpricedModelError, ValueError):
+            continue
+        # An identical legacy twin can be repriced and folded as before.
+        # Conflicting observations must keep the priced evidence, including
+        # reported charges, credit readings, scope and token components.
+        prior = connection.execute("SELECT * FROM usage_events WHERE raw_id=?", (row["raw_id"],)).fetchone()
+        if prior is not None and any(
+            prior[col] != row[col] for col in prior.keys()
+            if col not in {"id", "ingested_at", "computed_cost_usd", "is_exact", "occurred_epoch_us"}
+        ):
+            if deferred is not None:
+                deferred.append((row["id"],))
             continue
         price = pricing.resolve(row["model_key"], occurred)
         written = upsert_usage_event(
@@ -576,7 +594,7 @@ def persist_rows(
                 usage_rows = _preserve_existing_tool_keys(connection, usage_rows)
             issues = tuple(issues)
             for row in usage_rows:
-                if not row.telemetry_complete:
+                if not row.telemetry_complete or row.unclassified_tokens:
                     try:
                         pricing.resolve(row.model_key, row.occurred_at)
                     except UnpricedModelError:

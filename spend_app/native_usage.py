@@ -157,7 +157,9 @@ def _accumulate_rows(
         fresh = inp - cached
         if fresh < 0:
             fresh = 0
-        tokens = inp + writes + output + unknown
+        # Some partial records only have the cached input count. Keep the
+        # measured lower bound consistent with Spend and local coverage.
+        tokens = fresh + cached + writes + output + unknown
         parts = {
             "input": fresh,
             "cached": cached,

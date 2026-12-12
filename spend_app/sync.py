@@ -692,6 +692,8 @@ def _price_pushed_event(pricing: PricingEngine, item: dict) -> tuple[float, bool
 
 
 def _pushed_telemetry_complete(item: dict) -> bool:
+    if item.get("unclassified_tokens"):
+        return False
     original = item.get("admin_telemetry_complete")
     if item.get("source") in ORGANIZATION_SOURCES and type(original) is bool:
         return original
@@ -699,6 +701,8 @@ def _pushed_telemetry_complete(item: dict) -> bool:
 
 
 def _wire_unpriced_admin_event(item: dict) -> dict:
+    if item.get("unclassified_tokens"):
+        item = {**item, "telemetry_complete": False}
     # A pre-evidence hub uses telemetry_complete to decide whether to
     # reprice a staged row. Keep that reader conservative without losing
     # the distinction between missing tokens and missing pricing evidence.
@@ -974,6 +978,12 @@ def apply_sync_push(
 
             for item in usage_items:
                 common = _common_pushed_fields(item)
+                # Older clients can include unresolved components alongside
+                # a computed cost. The priced table has no residual column.
+                if not _pushed_telemetry_complete(item):
+                    if upsert_unpriced_event(connection, _build_pushed_unpriced(item, common)):
+                        written += 1
+                    continue
                 try:
                     computed_cost, is_exact = _price_pushed_event(pricing, item)
                 except UnpricedModelError:

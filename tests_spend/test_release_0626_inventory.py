@@ -354,3 +354,169 @@ def test_sequential_inventory_matches_indexed_counts_and_reuses_warm_slices(
         assert sum(r.tokens for r in changed) == sum(r.tokens for r in actual) + 11
         assert not any("NOT INDEXED" in sql for sql in trace)
         assert sum("GROUP BY 1,2,3,4" in sql for sql in trace) == 2
+
+
+def test_pricing_never_replaces_a_priced_row_with_its_stale_twin_or_drops_tokens(
+    tmp_path, pricing_engine
+):
+    from spend_app.adapters.common import promote_priced_unpriced_events
+
+    path = tmp_path / "old-copies.db"
+    db.initialize(path)
+    when = CLOCK - timedelta(hours=2)
+    common = {
+        "tool_key": "codex",
+        "model_key": "gpt-6.3-astra",
+        "occurred_at": iso_utc(when),
+        "occurred_epoch_us": epoch_micros(when),
+    }
+    with db.connect(path) as c:
+        _insert_priced_row(c, raw_id="priced", output_tokens=9000, **common)
+        _insert_unpriced_row(c, raw_id="priced", output_tokens=1, **common)
+        _insert_unpriced_row(
+            c, raw_id="unknown", telemetry_complete=1, unclassified_tokens=340, **common
+        )
+        _insert_unpriced_row(c, raw_id="new-rate", **common)
+        assert promote_priced_unpriced_events(c, pricing_engine, only_pending=True) == 1
+        assert promote_priced_unpriced_events(c, pricing_engine, only_pending=True) == 0
+        assert dict(c.execute("SELECT raw_id,output_tokens FROM usage_events")) == {
+            "priced": 9000,
+            "new-rate": 90,
+        }
+        assert dict(
+            c.execute("SELECT raw_id,unclassified_tokens FROM unpriced_usage_events")
+        ) == {"priced": 0, "unknown": 340}
+        # The older staged evidence becomes eligible again if the priced
+        # copy is withdrawn. Only the newly exposed row may change tables.
+        c.execute("DELETE FROM usage_events WHERE raw_id='priced'")
+        assert promote_priced_unpriced_events(c, pricing_engine, only_pending=True) == 1
+        assert (
+            dict(c.execute("SELECT raw_id,output_tokens FROM usage_events"))["priced"]
+            == 1
+        )
+        c.execute(
+            "UPDATE unpriced_usage_events SET unclassified_tokens=0, "
+            "output_tokens=output_tokens+340 WHERE raw_id='unknown'"
+        )
+        assert promote_priced_unpriced_events(c, pricing_engine, only_pending=True) == 1
+        assert (
+            dict(c.execute("SELECT raw_id,output_tokens FROM usage_events"))["unknown"]
+            == 430
+        )
+
+
+@pytest.mark.parametrize("route", ["local", "usageEvents", "unpricedEvents"])
+def test_unclassified_input_survives_ingest_sync_and_repricing_until_corrected(
+    tmp_path, pricing_engine, route
+):
+    from spend_app.adapters.common import (
+        UsageRow,
+        persist_rows,
+        promote_priced_unpriced_events,
+    )
+    from spend_app.native_usage import usage_report
+    from spend_app.sync import apply_sync_push
+    from tests_spend.test_harness_coverage_0623 import _settings
+
+    path = tmp_path / "old-flags.db"
+    db.initialize(path)
+    when = CLOCK - timedelta(hours=1)
+
+    def write(extra, output):
+        item = {
+            "raw_id": "trial",
+            "tool_key": "codex",
+            "source": "codex_local",
+            "model_key": "gpt-6.3-astra",
+            "occurred_at": when,
+            "input_tokens": 200,
+            "cached_input_tokens": 90,
+            "cache_write_tokens": 12,
+            "cache_write_1h_tokens": 0,
+            "output_tokens": output,
+            "reasoning_tokens": 5,
+            "unclassified_tokens": extra,
+            "cost_usd": None,
+            "project": None,
+            "session_id": None,
+        }
+        if route == "local":
+            persist_rows(
+                database_path=path,
+                pricing=pricing_engine,
+                source="codex_local",
+                usage_rows=[UsageRow(**item)],
+            )
+        else:
+            item["occurred_at"] = iso_utc(when)
+            if route == "usageEvents":
+                item["computed_cost_usd"] = 0.0001
+            apply_sync_push(
+                path,
+                pricing_engine,
+                machine_id="desktop",
+                body={route: [item]},
+                now=CLOCK,
+            )
+        with db.connect(path) as c:
+            promote_priced_unpriced_events(c, pricing_engine)
+        return usage_report(_settings(path), pricing_engine, now=CLOCK, period="all")[
+            "total"
+        ]
+
+    for _ in range(2):
+        partial = write(50, 20)
+        assert partial["events"] == 1 and partial["tokens"] == 282
+        assert partial["unclassified"] == 50 and partial["unpricedEvents"] == 1
+        assert partial["valueUsd"] is None
+    fixed = write(0, 70)
+    assert fixed["tokens"] == 282 and fixed["events"] == 1
+    assert fixed["unclassified"] == 0 and fixed["pricedEvents"] == 1
+
+
+def test_cached_tokens_alone_are_still_measured_once_across_reports(
+    tmp_path, pricing_engine
+):
+    from spend_app.native_usage import usage_report
+    from spend_app.usage_coverage import local_coverage
+    from tests_spend.test_harness_coverage_0623 import _settings
+
+    path = tmp_path / "partial-input.db"
+    db.initialize(path)
+    when = CLOCK - timedelta(hours=3)
+    with db.connect(path) as c:
+        _insert_unpriced_row(
+            c,
+            raw_id="cached-only",
+            tool_key="codex",
+            model_key="gpt-6.3-astra",
+            occurred_at=iso_utc(when),
+            occurred_epoch_us=epoch_micros(when),
+            input_tokens=0,
+            cached_input_tokens=500,
+            cache_write_tokens=6,
+            output_tokens=30,
+            unclassified_tokens=14,
+            telemetry_complete=0,
+        )
+    with db.connect_readonly(path) as c:
+        result = local_coverage(c, now=CLOCK)
+    native = usage_report(_settings(path), pricing_engine, now=CLOCK, period="all")
+    summary = aggregate.aggregate_summary(
+        database_path=path,
+        pricing=pricing_engine,
+        window_key="1w",
+        timezone="UTC",
+        now=CLOCK,
+        cache_threshold=0.75,
+        tool="all",
+    )
+    assert (
+        native["total"]["tokens"]
+        == summary["totals"]["tokens"]
+        == result["total"]["tokens"]
+        == 550
+    )
+    assert native["total"]["input"] == 0 and native["total"]["cached"] == 500
+    assert native["total"]["valueUsd"] is None
+    assert sum(row["tokens"] for row in native["series"]) == 550
