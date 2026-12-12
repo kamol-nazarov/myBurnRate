@@ -5,9 +5,8 @@ memory when windows are hidden (tray mode or inactive surface):
 
 1. ``configure_webview2_browser_args`` appends conservative Chromium flags to
    ``WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`` before WebView2 initialization.
-2. ``WebViewMemoryManager`` sets ``CoreWebView2.MemoryUsageTargetLevel = Low``
-   and suspends hidden WebView2 instances via ``TrySuspendAsync()`` after a
-   short grace delay, immediately calling ``Resume()`` when shown again.
+2. ``WebViewMemoryManager`` lowers the memory target for a hidden surface.
+   Runtimes without that API use verified asynchronous suspension instead.
 
 All ``.NET``/WebView2 calls are lazily resolved and injectable so every
 transition can be unit-tested on Linux without ``pywebview`` or ``pythonnet``.
@@ -26,11 +25,9 @@ LOGGER = logging.getLogger(__name__)
 
 LOW_MEMORY_ENV = "BURNRATE_WEBVIEW_LOW_MEMORY"
 WEBVIEW2_ARGS_ENV = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
-DEFAULT_SUSPEND_DELAY_SECONDS = 8.0
+DEFAULT_SUSPEND_DELAY_SECONDS = 2.0
 
-# Conservative Chromium flags that disable unused browser subsystems and cap
-# V8's old-space ceiling for BURNRATE's single-page companion UI without
-# disabling GPU rendering or hurting interactivity.
+# Keep the application's small WebViews independent of a full browser profile.
 DEFAULT_WEBVIEW2_BROWSER_ARGS: tuple[str, ...] = (
     "--disable-extensions",
     "--disable-background-networking",
@@ -71,6 +68,13 @@ def configure_webview2_browser_args(
     ]
     if not additions:
         return existing
+    # A compact, mostly static dashboard can use software rendering without
+    # keeping a hardware graphics context resident in the background. Respect
+    # explicit graphics configuration, including existing Chromium switches.
+    graphics = {"--enable-gpu", "--disable-gpu", "--use-angle", "--use-gl",
+                "--enable-gpu-rasterization", "--disable-software-rasterizer"}
+    if not existing_keys.intersection(graphics) and env.get("BURNRATE_WEBVIEW_GPU") != "1":
+        additions.append("--disable-gpu")
     merged = " ".join([existing, *additions]).strip() if existing else " ".join(additions)
     env[WEBVIEW2_ARGS_ENV] = merged
     return merged
@@ -108,7 +112,7 @@ def _get_core_webview(native):
 
 
 class WebViewMemoryManager:
-    """Manage ``MemoryUsageTargetLevel`` and hide-suspend/show-resume for one window."""
+    """Release unused renderer memory without blocking the WinForms UI thread."""
 
     def __init__(
         self,
@@ -130,6 +134,11 @@ class WebViewMemoryManager:
         self._native = None
         self._timer = None
         self._suspended = False
+        self._hidden = False
+        self._generation = 0
+        self._pending = None
+        self._control_hidden = False
+        self._target_low = False
         self._disposed = False
 
     @property
@@ -150,161 +159,221 @@ class WebViewMemoryManager:
         fn()
         return True
 
-    def _apply_low_memory_on_ui(self, native) -> bool:
-        core = _get_core_webview(native)
-        if core is None:
-            return False
-        low = _resolve_low_memory_enum(core)
-        if low is None:
-            return False
+    @staticmethod
+    def _target(core, *, low):
+        # TrySuspendAsync and Resume manage their own memory targets.
+        # Prefer the explicit pair and never combine the two mechanisms.
         try:
-            core.MemoryUsageTargetLevel = low
+            if getattr(core, "MemoryUsageTargetLevel", None) is None:
+                return False
+            level = _resolve_low_memory_enum(core)
+            if level is None:
+                return False
+            core.MemoryUsageTargetLevel = level if low else getattr(type(level), "Normal", 0)
+            return True
         except Exception:
-            LOGGER.debug("Could not set MemoryUsageTargetLevel=Low (%s)", self._label, exc_info=True)
+            LOGGER.debug("WebView2 memory target unavailable", exc_info=True)
             return False
-        return True
+
+    @staticmethod
+    def _supports_suspend(core):
+        return callable(getattr(core, "TrySuspendAsync", None)) and callable(getattr(core, "Resume", None))
 
     def attach(self, native) -> bool:
-        """Record the WinForms host and request ``MemoryUsageTargetLevel = Low``."""
+        """Bind a WinForms surface. Its CoreWebView2 can become ready later."""
         if not self._enabled or native is None:
             return False
         with self._lock:
             if self._disposed:
                 return False
-            self._native = native
-        applied = [False]
-
-        def _work() -> None:
-            applied[0] = self._apply_low_memory_on_ui(native)
-
-        self._dispatch_ui(native, _work)
-        return applied[0]
-
-    def _cancel_timer_locked(self) -> None:
-        timer, self._timer = self._timer, None
-        if timer is not None:
-            try:
-                timer.cancel()
-            except (AttributeError, RuntimeError):
-                LOGGER.debug("Suspend timer cancel skipped (%s)", self._label, exc_info=True)
-
-    def _still_hidden(self) -> bool:
-        if self._is_hidden_fn is None:
-            return True
-        try:
-            return bool(self._is_hidden_fn())
-        except (OSError, AttributeError, RuntimeError):
-            return False
-
-    def schedule_suspend(self, native=None) -> bool:
-        """Schedule suspending the WebView2 renderer after ``suspend_delay_seconds``."""
-        if not self._enabled:
-            return False
-        with self._lock:
-            if self._disposed:
-                return False
-            if native is not None:
+            if self._native is not native:
+                self._cancel_timer_locked()
+                self._generation += 1
+                self._pending = None
+                self._suspended = False
+                self._control_hidden = self._target_low = False
                 self._native = native
-            target = self._native
-            if target is None:
-                return False
-            self._cancel_timer_locked()
-            if self._suspended:
-                return True
-            timer = self._timer_factory(self._suspend_delay_seconds, self._on_suspend_timer)
-            try:
-                timer.daemon = True
-            except (AttributeError, RuntimeError):
-                LOGGER.debug("Could not mark suspend timer daemon (%s)", self._label)
-            self._timer = timer
-        try:
-            timer.start()
-        except (AttributeError, RuntimeError):
-            with self._lock:
-                if self._timer is timer:
-                    self._timer = None
-            return False
         return True
 
-    def _on_suspend_timer(self) -> None:
-        with self._lock:
-            self._timer = None
-            if self._disposed or self._suspended:
-                return
-            native = self._native
-        if native is None or not self._still_hidden():
+    def _cancel_timer_locked(self):
+        timer, self._timer = self._timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _still_hidden(self):
+        try:
+            return self._is_hidden_fn is None or self._is_hidden_fn()
+        except Exception:
+            return False
+
+    def prepare_hide(self, native) -> None:
+        """Hide the child control before its parent changes effective visibility.
+
+        WinForms can report Visible=False via the parent while the native
+        WebView2 controller is still visible and refuses TrySuspendAsync.
+        """
+        if not self.attach(native):
             return
 
-        def _suspend_on_ui() -> None:
+        with self._lock:
+            self._hidden = True
+
+        def hide():
             with self._lock:
-                if self._disposed or self._suspended:
+                if self._disposed or not self._hidden or native is not self._native:
                     return
-            if not self._still_hidden():
+                control = getattr(native, "webview", None)
+                if control is not None and getattr(control, "Visible", False):
+                    control.Visible = False
+                    self._control_hidden = True
+
+        self._dispatch_ui(native, hide)
+
+    def schedule_suspend(self, native=None) -> bool:
+        if native is not None and not self.attach(native):
+            return False
+        with self._lock:
+            if not self._enabled or self._disposed or self._native is None:
+                return False
+            self._hidden = True
+            self._generation += 1
+            self._cancel_timer_locked()
+            return self._arm(self._generation, 0)
+
+    def _arm(self, generation, attempt):
+        # Never wait on a .NET task from the UI thread or keep retrying a
+        # refused suspend indefinitely. A new hide gets a fresh retry budget.
+        def fire():
+            with self._lock:
+                if not self._current(generation):
+                    return
+                self._timer = None
+                native = self._native
+            self._dispatch_ui(native, lambda: self._suspend(native, generation, attempt))
+
+        delay = self._suspend_delay_seconds if not attempt else float(attempt)
+        self._timer = self._timer_factory(delay, fire)
+        self._timer.daemon = True
+        try:
+            self._timer.start()
+            return True
+        except RuntimeError:
+            self._timer = None
+            return False
+
+    def _current(self, generation):
+        return self._hidden and not self._disposed and self._generation == generation
+
+    def _retry(self, generation, attempt):
+        with self._lock:
+            if self._current(generation) and attempt < 2 and self._timer is None:
+                self._arm(generation, attempt + 1)
+
+    def _suspend(self, native, generation, attempt):
+        with self._lock:
+            if not self._current(generation) or self._pending is not None:
                 return
-            self._apply_low_memory_on_ui(native)
+        if not self._still_hidden():
+            self.resume(native)
+            return
+        try:
             core = _get_core_webview(native)
             if core is None:
+                self._retry(generation, attempt)
+                return
+            if self._target(core, low=True):
+                self._target_low = True
+                return
+            if not self._supports_suspend(core):
                 return
             if getattr(core, "IsSuspended", False):
                 with self._lock:
                     self._suspended = True
                 return
-            try_suspend = getattr(core, "TrySuspendAsync", None)
-            if not callable(try_suspend):
+            task = core.TrySuspendAsync()
+            with self._lock:
+                self._pending = task
+
+            def done():
+                self._dispatch_ui(native, lambda: self._complete(native, core, task, generation, attempt))
+
+            if task is None or task.IsCompleted:
+                done()
+            else:
+                from System import Action
+
+                task.GetAwaiter().OnCompleted(Action(done))
+        except Exception:
+            with self._lock:
+                self._pending = None
+            LOGGER.debug("WebView2 suspend unavailable (%s)", self._label, exc_info=True)
+            self._retry(generation, attempt)
+
+    def _complete(self, native, core, task, generation, attempt):
+        with self._lock:
+            if self._disposed or native is not self._native or self._pending is not task:
                 return
-            try:
-                try_suspend()
+            self._pending = None
+            hidden = self._hidden
+            current = self._generation
+        try:
+            success = bool(core.IsSuspended) if task is None else bool(task.GetAwaiter().GetResult())
+            if not hidden or not self._still_hidden():
+                # The user reopened the surface while suspension was in flight.
+                if success or getattr(core, "IsSuspended", False):
+                    core.Resume()
+                return
+            if success and getattr(core, "IsSuspended", True):
                 with self._lock:
                     self._suspended = True
-                LOGGER.debug("Suspended hidden WebView2 (%s)", self._label)
-            except Exception:
-                LOGGER.debug("WebView2 TrySuspendAsync skipped (%s)", self._label, exc_info=True)
-
-        self._dispatch_ui(native, _suspend_on_ui)
+                return
+        except Exception:
+            LOGGER.debug("WebView2 suspend incomplete (%s)", self._label, exc_info=True)
+        self._retry(current, attempt if current == generation else 0)
 
     def resume(self, native=None) -> bool:
-        """Cancel any pending suspend and wake a suspended WebView2 immediately."""
+        if native is not None and not self.attach(native):
+            return False
         with self._lock:
+            self._generation += 1
+            self._hidden = False
             self._cancel_timer_locked()
-            if native is not None:
-                self._native = native
             target = self._native
-            was_suspended = self._suspended
             if self._disposed or target is None:
-                self._suspended = False
                 return False
+            was_suspended = self._suspended
+            self._suspended = False
+            generation = self._generation
 
         resumed = [False]
 
-        def _resume_on_ui() -> None:
-            core = _get_core_webview(target)
-            if core is None:
-                with self._lock:
-                    self._suspended = False
-                return
-            core_suspended = bool(getattr(core, "IsSuspended", False))
-            if not was_suspended and not core_suspended:
-                with self._lock:
-                    self._suspended = False
-                return
-            resume_fn = getattr(core, "Resume", None)
-            if callable(resume_fn):
-                try:
-                    resume_fn()
-                    resumed[0] = True
-                    LOGGER.debug("Resumed WebView2 (%s)", self._label)
-                except Exception:
-                    LOGGER.debug("WebView2 Resume skipped (%s)", self._label, exc_info=True)
+        def wake():
             with self._lock:
-                self._suspended = False
+                if self._disposed or generation != self._generation:
+                    return
+            try:
+                if self._control_hidden:
+                    target.webview.Visible = True
+                    self._control_hidden = False
+                core = _get_core_webview(target)
+                if core is None:
+                    return
+                if self._target_low:
+                    self._target_low = not self._target(core, low=False)
+                elif was_suspended or getattr(core, "IsSuspended", False):
+                    core.Resume()
+                    resumed[0] = True
+            except Exception:
+                LOGGER.debug("WebView2 resume skipped (%s)", self._label, exc_info=True)
 
-        self._dispatch_ui(target, _resume_on_ui)
+        self._dispatch_ui(target, wake)
         return resumed[0]
 
     def dispose(self) -> None:
         """Idempotently cancel pending suspend timers and detach native reference."""
         with self._lock:
             self._disposed = True
+            self._pending = None
             self._cancel_timer_locked()
             self._suspended = False
             self._native = None

@@ -4,10 +4,14 @@ Every local source used to run on every 15-second pass although, on a busy
 computer, under 3% of source runs wrote a row. Each source, and each extra
 profile lane, now runs at the cadence its own activity justifies:
 
-    active  wrote rows in the last 10 minutes            every pass
+    active  wrote rows in the last 10 minutes            every pass while changing
     recent  wrote rows within 24 hours                   every 60 seconds
     idle    no rows for 24 hours, not detected,
             or skipped for missing configuration         every 5 minutes
+
+For primary Codex and Claude transcript folders only, two healthy no-op passes
+and a continuously armed quiet directory watcher allow a one-minute
+safety interval. A signal, lost watcher or refresh restores the normal check.
 
 The first pass after a start runs everything, and so does the pass after a
 user asks for a refresh. A source returns to active on the pass after it
@@ -73,6 +77,7 @@ class SourceCadence:
         self._seeded = False
         # key -> (monotonic time of its last run, of its last run that wrote rows)
         self._runs: dict[str, tuple[float, float | None]] = {}
+        self._quiet_runs: dict[str, int] = {}
         self._intervals: dict[str, int] = {}
         self._saved: dict[str, int] | None = None
 
@@ -81,7 +86,7 @@ class SourceCadence:
         with self._lock:
             self._forced = True
 
-    def plan(self, sources, lanes=(), *, changed=()) -> PlannedPass:
+    def plan(self, sources, lanes=(), *, changed=(), quiet=()) -> PlannedPass:
         """The sources and profile lanes the pass starting now runs, and why the rest wait."""
         with self._lock:
             now = self.clock()
@@ -93,8 +98,15 @@ class SourceCadence:
             deferred: list[str] = []
             intervals: dict[str, int] = {}
             tiers: dict[str, str] = {}
-            for key in (*sources, *lanes):
+            keys = (*sources, *lanes)
+            self._quiet_runs = {key: self._quiet_runs[key] for key in keys if key in self._quiet_runs}
+            for key in keys:
                 interval, tier = self._schedule(key, now)
+                if forced or key in changed or key not in quiet:
+                    self._quiet_runs.pop(key, None)
+                elif (tier == "active" and key in {"codex_local", "claude_local"}
+                      and self._quiet_runs.get(key, 0) >= 2 and interval < RECENT_INTERVAL_SECONDS):
+                    interval, tier = RECENT_INTERVAL_SECONDS, "recent"
                 intervals[key], tiers[key] = interval, tier
                 ran = self._runs.get(key)
                 # A run is never more than one interval late: passes start a little apart.
@@ -121,6 +133,10 @@ class SourceCadence:
             for key in planned.due:
                 summary = results.get(key)
                 wrote = summary.get("written") if isinstance(summary, dict) else 0
+                if not wrote and isinstance(summary, dict) and summary.get("status") == "success":
+                    self._quiet_runs[key] = min(2, self._quiet_runs.get(key, 0) + 1)
+                else:
+                    self._quiet_runs.pop(key, None)
                 previous = self._runs.get(key)
                 self._runs[key] = (
                     planned.at,

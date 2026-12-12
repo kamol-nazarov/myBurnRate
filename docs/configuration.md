@@ -52,7 +52,8 @@ All optional keys are empty by default (copy `.env.example` to `.env` if needed;
 | `BURNRATE_OPENCODE_PROFILE_DIRS` | Extra OpenCode profile roots (`;`-separated on Windows) |
 | `BURNRATE_DESKTOP_NOTIFICATIONS` | Set `0` to disable all native Windows notifications |
 | `BURNRATE_NO_UPDATE_CHECK` | Set `1` to disable automatic and manual GitHub update checks |
-| `BURNRATE_WEBVIEW_LOW_MEMORY` | Set `0` to opt out of WebView2 low-memory browser flags and background suspension |
+| `BURNRATE_WEBVIEW_LOW_MEMORY` | Set `0` to opt out of WebView2 low-memory browser flags and native memory management for hidden windows |
+| `BURNRATE_WEBVIEW_GPU` | Set `1` before opening the desktop to keep WebView2’s graphics acceleration defaults. The standard low-memory mode uses software rendering to save RAM. Existing graphics switches take precedence. |
 | `BURNRATE_HIDE_LOCAL_TITLES` | Set `1` to store fixed tool labels instead of session titles in local `agent_runs` |
 | `BURNRATE_HUB_URL` | Hub origin override (takes precedence over build-time `spend_app/_build_config.py`) |
 | `BURNRATE_CENTRAL_SERVER` | Set `1` to run as a self-hosted central hub |

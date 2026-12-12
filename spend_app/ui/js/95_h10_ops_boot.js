@@ -63,13 +63,28 @@ async function boot() {
     renderH9Ranges();
   }
   reportEffectiveTheme();
-  await loadUsage(false, true);
-  setInterval(() => {
+  // The native pill polls independently. Keep the selected view and its
+  // scroll position, but release other reports while this page sleeps.
+  let usageTimer = 0;
+  const refreshVisibleUsage = () => {
     if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
-  }, 15000);
+  };
+  const scheduleVisibleUsage = () => {
+    if (usageTimer) clearInterval(usageTimer);
+    usageTimer = 0;
+    if (document.hidden) {
+      usageReportCache.clear();
+      h9SummaryCache.clear();
+    } else if (!upgradeStateLatched()) {
+      usageTimer = setInterval(refreshVisibleUsage, 15000);
+    }
+  };
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
+    scheduleVisibleUsage();
+    refreshVisibleUsage();
   });
+  scheduleVisibleUsage();
+  if (!(document.hidden && init?.surface === "tab")) await loadUsage(false, true);
 }
 
 /* H10 ops/hud */

@@ -216,8 +216,19 @@ def test_webview_memory_manager_low_target_suspend_resume_and_cancel() -> None:
         timer_factory=make_timer,
     )
     assert mgr.attach(native) is True
+    # Do not lower a visible surface or mix explicit targets with suspension.
+    assert core.MemoryUsageTargetLevel == _MemLevel.Normal
+    assert ui_calls[0] == 0
+    hidden[0] = True
+    assert mgr.schedule_suspend(native)
+    timers.pop().fire()
     assert core.MemoryUsageTargetLevel == _MemLevel.Low
-    assert ui_calls[0] == 1
+    assert not mgr.is_suspended and core.suspend_calls == 0
+    hidden[0] = False
+    mgr.resume(native)
+    assert core.MemoryUsageTargetLevel == _MemLevel.Normal
+    # Older WebView2 runtimes have only the suspend/resume pair.
+    del core.MemoryUsageTargetLevel
 
     # Hide and cancel before timer fires -> never suspends
     hidden[0] = True
@@ -279,6 +290,7 @@ def test_tab_host_defers_push_while_suspended_and_flushes_on_show() -> None:
             self.calls.append("destroy")
 
     core = _FakeCoreWebView2()
+    del core.MemoryUsageTargetLevel  # exercise the asynchronous fallback
     win = FakeWindow(core)
     timers: list[_ManualTimer] = []
     host = TabHost(win, store=FakeStore(), persist=False)

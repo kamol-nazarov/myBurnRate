@@ -134,11 +134,17 @@ def _wait_for_first_sync(bridge: DesktopBridge, *, timeout: float = 15.0) -> dic
             break
         time.sleep(0.01)
     with bridge._owner_session_lock:
-        return {
+        snapshot = {
             "status": bridge._sync_status,
             "code": bridge._sync_error_code,
             "message": bridge._sync_error_message,
         }
+        if bridge._sync_status == "error":
+            from spend_app.timeutil import parse_utc
+
+            assert parse_utc(bridge._sync_error_at) is not None
+            snapshot["failedAt"] = bridge._sync_error_at
+        return snapshot
 
 
 # ---------------------------------------------------------------------------

@@ -486,7 +486,8 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
           return;
         }
         if (usageScopeChanging) showReportChange();
-        rememberClientView(usageReportCache, cacheKey, { at: Date.now(), report: res.report });
+        reconcileCloudSync(res.report.sync);
+        if (!document.hidden) rememberClientView(usageReportCache, cacheKey, { at: Date.now(), report: res.report });
         clearUpgradeState();
         renderReport(res.report, !paintedFromCache && animateChart);
         checkSuggestedPlan();

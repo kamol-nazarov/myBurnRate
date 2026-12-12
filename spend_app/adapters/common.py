@@ -240,6 +240,48 @@ def _tracking_token(connection) -> str | None:
         return None
 
 
+_PROMOTION_PAGE_SIZE = 256
+
+
+def _promotion_rows(connection, models, pending_only):
+    """Read stable pages in id order inside the writer's transaction.
+
+    Promoting deletes the staged row and its pending marker. Finish each
+    SELECT before writing, and advance by id so deletes cannot skip rows.
+    A standalone read without a pinned transaction keeps its single snapshot.
+    """
+    if pending_only:
+        # Walk only the remaining marked ids. Both join columns are integer
+        # primary keys, so sparse updates need no history scan or sort.
+        query = ("SELECT e.* FROM unpriced_pending AS p CROSS JOIN unpriced_usage_events AS e "
+                 "ON e.id = p.uid WHERE e.telemetry_complete != 0")
+        key = "p.uid"
+    else:
+        query = "SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0"
+        key = "rowid"
+    if models:
+        query += " AND model_key IN (" + ",".join("?" for _ in models) + ")"
+    if not connection.in_transaction:
+        yield from connection.execute(query + f" ORDER BY {key}", models).fetchall()
+        return
+    last = None
+    while True:
+        sql, args = query, models
+        if last is not None:
+            sql += f" AND {key} > ?"
+            args = (*models, last)
+        page = connection.execute(
+            sql + f" ORDER BY {key} LIMIT ?", (*args, _PROMOTION_PAGE_SIZE)
+        ).fetchall()
+        if not page:
+            return
+        last = page[-1]["id"]
+        yield from page
+        if len(page) < _PROMOTION_PAGE_SIZE:
+            return
+        del page
+
+
 def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool, deferred=None) -> int:
     promoted = 0
     pending_sql = " AND id IN (SELECT uid FROM unpriced_pending)" if pending_only else ""
@@ -267,18 +309,9 @@ def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool, def
         # No SQL narrowing by stored epoch: every complete row of a priced model is tried and the
         # exact per-row check below decides, as 7c90b0d does. (A floor derived from stored epochs
         # skips a row whose epoch is off, which no price rule justifies.)
-        placeholders = ",".join("?" for _ in promotable_models)
-        # rowid order is the order the unfiltered scan always produced, so rows are promoted,
-        # and usage_events ids assigned, exactly as before.
-        rows = connection.execute(
-            f"SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0 "
-            f"AND model_key IN ({placeholders}){pending_sql} ORDER BY rowid",
-            promotable_models,
-        ).fetchall()
+        rows = _promotion_rows(connection, promotable_models, pending_only)
     else:
-        rows = connection.execute(
-            "SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0"
-        ).fetchall()
+        rows = _promotion_rows(connection, (), False)
     for row in rows:
         # Older stores may have marked a row complete despite a residual
         # count. The priced table cannot retain that measurement.

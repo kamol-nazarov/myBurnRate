@@ -653,11 +653,29 @@ class _AccountBridgeMixin:
         ).strip()
 
         with self._owner_session_lock:
+            # A first-sync transport failure is process-local. Later successful
+            # pushes are recorded by the collector, often in another process.
+            from spend_app.timeutil import parse_utc
+
+            failed = parse_utc(self._sync_error_at)
+            succeeded = parse_utc(spoke.get("lastSyncAt"))
+            if (
+                self._sync_status == "error"
+                and self._sync_error_code in {"NET-001", "NET-002", "SYNC-201"}
+                and failed and succeeded and succeeded > failed
+                and spoke.get("enabled") and not spoke.get("lastSyncError")
+                and not spoke.get("circuitOpen") and not spoke.get("usageRefused")
+                and not spoke.get("requiresHubSignIn")
+            ):
+                self._sync_status = "ok"
+                self._sync_error_code = self._sync_error_message = self._sync_error_at = None
             sync_state = {
                 "status": self._sync_status,
                 "code": self._sync_error_code,
                 "message": self._sync_error_message,
             }
+            if self._sync_status == "error" and self._sync_error_at:
+                sync_state["failedAt"] = self._sync_error_at
 
         payload["setup"] = setup
         payload["hasOwnerSession"] = has_session
@@ -824,6 +842,7 @@ class _AccountBridgeMixin:
                         self._sync_status = "ok"
                         self._sync_error_code = None
                         self._sync_error_message = None
+                        self._sync_error_at = None
                     else:
                         from spend_app.error_codes import ERROR_CATALOG
 
@@ -834,6 +853,7 @@ class _AccountBridgeMixin:
                         )
                         err_code = raw_code if raw_code in ERROR_CATALOG else "SYNC-201"
                         self._sync_status = "error"
+                        self._sync_error_at = datetime.now(UTC).isoformat()
                         self._sync_error_code = err_code
                         self._sync_error_message = redact_hub_urls(
                             error_message(err_code)
@@ -843,6 +863,7 @@ class _AccountBridgeMixin:
             with self._owner_session_lock:
                 if self._sync_gen == sync_gen:
                     self._sync_status = "error"
+                    self._sync_error_at = datetime.now(UTC).isoformat()
                     self._sync_error_code = "SYNC-201"
                     self._sync_error_message = redact_hub_urls(error_message("SYNC-201"))
 
@@ -1350,6 +1371,7 @@ class _AccountBridgeMixin:
         self._sync_status = "idle"
         self._sync_error_code = None
         self._sync_error_message = None
+        self._sync_error_at = None
 
     def _require_hub_owner(self) -> tuple[str | None, str | None, dict | None]:
         hub_url, err = self._resolve_hub_origin()
@@ -1508,6 +1530,7 @@ class _AccountBridgeMixin:
             self._sync_status = "syncing"
             self._sync_error_code = None
             self._sync_error_message = None
+            self._sync_error_at = None
 
         _wf_attr("threading", threading).Thread(
             target=self._run_background_first_sync,

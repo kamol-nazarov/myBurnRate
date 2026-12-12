@@ -191,6 +191,9 @@ class SourceSignals:
         self._lock = threading.Lock()
         self._targets = {}
         self._signals = {}
+        # Only stable, successfully armed recursive directory watchers
+        # can vouch for a quiet tick. A missing handle is never silence.
+        self.quiet = frozenset()
         self._armed = False
         self._closed = False
 
@@ -206,16 +209,20 @@ class SourceSignals:
             for key in list(self._signals):
                 self._drop(key)
             self._targets.clear()
+            self.quiet = frozenset()
 
     def poll(self, targets):
         from itertools import islice
 
-        current = {(t.key, t.path): t for t in islice(targets, MAX_TARGETS)}
+        items = list(islice(targets, MAX_TARGETS + 1))
+        current = {(t.key, t.path): t for t in items[:MAX_TARGETS]}
         changed = set()
         with self._lock:
             if self._closed:
                 return changed
+            quiet = {t.key for t in current.values()} if len(items) <= MAX_TARGETS else set()
             for key in self._targets.keys() - current.keys():
+                quiet.discard(key[0])
                 self._drop(key)
             for key, target in current.items():
                 previous = self._targets.get(key)
@@ -224,14 +231,18 @@ class SourceSignals:
                 if previous is None or previous.identity != target.identity:
                     self._drop(key)
                 if not target.directory or os.name != "nt":
+                    quiet.discard(target.key)
                     continue
                 try:
                     if key not in self._signals:
+                        quiet.discard(target.key)
                         self._signals[key] = _DirectorySignal(target.path)
                     elif self._signals[key].take():
                         changed.add(target.key)
                 except OSError:
+                    quiet.discard(target.key)
                     self._drop(key)
+            self.quiet = frozenset(quiet - changed)
             self._targets = current
             self._armed = True
         return changed

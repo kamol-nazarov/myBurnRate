@@ -1170,6 +1170,7 @@ class TabHost:
             run_on_ui_fn=run_on_ui,
         )
         self._deferred_payload = False
+        self._push_running = False
         self.memory_manager = WebViewMemoryManager(
             label="tab",
             run_on_ui_fn=run_on_ui,
@@ -1854,10 +1855,15 @@ class TabHost:
         self.tracker.flush()
         with self._lock:
             self.visible = False
+        native = getattr(self.window, "native", None)
+        self.memory_manager.prepare_hide(native)
         try:
             self.window.hide()
         except Exception:  # noqa: BLE001
+            self.memory_manager.resume(native)
+            self.visible = True
             LOGGER.warning("Tab hide failed", exc_info=True)
+            return
         self.memory_manager.schedule_suspend(getattr(self.window, "native", None))
 
     def dispose(self) -> None:
@@ -1891,28 +1897,38 @@ class TabHost:
             LOGGER.warning("Tab destroy failed", exc_info=True)
 
     def push(self, payload: dict) -> None:
-        """Hand a payload to the page on a worker (never on the UI thread)."""
+        """Keep only the newest snapshot. Never wake a hidden WebView."""
         with self._lock:
-            if isinstance(payload, dict):
-                self._last_payload = dict(payload)
-                if "dark" in payload:
-                    self._dark_theme = bool(payload["dark"])
-            if not self.visible and self.memory_manager.is_suspended:
-                self._deferred_payload = True
+            if self.quitting:
                 return
-            self._deferred_payload = False
-        script = (
-            "window.burnrateTab && window.burnrateTab.update && "
-            f"window.burnrateTab.update({json.dumps(payload)})"
-        )
+            revision = payload.get("revision")
+            previous = (self._last_payload or {}).get("revision")
+            if isinstance(revision, int) and isinstance(previous, int) and revision < previous:
+                return
+            self._last_payload = dict(payload)
+            if "dark" in payload:
+                self._dark_theme = bool(payload["dark"])
+            self._deferred_payload = True
+            if not self.visible or self._push_running:
+                return
+            self._push_running = True
+        threading.Thread(target=self._drain_pushes, name="burnrate-tab-push", daemon=True).start()
 
-        def run() -> None:
+    def _drain_pushes(self) -> None:
+        while True:
+            with self._lock:
+                if self.quitting or not self.visible or not self._deferred_payload:
+                    self._push_running = False
+                    return
+                payload = self._last_payload
+                self._deferred_payload = False
             try:
-                self.window.evaluate_js(script)
+                self.window.evaluate_js(
+                    "window.burnrateTab && window.burnrateTab.update && "
+                    f"window.burnrateTab.update({json.dumps(payload)})"
+                )
             except Exception as exc:  # noqa: BLE001 -- the page may be loading or gone
                 LOGGER.debug("Tab push skipped: %s", exc)
-
-        threading.Thread(target=run, name="burnrate-tab-push", daemon=True).start()
 
     def _recover_webview(self, kind: str) -> None:
         """Reload tab HTML and re-push state off the UI thread after a WebView2 crash."""
@@ -2137,10 +2153,16 @@ class SurfaceController:
         thread.start()
 
     def _tab_poll_loop(self, stop: threading.Event) -> None:
-        while not stop.wait(self._tab_poll_interval):
+        # A launch directly into the pill has no dashboard fetch to wait for.
+        delay = 0 if getattr(self.bridge, "_published_usage_machine", None) is None else self._tab_poll_interval
+        while not stop.wait(delay):
+            delay = self._tab_poll_interval
             if self._closing or not self.tab.visible or self._safe(self.main.is_visible):
                 return
             try:
+                idle = getattr(self.bridge, "_refresh_idle", None)
+                if idle is not None and not idle.is_set():
+                    continue
                 period = getattr(self.bridge, "_period", "today") or "today"
                 machine = getattr(self.bridge, "_published_usage_machine", None) or "all"
                 self.bridge.fetch_usage(period, machine, False)

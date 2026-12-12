@@ -1291,7 +1291,7 @@ async function fetchH9Summary(requestScope, reqId, showErrors, opts) {
     if (res?.ok && res.summary && matchesReportScope(res.summary)) {
       state.h9SummaryScope = requestScope;
       state.h9Deferred = !!state.diagnosticsOpen;
-      rememberClientView(h9SummaryCache, requestScope, { at: Date.now(), summary: res.summary });
+      if (!document.hidden) rememberClientView(h9SummaryCache, requestScope, { at: Date.now(), summary: res.summary });
       renderH9Summary(res.summary);
     } else {
       showAnalysisFailure(requestScope, showErrors, res?.error);

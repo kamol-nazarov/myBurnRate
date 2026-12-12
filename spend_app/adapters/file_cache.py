@@ -94,6 +94,7 @@ def ingest_jsonl(
     reject_session=None,
     track_duplicates: bool = False,
     codex_archives: bool = False,
+    codex_append: bool = False,
     extra_result=None,
 ) -> dict:
     """Shared file-cache ingest loop for local JSONL transcript collectors."""
@@ -105,6 +106,11 @@ def ingest_jsonl(
 
     initialize(database_path)
     warm(database_path, source, signatures, counts)
+    reader = None
+    if codex_append:
+        from spend_app.adapters.codex_append import AppendReader
+
+        reader = AppendReader(database_path, parse_file)
     parsed_files = parsed_events = confirmed_events = skipped_files = quarantined = duplicates_removed = 0
     issues: list[str] = []
     batch: dict[str, list] = {"usage_rows": [], "observations": [], "session_rows": [], "pending": [], "empty": []}
@@ -150,6 +156,8 @@ def ingest_jsonl(
             database_path=database_path, pricing=pricing, source=source, usage_rows=usage_rows,
             prepare=prepare if observations else None, finalize=finalize, issues=issues,
         ))
+        if reader is not None:
+            reader.committed(issues)
         for cache_key, signature, count, _unusable in cacheable():
             signatures[cache_key] = signature
             counts[cache_key] = count
@@ -188,7 +196,11 @@ def ingest_jsonl(
             confirmed_events += counts.get(cache_key, 0)
             continue
         try:
-            session, events, health = parse_file(path)
+            retained = 0
+            if reader is not None:
+                session, events, health, retained = reader.read(path, cache_key, signature)
+            else:
+                session, events, health = parse_file(path)
         except OSError as exc:
             from spend_app.adapters.codex_archives import ArchiveError
 
@@ -209,6 +221,7 @@ def ingest_jsonl(
         if track_duplicates:
             duplicates_removed += max(0, raw_usage_lines - len(events))
         parsed_events += len(events)
+        confirmed_events += retained
         latest_time = latest_model = None
         for item in events:
             if use_reconcile or prepare_calls is not None:
@@ -227,12 +240,14 @@ def ingest_jsonl(
                 "ended_at": _iso(latest_time),
                 "model_key": latest_model,
             })
-        batch["pending"].append((cache_key, signature, len(events), not (health.partial or health.quarantined or health.skipped)))
+        batch["pending"].append((cache_key, signature, len(events) + retained, not (health.partial or health.quarantined or health.skipped)))
         if batched and len(batch["usage_rows"]) >= BATCH_EVENTS:
             flush()
     # Always once more: records this pass's run, sessions and remaining files.
     flush()
     result = merge_results(results)
+    if reader is not None:
+        result.update(filesResumed=reader.resumed, bytesDecoded=reader.decoded, prefixBytesVerified=reader.verified)
     result["files"] = parsed_files
     result["filesSkippedUnchanged"] = skipped_files
     result["quarantined"] = result.get("quarantined", 0) + quarantined

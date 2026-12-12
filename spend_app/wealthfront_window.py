@@ -129,6 +129,7 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         self._machine_token: str | None = None
         self._machine_token_gen: int | None = None
         self._sync_status: str = "idle"
+        self._sync_error_at: str | None = None
         self._sync_error_code: str | None = None
         self._sync_error_message: str | None = None
         self._sync_gen: int = 0

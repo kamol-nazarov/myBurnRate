@@ -1024,7 +1024,8 @@ def test_tab_host_crash_guard_reloads_html_repushes_state_and_disposes() -> None
     loaded_event.fire(None, None)
     assert len(core.ProcessFailed.handlers) == 1
 
-    # Push a payload so TabHost holds the latest TabModel state.
+    # A visible pill must repaint immediately after renderer recovery.
+    host.visible = True
     host.push(latest_payload)
     assert _wait_for(lambda: len(js_calls) == 1)
     js_calls.clear()

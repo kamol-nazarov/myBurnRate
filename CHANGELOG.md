@@ -9,6 +9,16 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.28] - 2026-12-12
+
+### Changed
+
+- Large active Codex logs can resume after the last complete record. The collector verifies the earlier bytes before processing new lines. A rewrite, truncation or ambiguous correction triggers a full replay.
+- The collector checks older unpriced events in small batches after an upgrade or price change, preserving their order and original pricing dates.
+- Quiet primary Codex and Claude folders with working Windows change notifications need fewer scans. Regular checks, manual refresh and sync continue.
+- The hidden dashboard pauses its refresh timer and releases cached reports. The floating pill keeps only its most recent pending update. Windows uses WebView2’s low memory target when hidden and verifies suspension on older runtimes. Software rendering is the default unless you set `BURNRATE_WEBVIEW_GPU=1` or supply your own graphics switches.
+- A later successful sync clears a stale connection error on the Cloud card. A failed sign-in still shows a warning. Error codes appear only once.
+
 ## [0.6.27] - 2026-12-12
 
 ### Changed

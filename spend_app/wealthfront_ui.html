@@ -10472,7 +10472,8 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
           return;
         }
         if (usageScopeChanging) showReportChange();
-        rememberClientView(usageReportCache, cacheKey, { at: Date.now(), report: res.report });
+        reconcileCloudSync(res.report.sync);
+        if (!document.hidden) rememberClientView(usageReportCache, cacheKey, { at: Date.now(), report: res.report });
         clearUpgradeState();
         renderReport(res.report, !paintedFromCache && animateChart);
         checkSuggestedPlan();
@@ -11970,7 +11971,7 @@ function h5RenderErrBanner(errObj, opts = {}) {
   const allowSyncActions = !!(opts && opts.allowSyncActions);
   const allowRestart = !(opts && opts.allowRestart === false);
   const code = String(errObj.code || "").trim();
-  const msg = String(errObj.message || "").trim();
+  const msg = h5NormalizeErr(errObj).message;
   const rawError = String(errObj.rawError || "").trim();
   const guide = typeof errObj.guidance === "string" ? errObj.guidance : h5ErrorGuidance(code);
   const tail = code ? `${guide ? guide + " " : ""}Error ${code}` : guide;
@@ -11986,10 +11987,44 @@ function h5RenderErrBanner(errObj, opts = {}) {
   }
   return `
     <div class="h5-err" role="alert">
-      <b>${esc(errObj.message || "Something went wrong.")}</b>
+      <b>${esc(msg)}</b>
       ${tail ? `<span>${esc(tail)}</span>` : ""}
       ${actionHtml ? `<div class="h5-err-actions">${actionHtml}</div>` : ""}
     </div>`;
+}
+
+// Only a fresh collector response may supersede a transport error. Keep
+// rejected credentials, in-flight requests and newer failures visible.
+function reconcileCloudSync(sync) {
+  if (!sync || sync.role !== "spoke" || sync.failing || sync.circuitOpen ||
+      sync.lastError || sync.lastSyncError || sync.usageRefused) return;
+  const success = Date.parse(sync.lastSyncAt || sync.lastSuccessAt || "");
+  if (!Number.isFinite(success)) return;
+  const data = state.settingsData;
+  const spoke = data?.setup?.spokeConfig;
+  const previous = data?.syncState;
+  if (!spoke?.enabled || spoke.requiresHubSignIn || previous?.status === "syncing") return;
+  if (spoke.lastSyncError && !["hub_unreachable", "sync_failed"].includes(spoke.lastSyncError)) return;
+  if (previous?.code && !["NET-001", "NET-002", "SYNC-201"].includes(previous.code)) return;
+  if (!spoke.lastSyncError && previous?.status !== "error" && !spoke.circuitOpen) return;
+  const last = Date.parse(spoke.lastSyncAt || "");
+  const failed = Date.parse(previous?.failedAt || "");
+  if (previous?.status === "error" && !Number.isFinite(failed)) return;
+  if (success <= Math.max(last || 0, failed || 0)) return;
+  Object.assign(spoke, {
+    lastSyncAt: sync.lastSyncAt || sync.lastSuccessAt, lastSyncError: null,
+    circuitOpen: false, nextRetrySeconds: null, pendingEvents: sync.pendingEvents ?? spoke.pendingEvents,
+  });
+  data.syncState = { status: "ok", code: null, message: null };
+  // Never re-create a password, pairing or account form while it is open.
+  const card = document.getElementById("h5AccountCard");
+  const badge = card?.querySelector('[data-cloud-signed-in="1"] .state-badge');
+  const detail = card?.querySelector('[data-cloud-slot="sync"]');
+  if (badge && detail) {
+    badge.classList.replace("warn", "ok");
+    badge.textContent = "Syncing";
+    detail.innerHTML = spoke.pendingEvents > 0 ? syncBackoffBadgeHtml(h5AccountContextData()) : "";
+  }
 }
 
 function h5AccountContextData() {
@@ -12417,8 +12452,7 @@ function h5HubAccountHtml(context = "settings") {
       </div>
       <div class="h5-hint" data-cloud-slot="email">Signed in as ${esc(info.email || "account owner")}</div>
       ${isCloud && !pwAuthed ? '<div class="h5-hint">Paired device — sign in with your password to change email, password, or delete account.</div>' : ""}
-      ${syncBanner}
-      ${backoffBadges}
+      <div data-cloud-slot="sync">${syncBanner}${backoffBadges}</div>
       <div data-cloud-slot="err">${errBanner}</div>
       ${showEmailMigrate ? `
         <form autocomplete="off" novalidate onsubmit="event.preventDefault();submitAccountEmail()" class="h5-pw-form">
@@ -14843,6 +14877,7 @@ function applySyncResultToCachedState(res) {
       state.settingsData.syncState = {
         status: "error",
         code: res.code || "SYNC-201",
+        failedAt: new Date().toISOString(),
         message: res.error || "Sync failed.",
       };
       if (!hasNonEmptySetup && res.rawError && state.settingsData.setup && state.settingsData.setup.spokeConfig && typeof state.settingsData.setup.spokeConfig === "object") {
@@ -16409,7 +16444,7 @@ async function fetchH9Summary(requestScope, reqId, showErrors, opts) {
     if (res?.ok && res.summary && matchesReportScope(res.summary)) {
       state.h9SummaryScope = requestScope;
       state.h9Deferred = !!state.diagnosticsOpen;
-      rememberClientView(h9SummaryCache, requestScope, { at: Date.now(), summary: res.summary });
+      if (!document.hidden) rememberClientView(h9SummaryCache, requestScope, { at: Date.now(), summary: res.summary });
       renderH9Summary(res.summary);
     } else {
       showAnalysisFailure(requestScope, showErrors, res?.error);
@@ -16888,13 +16923,28 @@ async function boot() {
     renderH9Ranges();
   }
   reportEffectiveTheme();
-  await loadUsage(false, true);
-  setInterval(() => {
+  // The native pill polls independently. Keep the selected view and its
+  // scroll position, but release other reports while this page sleeps.
+  let usageTimer = 0;
+  const refreshVisibleUsage = () => {
     if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
-  }, 15000);
+  };
+  const scheduleVisibleUsage = () => {
+    if (usageTimer) clearInterval(usageTimer);
+    usageTimer = 0;
+    if (document.hidden) {
+      usageReportCache.clear();
+      h9SummaryCache.clear();
+    } else if (!upgradeStateLatched()) {
+      usageTimer = setInterval(refreshVisibleUsage, 15000);
+    }
+  };
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !upgradeStateLatched()) loadUsage(false, false, { background: true });
+    scheduleVisibleUsage();
+    refreshVisibleUsage();
   });
+  scheduleVisibleUsage();
+  if (!(document.hidden && init?.surface === "tab")) await loadUsage(false, true);
 }
 
 /* H10 ops/hud */

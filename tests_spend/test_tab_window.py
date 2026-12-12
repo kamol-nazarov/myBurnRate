@@ -516,6 +516,7 @@ def test_hide_drops_a_open_card(host):
 def test_push_evaluates_the_payload_on_a_worker(host):
     import threading
 
+    host.show()
     host.push({"state": "ready"})
     for thread in threading.enumerate():
         if thread.name == "burnrate-tab-push":

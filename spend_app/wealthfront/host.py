@@ -262,10 +262,16 @@ class WindowHost:
 
     def hide(self) -> None:
         self.tracker.flush()  # last chance: a hidden window is never saved
+        native = getattr(self.window, "native", None)
+        if self.memory_manager is not None:
+            self.memory_manager.prepare_hide(native)
         try:
             self.window.hide()
         except Exception:
+            if self.memory_manager is not None:
+                self.memory_manager.resume(native)
             LOGGER.debug("Hide skipped", exc_info=True)
+            return
         if self.memory_manager is not None and not self.quitting:
             try:
                 self.memory_manager.schedule_suspend(getattr(self.window, "native", None))

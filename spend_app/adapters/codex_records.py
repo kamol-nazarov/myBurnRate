@@ -4,7 +4,8 @@ Known CLI originator codex_cli_rs also appears in OpenAI codex state/extract.rs
 at 6924ce636b2186948f2332ac9460b5871b50aa2f. See NOTICE.
 """
 import re
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 
 from spend_app.adapters.common import UsageRow, stable_id
 from spend_app.adapters.event_identity import Observation
@@ -73,31 +74,62 @@ def usage_vector(raw):
     return {"values": values, "known": tuple(value is not None for value in (inp, cache, write, out)), "total": measured, "complete": complete, "reasoning": count(raw.get("reasoning_output_tokens"))}
 
 
-def reduce_records(records, health, fallback_session):
-    session, observations, aliases = {}, {}, {}
-    replay_session = None
-    replaying = False
-    current_model = None
-    legacy_model = None
-    legacy_session = None
-    turn = None
+class ReplayRequired(Exception):
+    """A revision reaches behind the retained tail, so reduce the whole file."""
+
+
+@dataclass
+class RolloutState:
+    """Reduction boundary after a complete JSONL line. Never holds input records."""
+
+    session: dict = field(default_factory=dict)
+    current_model: str | None = None
+    legacy_model: str | None = None
+    legacy_session: str | None = None
+    turn: str | None = None
+    previous: dict | None = None
+    accounted: tuple = (0, 0, 0, 0)
+    accounted_total: int = 0
+    # Last-only records already billed between cumulative snapshots.
+    pending_values: tuple = (0, 0, 0, 0)
+    pending_total: int = 0
+    pending_complete: bool = True
+    pending_known: tuple = (True, True, True, True)
+    pending_reasoning: int | None = 0
+    latest_time: datetime | None = None
+    epoch: str = "initial"
+    legacy_index: int = 0
+    at_timestamp: dict = field(default_factory=dict)
+    tail: Observation | None = None
+    seen: frozenset[str] = frozenset()
+    resumable: bool = False
+
+
+def reduce_records(records, health, fallback_session, *, checkpoint=None):
+    state = checkpoint if checkpoint is not None else RolloutState()
+    session = state.session.copy()
+    observations, aliases = {}, {}
+    replaying = False  # never checkpoint while still replaying a fork
     own_turns = set()
-    previous = None
-    accounted = (0, 0, 0, 0)
-    accounted_total = 0
-    # Last-only records can occur between cumulative snapshots. Their usage
-    # is already emitted, so advance the next delta's baseline by that usage
-    # rather than billing it again when the cumulative counter returns.
-    pending_values = (0, 0, 0, 0)
-    pending_total = 0
-    pending_complete = True
-    pending_known = (True, True, True, True)
-    pending_reasoning = 0
-    latest_time = None
-    epoch = "initial"
-    legacy_index = 0
-    at_timestamp = {}
+    current_model, legacy_model = state.current_model, state.legacy_model
+    legacy_session, turn = state.legacy_session, state.turn
+    previous = state.previous
+    accounted, accounted_total = state.accounted, state.accounted_total
+    pending_values, pending_total = state.pending_values, state.pending_total
+    pending_complete, pending_known = state.pending_complete, state.pending_known
+    pending_reasoning = state.pending_reasoning
+    latest_time, epoch = state.latest_time, state.epoch
+    legacy_index = state.legacy_index
+    at_timestamp = state.at_timestamp.copy()
     previous_key = None
+    # A repeated counter can add legacy aliases or complete a coarse tail.
+    # Never mutate the committed checkpoint, even on a failed transaction.
+    prior_tail = state.tail
+    if prior_tail is not None:
+        previous_key = prior_tail.row.raw_id
+        observations[previous_key] = prior_tail
+        aliases[previous_key] = list(prior_tail.aliases)
+    prior_count = len(state.seen) - len(observations)
     for outer in records:
         payload = outer.get("payload")
         if not isinstance(payload, dict):
@@ -116,7 +148,6 @@ def reduce_records(records, health, fallback_session):
                     session["project"] = project_name(cwd)
                 replaying = bool(session["forked_from_id"])
                 current_model = model_from(payload)
-            replay_session = sid
             if when is not None:
                 legacy_session = sid
             continue
@@ -143,7 +174,6 @@ def reduce_records(records, health, fallback_session):
                     own = True
                 if own:
                     replaying = False
-                    replay_session = session["id"]
                     current_model = None
             current_model = model_from(payload) or current_model
             continue
@@ -215,7 +245,7 @@ def reduce_records(records, health, fallback_session):
                 if legacy and previous_key:
                     aliases.setdefault(previous_key, []).append(legacy)
                 # A single coarse total can acquire its component breakdown.
-                if key in observations and not observations[key].row.telemetry_complete and cumulative["complete"] and accounted_total == cumulative["total"] and len(observations) == 1:
+                if key in observations and not observations[key].row.telemetry_complete and cumulative["complete"] and accounted_total == cumulative["total"] and prior_count + len(observations) == 1:
                     row = observations[key].row
                     values = cumulative["values"]
                     observations[key] = replace(observations[key], row=replace(row, input_tokens=values[0], cached_input_tokens=values[1], cache_write_tokens=values[2], output_tokens=values[3], unclassified_tokens=0, telemetry_complete=True))
@@ -265,6 +295,10 @@ def reduce_records(records, health, fallback_session):
         components = (("counter_scope", stable_id(session["id"], epoch)), ("counter_start", base["total"]), ("counter_end", cumulative["total"]), ("counter_reset", epoch != "initial")) if form == "cumulative_delta" else ()
         if counter_alias:
             components += (("request_equivalent_counter", counter_alias),)
+        if key in state.seen:
+            # Corrections can affect old observations and their counter chain.
+            # Replay the original order instead of guessing an earlier revision.
+            raise ReplayRequired
         earlier = observations.get(key)
         old_values = (earlier.row.input_tokens, earlier.row.cached_input_tokens, earlier.row.cache_write_tokens, earlier.row.output_tokens) if earlier else (0, 0, 0, 0)
         old_total = earlier.row.input_tokens + earlier.row.cache_write_tokens + earlier.row.output_tokens + earlier.row.unclassified_tokens if earlier else 0
@@ -299,4 +333,25 @@ def reduce_records(records, health, fallback_session):
         previous_key = key
         session["started_at"] = session["started_at"] or when
         health.note_ok()
-    return session, [replace(value, aliases=tuple(aliases.get(key, ()))) for key, value in observations.items()]
+    result = [replace(value, aliases=tuple(aliases.get(key, ()))) for key, value in observations.items()]
+    if checkpoint is not None:
+        state.resumable = bool(session.get("supported_origin") and not replaying)
+        state.session = session.copy()
+        state.current_model, state.legacy_model = current_model, legacy_model
+        state.legacy_session, state.turn = legacy_session, turn
+        state.previous = previous
+        state.accounted, state.accounted_total = accounted, accounted_total
+        state.pending_values, state.pending_total = pending_values, pending_total
+        state.pending_complete, state.pending_known = pending_complete, pending_known
+        state.pending_reasoning = pending_reasoning
+        state.latest_time, state.epoch = latest_time, epoch
+        state.legacy_index = legacy_index
+        # Earlier timestamps cannot acquire new ordinals (stale guard above).
+        stamp = latest_time.isoformat() if latest_time else None
+        state.at_timestamp = {k: n for k, n in at_timestamp.items() if k[1] == stamp}
+        state.seen = state.seen.union(observations)
+        if previous_key:
+            state.tail = replace(observations[previous_key], aliases=tuple(aliases.get(previous_key, ())))
+        if prior_tail is not None and result[0] == prior_tail:
+            result.pop(0)
+    return session, result

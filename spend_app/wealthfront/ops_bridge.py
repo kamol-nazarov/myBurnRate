@@ -367,6 +367,7 @@ class _OpsBridgeMixin:
                 self._sync_status = "ok"
                 self._sync_error_code = None
                 self._sync_error_message = None
+                self._sync_error_at = None
             out = {
                 "ok": True,
                 "triggeredAt": res.get("triggeredAt"),
