@@ -1,5 +1,6 @@
 """Long-range aggregations must agree with whole-range reads, including late changes."""
 
+import itertools
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -53,7 +54,7 @@ def _reference(monkeypatch, *args, **kwargs):
 
 
 @pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Kathmandu"])
-@pytest.mark.parametrize("window", ["1w", "30d", "all"])
+@pytest.mark.parametrize("window", ["1d", "1w", "30d", "all"])
 @pytest.mark.parametrize("tool,machine", [("all", "all"), ("antigravity", "ws-a")])
 def test_every_report_field_including_machine_aliases_and_session_counts(
     tmp_path, pricing_engine, monkeypatch, zone, window, tool, machine
@@ -514,3 +515,239 @@ def test_native_report_keeps_a_single_snapshot_when_event_moves_to_live_hour(
     assert moved and first["total"]["events"] == 1 and first["total"]["tokens"] == 1350
     second = native_usage.usage_report(settings, pricing_engine, now=now, period="week")
     assert second["total"]["events"] == 1 and second["total"]["tokens"] == 10200
+
+
+def test_usage_reads_both_pre_credit_tables_without_migrating(tmp_path, pricing_engine):
+    from tests_spend.test_harness_coverage_0623 import _settings
+
+    path = tmp_path / "schema14.db"
+    db.initialize(path)
+    now = BASE_TIME + timedelta(hours=10, minutes=5)
+    with db.connect(path) as c:
+        for table in ("usage_events", "unpriced_usage_events"):
+            c.execute(f"ALTER TABLE {table} DROP COLUMN credit_usage")
+        c.execute("UPDATE app_meta SET value='14' WHERE key='schema_version'")
+        for i, add in enumerate((_insert_priced_row, _insert_unpriced_row)):
+            when = now - timedelta(hours=2 * i, seconds=55)
+            add(
+                c,
+                raw_id=f"qoder-before-upgrade-{i}",
+                source="qoder_local",
+                tool_key="qoder",
+                model_key="qoder-credit",
+                occurred_at=iso_utc(when),
+                occurred_epoch_us=epoch_micros(when),
+                input_tokens=0,
+                cached_input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.02,
+            )
+    report = native_usage.usage_report(
+        _settings(path), pricing_engine, now=now, period="week"
+    )
+    assert report["total"]["events"] == 2
+    assert report["total"]["credits"] == 3
+    assert report["total"]["billedCredits"] is None
+    assert report["total"]["unknownBilledCreditEvents"] == 2
+    with db.connect_readonly(path) as c:
+        assert (
+            c.execute(
+                "SELECT value FROM app_meta WHERE key='schema_version'"
+            ).fetchone()[0]
+            == "14"
+        )
+        for table in ("usage_events", "unpriced_usage_events"):
+            assert all(
+                r[1] != "credit_usage" for r in c.execute(f"PRAGMA table_info({table})")
+            )
+
+
+@pytest.mark.parametrize("period", ["today", "week", "month", "all"])
+def test_sorted_chart_chunks_keep_every_last_bit_of_price_and_token_totals(period):
+    from array import array
+
+    start = datetime(2026, 11, 1, 4, tzinfo=UTC)
+    now = start + timedelta(hours=25)
+    chunks = []
+    for marks in ((), (0,), (0, 1, 2, 3, 4), (1, 2, 13, 14), (14, 14, 15), (89999,)):
+        stamps = array("d", (start.timestamp() + x for x in marks))
+        amounts = array("d", (1e10 if i == 0 else 1e-7 for i in range(len(marks))))
+        tokens = array("q", (10**9 + i for i in range(len(marks))))
+        chunks.append((stamps, amounts, tokens))
+    args = {
+        "period": period,
+        "now": now,
+        "start": start,
+        "timezone": "America/New_York",
+        "earliest_ts": start.timestamp(),
+    }
+    chunks.append(
+        (
+            array("d", (start.timestamp() + t for t in (-1, 0, 3600, 40400, 90001))),
+            array("d", (1, 2, 3, 4, 5)),
+            array("q", (1, 2, 3, 4, 5)),
+        )
+    )
+    build = native_usage._build_series_from_arrays
+    assert build(chunks, sorted_chunks=True, **args) == build(chunks, **args)
+
+
+@pytest.mark.parametrize("tier_days", [1, 5, 38, 143, 407])
+@pytest.mark.parametrize("offset", [0, 1, 6])
+def test_analytics_cuts_cover_each_hour_once_and_only_rebuild_the_moving_hour(
+    tier_days, offset
+):
+    from spend_app.usage_rollup import HOUR_US, segments
+
+    end = BASE_TIME + timedelta(days=offset, minutes=17)
+    start = end - timedelta(days=460, seconds=1)
+    cut = end - timedelta(days=tier_days, minutes=7)
+    lo = epoch_micros(start) // HOUR_US
+    hi = (epoch_micros(end) - 1) // HOUR_US
+    revisions = [(j, (j * 7) % 59 + 1) for j in range(lo, hi + 1)]
+    by_hour = dict(revisions)
+
+    def plan(mark):
+        out = list(segments(start, end, revisions, [mark], analytics=True))
+        assert out[0][0] == start and out[-1][1] == end
+        assert all(a[1] == b[0] for a, b in itertools.pairwise(out))
+        assert any(a == mark for a, _, _ in out)
+        for a, b, stamps in out:
+            first = epoch_micros(a) // HOUR_US
+            last = (epoch_micros(b) - 1) // HOUR_US
+            assert stamps == tuple((j, by_hour[j]) for j in range(first, last + 1))
+        return set(out)
+
+    changes = plan(cut + timedelta(seconds=15)) - plan(cut)
+    assert len(changes) == 2
+    assert sum((b - a for a, b, _ in changes), timedelta()) == timedelta(hours=1)
+
+
+@pytest.mark.parametrize("name", ["usage_slice", "native_slice", "detail_slice"])
+def test_sequential_scan_reuses_hits_even_when_first_miss_evicts_them(
+    tmp_path, monkeypatch, name
+):
+    path = tmp_path / "bounded.db"
+    _seed_three_day_db(path)
+    monkeypatch.setitem(agg._MEMO_ENTRY_LIMITS, name, 4)
+    reads = []
+
+    def compute(a, b, key):
+        reads.append(a)
+        return ({a: key[-1]}, {})
+
+    with db.connect_readonly(path) as c:
+
+        def run():
+            reads.clear()
+            return agg._cached_slices(
+                c,
+                BASE_TIME,
+                BASE_TIME + timedelta(days=3),
+                name=name,
+                weight=lambda _: 1,
+                compute=compute,
+                scope=("fixture",),
+                detail=("all", "model") if name == "detail_slice" else None,
+            )
+
+        cold = run()
+        assert len(reads) == len(cold) > 4
+        for _ in range(3):
+            assert run() == cold
+            assert reads == [a for a, _ in cold[:-4]]
+            assert len(agg._MEMO[name]) == agg._MEMO_TOTAL[name] == 4
+
+
+@pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Kathmandu"])
+def test_year_of_history_with_clock_changes_and_a_late_move_matches_reference(
+    tmp_path, monkeypatch, pricing_engine, zone
+):
+    path = tmp_path / "year.db"
+    _seed_three_day_db(path)
+    now = BASE_TIME + timedelta(days=3, minutes=27)
+    with db.connect(path) as c:
+        for i in range(430):
+            when = now - timedelta(days=i + 1, hours=i % 17, seconds=i % 31)
+            add = _insert_priced_row if i % 5 else _insert_unpriced_row
+            add(
+                c,
+                raw_id=f"old-{i}",
+                tool_key="codex",
+                model_key="gpt-5.6-sol",
+                session_id=f"shared-{i % 11}",
+                occurred_at=iso_utc(when),
+                occurred_epoch_us=epoch_micros(when),
+                output_tokens=90 + i,
+            )
+
+    def run(at):
+        return _reports(path, pricing_engine, now=at, zone=zone, window="all")
+
+    def reference(at):
+        with monkeypatch.context() as m:
+            m.setattr(agg, "_usage_slices", lambda *a, **kw: None)
+            return run(at)
+
+    assert run(now) == reference(now)
+    later = now + timedelta(seconds=15)
+    before = run(later)
+    assert before == reference(later)
+    target = later - timedelta(hours=4)
+    with db.connect(path) as c:
+        c.execute(
+            "UPDATE usage_events SET occurred_at=?, occurred_epoch_us=?, "
+            "output_tokens=88000 WHERE raw_id='old-251'",
+            (iso_utc(target), epoch_micros(target)),
+        )
+    upgraded = run(later)
+    assert upgraded != before
+    agg.reset_memo()
+    assert upgraded == reference(later)
+
+
+def test_one_day_tool_and_model_clicks_reuse_busy_hours_even_above_row_budget(
+    tmp_path, pricing_engine, monkeypatch
+):
+    path = tmp_path / "busy.db"
+    _seed_three_day_db(path)
+    now = BASE_TIME + timedelta(days=3, minutes=12)
+    monkeypatch.setitem(agg._MEMO_BUDGETS, "enriched_hour", 1)
+    before = _reference(monkeypatch, path, pricing_engine, now=now, window="1d")
+    queries = []
+    original = agg._iter_usage_table
+
+    def track(connection, start, end, tool, machine, **kwargs):
+        if end <= now.replace(minute=0) and start >= now - timedelta(days=1):
+            queries.append((start, end, kwargs.get("projection")))
+        yield from original(connection, start, end, tool, machine, **kwargs)
+
+    monkeypatch.setattr(agg, "_iter_usage_table", track)
+    assert _reports(path, pricing_engine, now=now, window="1d") == before
+    assert any(kind == "detail" for _, _, kind in queries)
+    queries.clear()
+    assert _reports(path, pricing_engine, now=now, window="1d") == before
+    assert not queries
+
+
+def test_tool_live_edge_uses_time_index_without_scanning_old_history(
+    tmp_path, pricing_engine
+):
+    path = tmp_path / "tool.db"
+    _seed_three_day_db(path)
+    with db.connect_readonly(path) as c:
+        sql = []
+        c.set_trace_callback(sql.append)
+        agg._load_enriched(
+            c,
+            pricing_engine,
+            BASE_TIME,
+            BASE_TIME + timedelta(seconds=10),
+            "codex",
+            "all",
+        )
+        query = next(q for q in sql if "FROM usage_events AS event" in q)
+        plans = " ".join(row[-1] for row in c.execute("EXPLAIN QUERY PLAN " + query))
+    assert "idx_usage_events_epoch" in plans
+    assert "idx_usage_events_tool_model" not in plans
+    assert "TEMP B-TREE" not in plans

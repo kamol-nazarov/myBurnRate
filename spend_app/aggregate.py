@@ -92,6 +92,18 @@ def _forget_weight(name, key):
         _MEMO_TOTAL[name] -= _MEMO_WEIGHTS[name].pop(key, 0)
 
 
+def _memo_snapshot(name, keys):
+    """Keep references to hits this request will need before admitting any misses.
+
+    A sequential scan larger than the LRU can otherwise evict each later
+    hit just before visiting it. Only retain exact keys from this snapshot.
+    No database read or waiting on an in-flight key happens under the lock.
+    """
+    with _MEMO_LOCK:
+        bucket = _MEMO.get(name)
+        return {k: bucket[k] for k in keys if k in bucket} if bucket else {}
+
+
 def _memo(name: str, key: tuple, compute, *, weight=None):
     """Reuse a derived value while its data fingerprint is unchanged.
 
@@ -1023,8 +1035,10 @@ def _iter_usage_table(
             "source,tool_key,model_key,occurred_epoch_us,organization_scope,admin_request_count,"
             "input_tokens,cached_input_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,cost_usd"
         )
-        if projection == "native":
-            fields += ",reasoning_tokens,credit_usage"
+        if projection in ("native", "native_credits"):
+            fields += ",reasoning_tokens"
+            if projection == "native_credits":
+                fields += ",credit_usage"
         else:
             fields += ",session_id"
             if projection == "detail":
@@ -1038,10 +1052,10 @@ def _iter_usage_table(
         if machine != "all":
             fields += ",raw_id"
     params = _epoch_params(start, end, tool)
-    # The tool/model index omits time. A per-hour query through that
-    # index would walk a tool's entire history and sort it for each
-    # slice. Use the range index required by the current schema here.
-    index = " INDEXED BY idx_usage_events_epoch" if projection and not staged and tool != "all" else ""
+    # The tool/model index omits time. Even an empty live edge can scan
+    # a tool's entire history if SQLite chooses it over the range index.
+    narrow = projection or end - start <= _SETTLED_WINDOW_MAX
+    index = " INDEXED BY idx_usage_events_epoch" if narrow and not staged and tool != "all" else ""
     filters = ""
     if model is not None:
         aliases = sorted(reporting_model_keys(model))
@@ -1891,10 +1905,10 @@ def _usage_slices(connection, pricing, start, end, machine, zone, *, cuts=(), de
 
         name, weight = "usage_slice", _slice_weight
     return _cached_slices(connection, start, end, name=name, weight=weight, compute=compute, cuts=cuts,
-                          scope=scope, detail=detail)
+                          scope=scope, detail=detail, analytics=True)
 
 
-def _cached_slices(connection, start, end, *, name, weight, compute, scope, cuts=(), recent_days=35, detail=None):
+def _cached_slices(connection, start, end, *, name, weight, compute, scope, cuts=(), analytics=False, detail=None):
     """Snapshot the revisions and rows together, or take the reconciled whole-range path.
 
     Only full, independent measurements may be combined across time. Any
@@ -1910,10 +1924,21 @@ def _cached_slices(connection, start, end, *, name, weight, compute, scope, cuts
     with _report_snapshot(connection):
         revisions = usage_cache_revision(connection, start, end)
         priced, staged = [], []
-        for a, b, stamps in segments(start, end, revisions, cuts, recent_days=recent_days):
+        plan = []
+        for a, b, stamps in segments(start, end, revisions, cuts, analytics=analytics):
             key = (*prefix, a, b, stamps)
-            tables = _memo(name, (*key, detail) if detail else key,
-                           lambda a=a, b=b, key=key: compute(a, b, key), weight=weight)
+            plan.append((a, b, key, (*key, detail) if detail else key))
+        available = _memo_snapshot(name, (entry[3] for entry in plan))
+        for a, b, key, lookup in plan:
+            # Visit in chronological order even when the scan exceeds the
+            # budget, leaving recent data at the hot end for smaller ranges.
+            tables = _memo(
+                name, lookup,
+                lambda lookup=lookup, a=a, b=b, key=key: (
+                    available[lookup] if lookup in available else compute(a, b, key)
+                ),
+                weight=weight,
+            )
             if tables is None:
                 return None
             if tables[0]:
@@ -3401,7 +3426,7 @@ def aggregate_summary(
         today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
         slices = _usage_slices(
             connection, pricing, window.start, window.end, machine, zone, cuts=[*bucket_starts, today_start],
-            day=window.key == "1d" and tool == "all",
+            day=window.key == "1d",
         )
         enriched, enriched_unpriced = (
             _enriched_usage(connection, pricing, window.start, window.end, tool, machine)
@@ -3634,7 +3659,13 @@ def aggregate_summary(
             )
         selected_today = None
         if tool != "all" and window.key == "1d":
-            if window.start <= today_start:
+            if slices is not None:
+                # The Today bars start at local midnight and shift with
+                # the clock. Read only that tool and span for the bars.
+                # Reuse the full summary for all account-level figures.
+                selected = _load_enriched(connection, pricing, today_start, now, tool, machine)
+                today_events = [*selected[0], *selected[1]]
+            elif window.start <= today_start:
                 today_events = [e for e in loaded_events if e["when"] >= today_start]
             else:
                 # Local midnight is outside the last 24 hours only in the final
@@ -3974,7 +4005,7 @@ def _entity_measurements(connection, pricing, window, machine, zone, buckets, se
     detail = _DetailSlice()
     slices = _usage_slices(
         connection, pricing, window.start, window.end, machine, zone,
-        cuts=[*starts, month_start], detail=selection,
+        cuts=[*starts, month_start], detail=selection, day=window.key == "1d",
     )
     if slices is not None:
         month = defaultdict(Decimal) if window.start <= month_start else None

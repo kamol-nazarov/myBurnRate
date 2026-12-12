@@ -93,12 +93,12 @@ def _public(parts: dict) -> dict:
     return out
 
 
-def _rows(connection, start: datetime, end: datetime, machine: str, *, staged=None) -> Iterable[dict]:
+def _rows(connection, start: datetime, end: datetime, machine: str, *, staged=None, projection="native_credits") -> Iterable[dict]:
     # A single-table stream may be folded independently only while it
     # contains no candidates for cross-source reconciliation.
     if staged is not None:
         for row in aggregate._iter_usage_table(
-            connection, start, end, "all", machine, staged=staged, projection="native"
+            connection, start, end, "all", machine, staged=staged, projection=projection
         ):
             if aggregate._shared_candidate(row):
                 raise aggregate._SharedIdentity
@@ -246,12 +246,12 @@ def _accumulate_rows(
     )
 
 
-def _native_slice(connection, start, end, machine, pricing):
+def _native_slice(connection, start, end, machine, pricing, projection):
     """Stream ordinary sources in table order. Cross-feed candidates need a full pass."""
     result = []
     try:
         for staged in (False, True):
-            acc = _accumulate_rows(_rows(connection, start, end, machine, staged=staged), pricing)
+            acc = _accumulate_rows(_rows(connection, start, end, machine, staged=staged, projection=projection), pricing)
             result.append(acc if acc[3] else None)
     except aggregate._SharedIdentity:
         return None
@@ -275,6 +275,7 @@ def _build_series_from_arrays(
     start: datetime,
     now: datetime,
     timezone: str,
+    sorted_chunks: bool = False,
 ) -> list[dict]:
     zone = ZoneInfo(timezone)
     if period == "all":
@@ -307,6 +308,20 @@ def _build_series_from_arrays(
     bucket_tok = [0] * bucket_count
     last_bucket = bucket_count - 1
     for ts_arr, usd_arr, tok_arr in chunks:
+        # Most ordered hours or days fit entirely into one chart bucket.
+        # Never assume ordering across tables or on the reconciled path.
+        # Preserve the original left-to-right addition of reported amounts.
+        if sorted_chunks and ts_arr:
+            first = int((ts_arr[0] - span_start_ts) / step)
+            last = int((ts_arr[-1] - span_start_ts) / step)
+            if first == last:
+                idx = min(last_bucket, max(0, first))
+                value = bucket_usd[idx]
+                for amount in usd_arr:
+                    value += amount
+                bucket_usd[idx] = value
+                bucket_tok[idx] += sum(tok_arr)
+                continue
         for i in range(len(ts_arr)):
             idx = int((ts_arr[i] - span_start_ts) / step)
             if idx < 0:
@@ -407,18 +422,26 @@ def usage_report(
         if settled_start < start:
             settled_start += timedelta(hours=1)
 
+        slices = None
         with connect_readonly(settings.database_path) as connection, aggregate._report_snapshot(connection):
             if settled_end > settled_start:
+                # A read-only report on a pre-upgrade database must work
+                # without creating credit columns or inferring a billed amount.
+                credits = all(
+                    any(row[1] == "credit_usage" for row in connection.execute(f"PRAGMA table_info({table})"))
+                    for table in ("usage_events", "unpriced_usage_events")
+                )
+                projection = "native_credits" if credits else "native"
                 slices = aggregate._cached_slices(
                     connection, settled_start, settled_end, name="native_slice", weight=_native_weight,
-                    scope=(p_digest, machine), recent_days=2,
-                    compute=lambda a, b, key: _native_slice(connection, a, b, machine, pricing),
+                    scope=(p_digest, machine, projection),
+                    compute=lambda a, b, key: _native_slice(connection, a, b, machine, pricing, projection),
                 )
                 if slices is not None:
                     for a, b in ((start, settled_start), (settled_end, now)):
                         if b <= a:
                             continue
-                        edge = _native_slice(connection, a, b, machine, pricing)
+                        edge = _native_slice(connection, a, b, machine, pricing, projection)
                         if edge is None:
                             slices = None
                             break
@@ -473,6 +496,7 @@ def usage_report(
             start=start,
             now=now,
             timezone=settings.timezone,
+            sorted_chunks=slices is not None,
         )
         earliest = datetime.fromtimestamp(earliest_ts, tz=UTC) if earliest_ts is not None else None
         active_from = earliest if period == "all" else start

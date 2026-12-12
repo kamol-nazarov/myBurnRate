@@ -83,6 +83,10 @@ Before moving a damaged database into quarantine, the tracker records the origin
 
 Readers take a SQLite snapshot for each revision list and the matching usage slices. The cache is process-local and bounded by both entry count and content size. A time slice is split at chart, calendar or price boundaries as needed. Complete hour revisions change on both sides of a moved event. The report cache includes the price-card digest, computer and time zone. Session counts combine distinct identifiers. Cache savings preserve event order across changes in rates. A range containing a shared organization or Cursor identity uses whole-range reconciliation.
 
+For analytical reports, recent usage stays in hours. Beyond the last two UTC days, six-hour groups cover the next month, followed by daily groups and then complete weeks older than 120 days. A moving chart boundary splits out its own hour. Readers save references to matching cache entries before filling gaps, so a long scan cannot evict its next hit. The most recent history stays available to shorter queries.
+
+Diagnostics and pricing share the source inventory. When at least 32 slices are cold and none match, the first reader groups a sequential pass over each table. High cardinality falls back to indexed reads. Subsequent clock changes or corrections use indexed reads for changed slices only.
+
 A matching summary can supply up to 256 row IDs for a model in each slice and table. Larger groups use the existing time index. IDs are valid only inside the original time range, scope and revision. A priced row takes precedence over a legacy staged copy with the same raw ID. Inserts, deletions and renames invalidate the other copy’s hour too.
 
 ## Scheduler & provider boundary

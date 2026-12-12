@@ -12,21 +12,41 @@ HOUR_US = 3_600_000_000
 DAY_US = 24 * HOUR_US
 
 
-def segments(start, end, revisions, cuts=(), *, recent_days=35):
-    """Yield nonempty candidate slices in UTC, split at exact chart or calendar boundaries.
+def segments(start, end, revisions, cuts=(), *, analytics=False):
+    """Split ordered UTC revisions at the exact chart, rate and calendar cuts.
 
-    Recent days use hours, so a correction never reprices the rest of the day.
-    Older history packs sparse hours into days. Keys contain the actual revisions
-    (including moved/deleted events) rather than a sum or a clock approximation.
+    Keep the most recent two days hourly for active and late writes. Older
+    native and inventory data is grouped by day. The heavier analytical
+    counters use six-hour blocks for the rest of the month and week-aligned
+    blocks for distant history. Each key retains every intersecting hour's
+    own revision, including moves and deletions.
     """
     start_us, end_us = epoch_micros(start), epoch_micros(end)
-    boundaries = sorted({epoch_micros(c) for c in cuts if start < c < end})
-    recent = end_us // DAY_US - recent_days
+    edges = {epoch_micros(c) for c in cuts if start < c < end}
+    if analytics:
+        # The all-time chart's internal cuts move a few seconds at a time.
+        # Isolate their hours so the rest of a block can be reused.
+        for t in (*edges, start_us, end_us):
+            floor = t // HOUR_US * HOUR_US
+            if t != floor:
+                edges.update((floor, floor + HOUR_US))
+    boundaries = sorted(t for t in edges if start_us < t < end_us)
+    today = end_us // DAY_US
+    # A week that straddles the transition must belong wholly to one tier.
+    weekly_until = (today - 120) // 7 * 7
     groups = {}
     for hour, revision in revisions:
         day = hour // 24
-        lo = day * DAY_US if day < recent else hour * HOUR_US
-        hi = lo + (DAY_US if day < recent else HOUR_US)
+        if day >= today - 2:
+            width = 1
+        elif analytics and day >= today - 35:
+            width = 6
+        elif analytics and day < weekly_until:
+            width = 7 * 24
+        else:
+            width = 24
+        lo = hour // width * width * HOUR_US
+        hi = lo + width * HOUR_US
         groups.setdefault((lo, hi), []).append((hour, revision))
     i = 0
     for (lo, hi), stamps in groups.items():
@@ -35,7 +55,10 @@ def segments(start, end, revisions, cuts=(), *, recent_days=35):
             i += 1
         while a < b:
             stop = min(b, boundaries[i]) if i < len(boundaries) else b
-            yield from_epoch_micros(a), from_epoch_micros(stop), tuple(stamps)
+            first, last = a // HOUR_US, (stop - 1) // HOUR_US
+            selected = tuple(s for s in stamps if first <= s[0] <= last)
+            if selected:
+                yield from_epoch_micros(a), from_epoch_micros(stop), selected
             if stop < b:
                 i += 1
             a = stop
