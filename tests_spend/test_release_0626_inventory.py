@@ -520,3 +520,153 @@ def test_cached_tokens_alone_are_still_measured_once_across_reports(
     assert native["total"]["input"] == 0 and native["total"]["cached"] == 500
     assert native["total"]["valueUsd"] is None
     assert sum(row["tokens"] for row in native["series"]) == 550
+
+
+@pytest.mark.parametrize("machine", ["all", "local", "ws-a"])
+def test_quota_windows_include_unknowns_without_inventing_a_token_class(
+    tmp_path, pricing_engine, machine
+):
+    from spend_app import hud_data
+    from tests_spend.test_harness_coverage_0623 import _settings
+
+    path = tmp_path / "meters.db"
+    db.initialize(path)
+    settings = _settings(path)
+    weekly_end = CLOCK + timedelta(days=4)
+    today_start = CLOCK.replace(hour=0, minute=0, second=0, microsecond=0)
+    capacity = [
+        {
+            "providerKey": "codex",
+            "rows": [{"limitKey": "weekly", "resetsAt": iso_utc(weekly_end)}],
+        }
+    ]
+
+    with db.connect(path) as c:
+        for prefix, extra in (("", 10), ("m:ws-a:", 40)):
+            for index, mins in enumerate((7, 180, 2100)):
+                when = CLOCK - timedelta(minutes=mins)
+                _insert_unpriced_row(
+                    c,
+                    raw_id=f"{prefix}pending-{index}",
+                    tool_key="codex",
+                    model_key="gpt-6.3-astra",
+                    occurred_at=iso_utc(when),
+                    occurred_epoch_us=epoch_micros(when),
+                    input_tokens=300,
+                    cached_input_tokens=100,
+                    cache_write_tokens=4,
+                    output_tokens=20,
+                    unclassified_tokens=extra,
+                    telemetry_complete=0,
+                    project=f"project-{index}",
+                )
+        db.upsert_quota(
+            c,
+            provider_key="codex",
+            limit_key="weekly",
+            label="Codex weekly",
+            unit="pct",
+            pct=12,
+            resets_at=iso_utc(weekly_end),
+            source="sync:fixture",
+            polled_at=iso_utc(CLOCK),
+        )
+    copies = 2 if machine == "all" else 1
+    extra = {"all": 50, "local": 10, "ws-a": 40}[machine]
+    sample = 324 * copies + extra
+    for _ in range(2):
+        with db.connect_readonly(path) as c:
+            usage = hud_data.window_burn(
+                c, capacity, now=CLOCK, today_start=today_start, machine=machine
+            )["codex"]["weekly"]
+            pace = hud_data.lane_usage_pace(c, capacity, now=CLOCK, machine=machine)[
+                ("codex", "weekly")
+            ]
+            assert usage["tokens"] == pace["tokens"] == 3 * sample
+            assert (
+                usage["input"] == 3 * 204 * copies
+                and usage["output"] == 3 * 20 * copies
+            )
+            assert (
+                usage["cached"] == 3 * 100 * copies
+                and usage["unclassified"] == 3 * extra
+            )
+            assert usage["today"]["tokens"] == 2 * sample
+            assert pace["tokensPerHour"] == sample
+        hud = hud_data.recorded_usage(
+            settings, pricing_engine, now=CLOCK, machine=machine
+        )
+        assert hud["navigation"]["todayTokens"] == 2 * sample
+        assert sum(x["tokens"] for x in hud["repos"]["rows"]) == 2 * sample
+        assert hud["windowTokens"]["codex"]["weekly"]["tokens"] == 3 * sample
+        assert (
+            hud_data.week_card(settings, pricing_engine, now=CLOCK, machine=machine)[
+                "tokens"
+            ]
+            == 3 * sample
+        )
+    with db.connect(path) as c:
+        c.execute(
+            "UPDATE unpriced_usage_events SET unclassified_tokens=unclassified_tokens+19 "
+            "WHERE raw_id='pending-1'"
+        )
+        rolled = hud_data.window_burn(
+            c, capacity, now=CLOCK, today_start=today_start, machine=machine
+        )["codex"]["weekly"]
+        assert rolled["tokens"] == 3 * sample + (19 if machine != "ws-a" else 0)
+        c.rollback()
+        # A subsequent commit can have the same revision as the rolled-back write.
+        c.execute(
+            "UPDATE unpriced_usage_events SET unclassified_tokens=unclassified_tokens+3 "
+            "WHERE raw_id='pending-1'"
+        )
+    with db.connect_readonly(path) as c:
+        corrected = hud_data.window_burn(
+            c, capacity, now=CLOCK, today_start=today_start, machine=machine
+        )["codex"]["weekly"]
+    assert corrected["tokens"] == 3 * sample + (3 if machine != "ws-a" else 0)
+
+
+@pytest.mark.parametrize(
+    "hour",
+    [datetime(2026, 11, 2, 4, 30, tzinfo=UTC), datetime(2026, 3, 9, 3, 30, tzinfo=UTC)],
+)
+def test_hud_daylight_transition_maintains_independent_calendar_and_rolling_reads(
+    tmp_path, pricing_engine, monkeypatch, hour
+):
+    from spend_app import hud_data
+    from tests_spend.test_harness_coverage_0623 import _settings
+
+    path = tmp_path / "daylight.db"
+    db.initialize(path)
+    settings = replace(_settings(path), timezone="America/New_York")
+    with db.connect(path) as c:
+        for i in range(108):
+            at = hour - timedelta(minutes=15 * i, microseconds=1)
+            add = _insert_unpriced_row if i % 7 == 0 else _insert_priced_row
+            add(
+                c,
+                raw_id=f"dst-{i}",
+                tool_key="codex",
+                model_key="gpt-5.6-sol",
+                occurred_at=iso_utc(at),
+                occurred_epoch_us=epoch_micros(at),
+                input_tokens=400 + i,
+                cached_input_tokens=i,
+                output_tokens=10,
+                session_id=f"session-{i % 3}",
+                project=f"project-{i % 8}" if i % 4 else None,
+            )
+
+    def reports():
+        return (
+            hud_data.recorded_usage(settings, pricing_engine, now=hour),
+            hud_data.week_card(settings, pricing_engine, now=hour),
+        )
+
+    aggregate.reset_memo()
+    first = reports()
+    assert reports() == first
+    aggregate.reset_memo()
+    monkeypatch.setattr(aggregate, "_cached_slices", lambda *a, **kw: None)
+    assert first == reports()

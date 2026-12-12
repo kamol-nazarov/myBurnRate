@@ -751,3 +751,123 @@ def test_tool_live_edge_uses_time_index_without_scanning_old_history(
     assert "idx_usage_events_epoch" in plans
     assert "idx_usage_events_tool_model" not in plans
     assert "TEMP B-TREE" not in plans
+
+
+@pytest.mark.parametrize("staged_first", [True, False])
+def test_all_time_and_day_coverage_use_utc_microseconds_and_ignore_shadow_rows(
+    tmp_path, pricing_engine, staged_first
+):
+    path = tmp_path / "true-start.db"
+    db.initialize(path)
+    midnight = BASE_TIME
+
+    def insert(add, key, when):
+        add(
+            c,
+            raw_id=key,
+            tool_key="codex",
+            model_key="gpt-5.6-sol",
+            occurred_at=iso_utc(when),
+            occurred_epoch_us=epoch_micros(when),
+        )
+
+    with db.connect(path) as c:
+        insert(
+            _insert_unpriced_row if staged_first else _insert_priced_row,
+            "exact",
+            midnight,
+        )
+        insert(
+            _insert_priced_row if staged_first else _insert_unpriced_row,
+            "fraction",
+            midnight + timedelta(microseconds=1),
+        )
+        insert(
+            _insert_priced_row, "current", midnight + timedelta(days=1, microseconds=2)
+        )
+        insert(_insert_unpriced_row, "current", midnight - timedelta(days=90))
+
+    now = midnight + timedelta(days=3)
+
+    def run():
+        return agg.aggregate_summary_cached(
+            database_path=path,
+            pricing=pricing_engine,
+            now=now,
+            tool="all",
+            window_key="all",
+            timezone="UTC",
+            cache_threshold=0.75,
+        )
+
+    for _ in range(2):
+        with db.connect_readonly(path) as c:
+            assert agg._earliest_usage_at(c) == iso_utc(midnight)
+            assert agg._day_coverage(c, "UTC", now) == [
+                {"date": "2026-11-10", "status": "partial"},
+                {"date": "2026-11-11", "status": "priced"},
+                {"date": "2026-11-12", "status": "unavailable"},
+            ]
+        assert run()["totals"]["records"] == 3
+    with db.connect(path) as c:
+        c.execute("DELETE FROM usage_events WHERE raw_id='current'")
+    with db.connect_readonly(path) as c:
+        assert agg._earliest_usage_at(c) == iso_utc(midnight - timedelta(days=90))
+        assert len(agg._day_coverage(c, "UTC", now)) == 93
+    assert run()["totals"]["records"] == 3
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "Asia/Kathmandu", "UTC"])
+@pytest.mark.parametrize("machine", ["local", "all", "ws-a"])
+def test_lightweight_pace_still_counts_every_token_after_an_unknown_amount(
+    tmp_path, pricing_engine, monkeypatch, zone, machine
+):
+    from zoneinfo import ZoneInfo
+
+    path = tmp_path / "pace.db"
+    db.initialize(path)
+    now = datetime(2026, 11, 5, 16, 20, tzinfo=UTC)
+    midnight = datetime(2026, 11, 5, tzinfo=ZoneInfo(zone))
+
+    def compare():
+        with db.connect_readonly(path) as c:
+            actual = agg._seven_day_pace(c, pricing_engine, now, zone, machine)
+            with monkeypatch.context() as m:
+                m.setattr(agg, "_cached_slices", lambda *a, **kw: None)
+                ref = agg._seven_day_pace_uncached(
+                    c, pricing_engine, midnight, zone, machine
+                )
+            assert actual == ref
+            return actual
+
+    with db.connect(path) as c:
+        for n in range(600):
+            when = (midnight - timedelta(days=1, minutes=n % 51)).astimezone(UTC)
+            _insert_priced_row(
+                c,
+                raw_id=("m:ws-a:" if n % 2 else "") + f"event-{n}",
+                tool_key="codex",
+                model_key="gpt-5.6-sol",
+                occurred_at=iso_utc(when),
+                occurred_epoch_us=epoch_micros(when),
+                input_tokens=1200 + n,
+            )
+    full = compare()
+    assert full[0] is not None
+    with db.connect(path) as c:
+        when = (midnight - timedelta(days=5)).astimezone(UTC)
+        _insert_unpriced_row(
+            c,
+            raw_id="unknown",
+            tool_key="codex",
+            model_key="unknown-rate",
+            occurred_at=iso_utc(when),
+            occurred_epoch_us=epoch_micros(when),
+            telemetry_complete=0,
+            unclassified_tokens=15,
+        )
+    partial = compare()
+    if machine == "ws-a":
+        assert partial == full
+    else:
+        assert partial[0] is None and partial[1] > 0 and partial[1] != full[1]

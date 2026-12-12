@@ -87,6 +87,8 @@ For analytical reports, recent usage stays in hours. Beyond the last two UTC day
 
 Diagnostics and pricing share the source inventory. When at least 32 slices are cold and none match, the first reader groups a sequential pass over each table. High cardinality falls back to indexed reads. Subsequent clock changes or corrections use indexed reads for changed slices only.
 
+The desktop reads project totals and cache usage over separate calendar-day and rolling-day boundaries. Quota windows reuse compact counts at each reset boundary and keep unclassified tokens separate. The seven-day pace uses closed local days with observations. If a required amount is unknown, the dollar average stays unavailable and token counting continues. Opening Spend can reuse the same pace and opening a weekly card can reuse the analytical groups.
+
 A matching summary can supply up to 256 row IDs for a model in each slice and table. Larger groups use the existing time index. IDs are valid only inside the original time range, scope and revision. A priced row takes precedence over a legacy staged copy with the same raw ID. Inserts, deletions and renames invalidate the other copy’s hour too.
 
 ## Scheduler & provider boundary

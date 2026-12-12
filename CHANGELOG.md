@@ -15,6 +15,7 @@ This project is licensed under Apache-2.0.
 
 - Long-range reports process records in batches. A correction refreshes the affected time slices and leaves the rest available for reuse. Opening a model from Spend reuses matching account totals while preserving the selected computer and tool.
 - Overview loads detailed analytics when needed for a filter, a custom range or an open tab. Quiet refreshes preserve keyboard focus, chart selection and scroll position. Diagnostics shares source counts across checks.
+- The desktop, quota meters and weekly share card reuse settled counts. Recorded tokens without a known class contribute to quota totals. Usage at the start of a second stays in the correct day even when sources mix whole and fractional timestamps.
 - Changes in supported local logs and databases can bring a quiet source forward to the next scheduled pass. Periodic collection continues independently. Optional summary preparation runs after sync.
 - Schema 16 stores known source names in the identity table as one-byte codes. The upgrade preserves full digests and existing values and processes older keys in resumable batches. Older builds require the pre-upgrade backup for rollback.
 - Local coverage counts a legacy staged copy only when no priced row has its ID. Repricing merges identical copies and protects conflicting observations. Unclassified tokens survive collection, sync and price updates until the source supplies a correction.

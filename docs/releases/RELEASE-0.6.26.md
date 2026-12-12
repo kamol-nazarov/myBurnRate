@@ -2,6 +2,8 @@
 
 Overview waits to load detailed Spend charts until you need them. Spend keeps your place during a refresh. Long reports reuse unchanged hours and days, and opening a model from Spend reuses the account totals for that window.
 
+Daily totals, quota meters and the weekly share card reuse unchanged readings. Unclassified tokens count toward measured usage even while their price is unknown.
+
 The tracker can pick up changes from a quiet source on the next scheduled pass. Automatic checks still run when file notifications are unavailable. Sync runs before optional dashboard preparation.
 
 Open **Diagnostics → What was counted?** to check this computer's recorded usage over the last week. The most recent Copilot and Qoder reads show corrected calls and removed duplicates. The optional `burnrate coverage` command previews pricing and can compare a selected local source against recorded calls without modifying history.

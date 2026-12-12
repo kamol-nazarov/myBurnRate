@@ -73,6 +73,7 @@ _MEMO_ENTRIES_PER_NAME = 6
 _MEMO_ENTRY_LIMITS = {
     "enriched_hour": 50, "usage_slice": 2048, "detail_slice": 2048,
     "native_slice": 2048, "inventory_slice": 2048,
+    "hud_slice": 96, "hud_lane_slice": 512, "pace_slice": 256,
 }
 # Cap both entries and retained contents. Dense hours and high-cardinality
 # histories must not be able to turn the small-window cache into an event log.
@@ -82,6 +83,9 @@ _MEMO_BUDGETS = {
     "detail_slice": 150000,
     "native_slice": 1800000,
     "inventory_slice": 75000,
+    "hud_slice": 24000,
+    "hud_lane_slice": 48000,
+    "pace_slice": 256,
 }
 _MEMO_WEIGHTS: dict[str, dict[tuple, int]] = {}
 _MEMO_TOTAL: dict[str, int] = {}
@@ -881,15 +885,19 @@ def _event_is_exact(event: dict) -> bool:
 
 
 def _earliest_usage_at(connection) -> str | None:
-    return connection.execute(
+    # A fractional ISO timestamp sorts before the whole second ending
+    # in Z. Match the integer range queries and their visible rows.
+    first = connection.execute(
         """
         SELECT MIN(value) FROM (
-            SELECT MIN(occurred_at) AS value FROM usage_events
+            SELECT MIN(occurred_epoch_us) AS value FROM usage_events
             UNION ALL
-            SELECT MIN(occurred_at) AS value FROM unpriced_usage_events
-        ) WHERE value IS NOT NULL
+            SELECT MIN(occurred_epoch_us) FROM unpriced_usage_events e
+            WHERE NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)
+        )
         """
     ).fetchone()[0]
+    return _iso(from_epoch_micros(first)) if first is not None else None
 
 
 def _actualize_all_window(connection, window: ResolvedWindow, timezone: str) -> ResolvedWindow:
@@ -1040,7 +1048,8 @@ def _iter_usage_table(
             if projection == "native_credits":
                 fields += ",credit_usage"
         else:
-            fields += ",session_id"
+            if projection != "pace":
+                fields += ",session_id"
             if projection == "detail":
                 fields += ",project"
             elif projection == "summary":
@@ -2764,24 +2773,62 @@ def _seven_day_pace(
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone)
     range_start = (today_start - timedelta(days=7)).astimezone(UTC)
-    key = (
-        _connection_identity(connection),
-        pricing_digest(pricing),
-        timezone,
-        local_now.date().isoformat(),
-        machine,
-        _range_fingerprint(connection, range_start, today_start.astimezone(UTC), "all"),
-    )
-    return _memo(
-        "seven_day_pace",
-        key,
-        lambda: _seven_day_pace_uncached(connection, pricing, today_start, timezone, machine),
-    )
+    with _report_snapshot(connection):
+        identity = _connection_identity(connection)
+        if not identity or _REPORT_DB.get() is not connection:
+            return _seven_day_pace_uncached(connection, pricing, today_start, timezone, machine)
+        key = (
+            identity,
+            pricing_digest(pricing),
+            timezone,
+            local_now.date().isoformat(),
+            machine,
+            _range_fingerprint(connection, range_start, today_start.astimezone(UTC), "all"),
+        )
+        return _memo(
+            "seven_day_pace",
+            key,
+            lambda: _seven_day_pace_uncached(connection, pricing, today_start, timezone, machine),
+        )
 
 
 def _connection_identity(connection) -> str:
     row = connection.execute("PRAGMA database_list").fetchone()
     return str(row[2]) if row is not None else ""
+
+
+def _pace_counts(connection, pricing, a, b, machine, key):
+    """Retain only confirmed spend and measured tokens for a closed time range."""
+    with _MEMO_LOCK:
+        summary = _MEMO.get("usage_slice", {}).get(key)
+    if summary is not None:
+        totals = TrackedParts()
+        for groups in summary:
+            for group in groups.values():
+                _combine_parts(totals, group.parts, sessions=False)
+        return (totals if totals.records else None), None
+
+    parts = TrackedParts()
+    # Inspect staged items first. Once any value is unavailable, the
+    # complete daily average cannot be quoted. Continue to count every
+    # measured token and check for identities requiring reconciliation.
+    for staged in (True, False):
+        events = _iter_usage_table(connection, a, b, "all", machine, staged=staged, projection="pace")
+        try:
+            while rows := list(islice(events, 256)):
+                if any(_shared_candidate(row) for row in rows):
+                    return None
+                parts.records += len(rows)
+                parts.tokens += sum(map(_measured, rows))
+                if parts.complete:
+                    for row in _enrich(rows, pricing, _cache=False, _consume=True):
+                        if row["spend"] is None:
+                            parts.complete = False
+                            break
+                        _add_value(parts, row, row["spend"])
+        finally:
+            events.close()
+    return (parts if parts.records else None), None
 
 
 def _seven_day_pace_uncached(
@@ -2791,13 +2838,16 @@ def _seven_day_pace_uncached(
     range_start = (today_start - timedelta(days=7)).astimezone(UTC)
     range_end = today_start.astimezone(UTC)
     cuts = [(today_start - timedelta(days=n)).astimezone(UTC) for n in range(1, 7)]
-    slices = _usage_slices(connection, pricing, range_start, range_end, machine, zone, cuts=cuts)
+    slices = _cached_slices(
+        connection, range_start, range_end, name="pace_slice", weight=lambda _: 1,
+        compute=lambda a, b, key: _pace_counts(connection, pricing, a, b, machine, key),
+        scope=(pricing_digest(pricing), machine, str(zone)), cuts=cuts, analytics=True,
+    )
     if slices is not None:
         days = defaultdict(TrackedParts)
-        for begin, groups in slices:
+        for begin, segment in slices:
             day = days[begin.astimezone(zone).date()]
-            for group in groups.values():
-                _combine_parts(day, group.parts)
+            _combine_parts(day, segment, sessions=False)
         if not days:
             return None, None
         complete = all(d.complete for d in days.values())
@@ -2853,14 +2903,15 @@ def _day_coverage(connection, timezone: str, now: datetime) -> list[dict]:
         while current < local_today:
             day_start = datetime.combine(current, time.min, zone).astimezone(UTC)
             day_end = datetime.combine(current + timedelta(days=1), time.min, zone).astimezone(UTC)
-            start_iso, end_iso = _iso(day_start), _iso(day_end)
+            bounds = (epoch_micros(day_start), epoch_micros(day_end))
             priced = connection.execute(
-                "SELECT 1 FROM usage_events WHERE occurred_at >= ? AND occurred_at < ? LIMIT 1",
-                (start_iso, end_iso),
+                "SELECT 1 FROM usage_events WHERE occurred_epoch_us >= ? AND occurred_epoch_us < ? LIMIT 1",
+                bounds,
             ).fetchone() is not None
             unpriced = connection.execute(
-                "SELECT 1 FROM unpriced_usage_events WHERE occurred_at >= ? AND occurred_at < ? LIMIT 1",
-                (start_iso, end_iso),
+                "SELECT 1 FROM unpriced_usage_events e WHERE occurred_epoch_us >= ? AND occurred_epoch_us < ? "
+                "AND NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id) LIMIT 1",
+                bounds,
             ).fetchone() is not None
             if not priced and not unpriced:
                 status = "unavailable"
@@ -3672,13 +3723,15 @@ def aggregate_summary(
                 # hour of a 25-hour day.
                 today_events = usage_projection(connection, pricing, today_start, now, tool, machine)
             selected_today = _since_midnight(today_events, pricing, today_start, now, zone)
-        burn, tokens_per_day = _seven_day_pace(connection, pricing, now, timezone, machine)
         day_coverage = _day_coverage(connection, timezone, now)
         heat_start, heat_end, heat_fallback = _heatmap_window(window, now, timezone)
         if heat_start == window.start and heat_end == window.end:
             heat = slice_heat if slices is not None else _accumulate_heatmap(loaded_events, zone)
         else:
             heat = _heatmap_cells(connection, pricing, heat_start, heat_end, tool, zone, machine)
+        # The heatmap can supply complete days to the pace reader. A HUD
+        # request on its own never has to build these analytical groups.
+        burn, tokens_per_day = _seven_day_pace(connection, pricing, now, timezone, machine)
         heatmap = [
             {"weekday": weekday, "hour": hour, "value": float(value), "unit": "reference_usd"}
             for (weekday, hour), value in sorted(heat.items())

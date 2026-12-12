@@ -1219,7 +1219,33 @@ def test_report_entrypoints_pin_pricing_snapshot_under_concurrent_replace_with(
     assert ent["value"] == pytest.approx(6.0)
     monkeypatch.undo()
 
-    # 5. hud_data.recorded_usage and hud_data.week_card: swap between calls on same connection
+    # 5. Replace the live engine while the HUD and share card are folding rows.
+    # Check the optimized path as well as the original reconciled fallback.
+    for name, entry in [("_hud_slice", hud_data.recorded_usage), ("_usage_slices", hud_data.week_card)]:
+        with monkeypatch.context() as m:
+            live.replace_with(engine_a)
+            agg_mod.reset_memo()
+            module = hud_data if name == "_hud_slice" else agg_mod
+            original = getattr(module, name)
+            seen = []
+
+            def replace_live(connection, p_arg, *args, seen=seen, original=original, **kwargs):
+                live.replace_with(engine_b)
+                seen.append(p_arg.resolve("pin-model", now).input_per_mtok)
+                return original(connection, p_arg, *args, **kwargs)
+
+            m.setattr(module, name, replace_live)
+            result = entry(settings, live, now=now)
+            assert seen and set(seen) == {Decimal("2.00")}
+            if name == "_hud_slice":
+                assert result["navigation"]["todayUsd"] == pytest.approx(6.0)
+                assert result["repos"]["totalUsd"] == pytest.approx(6.0)
+            else:
+                assert result["usd"] == pytest.approx(6.0)
+                assert result["tools"][0]["usd"] == pytest.approx(6.0)
+
+    # Exercise the original usage_projection branch when slices are unavailable.
+    monkeypatch.setattr(agg_mod, "_cached_slices", lambda *a, **kw: None)
     live.replace_with(engine_a)
     agg_mod.reset_memo()
     real_proj = agg_mod.usage_projection
