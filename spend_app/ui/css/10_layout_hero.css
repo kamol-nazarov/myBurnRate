@@ -20,6 +20,8 @@ button, input {
   height: 100%;
   background: var(--bg-canvas);
   position: relative;
+  /* Only the report or the open sheet may scroll to a focused control. */
+  overflow: clip;
 }
 
 /* Compact frameless navigation bar */
@@ -84,7 +86,7 @@ button, input {
   height: 5px;
   border-radius: 50%;
   background: currentColor;
-  animation: pulseDot 2.4s ease-in-out infinite;
+  animation: pulseDot 1.6s ease-in-out 2;
 }
 
 @keyframes pulseDot {
@@ -145,7 +147,7 @@ button, input {
   transform: scale(0.98);
 }
 
-@media (max-width: 410px) {
+@media (max-width: 379px) {
   .topbar {
     grid-template-columns: minmax(0, 1fr) max-content;
     grid-template-areas: "brand actions" "scope scope";
@@ -204,6 +206,7 @@ button, input {
   overflow-x: hidden;
   display: flex;
   flex-direction: column;
+  scroll-padding-block: 8px;
   scroll-behavior: smooth;
 }
 
@@ -360,7 +363,8 @@ button, input {
 .halo-pulse {
   transform-box: fill-box;
   transform-origin: center;
-  animation: haloPulse 2.6s ease-in-out infinite;
+  opacity: 0.18;
+  animation: haloPulse 1.8s ease-in-out 2;
 }
 
 @keyframes haloPulse {

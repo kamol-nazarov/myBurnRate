@@ -998,7 +998,7 @@ def test_reduced_motion_removes_loops_springs_and_counting(tmp_path):
 @browser
 def test_motion_stays_when_not_reduced(tmp_path):
     # Windows CI runners with animations off report "reduce" by default.
-    # The page is pinned to no-preference, so loops must still run, whatever the browser says.
+    # The page is pinned to no-preference, so its entrance animations must still run.
     html = build_page(pref="light", probe=REDUCED_PROBE)
     r = probe(html, 380, tmp_path, height=700, flags=("--force-prefers-reduced-motion",))
     assert r["reduced"] is False

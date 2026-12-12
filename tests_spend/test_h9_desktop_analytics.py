@@ -786,6 +786,8 @@ report({
   bannerState: document.getElementById('h9CoverageBanner').dataset.state,
   bannerTitle: document.getElementById('h9CoverageTitle').textContent,
   bannerExact: document.getElementById('h9CoverageExact').textContent,
+  actionsHidden: document.getElementById('h9CoverageActions').hidden,
+  bannerNote: document.getElementById('h9CoverageNote').textContent,
   unpricedHidden: document.getElementById('h9CoverageUnpriced').hidden,
   unpricedText: document.getElementById('h9CoverageUnpriced').textContent,
   trackedMarker: document.getElementById('h9KpiTrackedMarker').textContent,
@@ -836,8 +838,10 @@ def test_h9_ui_coverage_exact_mixed_and_partial_lower_bound(tmp_path):
         extra_css=FAST,
     )
     mixed = probe(mixed_html, 960, tmp_path / "mixed", height=900)
-    assert mixed["bannerState"] == "partial"
-    assert mixed["bannerTitle"] == "Partial pricing coverage"
+    assert mixed["bannerState"] == "mixed"
+    assert mixed["bannerTitle"] == "Published rates included"
+    assert "All usage here has a price" in mixed["bannerNote"]
+    assert mixed["actionsHidden"] and mixed["unpricedHidden"]
     assert mixed["trackedChip"] == "mixed"
     assert mixed["trackedMarker"] == "≈"
     assert mixed["rateChip"] == "API rates"
@@ -851,6 +855,7 @@ def test_h9_ui_coverage_exact_mixed_and_partial_lower_bound(tmp_path):
     )
     partial = probe(partial_html, 960, tmp_path / "partial", height=900)
     assert partial["bannerState"] == "partial"
+    assert partial["bannerTitle"] == "Partial pricing coverage"
     assert partial["unpricedHidden"] is False
     assert "Unpriced models in window: Mystery Model" in partial["unpricedText"]
     assert partial["trackedChip"] == "partial"
@@ -873,16 +878,16 @@ const out = {};
 
 // 1. Stacked vs Cumulative chart toggle
 out.initialStacked = {
-  stackedHidden: document.getElementById('h9StackedPlot').hidden,
-  cumHidden: document.getElementById('h9CumulativePlot').hidden,
+  stackedHidden: getComputedStyle(document.getElementById('h9StackedPlot')).display === 'none',
+  cumHidden: getComputedStyle(document.getElementById('h9CumulativePlot')).display === 'none',
   cols: document.querySelectorAll('#h9StackedPlot .h9-col').length,
   tableRows: document.querySelectorAll('#h9ChartTableBody tr').length,
 };
 document.querySelector('#h9ChartMode [data-mode="cumulative"]').click();
 await wait(20);
 out.afterCum = {
-  stackedHidden: document.getElementById('h9StackedPlot').hidden,
-  cumHidden: document.getElementById('h9CumulativePlot').hidden,
+  stackedHidden: getComputedStyle(document.getElementById('h9StackedPlot')).display === 'none',
+  cumHidden: getComputedStyle(document.getElementById('h9CumulativePlot')).display === 'none',
   cumActive: document.querySelector('#h9ChartMode [data-mode="cumulative"]').classList.contains('active'),
   lineD: document.getElementById('h9CumLine').getAttribute('d') || '',
   areaD: document.getElementById('h9CumArea').getAttribute('d') || '',

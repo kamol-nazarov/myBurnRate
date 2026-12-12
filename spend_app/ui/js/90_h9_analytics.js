@@ -115,14 +115,9 @@ function h9WindowLabel(win) {
 }
 
 function h9MatchToolKey(providerKey, toolKey) {
-  const pk = String(providerKey || "").toLowerCase();
-  const tk = String(toolKey || "").toLowerCase();
-  if (!tk || tk === "all") return true;
-  if (pk === tk) return true;
-  if (tk === "claude-code" && pk.startsWith("claude")) return true;
-  if (tk === "opencode" && pk.startsWith("opencode")) return true;
-  if (tk === "codex" && pk.startsWith("codex")) return true;
-  return pk.startsWith(tk + "-");
+  // An analytics key identifies one profile. Family-prefix matches can
+  // put another account's quotas beside a filtered amount.
+  return !toolKey || toolKey === "all" || providerKey === toolKey;
 }
 
 const H9_SUMMARY_CACHE_TTL_MS = 20000;
@@ -141,7 +136,7 @@ function h9NeedsSummary() {
 }
 
 function h9EnterView() {
-  if (!state.report || !apiHas("fetch_analytics_summary")) return;
+  if (!state.report || usageScopeChanging || !apiHas("fetch_analytics_summary")) return;
   const scope = h9ScopeKey();
   const cached = h9SummaryCache.get(scope);
   if (!state.h9Deferred && cached && Date.now() - cached.at < H9_SUMMARY_CACHE_TTL_MS) {
@@ -159,14 +154,14 @@ function h9SyncHeroFromFilter(redrawChart = true) {
   const activeTool = state.tool && state.tool !== "all" ? state.tool : null;
   const moreActive = isMoreWindowActive();
   state.heroUsedSummary = !!(activeTool || moreActive);
-  list.querySelectorAll(".provider-item").forEach(item => {
-    item.hidden = !!(activeTool && !h9MatchToolKey(item.dataset.key, activeTool));
-  });
+  updateToolReset();
+  applyProviderView();
   if (!activeTool && !moreActive) {
     paintHeroText(report, false);
     paintSummary(report);
   } else {
     const summary = filteredHeroSummary();
+    paintHeroCredits(summary?.totals);
     /* Without the since-midnight figures (a hub that does not send them yet) a
        filtered Today holds the last 24 hours, so it is not titled Today. */
     const lastDay = !moreActive && state.period === "today" && summary?.window?.key === "1d";
@@ -175,7 +170,16 @@ function h9SyncHeroFromFilter(redrawChart = true) {
       : lastDay
         ? "Last 24 hours"
         : (({ today: "Today", week: "Last 7 days", month: "This month", all: "All time" })[state.period] || "Spend");
-    if (!summary && moreActive) {
+    if (!summary) {
+      cancelAnimationFrame(heroAnimId);
+      for (const id of ["heroValue", "heroTokens", "metricRate", "metricCache", "metricPlans"]) {
+        document.getElementById(id).textContent = "—";
+      }
+      document.getElementById("heroTokensContext").textContent = "";
+      document.getElementById("metricRateNote").textContent = H9_SHORT_WINDOWS.has(state.analyticsWindow) ? "per hour" : "per day";
+      document.getElementById("metricPlansNote").textContent =
+        state.machine !== "all" || report.scope === "local-fallback" ? "all computers" : activeTool ? "all tools" : "of plan cost";
+      updatePriceDisclosure(false, false);
       if (redrawChart) renderChart(false);
       return;
     }
@@ -184,10 +188,8 @@ function h9SyncHeroFromFilter(redrawChart = true) {
     const records = Number(totals?.records || 0);
     const val = h9Finite(totals?.trackedValue) ?? h9Finite(totals?.knownValue);
     if (val != null) state.displayedUsd = val;
-    document.getElementById("heroValue").textContent =
-      totals && records === 0 ? "$0.00" : h9Usd(val);
-    document.getElementById("subtotalPill").style.display =
-      records > 0 && totals?.trackedValue == null && val != null ? "" : "none";
+    setHeroValue(totals && records === 0 ? "$0.00" : h9Usd(val));
+    updatePriceDisclosure(records > 0 && totals?.trackedValue == null, val != null);
     if (activeTool) {
       document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
       const toolObj = state.h9KnownTools.find(t => t.key === activeTool);
@@ -196,16 +198,14 @@ function h9SyncHeroFromFilter(redrawChart = true) {
       document.getElementById("heroTokens").textContent = "No usage recorded this period";
       document.getElementById("heroTokensContext").textContent = "";
     } else {
-      const sumTools = (summary?.tools || []).filter(t => !t.organization);
-      const count = sumTools.length || getNormalizedProviders(report).filter(p => !p.organization).length;
       document.getElementById("heroTokens").textContent = totals ? `${fmtTokens(totals.tokens || 0)} tokens` : "—";
-      document.getElementById("heroTokensContext").textContent = count
-        ? `across ${count} ${count === 1 ? "provider" : "providers"}`
-        : "";
+      document.getElementById("heroTokensContext").textContent = providerCountText(summary.tools || []);
     }
     document.getElementById("metricCache").textContent = totals?.cacheReusePct == null
       ? "—"
       : `${Math.round(Number(totals.cacheReusePct))}%`;
+    document.getElementById("metricCacheNote").textContent = h9MixItem(summary.mix, "unclassified")?.tokens > 0
+      ? "of known input" : "of input";
     /* The rate and plan cells describe the headline, so they take its tool and
        its span on every range. With a tool selected on Today, 7 days, Month or
        All they used to keep the all-tools figures paintSummary had left. */
@@ -240,7 +240,7 @@ function h9SyncHeroFromFilter(redrawChart = true) {
     const plansEl = document.getElementById("metricPlans");
     const plansNoteEl = document.getElementById("metricPlansNote");
     if (plansEl && plansNoteEl) {
-      if (state.machine !== "all") {
+      if (state.machine !== "all" || report.scope === "local-fallback") {
         plansEl.textContent = "—";
         plansNoteEl.textContent = "all computers";
       } else if (activeTool) {
@@ -379,6 +379,7 @@ function renderH9ToolBar(data) {
       if (t.key && !t.organization && !byKey.has(t.key)) byKey.set(t.key, t.name || t.key);
     });
   }
+  if (state.tool && state.tool !== "all" && !byKey.has(state.tool)) byKey.set(state.tool, reportToolName());
   if (byKey.size <= 1 && (!state.tool || state.tool === "all")) {
     bar.hidden = true;
     bar.innerHTML = "";
@@ -389,14 +390,16 @@ function renderH9ToolBar(data) {
   let html = items.map(item => {
     const on = item.key === (state.tool || "all");
     const dot = item.key === "all" ? "" : `<span class="h9-tool-dot" style="color:${h9ColorFor(item.key)}" aria-hidden="true"></span>`;
-    return `<button type="button" class="h9-tool-pill ${on ? "active" : ""}" role="radio" aria-checked="${on}" data-h9-tool="${esc(item.key)}">${dot}<span>${esc(item.name)}</span></button>`;
+    return `<button type="button" class="h9-tool-pill ${on ? "active" : ""}" role="radio" tabindex="${on ? 0 : -1}" aria-checked="${on}" data-h9-tool="${esc(item.key)}">${dot}<span>${esc(item.name)}</span></button>`;
   }).join("");
   if (state.tool && state.tool !== "all") {
     html += `<button type="button" class="h9-drill-btn" data-h9-drill-tool="${esc(state.tool)}">Detail &#8594;</button>`;
   }
   if (bar._lastMarkup !== html || !bar.childElementCount) {
+    const restore = bar.contains(document.activeElement);
     bar.innerHTML = html;
     bar._lastMarkup = html;
+    if (restore) bar.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
   }
 }
 
@@ -405,74 +408,86 @@ function h9MixItem(rows, key) {
   return (rows || []).find(item => item.key === key);
 }
 
-function renderH9Coverage(data) {
-  const cov = data.coverage || {};
-  const exact = cov.exactProviders || [];
-  const derived = cov.derivedProviders || [];
-  const unpricedModels = (data.totals?.unpricedModels || []).filter(Boolean);
-  // Health contains historical gaps for every scope. The selected window owns this banner.
-  const hasUnpriced = unpricedModels.length > 0 || (data.models || []).some(m => m.value == null);
-  const banner = document.getElementById("h9CoverageBanner");
-  if (!banner) return;
-  const titleEl = document.getElementById("h9CoverageTitle");
-  const exactEl = document.getElementById("h9CoverageExact");
-  const noteEl = document.getElementById("h9CoverageNote");
-  const unpricedEl = document.getElementById("h9CoverageUnpriced");
-
-  const st = derived.length || hasUnpriced ? "partial" : exact.length ? "exact" : "quiet";
-  banner.dataset.state = st;
-  if (hasUnpriced && !exact.length && !derived.length) {
-    titleEl.textContent = "Pricing coverage";
-  } else if (derived.length || hasUnpriced) {
-    titleEl.textContent = "Partial pricing coverage";
-  } else if (exact.length) {
-    titleEl.textContent = "Exact pricing coverage";
-  } else {
-    titleEl.textContent = "Pricing coverage";
-  }
-  exactEl.textContent = exact.length ? "exact: " + exact.join(", ") : "exact: —";
-  if (cov.note) {
-    noteEl.innerHTML = esc(cov.note).replace(/\u2248/g, "<b>\u2248</b>");
-  } else {
-    const total = exact.length + derived.length;
-    const prefix = total > 0 ? `${exact.length} of ${total} providers publish exact per-token rates. ` : "";
-    noteEl.innerHTML = `${prefix}Every figure derived from published rates instead of a billed amount is marked <b>\u2248</b>. Unpriced usage is counted in tokens and never estimated in dollars.`;
-  }
-  if (unpricedModels.length) {
-    const names = unpricedModels.map(m => m.name || m.modelKey || m).filter(Boolean).join(", ");
-    unpricedEl.hidden = false;
-    unpricedEl.textContent = `Unpriced models in window: ${names}`;
-  } else {
-    unpricedEl.hidden = true;
-    unpricedEl.textContent = "";
-  }
-  const actionsEl = document.getElementById("h9CoverageActions");
-  if (actionsEl) actionsEl.hidden = !hasUnpriced;
+/* The provider catalogue describes capabilities across all sources. Only
+   the selected interval can tell us which rates were used or are missing. */
+function h9PricingState(data) {
+  const t = data.totals || {};
+  const tools = data.tools || [];
+  const models = data.models || [];
+  const gaps = (t.unpricedModels || []).filter(Boolean);
+  const unpriced = models.filter(m => h9Finite(m.value) == null);
+  const missing = gaps.length > 0 || unpriced.length > 0 || t.unpricedTokens > 0 ||
+    (t.records > 0 && h9Finite(t.trackedValue) == null);
+  const active = t.records > 0 || t.tokens > 0 || models.length > 0;
+  const derived = t.publishedRate > 0 || t.trackedValueMarker === "≈" ||
+    [...tools, ...models].some(r => r.isExact === false && h9Finite(r.value) != null);
+  const measured = tools.some(r => r.isExact === true) || models.some(r => r.isExact === true) || t.priced > 0;
+  const kind = missing ? "partial" : !active ? "quiet" : derived ? "mixed" : measured ? "exact" : "unknown";
+  return { kind, gaps, unpriced, derived };
 }
 
-function renderH9Kpis(data) {
+function renderH9Coverage(data, pricing = h9PricingState(data)) {
+  const banner = document.getElementById("h9CoverageBanner");
+  if (!banner) return;
+  const { kind, gaps, unpriced } = pricing;
+  banner.dataset.state = kind;
+  document.getElementById("h9CoverageTitle").textContent = ({
+    partial: "Partial pricing coverage",
+    exact: "Exact pricing coverage",
+    mixed: "Published rates included",
+    quiet: "No usage in this window",
+    unknown: "Pricing coverage"
+  })[kind];
+  const total = data.totals || {};
+  const scope = data.window?.key === "1d" ? "Last 24 hours" :
+    H9_WINDOW_TITLES[data.window?.key] || data.window?.label || "";
+  document.getElementById("h9CoverageExact").textContent = [
+    scope, total.unpricedTokens > 0 ? fmtTokens(total.unpricedTokens) + " unpriced tokens" : ""
+  ].filter(Boolean).join(" · ");
+  document.getElementById("h9CoverageNote").textContent = ({
+    partial: "Measured tokens include usage without a price. The subtotal only includes priced usage.",
+    exact: "Every recorded event in this window has a price. Subscriptions are shown separately in Plans.",
+    mixed: "All usage here has a price. ≈ marks estimates based on published API rates.",
+    quiet: "Try another time range, tool or computer.",
+    unknown: "The source did not specify how it priced this usage."
+  })[kind];
+  const names = [...new Set([...gaps, ...unpriced].map(m =>
+    m.name || m.modelKey || m.key || (typeof m === "string" ? m : "")).filter(Boolean))];
+  const unpricedEl = document.getElementById("h9CoverageUnpriced");
+  unpricedEl.hidden = names.length === 0;
+  unpricedEl.textContent = names.length ? "Unpriced models in window: " + names.join(", ") : "";
+  const refresh = document.getElementById("h9RefreshPricingBtn");
+  refresh.hidden = kind !== "partial" || !apiHas("refresh_pricing") || !!state.demo;
+  const find = document.getElementById("findUnpriced");
+  find.hidden = !unpriced.length;
+  document.getElementById("h9CoverageActions").hidden = refresh.hidden && find.hidden;
+}
+
+function renderH9Kpis(data, pricing = h9PricingState(data)) {
   const t = data.totals || {};
   const mix = data.mix || [];
   const known = h9Finite(t.knownValue);
   const unpriced = Array.isArray(t.unpricedModels) ? t.unpricedModels : [];
-  const partial = h9Finite(t.trackedValue) == null && known != null && unpriced.length > 0;
+  const { kind, derived } = pricing;
+  const partial = kind === "partial" && h9Finite(t.trackedValue) == null && known != null;
   const tracked = partial ? known : h9Finite(t.trackedValue);
   const priced = h9Finite(t.priced);
   const published = h9Finite(t.publishedRate);
-  const mixed = (data.coverage?.derivedProviders || []).length > 0 || (published || 0) > 0;
-  const marker = partial ? "\u2248" : (t.trackedValueMarker ?? (tracked == null ? "" : mixed ? "\u2248" : ""));
+  const marker = tracked != null && (partial || derived) ? "≈" : "";
 
   document.getElementById("h9KpiTrackedMarker").textContent = marker;
   document.getElementById("h9KpiTrackedVal").textContent = h9Usd(tracked);
   const tChip = document.getElementById("h9KpiTrackedChip");
-  const tState = partial ? "partial" : mixed ? "mixed" : tracked == null ? "unknown" : "exact";
+  const tState = kind === "quiet" ? "no usage" : tracked == null ? "unknown" : kind;
   tChip.textContent = tState;
-  tChip.className = "h9-chip " + (tState === "exact" ? "good" : (tState === "partial" || tState === "mixed") ? "warn" : "");
+  tChip.className = "h9-chip " + (tState === "exact" ? "good" : tState === "partial" ? "warn" : "");
 
   const unpricedRows = unpriced.reduce((s, x) => s + (h9Finite(x.records) || 0), 0);
   const unpricedNames = unpriced.map(x => x.modelKey || x.name).filter(Boolean).join(", ");
+  const missingNote = unpricedRows > 0 ? h9Num(unpricedRows) + (unpricedRows === 1 ? " row" : " rows") +
+    " unpriced" + (unpricedNames ? ": " + unpricedNames : "") : "Some usage is unpriced";
   document.getElementById("h9KpiTrackedNote").textContent = partial
-    ? `${h9Usd(priced)} priced + ${h9Usd(published)} published-rate · ${h9Num(unpricedRows)} rows unpriced: ${unpricedNames}`
+    ? `${h9Usd(priced)} priced + ${h9Usd(published)} published-rate · ${missingNote}`
     : tracked == null
       ? "Tracked value unavailable: no priced or published-rate rows"
       : `${h9Usd(priced)} priced + ${h9Usd(published)} published-rate`;
@@ -537,7 +552,11 @@ function renderH9ChartHover(data) {
   const hits = document.getElementById("h9ChartHits");
   const tip = document.getElementById("h9ChartTooltip");
   if (plot) plot.querySelectorAll(".h9-col").forEach((col, i) => col.classList.toggle("dim", idx != null && idx !== i));
-  if (hits) hits.querySelectorAll(".h9-hit").forEach((btn, i) => btn.classList.toggle("active", state.h9Pinned === i || (state.h9Hover === i && state.h9Pinned == null)));
+  if (hits) hits.querySelectorAll(".h9-hit").forEach((btn, i) => {
+    btn.classList.toggle("active", idx === i);
+    const pressed = String(state.h9Pinned === i);
+    if (btn.getAttribute("aria-pressed") !== pressed) btn.setAttribute("aria-pressed", pressed);
+  });
   const hoverLabel = document.getElementById("h9HoverLabel");
   const hoverVal = document.getElementById("h9HoverValue");
   if (!bucket) {
@@ -547,21 +566,27 @@ function renderH9ChartHover(data) {
     if (hoverVal) hoverVal.textContent = fmtTokens(tot);
     return;
   }
-  if (hoverLabel) hoverLabel.textContent = bucket.label || "";
-  if (hoverVal) hoverVal.textContent = fmtTokens(bucket.total) + " tokens";
+  const cumulative = state.h9Mode === "cumulative";
+  const amount = cumulative ? hits._running?.[idx] : bucket.total;
+  const label = (cumulative ? "Through " : "") + (bucket.label || "");
+  if (hoverLabel) hoverLabel.textContent = label;
+  if (hoverVal) hoverVal.textContent = fmtTokens(amount) + " tokens";
   const live = document.getElementById("h9ChartLive");
-  if (live) live.textContent = `${bucket.label}, ${fmtTokens(bucket.total)} tokens`;
+  if (live) live.textContent = `${label}, ${fmtTokens(amount)} tokens`;
   if (!tip) return;
   tip.hidden = false;
   const pctLeft = ((idx + 0.5) / Math.max(1, series.length)) * 100;
   tip.style.left = `${pctLeft}%`;
-  tip.style.transform = idx < series.length * 0.2 ? "translateX(-10%)" : idx > series.length * 0.8 ? "translateX(-90%)" : "translateX(-50%)";
-  const rowsHtml = tools.map(t => {
-    const v = h9Finite(bucket.byTool?.[t.key]);
-    if (v == null || v <= 0) return "";
+  tip.style.transform = "translateX(-" + pctLeft + "%)";
+  const active = tools.filter(t => h9Finite(bucket.byTool?.[t.key]) > 0)
+    .sort((a, b) => bucket.byTool[b.key] - bucket.byTool[a.key]);
+  const rowsHtml = active.slice(0, 3).map(t => {
+    const v = h9Finite(bucket.byTool[t.key]);
     return `<div class="h9-tip-row"><span><i class="h9-swatch-dot" style="background:${h9ColorFor(t.key)}"></i>${esc(t.name || t.key)}</span><strong>${esc(fmtTokens(v))}</strong></div>`;
   }).join("");
-  tip.innerHTML = `<div class="h9-tip-head"><span>${esc(bucket.label)}</span><strong>${esc(fmtTokens(bucket.total))}</strong></div><div class="h9-tip-rows">${rowsHtml}</div><div class="h9-tip-hint">${state.h9Pinned != null ? "Pinned · click or Esc to release" : "Click to pin"}</div>`;
+  const rest = active.slice(3).reduce((n, t) => n + Number(bucket.byTool[t.key]), 0);
+  const others = rest ? `<div class="h9-tip-row"><span>Other tools</span><strong>${fmtTokens(rest)}</strong></div>` : "";
+  tip.innerHTML = `<div class="h9-tip-head"><span>${esc(bucket.label)}</span><strong>${cumulative ? "+" : ""}${esc(fmtTokens(bucket.total))}</strong></div><div class="h9-tip-rows">${rowsHtml}${others}</div><div class="h9-tip-hint">${state.h9Pinned != null ? "Pinned · click or Esc to release" : "Click to pin"}</div>`;
 }
 
 function renderH9Chart(data) {
@@ -577,6 +602,7 @@ function renderH9Chart(data) {
 
   document.querySelectorAll("#h9ChartMode .h9-mode-btn").forEach(btn => {
     const on = btn.dataset.mode === state.h9Mode;
+    btn.tabIndex = on ? 0 : -1;
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-checked", String(on));
   });
@@ -588,7 +614,7 @@ function renderH9Chart(data) {
     if (axis) axis.innerHTML = "";
     if (legend) legend.innerHTML = `<p class="h9-empty">No token activity in this window.</p>`;
     if (tbody) tbody.innerHTML = "";
-    if (svg) svg.hidden = true;
+    if (svg) svg.setAttribute("hidden", "");
     renderH9ChartHover(data);
     return;
   }
@@ -612,7 +638,7 @@ function renderH9Chart(data) {
       const segs = tools.map(t => {
         const val = h9Finite(bucket.byTool?.[t.key]);
         if (!val || val <= 0) return "";
-        const hPct = Math.max(2, (val / scale) * 94);
+        const hPct = 100 * val / scale;
         return `<div class="h9-seg" style="height:${hPct.toFixed(2)}%;background:${h9ColorFor(t.key)}"></div>`;
       }).join("");
       return `<div class="h9-col">${segs}</div>`;
@@ -620,11 +646,11 @@ function renderH9Chart(data) {
   }
 
   if (svg) {
-    svg.hidden = state.h9Mode !== "cumulative";
+    svg.toggleAttribute("hidden", state.h9Mode !== "cumulative");
     const cumMax = Math.max(1, scale);
     const pts = cumVals.map((val, i) => {
-      const x = series.length === 1 ? 600 : (i / (series.length - 1)) * 600;
-      const y = 16 + (1 - Math.min(1, val / cumMax)) * 198;
+      const x = ((i + 0.5) / series.length) * 600;
+      const y = (1 - Math.min(1, val / cumMax)) * 222;
       return [x, y];
     });
     const d = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ");
@@ -632,7 +658,7 @@ function renderH9Chart(data) {
     const areaEl = document.getElementById("h9CumArea");
     const endEl = document.getElementById("h9CumEnd");
     if (lineEl) lineEl.setAttribute("d", d);
-    if (areaEl) areaEl.setAttribute("d", `${d} L600 222 L0 222 Z`);
+    if (areaEl) areaEl.setAttribute("d", `${d} L${pts.at(-1)[0]} 222 L${pts[0][0]} 222 Z`);
     const last = pts[pts.length - 1];
     if (endEl && last) {
       endEl.setAttribute("cx", last[0].toFixed(1));
@@ -641,9 +667,13 @@ function renderH9Chart(data) {
   }
 
   if (hits) {
+    hits._running = cumVals;
+    const focus = hits.querySelector('[tabindex="0"]');
+    const current = Math.min(series.length - 1, Number(focus?.dataset.h9Hit ?? state.h9Pinned ?? 0));
     hits.innerHTML = series.map((b, i) => {
-      const lbl = `${b.label || "Interval"}: ${fmtTokens(b.total)} tokens`;
-      return `<button type="button" class="h9-hit" data-h9-hit="${i}" aria-label="${esc(lbl)}"></button>`;
+      const cumulative = state.h9Mode === "cumulative";
+      const lbl = (cumulative ? "Through " : "") + (b.label || "Interval") + ": " + fmtTokens(cumulative ? cumVals[i] : b.total) + " tokens";
+      return `<button type="button" class="h9-hit" tabindex="${i === current ? 0 : -1}" data-h9-hit="${i}" aria-label="${esc(lbl)}"></button>`;
     }).join("");
   }
   renderH9Axis(axis, series);
@@ -654,7 +684,7 @@ function renderH9Chart(data) {
     } else {
       const totalTok = tools.reduce((s, t) => s + (h9Finite(t.tokens) || 0), 0);
       legend.innerHTML = tools.map(t => {
-        const share = totalTok > 0 ? Math.max(6, Math.round(((h9Finite(t.tokens) || 0) / totalTok) * 100)) : 0;
+        const share = totalTok > 0 ? Math.max(0, 100 * (h9Finite(t.tokens) || 0) / totalTok) : 0;
         const valText = h9MarkedUsd(t.value, t.isExact);
         return `<button type="button" class="h9-legend-card" data-h9-entity-kind="tool" data-h9-entity-key="${esc(t.key)}" aria-label="${esc(t.name || t.key)} details: ${esc(fmtTokens(t.tokens))} tokens, ${esc(valText)}">
           <div class="h9-legend-top"><span class="h9-swatch-dot" style="background:${h9ColorFor(t.key)}"></span><span>${esc(t.name || t.key)}</span></div>
@@ -729,7 +759,7 @@ function renderH9MixAndPrices(data) {
     </div>
   `).join("");
   document.getElementById("h9MixNote").textContent = output
-    ? `Output is ${h9Pct(output.share)} of measured volume and the highest-rate class. Cached input carries ${h9Pct(cached?.share)} at a fraction of fresh input.`
+    ? `Output makes up ${h9Pct(output.share)} of measured tokens. Cached input accounts for ${h9Pct(cached?.share)}.`
     : "Token structure unavailable until component shares are present.";
 
   const board = document.getElementById("h9PriceBoard");
@@ -761,7 +791,7 @@ function renderH9MixAndPrices(data) {
   const omitted = ranked.length !== priced.length ? `<span class="h9-price-meta">Models under 10M tokens omitted.</span>` : "";
   const compare = mult && mult > 1.05 ? `<span class="h9-price-meta">${mult.toFixed(1)}\u00d7 ${esc(floor.name)}</span>` : "";
   const ladderHtml = ranked.map(r => {
-    const share = Math.max(4, Math.round((r.rate / Math.max(leader.rate, 0.001)) * 100));
+    const share = leader.rate > 0 ? (100 * r.rate / leader.rate).toFixed(2) : 0;
     return `<div class="h9-price-rung">
       <div class="h9-price-rung-top">
         <span class="h9-price-who"><i class="h9-swatch-dot" style="background:${h9ColorFor(r.toolKey)}"></i><b>${esc(r.name)}</b><small>${esc(r.tool)}</small></span>
@@ -778,57 +808,125 @@ function renderH9MixAndPrices(data) {
   </div><div class="h9-price-ladder">${ladderHtml}</div>`;
 }
 
-function renderH9Models(data) {
-  const cols = [
-    { key: "name", label: "Model", numeric: false },
-    { key: "toolKey", label: "Tool", numeric: false },
-    { key: "value", label: "Value", numeric: true },
-    { key: "tokens", label: "Tokens", numeric: true },
-    { key: "cachePct", label: "Cache", numeric: true },
-    { key: "runs", label: "Runs", numeric: true }
-  ];
-  const head = document.getElementById("h9ModelHead");
-  head.innerHTML = cols.map(c => {
-    const on = state.h9SortKey === c.key;
-    const arrow = on ? (state.h9SortDir < 0 ? "\u25bc" : "\u25b2") : "";
-    const direction = state.h9SortDir < 0 ? "descending" : "ascending";
-    return `<button type="button" class="h9-sort-btn ${c.numeric ? "numeric" : ""} ${on ? "active" : ""}" data-h9-sort="${c.key}" aria-label="Sort by ${esc(c.label)}${on ? ", " + direction : ""}">${esc(c.label)}<span aria-hidden="true">${arrow}</span></button>`;
-  }).join("");
+const MODEL_COLUMNS = [
+  { key: "name", label: "Model" },
+  { key: "toolKey", label: "Tool" },
+  { key: "value", label: "Value" },
+  { key: "tokens", label: "Tokens" },
+  { key: "cachePct", label: "Cache" },
+  { key: "runs", label: "Runs" }
+];
+const MODEL_PREVIEW_ROWS = 8;
 
-  const tools = new Map((data.tools || []).map(t => [t.key, t]));
-  const rows = [...(data.models || [])].sort((a, b) => {
-    const isStr = state.h9SortKey === "name" || state.h9SortKey === "toolKey";
-    const av = isStr ? String(a[state.h9SortKey] || "").toLowerCase() : (h9Finite(a[state.h9SortKey]) ?? -Infinity);
-    const bv = isStr ? String(b[state.h9SortKey] || "").toLowerCase() : (h9Finite(b[state.h9SortKey]) ?? -Infinity);
-    return av > bv ? state.h9SortDir : av < bv ? -state.h9SortDir : 0;
-  });
+function modelSort(key, direction) {
+  if (!MODEL_COLUMNS.some(col => col.key === key)) return;
+  state.h9SortDir = direction ?? (state.h9SortKey === key ? -state.h9SortDir : -1);
+  state.h9SortKey = key;
+  updateModelResults();
+  announce(document.getElementById("modelDirection").title);
+}
+
+function updateModelResults() {
+  if (state.h9SummaryScope !== h9ScopeKey() || !state.h9Summary) return;
+  h9KeepPosition(() => renderH9Models(state.h9Summary));
+  // A direct sort/filter also counts as the last paint on the next data refresh.
+  h9Painted.models = JSON.stringify([state.h9Summary.models, state.h9Summary.tools, state.h9SortKey, state.h9SortDir]);
+}
+
+function renderH9Models(data) {
+  const head = document.getElementById("h9ModelHead");
+  const finder = document.getElementById("modelQuery");
+  const sort = document.getElementById("modelSort");
+  const direction = document.getElementById("modelDirection");
+  const filter = document.getElementById("unpricedOnly");
+  const more = document.getElementById("showMoreModels");
   const body = document.getElementById("h9ModelBody");
+  const models = data.models || [];
+  const terms = finder.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const key = state.h9SortKey;
+  const dir = state.h9SortDir;
+  const order = dir < 0 ? "descending" : "ascending";
+  const selected = MODEL_COLUMNS.find(col => col.key === key);
+  const time = data.window?.key || state.analyticsWindow;
+  const period = time === "1d" ? "Last 24 hours" : (H9_WINDOW_TITLES[time] || data.window?.label);
+  const heading = document.getElementById("modelWindow");
+  heading.textContent = [period, models.length + (models.length === 1 ? " model" : " models")].filter(Boolean).join(" · ");
+  if (body.dataset.scope !== h9ScopeKey()) {
+    body.dataset.scope = h9ScopeKey();
+    state.h9ModelsExpanded = false;
+    state.h9OnlyUnpriced = false;
+  }
+  if (!sort.options?.length) {
+    sort.innerHTML = MODEL_COLUMNS.map(c => `<option value="${c.key}">By ${c.label.toLowerCase()}</option>`).join("");
+  }
+  sort.value = key;
+  direction.dataset.order = order;
+  direction.title = selected.label + " · " + order;
+  direction.setAttribute("aria-label", direction.title + ". Reverse order");
+  const sortMarkup = MODEL_COLUMNS.map(c => {
+    const on = key === c.key;
+    const arrow = on ? (dir < 0 ? "↓" : "↑") : "";
+    const numeric = c.key !== "name" && c.key !== "toolKey";
+    return `<button type="button" class="h9-sort-btn ${numeric ? "numeric" : ""} ${on ? "active" : ""}" data-h9-sort="${c.key}" aria-label="Sort by ${c.label}${on ? ", " + order : ""}">${c.label}<span aria-hidden="true">${arrow}</span></button>`;
+  }).join("");
+  if (head._markup !== sortMarkup) {
+    head.innerHTML = sortMarkup;
+    head._markup = sortMarkup;
+  }
+  const unpriced = models.filter(m => h9Finite(m.value) == null).length;
+  filter.hidden = !unpriced && !state.h9OnlyUnpriced;
+  filter.textContent = "Unpriced " + unpriced;
+  filter.setAttribute("aria-pressed", String(state.h9OnlyUnpriced));
+  const tools = new Map((data.tools || []).map(t => [t.key, t.name || t.key]));
+  const toolName = model => tools.get(model.toolKey) || model.toolKey || "";
+  const field = model => key === "name" ? String(model.name || model.key || "").toLowerCase() :
+    key === "toolKey" ? String(toolName(model)).toLowerCase() : h9Finite(model[key]);
+  const rows = models.filter(m => {
+    if (state.h9OnlyUnpriced && h9Finite(m.value) != null) return false;
+    if (!terms.length) return true;
+    const text = [m.name, m.key, m.toolKey, toolName(m)].join(" ").toLowerCase();
+    return terms.every(term => text.includes(term));
+  }).sort((a, b) => {
+    const av = field(a), bv = field(b);
+    // Unknown values stay last in both directions. Zero is a measurement.
+    if (av == null || bv == null) return Number(av == null) - Number(bv == null);
+    return av > bv ? dir : av < bv ? -dir : 0;
+  });
+  const filtered = terms.length > 0 || state.h9OnlyUnpriced;
+  document.getElementById("modelControls").hidden = !models.length && !filtered;
+  document.getElementById("modelResults").hidden = !filtered;
+  document.getElementById("modelCount").textContent = rows.length + " of " + models.length + " match";
+  head.hidden = !rows.length;
+  more.hidden = rows.length <= MODEL_PREVIEW_ROWS;
+  more.setAttribute("aria-expanded", String(!!state.h9ModelsExpanded));
+  more.textContent = state.h9ModelsExpanded ? "Show fewer models" : "Show all " + rows.length + " models";
   if (!rows.length) {
-    body.innerHTML = `<p class="h9-empty">No models in this window.</p>`;
+    body.innerHTML = filtered ? '<p class="h9-empty">No models match these filters.</p>' : '<p class="h9-empty">No models in this window.</p>';
     return;
   }
-  body.innerHTML = rows.map(m => {
-    const toolName = tools.get(m.toolKey)?.name || m.toolKey || "";
-    const valStr = m.value == null ? "—" : h9MarkedUsd(m.value, m.isExact);
-    const tokStr = fmtTokens(m.tokens);
-    const cacheStr = h9Pct(m.cachePct);
-    const runsStr = h9Num(m.runs);
-    const label = `${m.name || m.key} (${toolName}): ${valStr}, ${tokStr} tokens, ${cacheStr} cache`;
-    return `<div class="h9-model-row" tabindex="0" role="button" data-h9-entity-kind="model" data-h9-entity-key="${esc(m.key)}" data-h9-entity-tool="${esc(m.toolKey || "")}" aria-label="${esc(label)}">
-        <strong>${logoHtml(m.toolKey, "logo-badge logo-mini")}${esc(m.name || m.key)}</strong>
-        <span class="h9-card-sub">${esc(toolName)}</span>
-        <span class="h9-num">${esc(valStr)}</span>
-        <span class="h9-num">${esc(tokStr)}</span>
-        <span class="h9-num">${esc(cacheStr)}</span>
-        <span class="h9-num">${esc(runsStr)}</span>
-      </div>
-      <button type="button" class="h9-model-card" data-h9-entity-kind="model" data-h9-entity-key="${esc(m.key)}" data-h9-entity-tool="${esc(m.toolKey || "")}">
-        ${logoHtml(m.toolKey, "logo-badge logo-mini")}
-        <span class="h9-model-main">
-          <strong>${esc(m.name || m.key)}</strong>
-          <small>${esc([toolName, `${tokStr} tokens`, `${cacheStr} cache`, `${runsStr} runs`].filter(Boolean).join(" · "))}</small>
-        </span>
-        <b class="h9-model-val">${esc(valStr)}</b>
+  const metric = key === "name" || key === "toolKey" ? "value" : key;
+  const high = metric === "cachePct" ? 100 : rows.reduce((n, row) => Math.max(n, h9Finite(row[metric]) ?? 0), 0);
+  const shown = state.h9ModelsExpanded ? rows : rows.slice(0, MODEL_PREVIEW_ROWS);
+  // A single button per model stays mounted across layout changes. A card is
+  // the compact presentation of the same six fields as the desktop row.
+  body.innerHTML = shown.map(m => {
+    const name = m.name || m.key || "Unknown model";
+    const tool = toolName(m);
+    const known = h9Finite(m.value) != null;
+    const value = known ? h9MarkedUsd(m.value, m.isExact) : "Unpriced";
+    const detail = [tool, fmtTokens(m.tokens) + " tokens", h9Pct(m.cachePct) + " cache",
+      h9Num(m.runs) + (m.runs === 1 ? " run" : " runs")];
+    const label = [name, value, tool, h9Num(m.tokens) + " tokens", detail[2], detail[3]].join(", ");
+    const amount = h9Finite(m[metric]);
+    const width = high > 0 && amount > 0 ? Math.min(100, 100 * amount / high).toFixed(2) : "0";
+    return `<button type="button" class="h9-model-card h9-model-row" data-h9-entity-kind="model" data-h9-entity-key="${esc(m.key)}" data-h9-entity-tool="${esc(m.toolKey || "")}" aria-label="${esc(label)}" title="${esc(label)}">
+        <strong class="h9-model-main">${logoHtml(m.toolKey, "logo-badge logo-mini")}<span>${esc(name)}</span></strong>
+        <span class="model-tool">${esc(tool)}</span>
+        <b class="h9-num h9-model-val${known ? "" : " is-unpriced"}">${esc(value)}</b>
+        <span class="h9-num model-tokens">${esc(fmtTokens(m.tokens))}<span> tokens</span></span>
+        <span class="h9-num model-cache">${esc(h9Pct(m.cachePct))}<span> cache</span></span>
+        <span class="h9-num model-runs">${esc(h9Num(m.runs))}<span> ${m.runs === 1 ? "run" : "runs"}</span></span>
+        <span class="model-compare" aria-hidden="true"><i style="width:${width}%;background:${h9ColorFor(m.toolKey)}"></i></span>
       </button>`;
   }).join("");
 }
@@ -929,7 +1027,11 @@ function renderH9DetailHover(data) {
   const idx = state.h9DetailPinned ?? state.h9DetailHover;
   const bucket = idx == null ? null : series[idx];
   document.querySelectorAll("#h9DetailBars .h9-detail-bar-col").forEach((col, i) => col.classList.toggle("dim", idx != null && idx !== i));
-  document.querySelectorAll("#h9DetailHits .h9-hit").forEach((btn, i) => btn.classList.toggle("active", idx === i));
+  document.querySelectorAll("#h9DetailHits .h9-hit").forEach((btn, i) => {
+    btn.classList.toggle("active", idx === i);
+    const pressed = String(state.h9DetailPinned === i);
+    if (btn.getAttribute("aria-pressed") !== pressed) btn.setAttribute("aria-pressed", pressed);
+  });
   document.getElementById("h9DetailHoverLabel").textContent = bucket ? bucket.label : `${h9WindowLabel(state.analyticsWindow)} total`;
   document.getElementById("h9DetailHoverVal").textContent = bucket ? fmtTokens(bucket.tokens) : fmtTokens(data.tokens);
 }
@@ -992,10 +1094,13 @@ function renderH9Detail(data) {
   renderH9Gutter(document.getElementById("h9DetailGutter"), scale);
   document.getElementById("h9DetailBars").innerHTML = series.map(b => {
     const v = h9Finite(b.tokens) || 0;
-    const h = v > 0 ? Math.max(2, (v / scale) * 94) : 0;
+    const h = v > 0 ? 100 * v / scale : 0;
     return `<div class="h9-detail-bar-col"><i style="height:${h.toFixed(2)}%;background:${color}"></i></div>`;
   }).join("");
-  document.getElementById("h9DetailHits").innerHTML = series.map((b, i) => `<button type="button" class="h9-hit" data-h9-detail-hit="${i}" aria-label="${esc((b.label || "Interval") + ": " + fmtTokens(b.tokens) + " tokens")}"></button>`).join("");
+  const hits = document.getElementById("h9DetailHits");
+  const focus = hits.querySelector('[tabindex="0"]');
+  const current = Math.min(series.length - 1, Number(focus?.dataset.h9DetailHit ?? state.h9DetailPinned ?? 0));
+  hits.innerHTML = series.map((b, i) => `<button type="button" class="h9-hit" tabindex="${i === current ? 0 : -1}" data-h9-detail-hit="${i}" aria-label="${esc((b.label || "Interval") + ": " + fmtTokens(b.tokens) + " tokens")}"></button>`).join("");
   renderH9Axis(document.getElementById("h9DetailAxis"), series);
   renderH9DetailHover(data);
 
@@ -1103,6 +1208,7 @@ function renderH9Summary(data) {
   if (!data) return;
   const previous = state.h9Summary;
   state.h9Summary = data;
+  showAnalysisNotice();
   const tab = h9ActiveTab();
   if (tab === "plans" && state.report) {
     renderPlans(state.report, getNormalizedProviders(state.report).filter(p => !p.organization));
@@ -1124,8 +1230,9 @@ function renderH9Summary(data) {
   }
   h9KeepPosition(() => {
     renderH9ToolBar(data);
-    update("coverage", [data.coverage, data.totals, data.models], renderH9Coverage);
-    update("kpis", [data.coverage, data.mix, data.totals], renderH9Kpis);
+    const pricing = h9PricingState(data);
+    update("coverage", [data.totals, pricing.kind, pricing.unpriced, data.window?.label], () => renderH9Coverage(data, pricing));
+    update("kpis", [pricing.kind, pricing.derived, data.mix, data.totals], () => renderH9Kpis(data, pricing));
     if (sameScope && state.h9Pinned != null) {
       const old = previous?.series?.[state.h9Pinned];
       const key = old?.bucketKey ?? old?.bucketStart;
@@ -1143,7 +1250,7 @@ function renderH9Summary(data) {
 }
 
 async function loadH9Analytics(showErrors = false, opts = {}) {
-  if (!apiHas("fetch_analytics_summary")) return;
+  if (usageScopeChanging || !apiHas("fetch_analytics_summary")) return;
   renderH9Ranges();
   const requestScope = h9ScopeKey();
   if (h9ActiveRequest?.scope === requestScope && h9ActiveRequest.id === state.h9Request) {
@@ -1159,32 +1266,38 @@ async function loadH9Analytics(showErrors = false, opts = {}) {
   }
 }
 
+function matchesReportScope(payload) {
+  return payload.scope !== "unavailable" &&
+    (payload.scope === "local-fallback") === (state.report?.scope === "local-fallback");
+}
+
 async function fetchH9Summary(requestScope, reqId, showErrors, opts) {
   const cached = opts.fromSwitch ? h9SummaryCache.get(requestScope) : null;
   if (state.h9SummaryScope !== requestScope) {
     document.getElementById("h9AnalyticsSection").hidden = true;
+    if (h9NeedsSummary()) showAnalysisNotice("Loading");
   }
   if (cached && (Date.now() - cached.at) < H9_SUMMARY_CACHE_TTL_MS) {
     state.h9SummaryScope = requestScope;
     renderH9Summary(cached.summary);
-  } else if (opts.fromSwitch && isMoreWindowActive()) {
+  } else if (opts.fromSwitch && (isMoreWindowActive() || state.tool !== "all")) {
     setHeroSwitching(true);
-    h9SyncHeroFromFilter(false);
+    h9SyncHeroFromFilter();
   }
   state.h9InFlight = (state.h9InFlight || 0) + 1;
   try {
     const res = await window.pywebview.api.fetch_analytics_summary(state.analyticsWindow, state.tool || "all", state.machine || "all", false);
     if (reqId !== state.h9Request || requestScope !== h9ScopeKey()) return;
-    if (res && res.ok && res.summary) {
+    if (res?.ok && res.summary && matchesReportScope(res.summary)) {
       state.h9SummaryScope = requestScope;
       state.h9Deferred = !!state.diagnosticsOpen;
       rememberClientView(h9SummaryCache, requestScope, { at: Date.now(), summary: res.summary });
       renderH9Summary(res.summary);
-    } else if (showErrors && res && res.error) {
-      showToast(res.error);
+    } else {
+      showAnalysisFailure(requestScope, showErrors, res?.error);
     }
   } catch (err) {
-    if (showErrors && reqId === state.h9Request && requestScope === h9ScopeKey()) showToast("Analytics could not be loaded");
+    if (reqId === state.h9Request && requestScope === h9ScopeKey()) showAnalysisFailure(requestScope, showErrors);
   } finally {
     state.h9InFlight = Math.max(0, (state.h9InFlight || 1) - 1);
     if (reqId === state.h9Request && !usageInFlight) setHeroSwitching(false);
@@ -1242,7 +1355,7 @@ async function loadH9Detail(showErrors = false) {
     if (tool) args.push(tool);
     const res = await window.pywebview.api.fetch_entity_detail(...args);
     if (!isCurrent()) return;
-    if (!res?.ok || !res.entity) {
+    if (!res?.ok || !res.entity || !matchesReportScope(res.entity)) {
       showFailure(res?.error || "Detail view could not be loaded");
       return;
     }
@@ -1300,6 +1413,7 @@ function setH9Window(winKey) {
   state.h9DetailPinned = null;
   updatePeriodIndicator();
   renderH9Ranges();
+  renderUsageLeaders();
   if (apiHas("save_analytics_window")) {
     window.pywebview.api.save_analytics_window(winKey);
   } else if (apiHas("save_period")) {
@@ -1308,7 +1422,7 @@ function setH9Window(winKey) {
   if (state.h9View === "detail" && state.h9Entity) {
     const { kind, key, tool } = state.h9Entity;
     openH9Detail(kind, key, { preserveFocus: true, tool });
-  } else if (!H9_MAIN_WINDOWS.has(winKey) && state.report) {
+  } else if (!H9_MAIN_WINDOWS.has(winKey) && state.report && !usageScopeChanging) {
     loadH9Analytics(true, { fromSwitch: true });
   } else {
     loadUsage(false, true, { fromSwitch: true });
@@ -1319,11 +1433,79 @@ function setH9Tool(toolKey) {
   const next = String(toolKey || "all").trim() || "all";
   if (next === state.tool) return;
   state.tool = next;
+  state.providerFilter = "all";
+  renderUsageLeaders();
   state.h9Hover = null;
   state.h9Pinned = null;
   renderH9ToolBar(state.h9Summary);
   h9SyncHeroFromFilter();
-  loadH9Analytics(false);
+  if (h9NeedsSummary()) loadH9Analytics(false, { fromSwitch: true });
+  else {
+    showAnalysisNotice();
+    state.h9Deferred = true;
+    document.getElementById("h9AnalyticsSection").hidden = true;
+  }
+}
+
+/* One stop per timeline. Use the same keyboard and pointer behaviour on
+   the overview and its drill-down, including when the data is refreshed. */
+function bindTimeline(hits, detail) {
+  const hover = detail ? "h9DetailHover" : "h9Hover";
+  const pinned = detail ? "h9DetailPinned" : "h9Pinned";
+  const key = detail ? "h9DetailHit" : "h9Hit";
+  const paint = () => {
+    if (detail && state.h9EntityData) renderH9DetailHover(state.h9EntityData);
+    if (!detail && state.h9Summary) renderH9ChartHover(state.h9Summary);
+  };
+  function inspect(index) {
+    if (state[hover] === index) return;
+    state[hover] = index;
+    paint();
+  }
+  hits.addEventListener("pointermove", e => {
+    const button = e.target.closest(".h9-hit");
+    if (button && state[pinned] == null) inspect(Number(button.dataset[key]));
+  });
+  hits.addEventListener("pointerleave", () => inspect(null));
+  hits.addEventListener("focusin", e => {
+    const button = e.target.closest(".h9-hit");
+    if (!button) return;
+    const previous = hits.querySelector('[tabindex="0"]');
+    if (previous && previous !== button) previous.tabIndex = -1;
+    button.tabIndex = 0;
+    if (button.matches(":focus-visible")) inspect(Number(button.dataset[key]));
+  });
+  hits.addEventListener("focusout", e => {
+    if (!hits.contains(e.relatedTarget)) inspect(null);
+  });
+  hits.addEventListener("click", e => {
+    const button = e.target.closest(".h9-hit");
+    if (!button) return;
+    const index = Number(button.dataset[key]);
+    state[pinned] = state[pinned] === index ? null : index;
+    state[hover] = null;
+    paint();
+  });
+  hits.addEventListener("keydown", e => {
+    const button = e.target.closest(".h9-hit");
+    if (!button || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Escape" && (state[pinned] != null || state[hover] != null)) {
+      e.preventDefault();
+      e.stopPropagation();
+      state[hover] = state[pinned] = null;
+      paint();
+      return;
+    }
+    const index = Number(button.dataset[key]);
+    const last = hits.children.length - 1;
+    const next = { ArrowLeft: Math.max(0, index - 1), ArrowRight: Math.min(last, index + 1),
+      Home: 0, End: last }[e.key];
+    if (next == null) return;
+    e.preventDefault();
+    if (state[pinned] != null) state[pinned] = next;
+    hits.children[next].focus();
+    inspect(next);
+  });
 }
 
 function bindH9Events() {
@@ -1390,61 +1572,73 @@ function bindH9Events() {
     if (state.h9Summary) renderH9Chart(state.h9Summary);
   });
 
-  const hits = document.getElementById("h9ChartHits");
-  if (hits) {
-    hits.addEventListener("pointermove", (e) => {
-      const btn = e.target.closest("[data-h9-hit]");
-      if (!btn || state.h9Pinned != null) return;
-      const idx = Number(btn.dataset.h9Hit);
-      if (state.h9Hover !== idx) {
-        state.h9Hover = idx;
-        if (state.h9Summary) renderH9ChartHover(state.h9Summary);
-      }
-    });
-    hits.addEventListener("pointerleave", () => {
-      if (state.h9Hover != null) {
-        state.h9Hover = null;
-        if (state.h9Summary) renderH9ChartHover(state.h9Summary);
-      }
-    });
-    hits.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-h9-hit]");
-      if (!btn) return;
-      const idx = Number(btn.dataset.h9Hit);
-      state.h9Pinned = state.h9Pinned === idx ? null : idx;
-      if (state.h9Summary) renderH9ChartHover(state.h9Summary);
-    });
-    hits.addEventListener("keydown", (e) => {
-      const btn = e.target.closest("[data-h9-hit]");
-      if (!btn) return;
-      const all = Array.from(hits.querySelectorAll("[data-h9-hit]"));
-      const cur = all.indexOf(btn);
-      if (e.key === "ArrowLeft" && cur > 0) {
-        e.preventDefault();
-        all[cur - 1].focus();
-        state.h9Hover = cur - 1;
-        if (state.h9Summary) renderH9ChartHover(state.h9Summary);
-      } else if (e.key === "ArrowRight" && cur < all.length - 1) {
-        e.preventDefault();
-        all[cur + 1].focus();
-        state.h9Hover = cur + 1;
-        if (state.h9Summary) renderH9ChartHover(state.h9Summary);
-      }
-    });
-  }
+  bindTimeline(document.getElementById("h9ChartHits"), false);
 
   document.getElementById("h9MixToggle")?.addEventListener("click", () => {
     state.h9MixOpen = !state.h9MixOpen;
     if (state.h9Summary) renderH9MixAndPrices(state.h9Summary);
   });
 
+  document.getElementById("findUnpriced").addEventListener("click", () => {
+    document.getElementById("modelQuery").value = "";
+    state.h9OnlyUnpriced = true;
+    state.h9ModelsExpanded = false;
+    updateModelResults();
+    document.getElementById("unpricedOnly").focus({ preventScroll: true });
+    document.getElementById("h9ModelsCard").scrollIntoView({ block: "start" });
+  });
   document.getElementById("h9ModelHead")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-h9-sort]");
     if (!btn) return;
-    const key = btn.dataset.h9Sort;
-    state.h9SortDir = state.h9SortKey === key ? -state.h9SortDir : -1;
-    state.h9SortKey = key;
-    if (state.h9Summary) h9KeepPosition(() => renderH9Models(state.h9Summary));
+    modelSort(btn.dataset.h9Sort);
+  });
+  document.getElementById("modelSort").addEventListener("change", e => {
+    const key = e.target.value;
+    modelSort(key, key === "name" || key === "toolKey" ? 1 : -1);
+  });
+  document.getElementById("modelDirection").addEventListener("click", () => modelSort(state.h9SortKey));
+  const query = document.getElementById("modelQuery");
+  query.addEventListener("input", () => {
+    state.h9ModelsExpanded = false;
+    updateModelResults();
+  });
+  query.addEventListener("keydown", e => {
+    if (e.key === "Escape" && query.value) {
+      e.preventDefault();
+      query.value = "";
+      updateModelResults();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      document.querySelector("#h9ModelBody .h9-model-row")?.focus();
+    }
+  });
+  document.getElementById("unpricedOnly").addEventListener("click", () => {
+    state.h9OnlyUnpriced = !state.h9OnlyUnpriced;
+    state.h9ModelsExpanded = false;
+    updateModelResults();
+  });
+  document.getElementById("resetModels").addEventListener("click", () => {
+    state.h9OnlyUnpriced = false;
+    state.h9ModelsExpanded = false;
+    query.value = "";
+    updateModelResults();
+    query.focus({ preventScroll: true });
+  });
+  document.getElementById("showMoreModels").addEventListener("click", () => {
+    state.h9ModelsExpanded = !state.h9ModelsExpanded;
+    updateModelResults();
+    const buttons = document.querySelectorAll("#h9ModelBody .h9-model-row");
+    const next = state.h9ModelsExpanded ? buttons[MODEL_PREVIEW_ROWS] : query;
+    next?.focus({ preventScroll: true });
+    next?.scrollIntoView({ block: "nearest" });
+  });
+  document.addEventListener("keydown", e => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== "f") return;
+    if (state.settingsOpen || state.diagnosticsOpen || state.h9View === "detail" || h9ActiveTab() !== "spend" ||
+        !query.getClientRects().length || document.querySelector(".scope-popover.open")) return;
+    e.preventDefault();
+    query.focus();
+    query.select();
   });
 
   const handleEntityTrigger = (e) => {
@@ -1455,11 +1649,16 @@ function bindH9Events() {
   document.getElementById("h9LegendCards")?.addEventListener("click", handleEntityTrigger);
   document.getElementById("h9ModelBody")?.addEventListener("click", handleEntityTrigger);
   document.getElementById("h9ModelBody")?.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" && e.key !== " ") return;
-    const el = e.target.closest("[data-h9-entity-kind]");
+    const el = e.target.closest(".h9-model-row");
     if (!el) return;
-    e.preventDefault();
-    openH9Detail(el.dataset.h9EntityKind, el.dataset.h9EntityKey, { triggerEl: el, tool: el.dataset.h9EntityTool });
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (!e.repeat) el.click();
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = e.key === "ArrowUp" ? el.previousElementSibling || query : el.nextElementSibling || document.getElementById("showMoreModels");
+      if (!next.hidden) next.focus();
+    }
   });
 
   const heat = document.getElementById("h9Heatmap");
@@ -1468,57 +1667,40 @@ function bindH9Events() {
       const btn = e.target.closest(".h9-heat-cell");
       if (btn) h9ApplyHeatCell(btn);
     }, true);
-    heat.addEventListener("click", (e) => {
+    const selectHour = (e) => {
       const btn = e.target.closest(".h9-heat-cell");
-      if (btn) h9ApplyHeatCell(btn);
-    });
+      if (!btn) return;
+      const previous = heat.querySelector('[tabindex="0"]');
+      if (previous && previous !== btn) previous.tabIndex = -1;
+      btn.tabIndex = 0;
+      state.h9HeatFocus = Number(btn.dataset.h9HeatIdx);
+      h9ApplyHeatCell(btn);
+    };
+    heat.addEventListener("focusin", selectHour);
+    heat.addEventListener("click", selectHour);
     heat.addEventListener("keydown", (e) => {
       const btn = e.target.closest(".h9-heat-cell");
       if (!btn) return;
       const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -24, ArrowDown: 24 }[e.key];
-      if (!step) return;
+      if (!step && e.key !== "Home" && e.key !== "End") return;
       e.preventDefault();
       const cells = Array.from(heat.querySelectorAll(".h9-heat-cell"));
       const cur = Number(btn.dataset.h9HeatIdx || 0);
       let day = Math.floor(cur / 24);
       let hr = cur % 24;
-      if (step === -1 || step === 1) hr = Math.max(0, Math.min(23, hr + step));
+      if (e.key === "Home" || e.key === "End") {
+        hr = e.key === "Home" ? 0 : 23;
+        if (e.ctrlKey || e.metaKey) day = e.key === "Home" ? 0 : 6;
+      } else if (step === -1 || step === 1) hr = Math.max(0, Math.min(23, hr + step));
       else day = Math.max(0, Math.min(6, day + step / 24));
       const next = Math.max(0, Math.min(cells.length - 1, day * 24 + hr));
-      cells.forEach(c => { c.tabIndex = -1; });
-      if (cells[next]) {
-        state.h9HeatFocus = next;
-        cells[next].tabIndex = 0;
-        cells[next].focus();
-        h9ApplyHeatCell(cells[next]);
-      }
+      cells[next]?.focus();
     });
   }
 
   document.getElementById("h9DetailBack")?.addEventListener("click", () => closeH9Detail(true));
 
-  const dHits = document.getElementById("h9DetailHits");
-  if (dHits) {
-    dHits.addEventListener("pointermove", (e) => {
-      const btn = e.target.closest("[data-h9-detail-hit]");
-      if (!btn || state.h9DetailPinned != null) return;
-      state.h9DetailHover = Number(btn.dataset.h9DetailHit);
-      if (state.h9EntityData) renderH9DetailHover(state.h9EntityData);
-    });
-    dHits.addEventListener("pointerleave", () => {
-      if (state.h9DetailHover != null) {
-        state.h9DetailHover = null;
-        if (state.h9EntityData) renderH9DetailHover(state.h9EntityData);
-      }
-    });
-    dHits.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-h9-detail-hit]");
-      if (!btn) return;
-      const idx = Number(btn.dataset.h9DetailHit);
-      state.h9DetailPinned = state.h9DetailPinned === idx ? null : idx;
-      if (state.h9EntityData) renderH9DetailHover(state.h9EntityData);
-    });
-  }
+  bindTimeline(document.getElementById("h9DetailHits"), true);
 }
 
 bindH9Events();

@@ -6,8 +6,9 @@
    ========================================================================= */
 html[data-glass="on"] {
   /* Tuning knobs: shell tint, data plates, the settings sheet and the dock. Per theme below. */
-  --glass-tint-alpha: 0.45;
-  --glass-plate-alpha: 0.62;
+  --glass-tint-alpha: 0.69;
+  --glass-plate-alpha: 0.77;
+  --overview-bg: rgb(19 33 61 / 0.92);
   --glass-sheet-alpha: 0.82;
   --glass-dock-alpha: 0.72;
   --glass-shell: 244 246 251;
@@ -37,8 +38,8 @@ html[data-glass="on"] {
   --danger-quiet-bg: rgba(225, 29, 72, 0.08);
   --chart-grid: rgba(15, 23, 42, 0.08);
   --h9-heat-cell: rgba(15, 23, 42, 0.07);
-  --h9-banner-exact-bg: rgba(5, 150, 105, 0.12);
-  --h9-banner-partial-bg: rgba(180, 83, 9, 0.12);
+  --h9-banner-exact-bg: rgb(236 253 245 / 0.82);
+  --h9-banner-partial-bg: rgb(255 251 235 / 0.82);
   --h9-banner-quiet-bg: rgb(255 255 255 / 0.42);
   --shadow-card: none;
   --inner-hi: none;
@@ -50,18 +51,19 @@ html[data-glass="on"] {
 html[data-glass="on"][data-theme="dark"] {
   --glass-shell: 16 20 30;
   --glass-drag-bg: #1e273b;
-  --glass-tint-alpha: 0.30;
-  --glass-plate-alpha: 0.36;
+  --glass-tint-alpha: 0.70;
+  --glass-plate-alpha: 0.68;
   --glass-sheet-alpha: 0.82;
-  --glass-dock-alpha: 0.50;
+  --glass-dock-alpha: 0.79;
   --glass-text-shadow: 0 1px 2px rgb(0 0 0 / 0.38);
   --bg-hero: rgb(6 8 14 / var(--glass-plate-alpha));
   --surface: rgb(6 8 14 / var(--glass-plate-alpha));
   --surface-subtle: rgb(255 255 255 / 0.06);
   --surface-raised: rgb(255 255 255 / 0.12);
   --border: rgba(255, 255, 255, 0.09);
-  --ink-secondary: rgba(236, 241, 250, 0.84);
-  --ink-tertiary: rgba(236, 241, 250, 0.68);
+  --ink-secondary: rgba(236, 241, 250, 0.94);
+  --ink-tertiary: rgba(236, 241, 250, 0.86);
+  --accent: #9acaff;
   --row-hover: rgb(255 255 255 / 0.09);
   --input-bg: rgb(6 8 14 / 0.34);
   --seg-bg: rgb(6 8 14 / 0.32);
@@ -101,10 +103,16 @@ html[data-glass="on"] .hero::before {
 
 /* Text that sits straight on the tint (no plate under it) gets the full ink colour and a hairline shadow. */
 html[data-glass="on"] .brand-title,
+html[data-glass="on"] .footer-note,
 html[data-glass="on"] .providers-section:not(.is-onboarding) > .sh .sec-title,
 html[data-glass="on"] .providers-section:not(.is-onboarding) > .sh .sec-sub {
   color: var(--ink);
   text-shadow: var(--glass-text-shadow);
+}
+
+html[data-glass="on"] .h9-tool-pill.active,
+html[data-glass="on"] .h9-mode-btn.active {
+  background: var(--soft-focus);
 }
 
 /* Top bar controls sit on a plate so they stay readable over any window behind. */
@@ -144,19 +152,6 @@ html[data-glass="on"] .provider-item.dragging {
 /* Floating dock: tint plus an in-page blur, with a light edge. */
 html[data-glass="on"] .dock-capsule {
   backdrop-filter: blur(20px) saturate(165%);
-}
-html[data-glass="on"] .dock-capsule .view-tab.active {
-  background: var(--surface-raised);
-  color: var(--accent);
-  box-shadow: none;
-}
-html[data-glass="on"] .dock-capsule .view-tab.active:hover {
-  background: var(--surface-raised);
-  color: var(--accent);
-}
-html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
-  background: var(--dock-badge-bg);
-  color: var(--dock-badge-fg);
 }
 
 /* Reduced motion: no loops, no slides or springs; hero and chart snap */

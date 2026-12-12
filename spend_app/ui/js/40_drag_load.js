@@ -3,15 +3,37 @@ function toggleProviderByKey(key) {
   if (!key) return;
   const list = document.getElementById("providerList");
   const item = Array.from(list.querySelectorAll(".provider-item")).find(el => el.dataset.key === key);
+  if (!item) return;
+  const drawer = item.querySelector(".drawer-collapse");
   if (state.expandedTools.has(key)) {
     state.expandedTools.delete(key);
-    if (item) item.classList.remove("open");
+    item.classList.remove("open");
+    // Let the height transition finish before releasing the breakdown.
+    const clear = () => { if (!item.classList.contains("open")) drawer.replaceChildren(); };
+    if (prefersReducedMotion()) clear();
+    else setTimeout(clear, 300);
   } else {
+    const provider = list._providersByKey?.get(key);
+    if (!provider) return;
     state.expandedTools.add(key);
-    if (item) item.classList.add("open");
+    drawer.innerHTML = providerDrawerHtml(provider);
+    item.classList.add("open");
   }
-  const row = item && item.querySelector(".provider-row");
+  const row = item.querySelector(".provider-row");
   if (row) row.setAttribute("aria-expanded", String(state.expandedTools.has(key)));
+  if (state.expandedTools.has(key)) {
+    // A disclosure opened next to the dock can be completely below the fold.
+    // Reveal the breakdown without moving its button out of view.
+    requestAnimationFrame(() => {
+      if (!item.isConnected || !item.classList.contains("open") || !item.getClientRects().length) return;
+      const scroller = document.getElementById("scrollBody");
+      const bounds = scroller.getBoundingClientRect();
+      const box = item.querySelector(".drawer-box").getBoundingClientRect();
+      const room = item.getBoundingClientRect().top - bounds.top - 8;
+      const delta = Math.min(room, box.bottom - bounds.bottom + 16);
+      if (delta > 1) scroller.scrollBy({ top: delta, behavior: prefersReducedMotion() ? "instant" : "smooth" });
+    });
+  }
 }
 
 /* Tactile 2D Pointer Drag-and-Drop with Real-Time FLIP Sibling Glide */
@@ -39,6 +61,8 @@ function commitProviderOrder() {
     .map(el => el.dataset.key)
     .filter(Boolean);
   state.providerOrder = newOrder;
+  list.classList.add("is-custom-order");
+  document.getElementById("providersSub").textContent = newOrder.length + " providers · your order";
   if (state.report && Array.isArray(state.report.providers)) {
     const idxMap = new Map(newOrder.map((k, i) => [k, i]));
     state.report.providers.sort((a, b) => (idxMap.get(a.key) ?? 999) - (idxMap.get(b.key) ?? 999));
@@ -75,6 +99,10 @@ function bindProviderInteractions() {
     const row = e.target.closest(".provider-row");
     if (!row) return;
     e.preventDefault();
+    if (filteredProviders()) {
+      announce("Show all providers to change their order");
+      return;
+    }
     const dir = (e.key === "ArrowUp" || e.key === "ArrowLeft") ? -1 : 1;
     moveProviderByKeyboard(row, dir);
   });
@@ -92,7 +120,8 @@ function bindProviderInteractions() {
   });
 
   list.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || filteredProviders()) return;
+    if (e.pointerType === "touch" && !e.target.closest(".drag-grip")) return;
     const row = e.target.closest(".provider-row");
     if (!row) return;
     const item = row.closest(".provider-item");
@@ -322,6 +351,38 @@ let usageRequest = 0;
 let usageInFlight = 0;
 const USAGE_CACHE_TTL_MS = 20000;
 const usageReportCache = new Map();
+let usageScopeChanging = false;
+
+// Never put a cached value from a different computer or period under the
+// selected controls. Keep those controls available even when a read fails.
+function showReportChange(phase = "") {
+  const notice = document.getElementById("reportNotice");
+  const retry = document.getElementById("retryReport");
+  const stack = document.getElementById("sectionStack");
+  const loading = phase === "loading";
+  const wasRetrying = document.activeElement === retry;
+  usageScopeChanging = !!phase;
+  stack.classList.toggle("is-changing-report", usageScopeChanging);
+  notice.hidden = !phase;
+  notice.dataset.loading = String(loading);
+  retry.hidden = !phase || loading;
+  if (wasRetrying) document.getElementById("refreshBtn").focus({ preventScroll: true });
+  if (!phase) return;
+  const period = { today: "Today", week: "Last 7 days", month: "This month", all: "All time" }[state.period];
+  const computer = state.machine === "all" ? "All computers" :
+    state.report?.machines?.find(m => m.id === state.machine)?.name || "Selected computer";
+  document.getElementById("scopeLabel").textContent = computer;
+  document.getElementById("scopeBtn").title = "Computer scope · " + computer;
+  document.getElementById("reportMessage").textContent =
+    (loading ? "Loading usage" : "Usage unavailable") + " · " + period + " · " + computer;
+  document.querySelectorAll("[data-plan-period]").forEach(button => {
+    button.setAttribute("aria-pressed", String(button.dataset.planPeriod === state.period));
+  });
+}
+
+document.getElementById("retryReport").addEventListener("click", () => {
+  loadUsage(false, true, { fromSwitch: true });
+});
 
 function rememberClientView(cache, key, entry) {
   cache.delete(key);
@@ -352,14 +413,21 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
   const targetMachine = state.machine || "all";
   const cacheKey = JSON.stringify([targetPeriod, targetMachine]);
   const btn = document.getElementById("refreshBtn");
-  btn.classList.add("spinning");
+  if (!opts.background) btn.classList.add("spinning");
   let paintedFromCache = false;
+  if (usageScopeChanging && !opts.fromSwitch) showReportChange("loading");
   if (opts.fromSwitch && !restart) {
+    closePriceDisclosure(false);
+    showAnalysisNotice();
+    if (state.h9SummaryScope !== h9ScopeKey()) document.getElementById("h9AnalyticsSection").hidden = true;
     const cached = usageReportCache.get(cacheKey);
-    if (cached && (Date.now() - cached.at) < USAGE_CACHE_TTL_MS) {
+    if (cached && (Date.now() - cached.at) < USAGE_CACHE_TTL_MS &&
+        (cached.report.scope === "local-fallback") === (state.report?.scope === "local-fallback")) {
       paintedFromCache = true;
+      if (usageScopeChanging) showReportChange();
       renderReport(cached.report, animateChart);
     } else {
+      if (state.report) showReportChange("loading");
       setHeroSwitching(true);
     }
   }
@@ -390,7 +458,34 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     if (apiAvailable()) {
       const res = await window.pywebview.api.fetch_usage(targetPeriod, targetMachine, restart);
       if (request !== usageRequest) return;
-      if (res && res.ok) {
+      if (res && res.ok && res.report) {
+        const scope = res.report.scope;
+        const localChanged = (scope === "local-fallback") !== (state.report?.scope === "local-fallback");
+        if (localChanged || scope === "unavailable") {
+          // A spoke may lose or regain its hub between polls. Keep the
+          // previous account's totals and tool list out of the local view.
+          clearClientViewCaches();
+          closePriceDisclosure(false);
+          state.h9KnownTools = [];
+          state.h9Summary = null;
+          state.h9SummaryScope = null;
+          state.h9Pinned = state.h9Hover = null;
+          document.getElementById("h9AnalyticsSection").hidden = true;
+          document.getElementById("h9Controls").hidden = true;
+          if (state.h9View === "detail") resetH9DetailData();
+        }
+        if (scope === "unavailable") {
+          state.report = res.report;
+          showReportChange("failed");
+          if (state.h9View === "detail") closeH9Detail(false);
+          clearUpgradeState();
+          showLoadError({ error: res.report.warning || "This computer is unavailable until the hub reconnects." }, "Usage unavailable");
+          document.getElementById("liveBadge").classList.remove("pending");
+          document.getElementById("liveBadge").classList.add("warn");
+          document.getElementById("liveText").textContent = "Offline";
+          return;
+        }
+        if (usageScopeChanging) showReportChange();
         rememberClientView(usageReportCache, cacheKey, { at: Date.now(), report: res.report });
         clearUpgradeState();
         renderReport(res.report, !paintedFromCache && animateChart);
@@ -426,6 +521,10 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
     if (startStatePoll) window.clearInterval(startStatePoll);
     usageInFlight = Math.max(0, usageInFlight - 1);
     if (request === usageRequest) {
+      if (usageScopeChanging) {
+        if (upgradeStateLatched()) document.getElementById("reportNotice").hidden = true;
+        else showReportChange("failed");
+      }
       btn.classList.remove("spinning");
       if (!state.h9InFlight) setHeroSwitching(false);
     }

@@ -173,6 +173,7 @@
   "tests_spend/test_release_0626_inventory.py": 0.24,
   "tests_spend/test_release_0626_signals.py": 0.2,
   "tests_spend/test_release_0626_storage.py": 0.35,
+  "tests_spend/test_release_0627_desktop.py": 0.0,
   "tests_spend/test_release_a_limits_policy.py": 3.18,
   "tests_spend/test_release_a_policy_health_reconcile.py": 0.02,
   "tests_spend/test_release_a_pricing_refresh.py": 0.45,

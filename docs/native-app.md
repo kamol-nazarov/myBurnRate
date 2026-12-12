@@ -28,9 +28,21 @@ A guided setup opens on first launch (**Set up later** skips it; reopen from Set
 
 ## Everyday use
 
-- **`Limits | Spend | Plans`.** *Limits*: tight and at-risk windows rise to the top with refill timelines (`usable at this pace` vs. `dry before refill`); cards expand to every window, reset countdown, saved Codex speed and a token ledger; reorder by dragging or `Alt+↑` / `Alt+↓` (reset in **Settings**). *Spend*: `Today`, `7 days`, `Month`, `All`, for **All computers** or one machine, with burn rate, cache hit share and value vs. plans; selecting a tool narrows the headline, bars, burn rate and cache hit to it (value vs. plans shows `—`, since plans span all tools). *Plans*: accrued plan cost vs. API-equivalent usage; manage terms in **Settings → Plans**.
-- **Bottom bar:** **Diagnostics** (freshness, recovery actions, redacted support bundle), **Share week** (7-day image without repository names), **Keep on top**, **Density**, **Settings** (General, Sources, Plans, Computers/Account, Appearance).
-- **Missing data:** loading never fakes `$0.00`. Missing rates stay **Unpriced** (`—`), partial totals show a floor (`≥`), and an unreachable hub is labeled **Local copy** rather than showing another machine as zero.
+**Overview** shows the API-equivalent value of recorded usage for the selected computer and period. The timeline can show value or tokens. Bars show each interval and the line shows the running total, each on its own scale. Use the arrow keys, Home or End to inspect the chart. Escape returns to the full period.
+
+- Choose **At risk** or **In use** to narrow a long list of quotas. Expand a provider to see its reset times, model breakdown and available token or credit readings. With filters cleared, drag cards or press Alt+Up or Alt+Down to reorder them. Reset the order in **Settings → General**.
+- A wider window shows the leading tools by token count. Select one to open its breakdown in **Spend**. Clear a tool filter using the × next to the total.
+- A **Subtotal** leaves out usage without a price. Select it for the affected models and any known counts. **Refresh pricing** is a separate action and applies to saved history. The tracker shows billed credits only when the source supplies them.
+
+**Spend** lets you search models and tools with Ctrl+F. Sort by value, tokens, cache reuse, runs, name or tool. Unknown figures sort last. If a model lacks a price, use **Unpriced** to find it. Press Enter on a model to inspect its details. Use the arrow keys to move through the activity charts and Enter to pin a reading. Escape releases it.
+
+The **Today** headline starts at local midnight. The detailed **Last 24 hours** breakdown is a rolling window. Older hubs may supply only the rolling window for a selected tool. The headline labels that case. Published API rates are marked with ≈ and kept separate from missing rates and subscription charges.
+
+**Plans** compares the API-equivalent value of all tools with plan cost accrued in the selected period. Use **All computers** for the account-wide comparison. The individual comparisons allocate the period cost by monthly price. A + marks a lower bound. When several subscriptions share a source, the tracker shows **Shared usage** and counts that value once in the total. **Manage** opens the plan settings.
+
+**Diagnostics** shows freshness, recovery actions and the support bundle. Expand **What was counted?** for seven days of local collection evidence. **Needs review** filters to missing rates, incomplete events and partial or failed reads. A quiet source or a historical parse note alone does not indicate missing calls.
+
+The bottom bar also offers **Share week**, **Keep on top** and **Settings**. In a long **Sources** list, press Ctrl+F to search provider and profile names. Escape clears the search. With no editor or search active it closes Settings.
 
 ## Floating corner pill (Shrink to tab)
 

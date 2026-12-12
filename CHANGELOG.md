@@ -9,6 +9,17 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.27] - Unreleased
+
+### Changed
+
+- Overview puts the period total and timeline above the quotas. Inspect intervals by value or tokens and narrow the list to providers at risk or in use. A wide window adds a second column and shortcuts to the top tools by measured tokens.
+- Spend uses one searchable, sortable list of models at every size. Find usage without a price, switch between interval and cumulative totals and inspect both charts with the keyboard. Each main view remembers its scroll position.
+- Opening a subtotal explains the pricing gap for the selected range. Refreshing pricing is a separate action. Diagnostics can filter local sources that need review over the last seven days.
+- Change the comparison period from Plans. Find a provider or profile by name in a long source list. The search stays out of the way while editing.
+- Compact windows keep the theme controls reachable. Charts, long names and screen reader tables stay inside the report. A failed computer or range change offers a retry without showing values from a different selection.
+- Published rates and unpriced usage have distinct labels. A single-profile filter no longer includes other accounts. OpenCode Go usage stays separate from the OpenCode and ZCode plan comparison.
+
 ## [0.6.26] - Unreleased
 
 ### Changed

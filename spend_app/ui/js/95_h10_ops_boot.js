@@ -441,7 +441,8 @@ function renderDiagnosticsView() {
     if (fresh?.hub?.version) {
       parts.push(`Hub ${fresh.hub.version}${fresh.hub.matches === false && fresh.version ? `, this computer ${fresh.version}` : ""}`);
     }
-    noteEl.textContent = fresh ? (parts.join(" · ") || "Every source on this computer is current.") : "Freshness unavailable.";
+    noteEl.textContent = parts.join(" · ") || (fresh ? "" : "Freshness unavailable.");
+    noteEl.hidden = !noteEl.textContent;
 
     const syncMeta = fresh?.sync || null;
     const syncLastErr = String((syncMeta && syncMeta.lastError) || "");
@@ -465,7 +466,8 @@ function renderDiagnosticsView() {
     }));
     const combined = [...issueRows, ...machineRows];
     if (!combined.length) {
-      freshList.innerHTML = `<p class="diag-note">Every source on this computer is current.</p>`;
+      const status = fresh?.status === "ok" ? "Every source on this computer is current." : "No source status reported.";
+      freshList.innerHTML = fresh ? `<p class="diag-note">${status}</p>` : "";
     } else {
       freshList.innerHTML = combined.map(item => {
         const tone = item.severity === "alarm" ? "tone-danger" : item.severity === "warn" ? "tone-warn" : item.state === "online" ? "tone-mint" : "";
@@ -509,7 +511,7 @@ function renderDiagnosticsView() {
   if (grid) {
     const ingest = Array.isArray(health?.ingest) ? health.ingest : [];
     if (!ingest.length) {
-      grid.innerHTML = `<p class="diag-note">No ingest runs recorded.</p>`;
+      grid.innerHTML = `<p class="diag-note">${health ? "No ingest runs recorded." : "Collection history unavailable."}</p>`;
     } else {
       grid.innerHTML = ingest.map(item => {
         const st = String(item.status || "unknown");
@@ -569,7 +571,7 @@ function renderDiagnosticsView() {
   if (pricingEl) {
     const rows = pricingGuidanceRows(health || {});
     if (!rows.length) {
-      pricingEl.innerHTML = `<p class="diag-note">No pricing gaps.</p>`;
+      pricingEl.innerHTML = `<p class="diag-note">${Array.isArray(health?.pricingGaps) ? "No pricing gaps." : "Pricing status unavailable."}</p>`;
     } else {
       pricingEl.innerHTML = rows.map(row => `
         <div class="diag-item">
@@ -595,11 +597,31 @@ function renderDiagnosticsView() {
 
 const coveragePanel = document.getElementById("diagCoverage");
 let coverageSeq = 0;
+let diagnosticsSeq = 0;
+let diagnosticsReturnId = "diagBtn";
+const coverageReview = document.getElementById("diagOnlyIssues");
+function filterCoverage(onlyIssues) {
+  const entries = document.querySelectorAll("#diagCoverageList .diag-item");
+  let review = 0;
+  for (const entry of entries) {
+    const needsReview = entry.dataset.review === "true";
+    if (needsReview) review++;
+    entry.hidden = onlyIssues && !needsReview;
+  }
+  coverageReview.textContent = "Needs review · " + review;
+  coverageReview.disabled = review === 0;
+  coverageReview.setAttribute("aria-pressed", String(onlyIssues && review > 0));
+  document.getElementById("diagSourceCount").textContent =
+    (onlyIssues ? review + " of " : "") + entries.length + (entries.length === 1 ? " source" : " sources");
+  document.getElementById("diagCoverageFilters").hidden = entries.length === 0;
+}
+coverageReview.addEventListener("click", () => filterCoverage(coverageReview.getAttribute("aria-pressed") !== "true"));
 async function loadLocalCoverage() {
   const seq = ++coverageSeq;
-  if (!coveragePanel?.open || !state.diagnosticsOpen || !apiHas("get_usage_coverage")) return;
+  if (!coveragePanel?.open || coveragePanel.hidden || state.demo || !state.diagnosticsOpen || !apiHas("get_usage_coverage")) return;
   const status = document.getElementById("diagCoverageStatus");
   const list = document.getElementById("diagCoverageList");
+  document.getElementById("diagCoverageFilters").hidden = true;
   list.replaceChildren();
   status.textContent = "Checking recorded usage…";
   try {
@@ -625,7 +647,11 @@ async function loadLocalCoverage() {
       claude_cache_duration_conflict: "conflicting cache periods", claude_cache_duration_unknown: "unknown cache periods",
       other: "unclassified issues"
     };
-    const sources = [...data.sources].sort((a, b) => b.pendingRateTokens - a.pendingRateTokens || b.tokens - a.tokens);
+    // Historical parse notes and a quiet source are not evidence of a current gap.
+    const needsReview = row => row.pendingRateEvents > 0 || row.incompleteEvents > 0 ||
+      row.collection === "failed" || row.collection === "partial";
+    const sources = [...data.sources].sort((a, b) => Number(needsReview(b)) - Number(needsReview(a)) ||
+      b.pendingRateTokens - a.pendingRateTokens || b.tokens - a.tokens);
     list.innerHTML = sources.map(row => {
       const rates = (row.missingRates || []).map(m => m.model + " · " + fmt(m.events) + " awaiting a rate");
       const reasons = Object.entries(row.reasons || {}).map(([k, v]) => fmt(v) + " " + (labels[k] || "other issues"));
@@ -644,17 +670,19 @@ async function loadLocalCoverage() {
       ].filter(Boolean).join(" · ") : "";
       const lines = [row.events ? counts(row) : "No recorded usage in this window", last, success, newest, updated, activity, ...rates,
         reasons.length ? "History · " + reasons.join(" · ") : ""];
-      return '<div class="diag-item"><div class="diag-item-main"><strong>' + esc(diagDisplayName(row.source)) +
+      return '<div class="diag-item" data-review="' + needsReview(row) + '"><div class="diag-item-main"><strong>' + esc(diagDisplayName(row.source)) +
         '</strong>' + lines.filter(Boolean).map(line => "<small>" + esc(line) + "</small>").join("") +
         '</div><span class="diag-tag">' + esc(row.collection) + "</span></div>";
     }).join("");
+    filterCoverage(coverageReview.getAttribute("aria-pressed") === "true" && sources.some(needsReview));
   } catch (_) {
-    if (seq === coverageSeq) status.textContent = "Could not read local coverage. Refresh diagnostics to retry.";
+    if (seq === coverageSeq && state.diagnosticsOpen && coveragePanel.open) status.textContent = "Could not read local coverage. Refresh diagnostics to retry.";
   }
 }
 coveragePanel?.addEventListener("toggle", loadLocalCoverage);
 
 async function loadDiagnostics(background = false) {
+  const seq = ++diagnosticsSeq;
   if (coveragePanel) {
     coveragePanel.hidden = !apiHas("get_usage_coverage") || !!state.demo;
     if (!background && !coveragePanel.hidden && coveragePanel.open) loadLocalCoverage();
@@ -665,6 +693,7 @@ async function loadDiagnostics(background = false) {
   }
   try {
     const res = await window.pywebview.api.get_diagnostics_data();
+    if (seq !== diagnosticsSeq || !state.diagnosticsOpen) return;
     if (res && res.ok) {
       state.diagnosticsData = { health: res.health || null, freshness: res.freshness || null };
       renderDiagnosticsView();
@@ -672,14 +701,15 @@ async function loadDiagnostics(background = false) {
       showToast((res && res.error) || "Diagnostics unavailable");
     }
   } catch (err) {
-    if (!background) showToast("Could not load diagnostics");
+    if (!background && seq === diagnosticsSeq && state.diagnosticsOpen) showToast("Could not load diagnostics");
   }
 }
 
-window.openDiagnostics = async function() {
+window.openDiagnostics = async function({ coverage = false } = {}) {
   const scrollBody = document.getElementById("scrollBody");
   if (scrollBody && !state.diagnosticsOpen) {
     state.savedOverviewScrollTop = scrollBody.scrollTop;
+    diagnosticsReturnId = coverage ? "reviewCoverage" : "diagBtn";
   }
   closeScopePopover(false);
   closeH9RangePopover(false);
@@ -691,13 +721,25 @@ window.openDiagnostics = async function() {
   view.hidden = false;
   view.scrollTop = 0;
   renderDiagnosticsView();
-  await loadDiagnostics(false);
-  document.getElementById("diagnosticsBackBtn")?.focus();
+  const back = document.getElementById("diagnosticsBackBtn");
+  const viewName = state.h9View === "detail" ? "Details" :
+    ({ spend: "Spend", plans: "Plans" })[h9ActiveTab()] || "Overview";
+  back.textContent = "← " + viewName;
+  const pending = loadDiagnostics(false);
+  if (coverage && coveragePanel && !coveragePanel.hidden) {
+    coveragePanel.open = true; // The toggle event does the one local read.
+    coveragePanel.querySelector("summary").focus({ preventScroll: true });
+  } else {
+    back.focus({ preventScroll: true });
+  }
+  await pending;
 };
 
 window.closeDiagnostics = function(returnFocus = true) {
   if (!state.diagnosticsOpen) return;
   coverageSeq++;
+  diagnosticsSeq++;
+  coverageReview.setAttribute("aria-pressed", "false");
   if (coveragePanel) coveragePanel.open = false;
   state.diagnosticsOpen = false;
   document.getElementById("diagnosticsView").hidden = true;
@@ -720,7 +762,10 @@ window.closeDiagnostics = function(returnFocus = true) {
       requestAnimationFrame(() => { scrollBody.style.overflowAnchor = ""; });
     });
   }
-  if (returnFocus) document.getElementById("diagBtn")?.focus({ preventScroll: true });
+  if (returnFocus) {
+    const origin = document.getElementById(diagnosticsReturnId);
+    (origin?.getClientRects().length ? origin : document.getElementById("diagBtn"))?.focus({ preventScroll: true });
+  }
   if (state.h9Deferred && state.h9View !== "detail" && h9NeedsSummary()) h9EnterView();
 };
 
@@ -1164,7 +1209,7 @@ window.triggerRefreshPricing = async function(triggerBtn = null) {
   buttons.forEach(b => {
     savedLabels.set(b, b.textContent);
     b.disabled = true;
-    if (b.id !== "subtotalPill") b.textContent = "Refreshing…";
+    b.textContent = "Refreshing…";
   });
   try {
     let res = null;
@@ -1182,7 +1227,7 @@ window.triggerRefreshPricing = async function(triggerBtn = null) {
       if (repriced > 0 && remainingCount === 0) {
         msg = `Repriced ${repriced} ${repriced === 1 ? "event" : "events"} — all models priced`;
       } else if (repriced > 0) {
-        msg = `Repriced ${repriced} ${repriced === 1 ? "event" : "events"}; ${remainingCount} ${remainingCount === 1 ? "model" : "models"} still unpriced`;
+        msg = `Repriced ${repriced} ${repriced === 1 ? "event" : "events"} · ${remainingCount} ${remainingCount === 1 ? "model" : "models"} still unpriced`;
       } else if (remainingCount > 0 && res.updateAvailable) {
         msg = "Update BURNRATE to get newer model pricing rate cards";
       } else if (remainingCount > 0) {
@@ -1317,13 +1362,7 @@ document.getElementById("diagBtn")?.addEventListener("click", () => openDiagnost
 document.getElementById("viewNavBar")?.addEventListener("click", (e) => {
   const btn = e.target.closest(".view-tab");
   if (!btn) return;
-  const view = btn.dataset.view;
-  if (state.h9View === "detail") {
-    closeH9Detail(false);
-  }
-  setActiveViewTab(view, true);
-  const scroller = document.getElementById("scrollBody");
-  if (scroller) scroller.scrollTo({ top: 0, behavior: "auto" });
+  switchReportView(btn.dataset.view);
 });
 document.getElementById("diagnosticsBackBtn")?.addEventListener("click", () => closeDiagnostics(true));
 document.getElementById("diagRefreshBtn")?.addEventListener("click", () => loadDiagnostics(false));

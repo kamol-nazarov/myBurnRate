@@ -123,6 +123,7 @@ def _combine_tool_entries(tool_map: dict[str, dict], keys: tuple[str, ...]) -> d
         "cached": sum(int(item.get("cached") or 0) for item in present),
         "writes": sum(int(item.get("writes") or 0) for item in present),
         "output": sum(int(item.get("output") or 0) for item in present),
+        "unclassified": sum(int(item.get("unclassified") or 0) for item in present),
         "reasoning": sum(reasoning_vals) if reasoning_vals else None,
         "models": models,
     }
@@ -537,6 +538,7 @@ def _usage_telemetry(
         "cached": int(entry.get("cached") or 0),
         "writes": int(entry.get("writes") or 0),
         "output": int(entry.get("output") or 0),
+        **({"unclassified": int(entry["unclassified"])} if entry.get("unclassified") else {}),
         "reasoning": entry.get("reasoning"),
         "models": entry.get("models") or [],
     }

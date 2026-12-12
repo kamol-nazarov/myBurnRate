@@ -1,24 +1,30 @@
+function setHeroValue(value) {
+  const el = document.getElementById("heroValue");
+  const long = String(value.length > 9);
+  if (el.dataset.long !== long) el.dataset.long = long;
+  el.textContent = value;
+}
+
 /* Smooth animated hero number counter */
 let heroAnimId = 0;
 function animateHeroNumber(targetVal, hasEvents, unavailable) {
-  const el = document.getElementById("heroValue");
   cancelAnimationFrame(heroAnimId);
   if (unavailable) {
-    el.textContent = "Unavailable";
+    setHeroValue("Unavailable");
     return;
   }
   /* Usage with no priced value is unknown, not a measured $0.00: print what the
      non-animated branch of paintHeroText prints, and do not count toward zero. */
   if (hasEvents && (targetVal === null || targetVal === undefined)) {
     state.displayedUsd = 0;
-    el.textContent = fmtMoney(targetVal);
+    setHeroValue(fmtMoney(targetVal));
     return;
   }
   const end = hasEvents && Number.isFinite(Number(targetVal)) ? Math.max(0, Number(targetVal)) : 0;
   const start = Number.isFinite(state.displayedUsd) ? state.displayedUsd : end;
   if (prefersReducedMotion() || Math.abs(end - start) < 0.01) {
     state.displayedUsd = end;
-    el.textContent = fmtMoney(end);
+    setHeroValue(fmtMoney(end));
     return;
   }
   const t0 = performance.now();
@@ -28,18 +34,18 @@ function animateHeroNumber(targetVal, hasEvents, unavailable) {
     const eased = 1 - Math.pow(1 - p, 3);
     const cur = start + (end - start) * eased;
     state.displayedUsd = cur;
-    el.textContent = fmtMoney(cur);
+    setHeroValue(fmtMoney(cur));
     if (p < 1) {
       heroAnimId = requestAnimationFrame(step);
     } else {
       state.displayedUsd = end;
-      el.textContent = fmtMoney(end);
+      setHeroValue(fmtMoney(end));
     }
   }
   heroAnimId = requestAnimationFrame(step);
 }
 
-/* Smooth Catmull-Rom spline SVG generator for Wealthfront area curve */
+/* Limit Bézier control points to their interval. A flat running total must stay flat. */
 function smoothPath(pts) {
   if (!pts.length) return "";
   if (pts.length === 1) return `M ${pts[0][0]} ${pts[0][1]}`;
@@ -50,9 +56,11 @@ function smoothPath(pts) {
     const p2 = pts[i + 1];
     const p3 = pts[Math.min(pts.length - 1, i + 2)];
     const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
-    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const slope = (p2[1] - p1[1]) / 2;
+    const clamp = delta => Math.max(Math.min(0, slope), Math.min(Math.max(0, slope), delta));
+    const cp1y = p1[1] + clamp((p2[1] - p0[1]) / 6);
     const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
-    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
+    const cp2y = p2[1] - clamp((p3[1] - p1[1]) / 6);
     d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
   }
   return d;
@@ -92,7 +100,8 @@ function isMoreWindowActive() {
 }
 
 function h9ScopeKey() {
-  return JSON.stringify([state.analyticsWindow, state.machine, state.tool || "all"]);
+  return JSON.stringify([state.analyticsWindow, state.machine, state.tool || "all",
+    state.report?.scope === "local-fallback" ? "local-fallback" : "requested"]);
 }
 
 /* The summary behind the headline while a tool or a More range is selected.
@@ -159,27 +168,43 @@ function renderChart(animate = false) {
   }
   const filtered = state.tool !== "all" || isMoreWindowActive();
   const summary = filteredHeroSummary();
-  if (filtered && !summary && wrap._coords && wrap._coords.length) {
-    // Keep previous timeline softly dimmed while the new More/filtered summary loads.
-    return;
-  }
+  // Never leave the previous filter's inspection points under a new heading.
+  const pending = filtered && !summary;
   const flat = filtered
     ? !!summary?.totals && Number(summary.totals.records || 0) === 0
     : reportIsEmpty(state.report);
   const measured = flat ? [] : filtered ? filteredHeroSeries(summary) : getSeriesPoints(state.report);
-  const noSeries = !flat && (!filtered || !!summary) && !!state.report && state.report.scope !== "unavailable" && measured.length < 2;
+  const hasValue = filtered
+    ? measured.some(p => p.cumulativeUsd != null && (p.cumulativeTokens > 0 || p.cumulativeUsd !== 0))
+    : state.report?.total?.valueUsd != null && measured.some(p => h9Finite(p.cumulativeUsd) != null);
+  const hasTokens = measured.some(p => h9Finite(p.cumulativeTokens) > 0);
+  const noSeries = !flat && !pending && !!state.report && state.report.scope !== "unavailable" &&
+    (measured.length < 2 || (!hasTokens && !hasValue));
   wrap.classList.toggle("no-series", noSeries);
-  const hasUsd = !filtered || flat || measured.some(point =>
-    point.cumulativeUsd != null && (point.cumulativeTokens > 0 || point.cumulativeUsd !== 0)
-  );
-  paintChartAxis(measured, summary);
-  const chartData = JSON.stringify([scope, w, h, flat, hasUsd, measured]);
+  const hasUsd = hasValue && (state.chartUnit !== "tokens" || !hasTokens);
+  wrap._hasValue = hasValue;
+  wrap._unit = hasUsd ? "usd" : "tokens";
+  const usable = !pending && !flat && !noSeries && measured.length >= 2 && (hasValue || hasTokens);
+  wrap.tabIndex = usable ? 0 : -1;
+  wrap.setAttribute("aria-label", usable ?
+    (hasUsd ? "API-equivalent value." : "Measured tokens.") +
+    " Bars show each interval. Line shows the total so far. Scales are independent. Use left and right arrows to inspect." :
+    flat ? "No usage in this period" : "No timeline available");
+  document.getElementById("chartUnit").hidden = !usable;
+  document.getElementById("chartKey").hidden = !usable;
+  document.getElementById("chartUnit").querySelectorAll("button").forEach(button => {
+    const dollar = button.dataset.chartUnit === "usd";
+    button.disabled = dollar ? !hasValue : !hasTokens;
+    button.setAttribute("aria-pressed", String(button.dataset.chartUnit === wrap._unit));
+  });
+  paintChartAxis(usable ? measured : [], summary);
+  const chartData = JSON.stringify([scope, w, h, flat, hasUsd, hasValue, measured]);
   if (!animate && wrap._renderedData === chartData && svg.childElementCount) {
     if (wrap._scrubIdx != null) scrubTo(wrap._scrubIdx);
     return;
   }
   wrap._renderedData = chartData;
-  if (!flat && measured.length < 2) {
+  if (!flat && !usable) {
     svg.innerHTML = `
       <line x1="5" y1="${h - 3}" x2="${w - 5}" y2="${h - 3}" class="ch-grid" stroke-width="1" stroke-dasharray="2.5 2.5"/>
       <line id="scrubLine" x1="0" y1="0" x2="0" y2="0" style="display:none"/>
@@ -217,7 +242,7 @@ function renderChart(animate = false) {
   const maxB = Math.max(...buckets, 0);
   const barW = Math.max(1.5, slot * 0.58);
   const bars = maxB > 0 ? buckets.map((v, i) => {
-    const bh = Math.max(v > 0 ? 1.5 : 0, (v / maxB) * plotH * 0.92);
+    const bh = (v / maxB) * plotH * 0.92;
     const x = padX + slot * i + (slot - barW) / 2;
     return `<rect class="ch-bar" x="${x.toFixed(1)}" y="${(h - 3 - bh).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="1.5"/>`;
   }).join("") : "";
@@ -278,7 +303,20 @@ function paintChartAxis(series, summary) {
   if (!start || !end) return;
   const show = series.length >= 2;
   start.textContent = show ? axisStartLabel(state.report, series, summary) : "";
-  end.textContent = show ? "Now" : "";
+  const asOf = summary?.window?.to || summary?.generatedAt || state.report?.generatedAt;
+  const time = Date.parse(asOf);
+  const stale = Number.isFinite(time) && Date.now() - time >= 5 * 60000;
+  if (!show || !stale || state.demo) {
+    end.textContent = show ? "Now" : "";
+  } else {
+    const zone = summary?.displayTimezone || state.report?.timezone || undefined;
+    const opts = Date.now() - time >= 86400000 ? { month: "short", day: "numeric" } : { hour: "numeric", minute: "2-digit" };
+    try {
+      end.textContent = new Date(time).toLocaleString([], { ...opts, timeZone: zone });
+    } catch (_) {
+      end.textContent = new Date(time).toLocaleString([], opts);
+    }
+  }
 }
 
 /* Inspect one interval: the hero shows the running total through it and what it added. */
@@ -302,11 +340,13 @@ function scrubTo(idx) {
   document.querySelectorAll("#chartSvg .ch-bar").forEach((b, i) => b.classList.toggle("on", i === idx));
   const pt = best[2];
   cancelAnimationFrame(heroAnimId);
-  const value = fmtMoney(pt.cumulativeUsd);
-  const partial = pt.cumulativeUsd != null && pt.cumulativeUsdComplete === false;
-  document.getElementById("heroValue").textContent = partial ? "≈" + value : value;
+  const value = fmtMoney(wrap._hasValue ? pt.cumulativeUsd : null);
+  const partial = wrap._hasValue && pt.cumulativeUsd != null && pt.cumulativeUsdComplete === false;
+  setHeroValue(partial ? "≈" + value : value);
   document.getElementById("heroTokens").textContent = `${fmtTokens(pt.cumulativeTokens)} tokens`;
-  const added = pt.bucketUsd === null || pt.bucketUsd === undefined ? "" : ` (+${fmtMoney(Math.max(0, Number(pt.bucketUsd)))})`;
+  const added = wrap._unit === "tokens"
+    ? (pt.tokens != null ? ` (+${fmtTokens(pt.tokens)} tokens)` : "")
+    : (pt.bucketUsd == null ? "" : ` (+${fmtMoney(Math.max(0, Number(pt.bucketUsd)))})`);
   document.getElementById("heroTokensContext").textContent = `through ${pt.label}${added}`;
   return true;
 }
@@ -327,6 +367,13 @@ function endScrub() {
 function bindChartScrub() {
   const wrap = document.getElementById("chartWrap");
   wrap._scrubIdx = null;
+  document.getElementById("chartUnit").addEventListener("click", e => {
+    const button = e.target.closest("[data-chart-unit]");
+    if (!button || button.disabled || button.dataset.chartUnit === wrap._unit) return;
+    endScrub();
+    state.chartUnit = button.dataset.chartUnit;
+    renderChart(true);
+  });
   wrap.addEventListener("mousemove", (e) => {
     const coords = wrap._coords;
     if (!coords || !coords.length) return;
@@ -337,7 +384,7 @@ function bindChartScrub() {
       const d = Math.abs(c[0] - mx);
       if (d < bestDist) { bestDist = d; bestIdx = i; }
     });
-    scrubTo(bestIdx);
+    if (wrap._scrubIdx !== bestIdx) scrubTo(bestIdx);
   });
   wrap.addEventListener("mouseleave", endScrub);
   wrap.addEventListener("blur", endScrub);
@@ -351,7 +398,11 @@ function bindChartScrub() {
     else if (e.key === "Home") next = 0;
     else if (e.key === "End") next = coords.length - 1;
     else if (e.key === "Escape" && endScrub()) { e.preventDefault(); e.stopPropagation(); return; }
-    if (next !== null) { e.preventDefault(); scrubTo(next); }
+    if (next !== null) {
+      e.preventDefault();
+      scrubTo(next);
+      announce(["heroValue", "heroTokens", "heroTokensContext"].map(id => document.getElementById(id).textContent).join(", "));
+    }
   });
 }
 
@@ -418,10 +469,30 @@ function getNormalizedProviders(data) {
     cached: t.cached,
     writes: t.writes,
     output: t.output,
+    unclassified: t.unclassified,
+    creditEvents: t.creditEvents,
+    credits: t.credits,
+    billedCredits: t.billedCredits,
     reasoning: t.reasoning,
     models: t.models || []
   };
   });
+}
+
+function paintHeroCredits(total) {
+  const credit = document.getElementById("heroCredits");
+  const text = creditReading(total);
+  credit.hidden = !text;
+  if (credit.textContent !== text) credit.textContent = text;
+}
+
+function providerCountText(tools) {
+  // The list can include idle quota accounts and credit-only providers.
+  // Count sources that contributed tokens to this window, including older
+  // reports that only supplied the input and output components.
+  const count = tools.filter(t => !t.organization &&
+    (t.tokens != null ? t.tokens > 0 : [t.input, t.cached, t.writes, t.output].some(n => n > 0))).length;
+  return count ? "across " + count + (count === 1 ? " provider" : " providers") : "";
 }
 
 function paintHeroText(data, animate = true) {
@@ -441,24 +512,30 @@ function paintHeroText(data, animate = true) {
         ? Math.max(0, Number(total.valueUsd))
         : 0;
     }
-    document.getElementById("heroValue").textContent = unavailable
-      ? "Unavailable"
-      : hasEvents
-        ? fmtMoney(total.valueUsd)
-        : "$0.00";
+    setHeroValue(unavailable ? "Unavailable" : hasEvents ? fmtMoney(total.valueUsd) : "$0.00");
   }
-  document.getElementById("subtotalPill").style.display = (!unavailable && hasEvents && total.complete === false) ? "" : "none";
+  if (state.tool === "all" && !isMoreWindowActive()) {
+    paintHeroCredits(unavailable ? null : total);
+    updatePriceDisclosure(!unavailable && hasEvents && total.complete === false, total.valueUsd != null);
+  }
 
   const providers = getNormalizedProviders(data).filter(p => !p.organization);
   const machines = data.machines || [];
-  const machineCount = state.machine === "all" ? Math.max(1, machines.length) : 1;
+  const selectedMachines = data.scope === "local-fallback"
+    ? machines.filter(m => m.isLocal)
+    : state.machine === "all" ? machines : machines.filter(m => m.id === state.machine);
+  const machineCount = Math.max(1, selectedMachines.length);
 
-  if (reportIsEmpty(data)) {
+  if (unavailable) {
+    document.getElementById("heroTokens").textContent = "—";
+    document.getElementById("heroTokensContext").textContent = "";
+  } else if (reportIsEmpty(data)) {
     document.getElementById("heroTokens").textContent = providers.length ? "No usage recorded this period" : "No usage recorded yet";
     document.getElementById("heroTokensContext").textContent = "";
   } else {
-    document.getElementById("heroTokens").textContent = `${fmtTokens(total.tokens || 0)} tokens`;
-    document.getElementById("heroTokensContext").textContent = providers.length ? `across ${providers.length} ${providers.length === 1 ? "provider" : "providers"}` : "";
+    document.getElementById("heroTokens").textContent = total.creditEvents && !total.tokens
+      ? "Credit usage" : `${fmtTokens(total.tokens || 0)} tokens`;
+    document.getElementById("heroTokensContext").textContent = providerCountText(data.tools?.length ? data.tools : providers);
   }
 
   let freshness = "Updated just now";
@@ -466,11 +543,15 @@ function paintHeroText(data, animate = true) {
     freshness = "Sample data";
   } else if (data.generatedAt) {
     const ageSec = Math.max(0, Math.round((Date.now() - Date.parse(data.generatedAt)) / 1000));
-    if (ageSec >= 60) freshness = `Updated ${Math.floor(ageSec / 60)}m ago`;
+    if (!Number.isFinite(ageSec)) freshness = "Update time unknown";
+    else if (ageSec >= 86400) freshness = `Updated ${Math.floor(ageSec / 86400)}d ago`;
+    else if (ageSec >= 3600) freshness = `Updated ${Math.floor(ageSec / 3600)}h ago`;
+    else if (ageSec >= 60) freshness = `Updated ${Math.floor(ageSec / 60)}m ago`;
   }
-  const offline = machines.filter(m => m.online === false).length;
-  const syncText = `${machineCount} ${machineCount === 1 ? "computer" : "computers"}${offline ? ` (${offline} offline)` : ""}`;
-  document.getElementById("heroMeta").textContent = `${syncText} · ${freshness}`;
+  const offline = selectedMachines.filter(m => m.online === false).length;
+  const syncText = data.scope === "local-fallback" ? "This computer only" :
+    `${machineCount} ${machineCount === 1 ? "computer" : "computers"}${offline ? ` (${offline} offline)` : ""}`;
+  document.getElementById("heroMeta").textContent = unavailable ? "Usage could not be loaded" : `${syncText} · ${freshness}`;
   document.getElementById("footerStatus").textContent =
     `Click a provider for its tokens and models${data.timezone ? " · " + data.timezone : ""}`;
   document.getElementById("heroTitle").textContent = isMoreWindowActive()
