@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from spend_app.api import create_app
 from spend_app.config import Settings
-
+from tests_spend.local_client_fixture import local_client
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("SPEND_REAL_DB_COPY"),
@@ -58,21 +58,25 @@ def _client(database: Path) -> TestClient:
         cache_hit_threshold=0.75,
         over_routing_token_ceiling=40000,
     )
-    return TestClient(create_app(settings, enable_scheduler=False, now=datetime.now(UTC)))
+    app = create_app(settings, enable_scheduler=False, now=datetime.now(UTC))
+    return local_client(app, database)
 
 
 def test_s03_16_real_copy_payload_truth(tmp_path: Path) -> None:
     database = _copy(tmp_path)
     client = _client(database)
-    health = client.get("/api/spend/health").json()
-    summary = client.get("/api/spend/summary", params={"window": "1mo"}).json()
+    health_response = client.get("/api/spend/health")
+    summary_response = client.get("/api/spend/summary", params={"window": "1mo"})
+    assert health_response.status_code == summary_response.status_code == 200
+    health = health_response.json()
+    summary = summary_response.json()
     for key in SUMMARY_REQUIRED:
         assert key in summary
     assert "generatedAt" in health
     assert "pricingGaps" in health
     unknown = [model for model in summary["models"] if model["value"] is None]
     for model in unknown:
-        assert model["value"] not in {0, 0.0}
+        assert model["value"] != 0
         assert model["tokens"] > 0
     if unknown:
         assert summary["totals"]["trackedValue"] is None
@@ -81,5 +85,5 @@ def test_s03_16_real_copy_payload_truth(tmp_path: Path) -> None:
     for window in ("1d", "1mo"):
         payload = client.get("/api/spend/summary", params={"window": window}).json()
         series_total = sum(point["total"] for point in payload["series"])
-        assert int(round(series_total)) == payload["totals"]["tokens"]
+        assert series_total == payload["totals"]["tokens"]
         assert len(payload["series"]) == payload["window"]["buckets"]
