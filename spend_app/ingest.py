@@ -24,7 +24,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Iterator
 
-from spend_app.db import utc_now
+from spend_app.db import collection_schemas, utc_now
 from spend_app.redact import redact
 
 _SCHEDULED_PASS: ContextVar[bool] = ContextVar("scheduled_ingest_pass", default=False)
@@ -41,7 +41,8 @@ def scheduled_pass() -> Iterator[None]:
     pushed = _THIS_PASS.get() is None
     written_token = _THIS_PASS.set({}) if pushed else None
     try:
-        yield
+        with collection_schemas():
+            yield
     finally:
         if pushed:
             _EARLIER_RUNS.update(_THIS_PASS.get())

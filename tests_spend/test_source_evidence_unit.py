@@ -21,6 +21,9 @@ def denied(*args, **kwargs):
 @contextmanager
 def isolated():
     with ExitStack() as stack:
+        # FastAPI may first load Pydantic inside this boundary when run alone.
+        # Prevent third-party plugin discovery from opening package metadata.
+        stack.enter_context(patch.dict("os.environ", {"PYDANTIC_DISABLE_PLUGINS": "1"}))
         for target in ("sqlite3.connect", "socket.socket.connect", "subprocess.Popen",
                        "pathlib.Path.home", "pathlib.Path.open", "pathlib.Path.glob",
                        "pathlib.Path.rglob", "pathlib.Path.iterdir"):
@@ -64,8 +67,16 @@ class DiagnosticConnection:
     def execute(self, statement, parameters=()):
         self.queries.append((statement, parameters))
         source = parameters[0] if parameters else None
-        if "SELECT DISTINCT source" in statement:
-            return [(row["source"],) for row in ROWS]
+        if "SELECT MAX(id) FROM ingest_runs GROUP BY source" in statement:
+            return ROWS
+        if "SELECT source,MAX(finished_at)" in statement:
+            return [(r["source"], r["last_success_at"]) for r in SUCCESSES]
+        if "SELECT source,COUNT(*) FROM usage_events GROUP BY source" in statement:
+            return [("codex_local", 2)]
+        if "SELECT source,COUNT(*) FROM unpriced_usage_events GROUP BY source" in statement:
+            return [("grok_local", 1)]
+        if statement == "SELECT source,model_key FROM pricing_gaps":
+            return [("grok_local", "synthetic-model")]
         if "ORDER BY id DESC" in statement:
             value = next((row for row in ROWS if row["source"] == source), None)
         elif "MAX(finished_at)" in statement:
@@ -104,9 +115,9 @@ def test_complete_payloads_and_query_counts_match_characterization():
     assert health["muse_local"]["freshness"]["ageSeconds"] == 86400
     assert health["grok_local"]["status"] == reports["grok_local"]["state"] == "partial"
     assert "claude_local_alt" not in health and "claude_local_alt" not in reports
-    # 61 baseline + 1: one bounded app_meta read for the standing tally;
-    # + 4: the stall/store-gone evaluator's indexed latest-run and last-recorded lookups (codex success, grok partial).
-    assert result["queryCounts"] == [3, 66]
+    # Two counts, both run summaries, standing evidence, gaps and four
+    # unchanged stall/store lookups for the sources with measurements.
+    assert result["queryCounts"] == [3, 10]
     assert "secret.txt" not in json.dumps(result)
 
 

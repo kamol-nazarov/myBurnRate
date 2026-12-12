@@ -288,4 +288,6 @@ def test_failed_cycle_still_warms_only_requested_windows(monkeypatch):
     requested.extend([('15m','all'),('1w','codex')])
     with pytest.raises(RuntimeError,match='local ingest'):
         instance.jobs['local-ingest']()
+    assert not warmed
+    instance.jobs['summary-prewarm']()
     assert warmed==[('15m','all'),('1w','codex')]

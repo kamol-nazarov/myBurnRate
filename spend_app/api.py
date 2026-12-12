@@ -659,7 +659,6 @@ def create_app(
     ) -> dict:
         resolved = resolve_spend_window(window)
         request_history(request)
-        record_summary_request(resolved, tool)
         from spend_app.sync import fetch_from_configured_hub
         hub_data = await asyncio.to_thread(
             fetch_from_configured_hub,
@@ -670,6 +669,8 @@ def create_app(
         )
         if hub_data is not None:
             return hub_data
+        if machine == "all":
+            record_summary_request(resolved, tool)
         return await _run_bounded_read(_spend_summary_sync, resolved, tool, machine)
 
     @app.get("/api/spend/nav")

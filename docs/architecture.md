@@ -42,6 +42,7 @@ myBurnRate is a local-first desktop and API stack: a FastAPI service (`127.0.0.1
 | `GET /api/spend/entity` | Per-tool or per-model drill-down |
 | `GET /api/spend/freshness` | Local collection, quota, and sync freshness (never proxied to a hub) |
 | `GET /api/spend/health` | Persisted ingest/quota run health |
+| `GET /api/spend/coverage` | Local measurement counts, missing rates, parser evidence and sync age for a rolling 1–366 days |
 | `GET /api/spend/limits` | Persisted SQLite quota snapshots only (`POST /api/spend/quotas/refresh` triggers live polling) |
 | `GET /api/subscriptions/value` | Plans & Value comparable-interval comparison |
 | `GET /api/attention` | Persisted source-health and unpriced-coverage attention items |
@@ -59,6 +60,8 @@ On a paired spoke, HUD reads serve the cached hub snapshot immediately (up to `H
 | `unpriced_usage_events` | Same identity/token fields + `unclassified_tokens` and `telemetry_complete` (no invented spend) |
 | `provider_cost_buckets` | Organization admin billing buckets (OpenAI / Anthropic) |
 | `sessions` | Opaque session metadata for local harnesses |
+| `usage_keys` | Local identity and alias records, separated by source and kind |
+| `usage_cache_revisions` | Per-hour revisions for inserts, corrections, moves and deletions across both usage tables |
 | `quotas` | `used`, `allowance`, `unit`, `pct`, `resets_at`, `is_payg`, `source`, `polled_at` |
 | `agent_runs` | Active turn cards (fixed tool labels synced to hubs; local titles redacted) |
 | `ingest_runs` | Per-source status, event counts, redacted error; a scheduled run that repeats a source's latest row only moves that row's `finished_at` |
@@ -68,12 +71,22 @@ On a paired spoke, HUD reads serve the cached hub snapshot immediately (up to `H
 
 Backups use SQLite's online backup API (`spend_app.db.backup_database()`); see [troubleshooting.md](troubleshooting.md#backup-and-restore).
 
+Schema 15 added an optional `credit_usage` field to both usage tables. Qoder list credits and reported billed credits are separate measures. Only the three allowed numeric or boolean fields cross the sync boundary. Schema 16 encodes common identity-table source names as one-byte SQLite BLOBs. Unknown names stay TEXT. The code registry is append-only. A single lookup reads either representation during conversion. Key changes and the resume cursor commit together. The existing backup and space-reclaim checks still apply.
+
+### Report reuse
+
+Readers take a SQLite snapshot for each revision list and the matching usage slices. The cache is process-local and bounded by both entry count and content size. A time slice is split at chart, calendar or price boundaries as needed. Complete hour revisions change on both sides of a moved event. The report cache includes the price-card digest, computer and time zone. Session counts combine distinct identifiers. Cache savings preserve event order across changes in rates. A range containing a shared organization or Cursor identity uses whole-range reconciliation.
+
 ## Scheduler & provider boundary
 
-- **Local ingest (a pass every 15 s, `max_instances=1`):** Runs serially across Codex, Claude Code, Traycer, OpenCode, ZCode, Grok Build, Antigravity, and Muse Code. Adapters skip unchanged files cheaply and isolate experimental failures. Each source, and each extra profile lane, runs on its own cadence: on every pass while it wrote rows in the last 10 minutes, every 60 s for a day after its last row, then every 5 minutes. The first pass after a start and the pass after a refresh run everything; a start also reads back when each source last wrote, so a tool used an hour ago is still read every minute.
+- **Local ingest (a pass every 15 s, `max_instances=1`):** Runs serially across Codex, Claude Code, Traycer, OpenCode, ZCode, Grok Build, Antigravity, Muse Code, Copilot CLI, Qoder and MiniMax Agent. Adapters skip unchanged files cheaply and isolate experimental failures. Each source, and each extra profile lane, runs on its own cadence: on every pass while it wrote rows in the last 10 minutes, every 60 s for a day after its last row, then every 5 minutes. The first pass after a start and the pass after a refresh run everything; a start also reads back when each source last wrote, so a tool used an hour ago is still read every minute.
 - **Admin ingest (every 15 m):** OpenAI and Anthropic org usage/cost APIs (7-day UTC revisit when keys are configured).
 - **Quota lanes (15 s tick, per-lane active/idle cadence):** Codex `15/15s`; OpenCode/Z.AI, OpenCode Go, Muse, Grok `30/300s`; OpenRouter, DeepSeek `60/300s`; Claude Code, Antigravity `90/300s` (with HTTP 429 and exponential failure backoff).
 - **Activity (every 4 s):** In-progress turn detection only.
 - **Provider contract (`spend_app/adapters/`):** Adapters read local files read-only (`mode=ro`), allowlist HTTPS hosts with `trust_env=False`, redact errors before persistence, and report `exact` | `derived` | `partial` | `unavailable` without per-provider branching in core aggregation. See [providers.md](providers.md).
+
+On Windows, supported transcript folders use [directory change notifications](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstchangenotificationw) with a [zero-timeout check](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) on each pass. The scheduler needs only a signal that something changed. It does not request the names of changed files. A selected file stays file-scoped. SQLite hints also check the write-ahead log. Up to 64 targets can provide early hints. Periodic collection still handles all eligible sources, including unsupported paths and missed signals. Only a recorded write changes a source's activity tier.
+
+The collector repeats full initialization on the first use of a database in each pass. Further uses verify the file identity, schema and migration markers. The first startup log separates time waiting for the lock, checking integrity and recovery, and preparing the schema. Optional precomputation uses one replaceable scheduler job for up to two recently watched windows of a week or less, after sync and event publication.
 
 Windows scheduled-task and watchdog scripts live in `scripts/` ([CONTRIBUTING.md](../CONTRIBUTING.md)); remote tailnet access uses [Tailscale Serve](self-hosting.md#with-tailscale-serve-instead-of-caddy); Cloud mode is in `spend_app/cloud/` ([cloud-deployment.md](cloud-deployment.md)).

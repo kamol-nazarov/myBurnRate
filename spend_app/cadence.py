@@ -81,7 +81,7 @@ class SourceCadence:
         with self._lock:
             self._forced = True
 
-    def plan(self, sources, lanes=()) -> PlannedPass:
+    def plan(self, sources, lanes=(), *, changed=()) -> PlannedPass:
         """The sources and profile lanes the pass starting now runs, and why the rest wait."""
         with self._lock:
             now = self.clock()
@@ -98,7 +98,9 @@ class SourceCadence:
                 intervals[key], tiers[key] = interval, tier
                 ran = self._runs.get(key)
                 # A run is never more than one interval late: passes start a little apart.
-                if forced or ran is None or now - ran[0] >= interval - self.pass_seconds / 2:
+                # A change is a hint to check one source early. Only a
+                # successful write can change its longer-term cadence.
+                if forced or key in changed or ran is None or now - ran[0] >= interval - self.pass_seconds / 2:
                     due.append(key)
                 else:
                     deferred.append(key)

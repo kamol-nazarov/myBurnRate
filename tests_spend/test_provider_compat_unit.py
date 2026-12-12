@@ -127,7 +127,7 @@ class FakeEventDB:
         import json
         from spend_app.db import decode_usage_value
         if sql.startswith("SELECT value FROM usage_keys"):
-            value = self.meta.get(self._usage_key(*params))
+            value = self.meta.get(self._usage_key(*params[:3]))
             return SimpleNamespace(fetchone=lambda: (value,) if value is not None else None)
         if sql.startswith("INSERT INTO usage_keys"):
             self.meta[self._usage_key(*params[:3])] = json.dumps(decode_usage_value(params[3]), sort_keys=True)

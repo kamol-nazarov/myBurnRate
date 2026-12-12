@@ -703,18 +703,20 @@ window.closeDiagnostics = function(returnFocus = true) {
     scrollBody.hidden = false;
     const targetTop = Number(state.savedOverviewScrollTop) || 0;
     const expectedView = state.h9View;
-    const prevBehavior = scrollBody.style.scrollBehavior;
-    scrollBody.style.scrollBehavior = "auto";
-    scrollBody.scrollTop = targetTop;
+    // Restore against the final chart geometry. Otherwise browser scroll
+    // anchoring can apply the chart's change in height a second time.
+    scrollBody.style.overflowAnchor = "none";
+    if (state.report) renderChart(false);
+    h9JumpScroll(scrollBody, targetTop);
     requestAnimationFrame(() => {
       if (!state.diagnosticsOpen && state.h9View === expectedView && !state.settingsOpen) {
-        scrollBody.scrollTop = targetTop;
+        h9JumpScroll(scrollBody, targetTop);
       }
-      scrollBody.style.scrollBehavior = prevBehavior;
+      requestAnimationFrame(() => { scrollBody.style.overflowAnchor = ""; });
     });
   }
-  if (state.report) renderChart(false);
   if (returnFocus) document.getElementById("diagBtn")?.focus({ preventScroll: true });
+  if (state.h9Deferred && state.h9View !== "detail" && h9NeedsSummary()) h9EnterView();
 };
 
 function drawWeekCard(week) {
@@ -1185,15 +1187,11 @@ window.triggerRefreshPricing = async function(triggerBtn = null) {
       }
       showToast(msg);
       announce(msg);
-      await loadUsage(false, false);
+      clearClientViewCaches();
+      await loadUsage(false, false, { refreshDiagnostics: true });
+      // loadUsage already schedules the visible summary or detail. A
+      // second request here can overwrite a newer selection on return.
       if (state.diagnosticsOpen) await loadDiagnostics(false);
-      if (!state.diagnosticsOpen) {
-        if (state.h9View === "detail" && state.h9Entity) {
-          await loadH9Detail(true);
-        } else {
-          await loadH9Analytics(true);
-        }
-      }
     } else {
       showToast((res && res.error) || "Could not refresh pricing");
     }

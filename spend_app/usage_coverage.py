@@ -181,17 +181,28 @@ def local_coverage(
     groups = defaultdict(Counter)
     models = defaultdict(list)
     newest = {}
-    filters = "occurred_epoch_us>=? AND occurred_epoch_us<? AND raw_id NOT LIKE 'm:%'"
+    filters = "occurred_epoch_us>=? AND occurred_epoch_us<? AND raw_id NOT GLOB 'm:*'"
     for table, complete, unclassified in (
         ("usage_events", "1", "0"),
-        ("unpriced_usage_events", "telemetry_complete", "unclassified_tokens"),
+        (
+            "unpriced_usage_events",
+            "telemetry_complete AND unclassified_tokens=0",
+            "unclassified_tokens",
+        ),
     ):
         staged = table == "unpriced_usage_events"
         model_expr = "model_key" if staged else "NULL"
+        # Older databases can still have a staged copy of a priced row.
+        # Use the same precedence as the primary usage projection.
+        unique = (
+            " AND NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id = e.raw_id)"
+            if staged
+            else ""
+        )
         rows = connection.execute(
             f"SELECT source,{model_expr},{complete},COUNT(*),"
             f"SUM(input_tokens+cache_write_tokens+output_tokens+{unclassified}),MAX(occurred_epoch_us) "
-            f"FROM {table} WHERE {filters} GROUP BY 1,2,3",
+            f"FROM {table} e WHERE {filters}{unique} GROUP BY 1,2,3",
             bounds,
         )
         for source, model, ok, events, tokens, stamp in rows:
@@ -275,9 +286,10 @@ def pricing_preview(connection, pricing, *, start: datetime, end: datetime):
     events = tokens = 0
     for row in connection.execute(
         "SELECT source,model_key,occurred_at,input_tokens,cached_input_tokens,cache_write_tokens,"
-        "cache_write_1h_tokens,output_tokens FROM unpriced_usage_events "
-        "WHERE occurred_epoch_us>=? AND occurred_epoch_us<? AND raw_id NOT LIKE 'm:%' "
-        "AND telemetry_complete=1 AND unclassified_tokens=0",
+        "cache_write_1h_tokens,output_tokens FROM unpriced_usage_events e "
+        "WHERE occurred_epoch_us>=? AND occurred_epoch_us<? AND raw_id NOT GLOB 'm:*' "
+        "AND telemetry_complete=1 AND unclassified_tokens=0 "
+        "AND NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)",
         (epoch_micros(start), epoch_micros(end)),
     ):
         source, model, stamp, inp, cached, writes, hour, out = row

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from array import array
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -16,7 +17,6 @@ from spend_app import aggregate
 from spend_app.db import connect_readonly
 from spend_app.organization import ORGANIZATION_SOURCES, admin_row_pricing_args, verified_bucket_id
 from spend_app.pricing import PricingEngine, UnpricedModelError, pricing_digest, snapshot_pricing
-from spend_app.source_reconcile import reconcile_events
 from spend_app.sync import list_machines
 from spend_app.timeutil import EPOCH, iso_utc, month_start, parse_utc
 
@@ -93,12 +93,20 @@ def _public(parts: dict) -> dict:
     return out
 
 
-def _rows(connection, start: datetime, end: datetime, machine: str) -> list[dict]:
-    # Existing loaders already preserve identities and half-open UTC ranges.
-    priced = aggregate._load_events(connection, start, end, "all", machine)
-    staged = aggregate._load_unpriced_events(connection, start, end, "all", machine)
-    rows, _ = reconcile_events([*priced, *staged])
-    return [item.row for item in rows]
+def _rows(connection, start: datetime, end: datetime, machine: str, *, staged=None) -> Iterable[dict]:
+    # A single-table stream may be folded independently only while it
+    # contains no candidates for cross-source reconciliation.
+    if staged is not None:
+        for row in aggregate._iter_usage_table(
+            connection, start, end, "all", machine, staged=staged, projection="native"
+        ):
+            if aggregate._shared_candidate(row):
+                raise aggregate._SharedIdentity
+            yield row
+        return
+    priced, unpriced = aggregate._load_usage_events(connection, start, end, "all", machine)
+    yield from priced
+    yield from unpriced
 
 
 def _merge_parts(target: dict, src: dict) -> None:
@@ -122,7 +130,7 @@ def _merge_parts(target: dict, src: dict) -> None:
 
 
 def _accumulate_rows(
-    rows: list[dict],
+    rows: Iterable[dict],
     pricing: PricingEngine,
 ) -> tuple[dict, dict, int, dict[str, dict], dict[str, dict[str, dict]], array, array, array, float | None]:
     total, organizations = _empty(), _empty()
@@ -236,6 +244,27 @@ def _accumulate_rows(
         sample_tok,
         earliest_ts,
     )
+
+
+def _native_slice(connection, start, end, machine, pricing):
+    """Stream ordinary sources in table order. Cross-feed candidates need a full pass."""
+    result = []
+    try:
+        for staged in (False, True):
+            acc = _accumulate_rows(_rows(connection, start, end, machine, staged=staged), pricing)
+            result.append(acc if acc[3] else None)
+    except aggregate._SharedIdentity:
+        return None
+    return result
+
+
+def _native_weight(tables):
+    # Each trace point is three eight-byte array entries. Also charge
+    # fixed overhead for each distinct model/tool counter in the slice.
+    if tables is None:
+        return 1
+    return sum(len(a[5]) + 24 * (len(a[3]) + sum(map(len, a[4].values())))
+               for a in tables if a)
 
 
 def _build_series_from_arrays(
@@ -378,25 +407,29 @@ def usage_report(
         if settled_start < start:
             settled_start += timedelta(hours=1)
 
-        with connect_readonly(settings.database_path) as connection:
+        with connect_readonly(settings.database_path) as connection, aggregate._report_snapshot(connection):
             if settled_end > settled_start:
-                settled_key = (
-                    db_resolved,
-                    p_digest,
-                    machine,
-                    iso_utc(settled_start),
-                    iso_utc(settled_end),
-                    aggregate._range_fingerprint(connection, settled_start, settled_end, "all"),
+                slices = aggregate._cached_slices(
+                    connection, settled_start, settled_end, name="native_slice", weight=_native_weight,
+                    scope=(p_digest, machine), recent_days=2,
+                    compute=lambda a, b, key: _native_slice(connection, a, b, machine, pricing),
                 )
-                settled_acc = aggregate._memo(
-                    "native_usage_settled",
-                    settled_key,
-                    lambda: _accumulate_rows(_rows(connection, settled_start, settled_end, machine), pricing),
-                )
-                merge_slice(settled_acc)
-                for edge_start, edge_end in ((start, settled_start), (settled_end, now)):
-                    if edge_end > edge_start:
-                        merge_slice(_accumulate_rows(_rows(connection, edge_start, edge_end, machine), pricing))
+                if slices is not None:
+                    for a, b in ((start, settled_start), (settled_end, now)):
+                        if b <= a:
+                            continue
+                        edge = _native_slice(connection, a, b, machine, pricing)
+                        if edge is None:
+                            slices = None
+                            break
+                        slices.extend((a, acc) for acc in edge if acc)
+                if slices is None:
+                    # A pair can straddle the hour boundary. Reconcile
+                    # every provenance copy in the same read transaction.
+                    merge_slice(_accumulate_rows(_rows(connection, start, now, machine), pricing))
+                else:
+                    for _, acc in slices:
+                        merge_slice(acc)
             else:
                 merge_slice(_accumulate_rows(_rows(connection, start, now, machine), pricing))
 

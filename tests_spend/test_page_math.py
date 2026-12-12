@@ -966,6 +966,8 @@ def test_window_all_time_plan_chip_divides_by_the_accrued_plan_cost(tmp_path):
         init={"period": "all", "analyticsWindow": "all"},
         api_js=_h9_api_js(fixtures),
         probe="""
+await until(() => state.report);
+document.querySelector('#viewNavBar [data-view="plans"]').click();
 await until(() => state.h9Summary && document.querySelector('#plansList .plan-roi-badge'));
 report({
   title: document.getElementById('heroTitle').textContent,

@@ -127,6 +127,30 @@ function h9MatchToolKey(providerKey, toolKey) {
 
 const H9_SUMMARY_CACHE_TTL_MS = 20000;
 const h9SummaryCache = new Map();
+let h9ActiveRequest = null;
+let h9Painted = {};
+
+function h9ActiveTab() {
+  return document.getElementById("sectionStack")?.dataset.activeView || "limits";
+}
+
+function h9NeedsSummary() {
+  // The standard Overview headline comes from fetch_usage. Its More
+  // ranges and filtered totals require a summary even outside Spend.
+  return h9ActiveTab() !== "limits" || (state.tool && state.tool !== "all") || isMoreWindowActive();
+}
+
+function h9EnterView() {
+  if (!state.report || !apiHas("fetch_analytics_summary")) return;
+  const scope = h9ScopeKey();
+  const cached = h9SummaryCache.get(scope);
+  if (!state.h9Deferred && cached && Date.now() - cached.at < H9_SUMMARY_CACHE_TTL_MS) {
+    state.h9SummaryScope = scope;
+    renderH9Summary(cached.summary);
+    return;
+  }
+  loadH9Analytics(true, { fromSwitch: true });
+}
 
 function h9SyncHeroFromFilter(redrawChart = true) {
   const report = state.report;
@@ -134,6 +158,7 @@ function h9SyncHeroFromFilter(redrawChart = true) {
   if (!report || !list) return;
   const activeTool = state.tool && state.tool !== "all" ? state.tool : null;
   const moreActive = isMoreWindowActive();
+  state.heroUsedSummary = !!(activeTool || moreActive);
   list.querySelectorAll(".provider-item").forEach(item => {
     item.hidden = !!(activeTool && !h9MatchToolKey(item.dataset.key, activeTool));
   });
@@ -369,7 +394,10 @@ function renderH9ToolBar(data) {
   if (state.tool && state.tool !== "all") {
     html += `<button type="button" class="h9-drill-btn" data-h9-drill-tool="${esc(state.tool)}">Detail &#8594;</button>`;
   }
-  bar.innerHTML = html;
+  if (bar._lastMarkup !== html || !bar.childElementCount) {
+    bar.innerHTML = html;
+    bar._lastMarkup = html;
+  }
 }
 
 
@@ -763,7 +791,8 @@ function renderH9Models(data) {
   head.innerHTML = cols.map(c => {
     const on = state.h9SortKey === c.key;
     const arrow = on ? (state.h9SortDir < 0 ? "\u25bc" : "\u25b2") : "";
-    return `<button type="button" class="h9-sort-btn ${c.numeric ? "numeric" : ""} ${on ? "active" : ""}" data-h9-sort="${c.key}">${esc(c.label)}<span>${arrow}</span></button>`;
+    const direction = state.h9SortDir < 0 ? "descending" : "ascending";
+    return `<button type="button" class="h9-sort-btn ${c.numeric ? "numeric" : ""} ${on ? "active" : ""}" data-h9-sort="${c.key}" aria-label="Sort by ${esc(c.label)}${on ? ", " + direction : ""}">${esc(c.label)}<span aria-hidden="true">${arrow}</span></button>`;
   }).join("");
 
   const tools = new Map((data.tools || []).map(t => [t.key, t]));
@@ -1041,35 +1070,102 @@ function renderH9Detail(data) {
   }
 }
 
+// Keep the original elements when the displayed measurements have not
+// changed. When an ordered list really changes, find the same control by
+// its data identity. Two tools may have the same model name.
+function h9KeepPosition(paint) {
+  const active = document.activeElement;
+  const scroller = document.getElementById("scrollBody");
+  const bar = document.getElementById("h9ToolBar");
+  const top = scroller?.scrollTop;
+  const left = bar?.scrollLeft;
+  const tracked = active?.closest("#h9AnalyticsSection, #h9Controls");
+  paint();
+  if (tracked && !active.isConnected && document.activeElement === document.body) {
+    const selector = [".h9-model-row", ".h9-model-card", ".h9-legend-card",
+      "[data-h9-sort]", "[data-h9-heat-idx]", "[data-h9-hit]",
+      "[data-h9-tool]", "[data-h9-drill-tool]"].find(s => active.matches(s));
+    if (selector) {
+      const fields = ["h9EntityKey", "h9EntityTool", "h9Sort", "h9HeatIdx", "h9Hit", "h9Tool", "h9DrillTool"];
+      const control = Array.from(tracked.querySelectorAll(selector)).find(candidate =>
+        fields.every(k => candidate.dataset[k] === active.dataset[k]));
+      if (control) {
+        control.focus({ preventScroll: true });
+        if (control.dataset.h9HeatIdx !== undefined) h9ApplyHeatCell(control);
+      }
+    }
+  }
+  if (bar && bar.scrollLeft !== left) bar.scrollLeft = left;
+  if (scroller && scroller.scrollTop !== top) h9JumpScroll(scroller, top);
+}
+
 function renderH9Summary(data) {
   if (!data) return;
+  const previous = state.h9Summary;
   state.h9Summary = data;
-  const sec = document.getElementById("h9AnalyticsSection");
-  if (sec) sec.hidden = false;
-  if (state.report) renderPlans(state.report, getNormalizedProviders(state.report).filter(p => !p.organization));
-  renderH9Ranges();
-  renderH9ToolBar(data);
-  renderH9Coverage(data);
-  renderH9Kpis(data);
-  renderH9Chart(data);
-  renderH9WasteAndForecast(data);
-  renderH9MixAndPrices(data);
-  renderH9Models(data);
-  renderH9Heat(data);
-  h9SyncHeroFromFilter();
+  const tab = h9ActiveTab();
+  if (tab === "plans" && state.report) {
+    renderPlans(state.report, getNormalizedProviders(state.report).filter(p => !p.organization));
+  }
+  if (state.tool !== "all" || isMoreWindowActive()) h9SyncHeroFromFilter();
+  if (tab !== "spend" || state.h9View === "detail" || state.diagnosticsOpen) return;
+  document.getElementById("h9AnalyticsSection").hidden = false;
+  document.getElementById("h9Controls").hidden = false;
+  // Ignore timestamps and unrelated background health changes. A new
+  // filter, machine or window always invalidates all displayed sections.
+  const scope = h9ScopeKey();
+  const sameScope = h9Painted.scope === scope;
+  if (!sameScope) h9Painted = { scope };
+  function update(key, fields, render) {
+    const value = JSON.stringify(fields);
+    if (h9Painted[key] === value) return;
+    render(data);
+    h9Painted[key] = value;
+  }
+  h9KeepPosition(() => {
+    renderH9ToolBar(data);
+    update("coverage", [data.coverage, data.totals, data.models], renderH9Coverage);
+    update("kpis", [data.coverage, data.mix, data.totals], renderH9Kpis);
+    if (sameScope && state.h9Pinned != null) {
+      const old = previous?.series?.[state.h9Pinned];
+      const key = old?.bucketKey ?? old?.bucketStart;
+      if (key != null) {
+        const index = (data.series || []).findIndex(b => (b.bucketKey ?? b.bucketStart) === key);
+        state.h9Pinned = index >= 0 ? index : null;
+      }
+    }
+    update("chart", [data.window?.key, data.series, data.tools, data.totals?.tokens, state.h9Mode], renderH9Chart);
+    update("waste", [data.cacheSavings, data.projected, data.totals, data.waste], renderH9WasteAndForecast);
+    update("mix", [data.mix, data.models, data.tools, state.h9MixOpen], renderH9MixAndPrices);
+    update("models", [data.models, data.tools, state.h9SortKey, state.h9SortDir], renderH9Models);
+    update("heat", [data.heatmap, data.heatmapFallback, data.heatmapUnit, data.window?.key], renderH9Heat);
+  });
 }
 
 async function loadH9Analytics(showErrors = false, opts = {}) {
   if (!apiHas("fetch_analytics_summary")) return;
-  const ctrls = document.getElementById("h9Controls");
-  if (ctrls) ctrls.hidden = false;
   renderH9Ranges();
   const requestScope = h9ScopeKey();
+  if (h9ActiveRequest?.scope === requestScope && h9ActiveRequest.id === state.h9Request) {
+    return h9ActiveRequest.promise;
+  }
   const reqId = ++state.h9Request;
+  const promise = fetchH9Summary(requestScope, reqId, showErrors, opts);
+  h9ActiveRequest = { scope: requestScope, id: reqId, promise };
+  try {
+    await promise;
+  } finally {
+    if (h9ActiveRequest?.id === reqId) h9ActiveRequest = null;
+  }
+}
+
+async function fetchH9Summary(requestScope, reqId, showErrors, opts) {
   const cached = opts.fromSwitch ? h9SummaryCache.get(requestScope) : null;
+  if (state.h9SummaryScope !== requestScope) {
+    document.getElementById("h9AnalyticsSection").hidden = true;
+  }
   if (cached && (Date.now() - cached.at) < H9_SUMMARY_CACHE_TTL_MS) {
     state.h9SummaryScope = requestScope;
-    if (cached.health) state.h9Health = cached.health;
     renderH9Summary(cached.summary);
   } else if (opts.fromSwitch && isMoreWindowActive()) {
     setHeroSwitching(true);
@@ -1077,18 +1173,18 @@ async function loadH9Analytics(showErrors = false, opts = {}) {
   }
   state.h9InFlight = (state.h9InFlight || 0) + 1;
   try {
-    const res = await window.pywebview.api.fetch_analytics_summary(state.analyticsWindow, state.tool || "all", state.machine || "all");
+    const res = await window.pywebview.api.fetch_analytics_summary(state.analyticsWindow, state.tool || "all", state.machine || "all", false);
     if (reqId !== state.h9Request || requestScope !== h9ScopeKey()) return;
     if (res && res.ok && res.summary) {
       state.h9SummaryScope = requestScope;
-      if (res.health) state.h9Health = res.health;
-      h9SummaryCache.set(requestScope, { at: Date.now(), summary: res.summary, health: res.health || null });
+      state.h9Deferred = !!state.diagnosticsOpen;
+      rememberClientView(h9SummaryCache, requestScope, { at: Date.now(), summary: res.summary });
       renderH9Summary(res.summary);
     } else if (showErrors && res && res.error) {
       showToast(res.error);
     }
   } catch (err) {
-    if (showErrors) showToast("Analytics could not be loaded");
+    if (showErrors && reqId === state.h9Request && requestScope === h9ScopeKey()) showToast("Analytics could not be loaded");
   } finally {
     state.h9InFlight = Math.max(0, (state.h9InFlight || 1) - 1);
     if (reqId === state.h9Request && !usageInFlight) setHeroSwitching(false);
@@ -1348,7 +1444,7 @@ function bindH9Events() {
     const key = btn.dataset.h9Sort;
     state.h9SortDir = state.h9SortKey === key ? -state.h9SortDir : -1;
     state.h9SortKey = key;
-    if (state.h9Summary) renderH9Models(state.h9Summary);
+    if (state.h9Summary) h9KeepPosition(() => renderH9Models(state.h9Summary));
   });
 
   const handleEntityTrigger = (e) => {

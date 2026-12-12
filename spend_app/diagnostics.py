@@ -260,10 +260,23 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
 
             pricing = PricingEngine.load(settings.pricing_path)
     coverage = {}
+    stored_sources = set()
+    totals = {}
     if pricing is not None:
         from spend_app.pricing_audit import coverage_by_source
 
-        coverage = coverage_by_source(connection, pricing, now=now)
+        coverage = coverage_by_source(
+            connection, pricing, now=now, stored_sources=stored_sources
+        )
+        totals = {source: data["records"] for source, data in coverage.items()}
+    else:
+        for table in ("usage_events", "unpriced_usage_events"):
+            for source, n in connection.execute(
+                f"SELECT source,COUNT(*) FROM {table} GROUP BY source"
+            ):
+                if table == "usage_events":
+                    stored_sources.add(source)
+                totals[source] = totals.get(source, 0) + n
     try:
         from spend_app.ingest_standing import read_all
 
@@ -272,28 +285,32 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
         standing = {}
     from spend_app.providers import RETIRED_SOURCES
 
-    sources = set(LOCAL_PATHS) | set(SETTINGS)
-    sources.update(
-        row[0]
-        for row in connection.execute("SELECT DISTINCT source FROM ingest_runs")
-        if row[0] not in RETIRED_SOURCES
+    attempts = {
+        row["source"]: row
+        for row in connection.execute(
+            "SELECT source,started_at,finished_at,status,error FROM ingest_runs "
+            "WHERE id IN (SELECT MAX(id) FROM ingest_runs GROUP BY source)"
+        )
+    }
+    successes = dict(
+        connection.execute(
+            "SELECT source,MAX(finished_at) FROM ingest_runs WHERE status IN ('success','partial') GROUP BY source"
+        )
     )
+    gaps = {}
+    if pricing is None:
+        for name, model in connection.execute(
+            "SELECT source,model_key FROM pricing_gaps"
+        ):
+            gaps.setdefault(name, []).append(model)
+    sources = set(LOCAL_PATHS) | set(SETTINGS)
+    sources.update(source for source in attempts if source not in RETIRED_SOURCES)
     sources.update(source for source in coverage if source not in RETIRED_SOURCES)
     reports = []
     for source in sorted(sources):
-        latest = connection.execute(
-            "SELECT started_at,finished_at,status,error FROM ingest_runs WHERE source=? ORDER BY id DESC LIMIT 1",
-            (source,),
-        ).fetchone()
-        success = connection.execute(
-            "SELECT MAX(finished_at) FROM ingest_runs WHERE source=? AND status IN ('success','partial')",
-            (source,),
-        ).fetchone()[0]
-        counts = connection.execute(
-            "SELECT (SELECT COUNT(*) FROM usage_events WHERE source=?), (SELECT COUNT(*) FROM unpriced_usage_events WHERE source=?)",
-            (source, source),
-        ).fetchone()
-        total = sum(counts)
+        latest = attempts.get(source)
+        success = successes.get(source)
+        total = totals.get(source, 0)
         age = None
         if success:
             age = max(0, (now - datetime.fromisoformat(success)).total_seconds())
@@ -350,12 +367,7 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
         )
         if override is not None:
             state, reason, action = override
-        models = [
-            row[0]
-            for row in connection.execute(
-                "SELECT model_key FROM pricing_gaps WHERE source=?", (source,)
-            )
-        ]
+        models = gaps.get(source, [])
         pricing_coverage = coverage.get(source)
         if pricing is not None and pricing_coverage is None:
             pricing_coverage = {
@@ -395,7 +407,7 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
             "freshnessSeconds": age,
             "measurements": (
                 ["input/output tokens", "cache components"]
-                if counts[0]
+                if source in stored_sources
                 else ["partial token totals"]
                 if total
                 else []

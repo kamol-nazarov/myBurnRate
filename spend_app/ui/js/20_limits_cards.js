@@ -492,10 +492,13 @@ function renderLimits(providers) {
       <button class="limits-empty-link" type="button" onclick="openSettings('sources')">Add a source</button>
     </div>` : "";
   list.classList.toggle("is-custom-order", !byUrgency);
-  list.innerHTML = emptyCard + ordered.map((prov, idx) => renderLimitGroup(prov, idx, doStagger, byUrgency)).join("");
+  const markup = emptyCard + ordered.map((prov, idx) => renderLimitGroup(prov, idx, doStagger, byUrgency)).join("");
+  if (list._limitsMarkup === markup && list.querySelector(".provider-item")) return;
+  list.innerHTML = markup;
+  list._limitsMarkup = markup;
   if (focusedKey) {
     const again = Array.from(list.querySelectorAll(".provider-row")).find(el => el.dataset.rowKey === focusedKey);
-    if (again) again.focus();
+    if (again) again.focus({ preventScroll: true });
   }
 }
 
@@ -674,7 +677,7 @@ function renderPlans(data, providers) {
   const canManage = !state.demo && apiHas("get_plan_settings");
   document.getElementById("managePlansBtn").hidden = !canManage;
   card.classList.toggle("has-management", canManage);
-  const subs = state.h9Summary && Array.isArray(state.h9Summary.subscriptions)
+  const subs = (!state.h9SummaryScope || state.h9SummaryScope === h9ScopeKey()) && Array.isArray(state.h9Summary?.subscriptions)
     ? state.h9Summary.subscriptions.filter(s => s && s.name) : [];
   const rows = [];
   const maxVal = providers.reduce((m, p) => Math.max(m, Number(p.valueUsd || 0)), 0);
@@ -703,7 +706,11 @@ function renderPlans(data, providers) {
       });
     }
   }
-  listEl.innerHTML = rows.map(r => `<li><span>${esc(r.label)}</span><b>${esc(r.price)}</b>${r.roi}</li>`).join("");
+  const plansHtml = rows.map(r => `<li><span>${esc(r.label)}</span><b>${esc(r.price)}</b>${r.roi}</li>`).join("");
+  if (listEl._planMarkup !== plansHtml) {
+    listEl.innerHTML = plansHtml;
+    listEl._planMarkup = plansHtml;
+  }
   const accrued = plans && plans.accruedUsd !== null && plans.accruedUsd !== undefined ? Number(plans.accruedUsd) : NaN;
   const hasAccrued = Number.isFinite(accrued) && accrued > 0;
   document.getElementById("plansSub").textContent = hasAccrued
@@ -734,6 +741,7 @@ function setActiveViewTab(view, animate = false) {
     if (on) btn.setAttribute("aria-current", "true");
     else btn.removeAttribute("aria-current");
   });
+  if (changed && next !== "limits") h9EnterView();
 }
 
 function updateGlanceBar(providers) {
@@ -857,7 +865,10 @@ function renderNoticeBanner(data, providers = null) {
 function renderReport(data, animateChart = false) {
   state.report = data;
   clearLoadError();
-  paintHeroText(data, true);
+  // Amounts from a custom range cannot be interpolated into a different
+  // period. Show the new amount as soon as its headline changes.
+  paintHeroText(data, !state.heroUsedSummary);
+  state.heroUsedSummary = false;
   renderChart(animateChart);
 
   const total = data.total || {};

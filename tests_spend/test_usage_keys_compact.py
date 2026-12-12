@@ -62,7 +62,7 @@ def _assert_all_decode(path: Path, expected):
     assert len(rows) == len(expected)
     for kind, source, digest, stored in rows:
         value = db.decode_usage_value(stored)
-        want = expected[(kind, source, digest)]
+        want = expected[(kind, db.usage_codec.decode_source(source), digest)]
         assert value == want, (kind, source, digest.hex(), value, want)
         assert type(value) is type(want)
 
@@ -229,7 +229,7 @@ def test_reclaim_defers_when_vacuum_estimate_exceeds_busy_wait(
 
 
 def test_older_schema_refuses_migrated_db(tmp_path: Path):
-    assert db.SCHEMA_VERSION == 15
+    assert db.SCHEMA_VERSION == 16
     path = _make_db(tmp_path)
     with db.connect(path) as connection:
         connection.execute(

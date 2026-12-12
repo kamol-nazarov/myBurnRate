@@ -1158,7 +1158,8 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
         return {"ok": True, "analyticsWindow": self._analytics_window, "period": self._period}
 
     def fetch_analytics_summary(
-        self, window: str = "1d", tool: str = "all", machine: str = "all"
+        self, window: str = "1d", tool: str = "all", machine: str = "all",
+        include_health: bool = True,
     ) -> dict:
         use_window = normalize_analytics_window(window)
         use_tool = str(tool or "all").strip() or "all"
@@ -1168,7 +1169,13 @@ class DesktopBridge(_AccountBridgeMixin, _OpsBridgeMixin):
             query = urlencode(
                 {"window": use_window, "tool": use_tool, "machine": use_machine}
             )
-            if isinstance(client, NativeClient):
+            if include_health is False:
+                # Spend has its own selected-window coverage. Diagnostics
+                # reads historical health separately, when it is opened.
+                with self._bounded_read_lock:
+                    summary = client.request("/api/spend/summary?" + query)
+                health = None
+            elif isinstance(client, NativeClient):
                 cached_health: dict | None = None
                 use_cached_health = False
                 now_mono = time.monotonic()

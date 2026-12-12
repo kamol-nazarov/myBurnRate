@@ -638,9 +638,9 @@ def test_an_older_service_headline_without_windows_is_a_headline_card_not_an_emp
 
 
 PLANS_PROBE = """
-await until(() => !document.getElementById('h9AnalyticsSection').hidden);
+await until(() => state.report);
 document.querySelector('#viewNavBar [data-view="plans"]').click();
-await wait(40);
+await until(() => state.h9Summary && document.querySelectorAll('#plansList li').length === 4);
 const rows = () => [...document.querySelectorAll('#plansList li')].map(li => li.children[0].textContent + ' | ' + li.children[1].textContent);
 report({ rows: rows(), sub: document.getElementById('plansSub').textContent, shown: getComputedStyle(document.getElementById('plansCard')).display });
 """

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 import threading
 import time as time_module
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
+from itertools import chain, islice
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -54,6 +58,7 @@ from spend_app.plans_value_groups import canonical_tool_key as _subscription_too
 from spend_app.plans_value_periods import accrue_term_cost
 from spend_app.opencode_providers import provider_tool_color, provider_tool_name
 from spend_app import reading_age
+from spend_app.usage_rollup import HOUR_US, CacheReadings, segments
 
 
 CENTS = Decimal("0.01")
@@ -61,14 +66,32 @@ IDLE_PEAK_PCT = Decimal("1")
 _MEMO: dict[str, OrderedDict[tuple, object]] = {}
 _MEMO_LOCK = threading.Lock()
 _MEMO_INFLIGHT: dict[tuple[str, tuple], threading.Event] = {}
-_SUMMARY_COMPUTE_LOCK = threading.RLock()
 _MEMO_ENTRIES_PER_NAME = 6
 # One "enriched_hour" entry per hour of valued events, shared by every window that covers it:
 # enough for a two-day window plus its edges, and no more than one copy of each hour.
-_MEMO_ENTRY_LIMITS = {"enriched_hour": 50}
+_MEMO_ENTRY_LIMITS = {
+    "enriched_hour": 50, "usage_slice": 2048, "detail_slice": 2048,
+    "native_slice": 2048, "inventory_slice": 2048,
+}
+# Cap both entries and retained contents. Dense hours and high-cardinality
+# histories must not be able to turn the small-window cache into an event log.
+_MEMO_BUDGETS = {
+    "enriched_hour": 24000,
+    "usage_slice": 1250000,
+    "detail_slice": 150000,
+    "native_slice": 1800000,
+    "inventory_slice": 75000,
+}
+_MEMO_WEIGHTS: dict[str, dict[tuple, int]] = {}
+_MEMO_TOTAL: dict[str, int] = {}
 
 
-def _memo(name: str, key: tuple, compute):
+def _forget_weight(name, key):
+    if name in _MEMO_WEIGHTS:
+        _MEMO_TOTAL[name] -= _MEMO_WEIGHTS[name].pop(key, 0)
+
+
+def _memo(name: str, key: tuple, compute, *, weight=None):
     """Reuse a derived value while its data fingerprint is unchanged.
 
     The fingerprint (row counts, ids, ingest stamps and token/cost sums over the
@@ -93,24 +116,29 @@ def _memo(name: str, key: tuple, compute):
                 is_leader = False
         if is_leader:
             break
+        # A slow leader still owns this key. Only the leader can publish
+        # or signal completion, even when a report takes over 30 seconds.
         waiter.wait(timeout=30.0)
-        with _MEMO_LOCK:
-            bucket = _MEMO.get(name)
-            if bucket is not None and key in bucket:
-                bucket.move_to_end(key)
-                return bucket[key]
-            if _MEMO_INFLIGHT.get(inflight_key) is None:
-                continue
-            break
 
     try:
         value = compute()
+        cost = weight(value) if weight is not None else 0
+        budget = _MEMO_BUDGETS.get(name)
+        if budget is not None and cost > budget:
+            return value
         with _MEMO_LOCK:
             bucket = _MEMO.setdefault(name, OrderedDict())
+            if budget is not None:
+                _forget_weight(name, key)
+                _MEMO_WEIGHTS.setdefault(name, {})[key] = cost
+                _MEMO_TOTAL[name] = _MEMO_TOTAL.get(name, 0) + cost
             bucket[key] = value
             bucket.move_to_end(key)
-            while len(bucket) > _MEMO_ENTRY_LIMITS.get(name, _MEMO_ENTRIES_PER_NAME):
-                bucket.popitem(last=False)
+            while len(bucket) > _MEMO_ENTRY_LIMITS.get(name, _MEMO_ENTRIES_PER_NAME) or (
+                budget is not None and _MEMO_TOTAL[name] > budget
+            ):
+                dropped, _ = bucket.popitem(last=False)
+                _forget_weight(name, dropped)
         return value
     finally:
         with _MEMO_LOCK:
@@ -122,6 +150,8 @@ def _memo(name: str, key: tuple, compute):
 def reset_memo() -> None:
     with _MEMO_LOCK:
         _MEMO.clear()
+        _MEMO_TOTAL.clear()
+        _MEMO_WEIGHTS.clear()
     with _SUMMARY_REQUESTS_LOCK:
         _SUMMARY_REQUESTS.clear()
 
@@ -131,10 +161,11 @@ def evict_database_memo(database_path: Path | str) -> int:
     targets = {str(database_path), str(Path(database_path).resolve())}
     removed = 0
     with _MEMO_LOCK:
-        for bucket in _MEMO.values():
+        for name, bucket in _MEMO.items():
             dead = [k for k in bucket if k and str(k[0]) in targets]
             for k in dead:
                 bucket.pop(k, None)
+                _forget_weight(name, k)
                 removed += 1
     return removed
 
@@ -188,8 +219,16 @@ def data_clock(database_path: Path, cadence_seconds: int, now: datetime | None =
 
 def record_summary_request(window_key: str, tool: str) -> None:
     with _SUMMARY_REQUESTS_LOCK:
-        seen = _SUMMARY_REQUESTS.setdefault((canonicalize_window(window_key), tool), [])
-        seen.append(time_module.monotonic())
+        now = time_module.monotonic()
+        key = (canonicalize_window(window_key), tool)
+        seen = _SUMMARY_REQUESTS.pop(key, [])
+        while _SUMMARY_REQUESTS:
+            oldest = next(iter(_SUMMARY_REQUESTS))
+            if len(_SUMMARY_REQUESTS) < 128 and _SUMMARY_REQUESTS[oldest][-1] >= now - SUMMARY_WARM_WINDOW_SECONDS:
+                break
+            del _SUMMARY_REQUESTS[oldest]
+        _SUMMARY_REQUESTS[key] = seen
+        seen.append(now)
         del seen[:-SUMMARY_WARM_MIN_REQUESTS]
 
 
@@ -213,6 +252,9 @@ def _summary_state_fingerprint(connection, window: ResolvedWindow, tool: str) ->
     """Everything a summary depends on besides the rate card and the clock."""
     return (
         _range_fingerprint(connection, window.start, window.end, tool),
+        # The navigation, plan comparison and fallback heatmap also read
+        # days outside the selected window. A backfill can change any of them.
+        _table_activity_stamp(connection),
         tuple(
             connection.execute(
                 "SELECT (SELECT COUNT(*) FROM quotas), "
@@ -275,22 +317,23 @@ def aggregate_summary_cached(
         _iso(now),
         fingerprint,
     )
-    with _SUMMARY_COMPUTE_LOCK:
-        payload = _memo(
-            "summary",
-            key,
-            lambda: aggregate_summary(
-                database_path=database_path,
-                pricing=pricing,
-                window_key=window_key,
-                tool=tool,
-                timezone=timezone,
-                cache_threshold=cache_threshold,
-                cadence_seconds=cadence_seconds,
-                now=now,
-                machine=machine,
-            ),
-        )
+    # _memo already coalesces identical reads. A viewer of another range
+    # need not wait for a background computation on a different key.
+    payload = _memo(
+        "summary",
+        key,
+        lambda: aggregate_summary(
+            database_path=database_path,
+            pricing=pricing,
+            window_key=window_key,
+            tool=tool,
+            timezone=timezone,
+            cache_threshold=cache_threshold,
+            cadence_seconds=cadence_seconds,
+            now=now,
+            machine=machine,
+        ),
+    )
     return {**payload, "machines": machines} if isinstance(payload, dict) else payload
 
 
@@ -963,6 +1006,73 @@ def _reported_charges_for_tool(authority: dict[str, Decimal], tool: str) -> floa
     return float(sum(matched, Decimal(0))) if matched else None
 
 
+def _iter_usage_table(connection, start, end, tool, machine, *, staged=False, projection=None, model=None):
+    """Yield ordered rows directly from SQLite, discarding other machines before allocation."""
+    table = "unpriced_usage_events" if staged else "usage_events"
+    fields = "*"
+    if projection:
+        # History folds need neither the original timestamps nor arbitrary
+        # source metadata. Keep full rows for the shared-identity fallback.
+        fields = (
+            "source,tool_key,model_key,occurred_epoch_us,organization_scope,admin_request_count,"
+            "input_tokens,cached_input_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,cost_usd"
+        )
+        if projection == "native":
+            fields += ",reasoning_tokens,credit_usage"
+        else:
+            fields += ",session_id"
+            if projection == "detail":
+                fields += ",project"
+            if not staged:
+                fields += ",computed_cost_usd"
+        if staged:
+            fields += ",telemetry_complete,unclassified_tokens"
+        if machine != "all":
+            fields += ",raw_id"
+    params = _epoch_params(start, end, tool)
+    # The tool/model index omits time. A per-hour query through that
+    # index would walk a tool's entire history and sort it for each
+    # slice. Use the range index required by the current schema here.
+    index = " INDEXED BY idx_usage_events_epoch" if projection and not staged and tool != "all" else ""
+    models = ""
+    if model is not None:
+        aliases = sorted(reporting_model_keys(model))
+        models = f" AND model_key IN ({','.join('?' for _ in aliases)})"
+        params.extend(aliases)
+    cursor = connection.cursor()
+    cursor.row_factory = None
+    try:
+        cursor.execute(
+            f"SELECT {fields} FROM {table} AS event{index} "
+            "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ?"
+            + (" AND tool_key = ?" if tool != "all" else "")
+            + models
+            # Current upserts keep the tables mutually exclusive. The priced
+            # copy takes precedence if a historical database still has both.
+            + (" AND NOT EXISTS (SELECT 1 FROM usage_events AS priced WHERE priced.raw_id = event.raw_id)"
+               if staged else "")
+            + " ORDER BY occurred_epoch_us",
+            params,
+        )
+        columns = [d[0] for d in cursor.description]
+        raw_id = columns.index("raw_id") if machine != "all" else None
+        for values in cursor:
+            if machine != "all" and row_machine_id(values[raw_id]) != machine:
+                continue
+            row = dict(zip(columns, values))
+            if staged:
+                row["when"] = from_epoch_micros(row["occurred_epoch_us"])
+                cost = _stored_cost(row["cost_usd"])
+                valid_cost = row["cost_usd"] is None or cost is not None
+                row["cost_usd"] = cost
+                row["telemetry_complete"] = (
+                    valid_cost and bool(row.get("telemetry_complete", 1)) and not row["unclassified_tokens"]
+                )
+            yield row
+    finally:
+        cursor.close()
+
+
 def _load_events(connection, start: datetime, end: datetime, tool: str, machine: str = "all") -> list[dict]:
     """Canonical usage events for the half-open window, in event order.
 
@@ -971,73 +1081,36 @@ def _load_events(connection, start: datetime, end: datetime, tool: str, machine:
     duplicates of one verified provider event collapse into one measured
     event (account-scoped; suppressed copies reported, never summed).
     """
-    cur = connection.cursor()
-    cur.row_factory = None
-    cur.execute(
-        "SELECT * FROM usage_events "
-        "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ?"
-        + (" AND tool_key = ?" if tool != "all" else "")
-        + " ORDER BY occurred_epoch_us",
-        _epoch_params(start, end, tool),
-    )
-    cols = [d[0] for d in cur.description]
-    raw_rows = cur.fetchall()
-    cur.close()
-    if machine != "all":
-        raw_id_idx = cols.index("raw_id")
-        rows = [dict(zip(cols, row)) for row in raw_rows if row_machine_id(row[raw_id_idx]) == machine]
-    else:
-        rows = [dict(zip(cols, row)) for row in raw_rows]
+    rows = list(_iter_usage_table(connection, start, end, tool, machine))
     # usage_events.raw_id is UNIQUE; cross-source collapsing only applies when
     # organization buckets or Cursor dual-feed rows are present.
-    if not any(row.get("organization_scope") or row.get("source") in _CURSOR_EVENT_SOURCE_SET for row in rows):
+    if not any(_shared_candidate(row) for row in rows):
         return rows
     reconciled, _report = reconcile_events(rows)
     return [event.row for event in reconciled]
 
 
 def _load_unpriced_events(connection, start: datetime, end: datetime, tool: str, machine: str = "all") -> list[dict]:
-    rows = [
-        dict(row)
-        for row in connection.execute(
-            "SELECT * FROM unpriced_usage_events AS staged "
-            "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ?"
-            + (" AND tool_key = ?" if tool != "all" else "")
-            # Current upserts keep the tables mutually exclusive. The priced
-            # copy takes precedence if a historical database still has both.
-            + " AND NOT EXISTS (SELECT 1 FROM usage_events AS priced WHERE priced.raw_id = staged.raw_id)"
-            + " ORDER BY occurred_epoch_us",
-            _epoch_params(start, end, tool),
-        )
-    ]
-    if machine != "all":
-        rows = [row for row in rows if row_machine_id(row.get("raw_id")) == machine]
-    output = []
-    for row in rows:
-        row["when"] = from_epoch_micros(row["occurred_epoch_us"])
-        cost = _stored_cost(row["cost_usd"])
-        valid_cost = row["cost_usd"] is None or cost is not None
-        row["cost_usd"] = cost
-        row["telemetry_complete"] = (
-            valid_cost and bool(row.get("telemetry_complete", 1)) and not row["unclassified_tokens"]
-        )
-        output.append(row)
-    return output
+    return list(_iter_usage_table(connection, start, end, tool, machine, staged=True))
 
 
 def _load_usage_events(connection, start: datetime, end: datetime, tool: str, machine: str = "all") -> tuple[list[dict], list[dict]]:
-    """Resolve duplicate organization copies across priced and staged rows."""
+    """Resolve verified shared identities across priced and staged rows."""
     events = _load_events(connection, start, end, tool, machine)
     staged = _load_unpriced_events(connection, start, end, tool, machine)
-    organization_rows = [event for event in (*events, *staged) if event.get("organization_scope")]
-    if not organization_rows:
+    candidates = [event for event in chain(events, staged) if _shared_candidate(event)]
+    if not candidates:
         return events, staged
-    canonical, _ = reconcile_events(organization_rows)
+    canonical, _ = reconcile_events(candidates)
     kept = {id(event.row) for event in canonical}
     return (
-        [event for event in events if not event.get("organization_scope") or id(event) in kept],
-        [event for event in staged if not event.get("organization_scope") or id(event) in kept],
+        [event for event in events if not _shared_candidate(event) or id(event) in kept],
+        [event for event in staged if not _shared_candidate(event) or id(event) in kept],
     )
+
+
+def _shared_candidate(event):
+    return bool(event.get("organization_scope")) or event.get("source") in _CURSOR_EVENT_SOURCE_SET
 
 
 def _epoch_params(start: datetime, end: datetime, tool: str) -> list[object]:
@@ -1047,8 +1120,15 @@ def _epoch_params(start: datetime, end: datetime, tool: str) -> list[object]:
     return params
 
 
-def _coverage_inventory(connection) -> list[dict]:
-    observed_rows = [
+def _coverage_inventory(connection, observations=None) -> list[dict]:
+    observed_rows = (
+        {
+            "model_key": r.model, "tool_key": r.tool, "events": r.events,
+            "incomplete": r.events if not r.complete else 0,
+            "missingCost": r.missing_cost, "lastSeen": r.last_seen,
+        }
+        for r in observations
+    ) if observations is not None else [
         dict(row)
         for row in connection.execute(
             """
@@ -1422,7 +1502,7 @@ def _event_when(event: dict) -> datetime:
     return _parse(event["occurred_at"])
 
 
-def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cache=True) -> list[dict]:
+def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cache=True, _consume=False) -> list[dict]:
     """Reference-value enrichment with graceful unpriced handling.
 
     Every event's ``spend`` is its own authoritative amount: a provider-
@@ -1449,7 +1529,9 @@ def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cac
         raw_comp = event.get("computed_cost_usd")
         corrupt_cost = (
             (raw_cost is not None and _stored_cost(raw_cost) is None)
-            or (raw_comp is not None and _stored_cost(raw_comp) is None)
+            or (raw_comp is not None and (
+                not math.isfinite(raw_comp) if type(raw_comp) is float else _stored_cost(raw_comp) is None
+            ))
         )
         complete = bool(event.get("telemetry_complete", True)) and not corrupt_cost
         price = None
@@ -1492,20 +1574,21 @@ def _enrich(events: list[dict], pricing: PricingEngine, _authority=None, *, _cac
                 price = resolve(event["model_key"], when)
             except UnpricedModelError:
                 pass
-        append(
-            {
-                **event,
-                "cost_usd": None if corrupt_cost else raw_cost,
-                "computed_cost_usd": None if corrupt_cost else raw_comp,
-                "when": when,
-                "computed_total": computed_total,
-                "spend": None if corrupt_cost else _reported_value(event, computed_total),
-                "components": components or {},
-                "price": price,
-                "_input_multiplier": input_multiplier,
-                "telemetry_complete": complete,
-            }
-        )
+        # Only disposable cursor batches may be consumed in place. A cached
+        # or externally supplied row is always copied and retains components.
+        spend = None if corrupt_cost else _reported_value(event, computed_total)
+        result = event if _consume else event.copy()
+        result["cost_usd"] = None if corrupt_cost else raw_cost
+        result["computed_cost_usd"] = None if corrupt_cost else raw_comp
+        result["when"] = when
+        result["computed_total"] = computed_total
+        result["spend"] = spend
+        if not _consume:
+            result["components"] = components or {}
+        result["price"] = price
+        result["_input_multiplier"] = input_multiplier
+        result["telemetry_complete"] = complete
+        append(result)
     return output
 
 
@@ -1529,7 +1612,7 @@ def _tracked_from_loaded(
     # Storage placement is historical: a once-unpriced row may now have a
     # rate, or still lack complete token metadata. Both use one valuation.
     unpriced_list = enriched_unpriced if enriched_unpriced is not None else _enrich(unpriced, pricing)
-    for event in (*enriched, *unpriced_list):
+    for event in chain(enriched, unpriced_list):
         if event["spend"] is None:
             parts.complete = False
             parts.note_unpriced(_measured(event), event["model_key"])
@@ -1543,6 +1626,26 @@ def _tracked_from_loaded(
 
 
 _SETTLED_WINDOW_MAX = timedelta(hours=48)
+_REPORT_DB: ContextVar[sqlite3.Connection | None] = ContextVar("usage_report_snapshot", default=None)
+
+
+@contextmanager
+def _report_snapshot(connection):
+    """One snapshot for a report's cached hours, edges and related totals.
+
+    Only a transaction opened here is safe to publish to the shared cache.
+    Never adopt a caller's existing transaction or roll its changes back.
+    """
+    if connection.in_transaction:
+        yield
+        return
+    connection.execute("BEGIN")
+    token = _REPORT_DB.set(connection)
+    try:
+        yield
+    finally:
+        _REPORT_DB.reset(token)
+        connection.rollback()
 
 
 def _load_enriched(connection, pricing: PricingEngine, start: datetime, end: datetime,
@@ -1556,8 +1659,8 @@ def _enriched_usage(connection, pricing: PricingEngine, start: datetime, end: da
     """Valued priced and staged events for ``[start, end)``, equal to loading the range in one read.
 
     The HUD, nav and summary re-read the same day on every poll. Each whole hour inside a range of
-    up to two days is kept once, for every tool and machine, behind the table activity stamp, which
-    changes on any write to either usage table; the tool and machine filters are per row, so they
+    up to two days is kept once, for every tool and machine, behind its own UTC hour revision.
+    Inserts, moves, corrections and deletes invalidate affected hours in both tables. Filters
     apply to a kept hour exactly as in SQL. Only the partial hours at the edges are read again.
     Organization and Cursor rows are reconciled across the loaded set, so a range holding any is
     read in one piece.
@@ -1568,29 +1671,33 @@ def _enriched_usage(connection, pricing: PricingEngine, start: datetime, end: da
     piece and the kept hours are neither used nor filled: that transaction may hold writes that are
     later rolled back, and must not reach other readers.
     """
-    if connection.in_transaction:
+    if connection.in_transaction and _REPORT_DB.get() is not connection:
         return _load_enriched(connection, _snapshot_pricing(pricing), start, end, tool, machine)
-    connection.execute("BEGIN")
-    try:
+    with _report_snapshot(connection):
         return _enriched_usage_in_snapshot(connection, pricing, start, end, tool, machine)
-    finally:
-        connection.rollback()
 
 
 def _enriched_usage_in_snapshot(connection, pricing: PricingEngine, start: datetime, end: datetime,
                                 tool: str, machine: str) -> tuple[list[dict], list[dict]]:
     pricing = _snapshot_pricing(pricing)
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
     first = start.replace(minute=0, second=0, microsecond=0)
     first = first if first == start else first + timedelta(hours=1)
     last = end.replace(minute=0, second=0, microsecond=0)
     if end - start > _SETTLED_WINDOW_MAX or last <= first:
         return _load_enriched(connection, pricing, start, end, tool, machine)
-    base_key = (_connection_identity(connection), pricing_digest(pricing), _table_activity_stamp(connection))
+    identity = _connection_identity(connection)
+    if not identity or not has_usage_cache_revisions(connection):
+        return _load_enriched(connection, pricing, start, end, tool, machine)
+    revisions = dict(usage_cache_revision(connection, first, last))
+    base_key = (identity, pricing_digest(pricing))
 
     def hour(at: datetime) -> tuple[list[dict], list[dict]]:
         stop = at + timedelta(hours=1)
-        return _memo("enriched_hour", (*base_key, _iso(at)),
-                     lambda: _load_enriched(connection, pricing, at, stop, "all", "all"))
+        bucket = epoch_micros(at) // HOUR_US
+        return _memo("enriched_hour", (*base_key, bucket, revisions.get(bucket, 0)),
+                     lambda: _load_enriched(connection, pricing, at, stop, "all", "all"),
+                     weight=lambda rows: len(rows[0]) + len(rows[1]))
 
     def keep(event: dict) -> bool:
         return (tool == "all" or event["tool_key"] == tool) and (
@@ -1604,11 +1711,191 @@ def _enriched_usage_in_snapshot(connection, pricing: PricingEngine, start: datet
     ]
     # Checked before filtering: a kept hour is loaded for every tool and machine, so its own
     # reconciliation could differ from a filtered read's.
-    if any(row.get("organization_scope") or row.get("source") in _CURSOR_EVENT_SOURCE_SET
+    if any(_shared_candidate(row)
            for part in parts for rows in part for row in rows):
         return _load_enriched(connection, pricing, start, end, tool, machine)
     return ([event for part in parts for event in part[0] if keep(event)],
             [event for part in parts for event in part[1] if keep(event)])
+
+
+def _record(parts, event, measured, *, exact, sessions=True):
+    amount = event["spend"]
+    if amount is None:
+        parts.complete = False
+        parts.note_unpriced(measured, event["model_key"])
+    else:
+        parts.valued_records += 1
+        if exact:
+            parts.priced += amount
+        else:
+            parts.published += amount
+    parts.tokens += measured
+    parts.records += 1
+    if sessions and event.get("session_id"):
+        parts.session_ids.add(event["session_id"])
+
+
+def _combine_parts(target, source, *, sessions=True):
+    target.priced += source.priced
+    target.published += source.published
+    target.complete &= source.complete
+    target.tokens += source.tokens
+    target.records += source.records
+    target.valued_records += source.valued_records
+    if sessions:
+        target.session_ids.update(source.session_ids)
+    target.unpriced_tokens += source.unpriced_tokens
+    for model, count in source.unpriced_models.items():
+        target.unpriced_models[model] = target.unpriced_models.get(model, 0) + count
+
+
+def _combine_mix(target, source):
+    target.cached += source.cached
+    target.fresh += source.fresh
+    target.writes += source.writes
+    target.output += source.output
+    target.unclassified += source.unclassified
+    target.telemetry_complete &= source.telemetry_complete
+
+
+@dataclass(slots=True)
+class _UsageGroup:
+    """One reporting model and tool in a slice. No event dictionaries are retained."""
+
+    parts: TrackedParts = field(default_factory=TrackedParts)
+    mix: TokenMix = field(default_factory=TokenMix)
+    cache: CacheReadings = field(default_factory=CacheReadings)
+    heat: dict = field(default_factory=dict)
+    exact_events: int = 0
+    api_value: Decimal = Decimal(0)
+    api_tokens: int = 0
+    api_complete: bool = True
+
+    def add(self, event, zone):
+        measured = _measured(event)
+        spend = event["spend"]
+        exact = spend is not None and _event_is_exact(event)
+        _record(self.parts, event, measured, exact=exact)
+        self.mix.add_event(event)
+        self.cache.add(event, _fresh(event))
+        self.exact_events += exact
+        computed = event["computed_total"]
+        if computed is not None:
+            self.api_value += computed
+            self.api_tokens += measured
+        if computed is None or not event["telemetry_complete"]:
+            self.api_complete = False
+        if spend is not None:
+            local = event["when"].astimezone(zone)
+            cell = (local.weekday(), local.hour)
+            self.heat[cell] = self.heat.get(cell, 0) + spend
+
+
+class _SharedIdentity(Exception):
+    """An organization or Cursor event needs reconciliation over the entire range."""
+
+
+def _plain_batches(connection, pricing, start, end, machine, *, staged, projection="summary", selection=None):
+    """Bound temporary row allocations even when a single hour contains a large import."""
+    tool, model = selection or ("all", None)
+    rows = _iter_usage_table(
+        connection, start, end, tool, machine, staged=staged, projection=projection, model=model
+    )
+    try:
+        while batch := list(islice(rows, 512)):
+            if any(_shared_candidate(row) for row in batch):
+                raise _SharedIdentity
+            yield _enrich(batch, pricing, _cache=False, _consume=True)
+    finally:
+        rows.close()
+
+
+def _group_slice(connection, pricing, start, end, machine, zone):
+    # Keep table order separate. Stable tie ordering and proportional cache
+    # allocation must see all priced events before the staged events.
+    tables = ({}, {})
+    try:
+        for staged, groups in enumerate(tables):
+            for batch in _plain_batches(connection, pricing, start, end, machine, staged=staged):
+                for event in batch:
+                    key = reporting_model_key(event["model_key"]), event["tool_key"]
+                    group = groups.get(key)
+                    if group is None:
+                        group = groups[key] = _UsageGroup()
+                    group.add(event, zone)
+    except _SharedIdentity:
+        return None
+    return tables
+
+
+def _slice_weight(tables):
+    if tables is None:
+        return 1
+    return sum(16 + len(g.parts.session_ids) + len(g.cache.runs) + len(g.heat)
+               for groups in tables for g in groups.values())
+
+
+def _usage_slices(connection, pricing, start, end, machine, zone, *, cuts=(), detail=None, day=False):
+    if not day and end - start <= _SETTLED_WINDOW_MAX:
+        return None
+    scope = (pricing_digest(pricing), machine, str(zone))
+    if detail:
+        def compute(a, b, key):
+            # Opening a model immediately after its summary needs only
+            # that model's sessions. Reuse the exact account denominator
+            # when every part of the key (including revisions) matches.
+            with _MEMO_LOCK:
+                summary = _MEMO.get("usage_slice", {}).get(key)
+            return _detail_slice(connection, pricing, a, b, machine, detail, summary)
+        name, weight = "detail_slice", _detail_weight
+    else:
+        def compute(a, b, key):
+            return _group_slice(connection, pricing, a, b, machine, zone)
+        name, weight = "usage_slice", _slice_weight
+    return _cached_slices(connection, start, end, name=name, weight=weight, compute=compute, cuts=cuts,
+                          scope=scope, detail=detail)
+
+
+def _cached_slices(connection, start, end, *, name, weight, compute, scope, cuts=(), recent_days=35, detail=None):
+    """Snapshot the revisions and rows together, or take the reconciled whole-range path.
+
+    Only full, independent measurements may be combined across time. Any
+    verified cross-source candidate forces reconciliation before filtering.
+    No provisional writes in the caller's transaction can enter the cache.
+    """
+    if connection.in_transaction and _REPORT_DB.get() is not connection:
+        return None
+    identity = _connection_identity(connection)
+    if not identity or not has_usage_cache_revisions(connection):
+        return None
+    prefix = (identity, *scope)
+    with _report_snapshot(connection):
+        revisions = usage_cache_revision(connection, start, end)
+        priced, staged = [], []
+        for a, b, stamps in segments(start, end, revisions, cuts, recent_days=recent_days):
+            key = (*prefix, a, b, stamps)
+            tables = _memo(name, (*key, detail) if detail else key,
+                           lambda a=a, b=b, key=key: compute(a, b, key), weight=weight)
+            if tables is None:
+                return None
+            if tables[0]:
+                priced.append((a, tables[0]))
+            if tables[1]:
+                staged.append((a, tables[1]))
+        return priced + staged
+
+
+def _merge_group_stat(stat, group):
+    parts = group.parts
+    stat["value"] += parts.priced + parts.published
+    stat["tokens"] += parts.tokens
+    stat["cached"] += group.mix.cached
+    stat["fresh"] += group.mix.fresh
+    stat["writes"] += group.mix.writes
+    stat["telemetry"] &= group.mix.telemetry_complete
+    stat["complete"] &= parts.complete
+    stat["exactEvents"] += group.exact_events
+    stat["derivedEvents"] += parts.records - group.exact_events
 
 
 def usage_projection(connection, pricing: PricingEngine, start: datetime, end: datetime,
@@ -2440,6 +2727,21 @@ def _seven_day_pace_uncached(
     zone = ZoneInfo(timezone)
     range_start = (today_start - timedelta(days=7)).astimezone(UTC)
     range_end = today_start.astimezone(UTC)
+    cuts = [(today_start - timedelta(days=n)).astimezone(UTC) for n in range(1, 7)]
+    slices = _usage_slices(connection, pricing, range_start, range_end, machine, zone, cuts=cuts)
+    if slices is not None:
+        days = defaultdict(TrackedParts)
+        for begin, groups in slices:
+            day = days[begin.astimezone(zone).date()]
+            for group in groups.values():
+                _combine_parts(day, group.parts)
+        if not days:
+            return None, None
+        complete = all(d.complete for d in days.values())
+        return (
+            sum((d.priced + d.published for d in days.values()), Decimal(0)) / len(days) if complete else None,
+            sum(d.tokens for d in days.values()) / len(days),
+        )
     events, unpriced = _load_usage_events(connection, range_start, range_end, "all", machine)
     enriched = _enrich(events, pricing)
     enriched_unpriced = _enrich(unpriced, pricing)
@@ -2672,7 +2974,7 @@ def aggregate_nav(
     zone = ZoneInfo(timezone)
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
-    with connect_readonly(database_path) as connection:
+    with connect_readonly(database_path) as connection, _report_snapshot(connection):
         today = _tracked_value(
             connection,
             pricing,
@@ -2730,8 +3032,30 @@ def _compute_month_usage_slice(
     end: datetime,
     tool: str,
     machine: str,
+    zone: ZoneInfo,
+    *,
+    independent: bool = False,
 ) -> tuple[TrackedParts, dict[str, Decimal], dict[str, bool]]:
+    slices = _usage_slices(connection, pricing, start, end, machine, zone)
+    if slices is not None:
+        parts = TrackedParts()
+        totals = defaultdict(Decimal)
+        flags = {}
+        for _, groups in slices:
+            for (_, key), group in groups.items():
+                if tool != "all" and key != tool:
+                    continue
+                _combine_parts(parts, group.parts)
+                if group.parts.valued_records:
+                    totals[key] += group.parts.priced + group.parts.published
+                if not group.parts.complete or not group.mix.telemetry_complete:
+                    flags[key] = False
+        return parts, dict(totals), flags
     events, unpriced = _load_usage_events(connection, start, end, tool, machine)
+    if independent and any(
+        _shared_candidate(r) for r in chain(events, unpriced)
+    ):
+        raise _SharedIdentity
     enriched = _enrich(events, pricing)
     enriched_unpriced = _enrich(unpriced, pricing)
     parts = _tracked_from_loaded(
@@ -2760,13 +3084,15 @@ def _compute_month_usage_slice(
 
 def _month_usage(
     connection, pricing: PricingEngine, start: datetime, end: datetime, tool: str,
-    machine: str = "all",
+    machine: str = "all", *, zone: ZoneInfo | None = None,
 ) -> tuple[TrackedParts, dict[str, Decimal], dict[str, bool]]:
     """Month-to-date usage value per tool plus completeness, loaded once.
 
     Splits settled full hours ``[start, settled_end)`` from the current partial
     hour ``[settled_end, end)`` so 15-second ticks only enrich the live hour.
     """
+    if zone is None:
+        zone = ZoneInfo("UTC")
     pricing = _snapshot_pricing(pricing)
     conn_id = _connection_identity(connection)
     p_digest = pricing_digest(pricing)
@@ -2781,16 +3107,21 @@ def _month_usage(
             _iso(settled_end),
             _range_fingerprint(connection, start, settled_end, tool),
         )
-        settled_parts, settled_usage, settled_complete = _memo(
-            "month_usage_settled",
-            settled_key,
-            lambda: _compute_month_usage_slice(connection, pricing, start, settled_end, tool, machine),
-        )
-        if end <= settled_end:
-            return settled_parts, dict(settled_usage), dict(settled_complete)
-        live_parts, live_usage, live_complete = _compute_month_usage_slice(
-            connection, pricing, settled_end, end, tool, machine
-        )
+        try:
+            settled_parts, settled_usage, settled_complete = _memo(
+                "month_usage_settled",
+                settled_key,
+                lambda: _compute_month_usage_slice(
+                    connection, pricing, start, settled_end, tool, machine, zone, independent=True
+                ),
+            )
+            if end <= settled_end:
+                return settled_parts, dict(settled_usage), dict(settled_complete)
+            live_parts, live_usage, live_complete = _compute_month_usage_slice(
+                connection, pricing, settled_end, end, tool, machine, zone, independent=True
+            )
+        except _SharedIdentity:
+            return _compute_month_usage_slice(connection, pricing, start, end, tool, machine, zone)
         merged_usage = dict(settled_usage)
         for tk, val in live_usage.items():
             merged_usage[tk] = merged_usage.get(tk, Decimal(0)) + val
@@ -2805,12 +3136,13 @@ def _month_usage(
         tool,
         machine,
         _iso(start),
+        _iso(end),
         _range_fingerprint(connection, start, end, tool),
     )
     parts, usage, complete = _memo(
         "month_usage",
         key,
-        lambda: _compute_month_usage_slice(connection, pricing, start, end, tool, machine),
+        lambda: _compute_month_usage_slice(connection, pricing, start, end, tool, machine, zone),
     )
     return parts, dict(usage), dict(complete)
 
@@ -2840,9 +3172,22 @@ def _heatmap_cells(
     p_digest = pricing_digest(pricing)
     zone_key = str(zone)
 
-    def _compute_slice(s: datetime, e: datetime) -> dict[tuple[int, int], Decimal]:
+    def _compute_slice(s: datetime, e: datetime, *, independent=False) -> dict[tuple[int, int], Decimal]:
+        slices = _usage_slices(connection, pricing, s, e, machine, zone)
+        if slices is not None:
+            result = defaultdict(Decimal)
+            for _, groups in slices:
+                for (_, key), group in groups.items():
+                    if tool == "all" or tool == key:
+                        for cell, amount in group.heat.items():
+                            result[cell] += amount
+            return dict(result)
         events, unpriced = _load_usage_events(connection, s, e, tool, machine)
-        return _accumulate_heatmap((*_enrich(events, pricing), *_enrich(unpriced, pricing)), zone)
+        if independent and any(
+            _shared_candidate(r) for r in chain(events, unpriced)
+        ):
+            raise _SharedIdentity
+        return _accumulate_heatmap(chain(_enrich(events, pricing), _enrich(unpriced, pricing)), zone)
 
     # Split rolling [start, end) into settled full hours [settled_start, settled_end)
     # plus at most two partial-hour edges so 4-week heatmap stays warm all hour.
@@ -2861,17 +3206,20 @@ def _heatmap_cells(
             _iso(settled_end),
             _range_fingerprint(connection, settled_start, settled_end, tool),
         )
-        merged = dict(
-            _memo(
-                "heatmap_settled",
-                settled_key,
-                lambda: _compute_slice(settled_start, settled_end),
+        try:
+            merged = dict(
+                _memo(
+                    "heatmap_settled",
+                    settled_key,
+                    lambda: _compute_slice(settled_start, settled_end, independent=True),
+                )
             )
-        )
-        for edge_start, edge_end in ((start, settled_start), (settled_end, end)):
-            if edge_end > edge_start:
-                for cell, amount in _compute_slice(edge_start, edge_end).items():
-                    merged[cell] = merged.get(cell, Decimal(0)) + amount
+            for edge_start, edge_end in ((start, settled_start), (settled_end, end)):
+                if edge_end > edge_start:
+                    for cell, amount in _compute_slice(edge_start, edge_end, independent=True).items():
+                        merged[cell] = merged.get(cell, Decimal(0)) + amount
+        except _SharedIdentity:
+            return _compute_slice(start, end)
         return merged
 
     key = (
@@ -2881,6 +3229,7 @@ def _heatmap_cells(
         machine,
         zone_key,
         _iso(start),
+        _iso(end),
         _range_fingerprint(connection, start, end, tool),
     )
     return dict(_memo("heatmap", key, lambda: _compute_slice(start, end)))
@@ -3006,13 +3355,23 @@ def aggregate_summary(
     now = (now or datetime.now(UTC)).astimezone(UTC)
     window = resolve_window(window_key, now=now, timezone=timezone)
     zone = ZoneInfo(timezone)
-    with connect_readonly(database_path) as connection:
+    with connect_readonly(database_path) as connection, _report_snapshot(connection):
         window = _actualize_all_window(connection, window, timezone)
-        enriched, enriched_unpriced = _enriched_usage(connection, pricing, window.start, window.end, tool, machine)
+        buckets = _bucket_plan(window, zone)
+        bucket_starts = [b[0] for b in buckets]
+        local_now = now.astimezone(zone)
+        today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
+        slices = _usage_slices(
+            connection, pricing, window.start, window.end, machine, zone, cuts=[*bucket_starts, today_start],
+            day=window.key == "1d" and tool == "all",
+        )
+        enriched, enriched_unpriced = (
+            _enriched_usage(connection, pricing, window.start, window.end, tool, machine)
+            if slices is None else ([], [])
+        )
         loaded_events = (*enriched, *enriched_unpriced)
         charge_conflicts: list[str] = []
         authority = _cost_buckets(connection, window.start, window.end, machine, conflicts=charge_conflicts)
-        local_now = now.astimezone(zone)
         account_view = machine == "all"
         subscription_total, subscription_by_tool = (
             _subscription_cost(connection, window.start, window.end, timezone, cap_date=local_now.date())
@@ -3028,8 +3387,6 @@ def aggregate_summary(
             pricing=pricing,
             enriched_unpriced=enriched_unpriced,
         )
-        buckets = _bucket_plan(window, zone)
-        bucket_starts = [b[0] for b in buckets]
         bucket_usd = [Decimal(0) for _ in buckets]
         bucket_has_value = [False] * len(buckets)
         bucket_complete = [True] * len(buckets)
@@ -3063,6 +3420,50 @@ def aggregate_summary(
                 tool_stats[tool_key] = stat
             return stat
 
+        # Fold whole segments into the same model/tool counters as the
+        # event path. Account-wide opportunities are independent of the
+        # selected tool. The selected window's spend and heat are scoped.
+        slice_heat = defaultdict(Decimal)
+        slice_today = TrackedParts()
+        savings = Decimal(0)
+        cache_groups = {}
+        unavailable = set()
+        for begin, groups in slices or ():
+            index = _bucket_index(begin, buckets, bucket_starts=bucket_starts)
+            for pair, group in groups.items():
+                model_key, tool_key = pair
+                if not group.parts.complete or not group.mix.telemetry_complete:
+                    unavailable.add(pair)
+                if pair not in unavailable:
+                    if pair not in cache_groups:
+                        cache_groups[pair] = CacheReadings()
+                    cache_groups[pair].merge(group.cache)
+                if begin >= today_start:
+                    _combine_parts(slice_today, group.parts)
+                if tool != "all" and tool_key != tool:
+                    continue
+                model = ensure_model(model_key, tool_key)
+                tool_stat = ensure_tool(tool_key)
+                _merge_group_stat(model, group)
+                _merge_group_stat(tool_stat, group)
+                model["runs"].update(group.parts.session_ids)
+                tool_stat["series"][index] += group.parts.tokens
+                if tool != "all":
+                    bucket_complete[index] &= group.parts.complete
+                    if group.parts.valued_records:
+                        add_bucket_value(index, group.parts.priced + group.parts.published)
+                _combine_parts(parts, group.parts)
+                _combine_mix(mix, group.mix)
+                api_equivalent_value += group.api_value
+                api_equivalent_tokens += group.api_tokens
+                api_equivalent_complete &= group.api_complete
+                for cell, amount in group.heat.items():
+                    slice_heat[cell] += amount
+                if group.cache.saved is None:
+                    savings = None
+                elif savings is not None:
+                    savings += group.cache.saved
+
         for event in loaded_events:
             model = ensure_model(event["model_key"], event["tool_key"])
             tool_stat = ensure_tool(event["tool_key"])
@@ -3095,7 +3496,7 @@ def aggregate_summary(
 
         month_start = _month_start_utc(now, zone)
         month_parts, month_usage, month_usage_complete = _month_usage(
-            connection, pricing, month_start, now, tool, machine
+            connection, pricing, month_start, now, tool, machine, zone=zone
         )
         account_events: tuple[dict, ...] = loaded_events
         if tool != "all":
@@ -3105,9 +3506,10 @@ def aggregate_summary(
             # month_parts stays filtered for the selected tool's own plan
             # comparison.
             _all_parts, month_usage, month_usage_complete = _month_usage(
-                connection, pricing, month_start, now, "all", machine
+                connection, pricing, month_start, now, "all", machine, zone=zone
             )
-            account_events = tuple(usage_projection(connection, pricing, window.start, window.end, "all", machine))
+            if slices is None:
+                account_events = tuple(usage_projection(connection, pricing, window.start, window.end, "all", machine))
         # OpenCode and ZCode use different plan keys but the provider returns
         # identical quota counters: they consume one shared Z.AI subscription.
         # Attribute both harnesses' published-rate value to that single plan.
@@ -3170,8 +3572,9 @@ def aggregate_summary(
         status, failing_source, _last_refresh, _stale = _ingest_status(
             connection, now, cadence_seconds
         )
-        today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
-        if tool == "all" and window.start <= today_start and window.end == now:
+        if slices is not None and window.start <= today_start and window.end == now:
+            today = slice_today
+        elif tool == "all" and window.start <= today_start and window.end == now:
             today_enriched = [e for e in enriched if today_start <= e["when"] < now]
             today_unpriced = [e for e in enriched_unpriced if today_start <= e["when"] < now]
             today = _tracked_from_loaded(
@@ -3204,7 +3607,7 @@ def aggregate_summary(
         day_coverage = _day_coverage(connection, timezone, now)
         heat_start, heat_end, heat_fallback = _heatmap_window(window, now, timezone)
         if heat_start == window.start and heat_end == window.end:
-            heat = _accumulate_heatmap(loaded_events, zone)
+            heat = slice_heat if slices is not None else _accumulate_heatmap(loaded_events, zone)
         else:
             heat = _heatmap_cells(connection, pricing, heat_start, heat_end, tool, zone, machine)
         heatmap = [
@@ -3252,7 +3655,17 @@ def aggregate_summary(
                 "valueMarker": _value_marker(exact, value),
             }
             models.append(public)
-        cache_opportunities = _cache_opportunities(account_events, pricing, cache_threshold)
+        if slices is None:
+            cache_opportunities = _cache_opportunities(account_events, pricing, cache_threshold)
+            saved = _cache_savings(events=loaded_events, pricing=pricing)
+        else:
+            saved = float(savings) if savings is not None else None
+            cache_opportunities = []
+            for pair, readings in cache_groups.items():
+                if pair not in unavailable:
+                    amount = readings.target(cache_threshold)
+                    if amount is not None and amount > 0:
+                        cache_opportunities.append((display_model(pair[0]), amount))
         models.sort(key=lambda row: (row["value"] is None, -(row["value"] or 0), -row["tokens"]))
         tools = []
         for stat in tool_stats.values():
@@ -3404,7 +3817,7 @@ def aggregate_summary(
             "capacityForecast": capacity_forecast,
             "activity": activity_payload,
             "waste": waste,
-            "cacheSavings": _cache_savings(events=loaded_events, pricing=pricing),
+            "cacheSavings": saved,
             "projected": projected,
             "mix": _mix_payload(mix),
             "series": series,
@@ -3417,6 +3830,133 @@ def aggregate_summary(
             "heatmapUnit": "reference usage (USD at documented rates)",
             "heatmapFallback": heat_fallback,
         }
+
+
+@dataclass(slots=True)
+class _DetailSlice:
+    """Selected sessions and the all-tool denominator built during the same read."""
+
+    scope: TrackedParts = field(default_factory=TrackedParts)
+    selected: TrackedParts = field(default_factory=TrackedParts)
+    sessions: dict = field(default_factory=dict)
+    mix: TokenMix = field(default_factory=TokenMix)
+    cache: CacheReadings = field(default_factory=CacheReadings)
+    by_tool: dict = field(default_factory=dict)
+    first_tool: str | None = None
+    exact: bool = True
+
+    def add(self, row, selection, *, track_scope=True):
+        tool, model = selection
+        key = row["tool_key"]
+        measured = _measured(row)
+        amount = row["spend"]
+        exact = amount is not None and _event_is_exact(row)
+        if track_scope:
+            _record(self.scope, row, measured, exact=exact, sessions=False)
+            if amount is not None:
+                self.by_tool[key] = self.by_tool.get(key, 0) + amount
+        if tool != "all" and tool != key:
+            return
+        if model is not None and reporting_model_key(row["model_key"]) != model:
+            return
+        self.first_tool = self.first_tool or key
+        self.exact &= exact
+        _record(self.selected, row, measured, exact=exact, sessions=False)
+        self.mix.add_event(row)
+        self.cache.add(row, _fresh(row))
+        _accumulate_session(self.sessions, row, value=amount, complete=amount is not None)
+
+    def merge(self, other):
+        _combine_parts(self.scope, other.scope)
+        _combine_parts(self.selected, other.selected)
+        _combine_mix(self.mix, other.mix)
+        self.first_tool = self.first_tool or other.first_tool
+        self.exact &= other.exact
+        self.cache.merge(other.cache)
+        for sid, origin in other.sessions.items():
+            target = self.sessions.get(sid)
+            if target is None:
+                self.sessions[sid] = dict(origin)
+                continue
+            target["startedAt"] = min(target["startedAt"], origin["startedAt"])
+            target["endedAt"] = max(target["endedAt"], origin["endedAt"])
+            for key in ("tokens", "cached", "fresh", "writes", "value"):
+                target[key] += origin[key]
+            target["complete"] &= origin["complete"]
+            target["cachePct"] = _cache_hit_pct(target["cached"], target["fresh"], target["writes"])
+
+
+def _detail_weight(tables):
+    if tables is None:
+        return 1
+    return sum(8 + len(s.sessions) + len(s.cache.runs) + len(s.by_tool) for s in tables if s)
+
+
+def _detail_slice(connection, pricing, start, end, machine, selection, summary):
+    tables = []
+    try:
+        for staged in (False, True):
+            detail = _DetailSlice()
+            if summary is not None:
+                selected_tool, selected_model = selection
+                matched = False
+                for (model, tool), group in summary[staged].items():
+                    _combine_parts(detail.scope, group.parts, sessions=False)
+                    if group.parts.valued_records:
+                        detail.by_tool[tool] = detail.by_tool.get(tool, 0) + group.parts.priced + group.parts.published
+                    if (selected_tool == "all" or selected_tool == tool) and (
+                        selected_model is None or selected_model == model
+                    ):
+                        matched = True
+                if not matched:
+                    tables.append(detail if detail.scope.records else None)
+                    continue
+            for batch in _plain_batches(
+                connection, pricing, start, end, machine, staged=staged, projection="detail",
+                selection=selection if summary is not None else None,
+            ):
+                for row in batch:
+                    detail.add(row, selection, track_scope=summary is None)
+            tables.append(detail if detail.scope.records else None)
+    except _SharedIdentity:
+        return None
+    return tables
+
+
+def _entity_measurements(connection, pricing, window, machine, zone, buckets, selection, month_start):
+    starts = [b[0] for b in buckets]
+    token_series = [0] * len(buckets)
+    detail = _DetailSlice()
+    slices = _usage_slices(
+        connection, pricing, window.start, window.end, machine, zone,
+        cuts=[*starts, month_start], detail=selection,
+    )
+    if slices is not None:
+        month = defaultdict(Decimal) if window.start <= month_start else None
+        for begin, segment in slices:
+            token_series[_bucket_index(begin, buckets, starts)] += segment.selected.tokens
+            detail.merge(segment)
+            if month is not None and begin >= month_start:
+                for key, amount in segment.by_tool.items():
+                    month[key] += amount
+        return detail, token_series, month
+
+    # Preserve whole-range cross-source reconciliation. An unfiltered
+    # model needs just one read even on the fallback path. A tool filter
+    # must keep the full account denominator distinct from the selection.
+    tool, _ = selection
+    rows = _enriched_usage(connection, pricing, window.start, window.end, tool, machine)
+    for row in chain(*rows):
+        before = detail.selected.tokens
+        detail.add(row, selection, track_scope=tool == "all")
+        if detail.selected.tokens != before:
+            token_series[_bucket_index(row["when"], buckets, starts)] += detail.selected.tokens - before
+    if tool != "all":
+        scope = _enriched_usage(connection, pricing, window.start, window.end, "all", machine)
+        detail.scope = _tracked_from_loaded(
+            enriched=scope[0], subscriptions=Decimal(0), pricing=pricing, enriched_unpriced=scope[1]
+        )
+    return detail, token_series, None
 
 
 def aggregate_entity(
@@ -3439,61 +3979,28 @@ def aggregate_entity(
     now = (now or datetime.now(UTC)).astimezone(UTC)
     window = resolve_window(window_key, now=now, timezone=timezone)
     zone = ZoneInfo(timezone)
-    with connect_readonly(database_path) as connection:
+    with connect_readonly(database_path) as connection, _report_snapshot(connection):
         window = _actualize_all_window(connection, window, timezone)
         selected_tool = tool if kind == "model" and tool and tool != "all" else None
         tool_filter = key if kind == "tool" else selected_tool or "all"
-        enriched, enriched_unpriced = _enriched_usage(connection, pricing, window.start, window.end, tool_filter, machine)
-        if kind == "model":
-            model_keys = reporting_model_keys(key)
-            enriched = [event for event in enriched if event["model_key"] in model_keys]
-            enriched_unpriced = [event for event in enriched_unpriced if event["model_key"] in model_keys]
-        cap_date = now.astimezone(zone).date()
-        subscriptions = Decimal(0)
-        if kind == "tool":
-            _total, by_tool = _subscription_cost(
-                connection, window.start, window.end, timezone, cap_date=cap_date
-            )
-            subscription_tool = _subscription_tool_key(key)
-            subscriptions = by_tool.get(subscription_tool, Decimal(0))
-        parts = _tracked_from_loaded(
-            enriched=enriched,
-            subscriptions=subscriptions,
-            pricing=pricing,
-            enriched_unpriced=enriched_unpriced,
-        )
-        scope_parts = _tracked_value(
-            connection,
-            pricing,
-            window.start,
-            window.end,
-            "all",
-            timezone,
-            cap_date=cap_date,
-            machine=machine,
-        )
-        mix = TokenMix()
         buckets = _bucket_plan(window, zone)
-        bucket_starts = [b[0] for b in buckets]
-        token_series = [0] * len(buckets)
-        session_store: dict[str, dict] = {}
-        entity_tool = key if kind == "tool" else selected_tool
-        all_enriched = [*enriched, *enriched_unpriced]
-        for event in all_enriched:
-            mix.add_event(event)
-            token_series[_bucket_index(event["when"], buckets, bucket_starts=bucket_starts)] += _measured(event)
-            entity_tool = entity_tool or event["tool_key"]
-            spend = event["spend"]
-            _accumulate_session(session_store, event, value=spend, complete=spend is not None)
+        month_start = _month_start_utc(now, zone)
+        selection = (tool_filter, reporting_model_key(key) if kind == "model" else None)
+        detail, token_series, entity_month_usage = _entity_measurements(
+            connection, pricing, window, machine, zone, buckets, selection, month_start
+        )
+        parts, scope_parts = detail.selected, detail.scope
+        mix, session_store = detail.mix, detail.sessions
+        entity_tool = key if kind == "tool" else selected_tool or detail.first_tool
         entity_value = parts.usage_value if parts.complete else None
         scope_value = scope_parts.usage_value if scope_parts.complete else None
-        already_saved = _cache_savings(events=all_enriched, pricing=pricing)
+        already_saved = float(detail.cache.saved) if detail.cache.saved is not None else None
         cache_pct = _cache_reuse(mix)
         opportunity_amount = None
         opportunity_kind = None
         opportunity_detail = "Cost optimization is unavailable until this usage has complete priced token components."
         opportunity_fix = "Wait for priced telemetry before acting on cache opportunity."
-        target_savings = _cache_target_savings(all_enriched, pricing, cache_threshold)
+        target_savings = detail.cache.target(cache_threshold)
         if entity_value is not None and cache_pct is not None and target_savings is not None:
             actual = Decimal(str(cache_pct)) / Decimal(100)
             target = Decimal(str(cache_threshold))
@@ -3520,10 +4027,10 @@ def aggregate_entity(
             for index, (_start, _end, start_iso, label, key) in enumerate(buckets)
         ]
         quota_rows = quotas if quotas is not None else _load_quota_rows(connection, now=now)
-        month_start = _month_start_utc(now, zone)
-        _month_parts, entity_month_usage, _entity_month_complete = _month_usage(
-            connection, pricing, month_start, now, entity_tool or "all", machine
-        )
+        if entity_month_usage is None:
+            _, entity_month_usage, _ = _month_usage(
+                connection, pricing, month_start, now, entity_tool or "all", machine, zone=zone
+            )
         capacity = _capacity_from_rows(
             quota_rows,
             now=now,
@@ -3558,9 +4065,7 @@ def aggregate_entity(
         share_of_tokens = (
             parts.tokens / scope_parts.tokens * 100 if scope_parts.tokens else None
         )
-        entity_exact = bool(all_enriched) and all(
-            event["spend"] is not None and _event_is_exact(event) for event in all_enriched
-        )
+        entity_exact = bool(parts.records) and detail.exact
         return {
             "window": _window_payload(window, len(buckets)),
             "generatedAt": _iso(now),
@@ -3602,8 +4107,7 @@ def aggregate_entity(
 def _health_state_fingerprint(connection) -> tuple:
     """Everything /health reads: ingest runs, events, quotas, gaps, buckets."""
     return (
-        tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(ingested_at) FROM usage_events").fetchone()),
-        tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(ingested_at) FROM unpriced_usage_events").fetchone()),
+        _table_activity_stamp(connection),
         # A run that changed nothing only moves its row's finished_at.
         tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(finished_at) FROM ingest_runs").fetchone()),
         tuple(connection.execute("SELECT COUNT(*), MAX(id), MAX(polled_at) FROM quotas").fetchone()),
@@ -3705,23 +4209,31 @@ def aggregate_health(
 ) -> dict:
     pricing = _snapshot_pricing(pricing)
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    since = _iso(now - timedelta(hours=24))
+    from spend_app.usage_inventory import observations
+    since = now - timedelta(hours=24)
     with connect_readonly(database_path) as connection:
         sources = [row[0] for row in connection.execute("SELECT DISTINCT source FROM ingest_runs")]
+        history = observations(connection, cuts=(since, now))
+        recent = defaultdict(int)
+        if history is not None:
+            lo, hi = epoch_micros(since), epoch_micros(now)
+            for item in history:
+                if lo <= item.start_us < hi:
+                    recent[item.source] += item.events
+        else:
+            for table in ("usage_events", "unpriced_usage_events"):
+                for name, n in connection.execute(
+                    f"SELECT source,COUNT(*) FROM {table} WHERE occurred_at>=? AND occurred_at<? GROUP BY source",
+                    (_iso(since), _iso(now)),
+                ):
+                    recent[name] += n
         ingest = []
         for source in sorted(sources):
             latest = connection.execute(
                 "SELECT finished_at,status,error FROM ingest_runs WHERE source=? ORDER BY id DESC LIMIT 1",
                 (source,),
             ).fetchone()
-            count = connection.execute(
-                """
-                SELECT
-                    (SELECT COUNT(*) FROM usage_events WHERE source=? AND occurred_at>=?) +
-                    (SELECT COUNT(*) FROM unpriced_usage_events WHERE source=? AND occurred_at>=?)
-                """,
-                (source, since, source, since),
-            ).fetchone()[0]
+            count = recent[source]
             status = latest["status"] if latest else "never"
             from spend_app.diagnostics import safe_reason
             error = safe_reason(latest["error"], source) if latest else None
@@ -3777,7 +4289,7 @@ def aggregate_health(
                 }
             )
         variance = _provider_charge_variance(connection, pricing)
-        coverage_inventory = _coverage_inventory(connection)
+        coverage_inventory = _coverage_inventory(connection, history)
         day_coverage = _day_coverage(connection, timezone, now)
     return {
         "generatedAt": _iso(now),

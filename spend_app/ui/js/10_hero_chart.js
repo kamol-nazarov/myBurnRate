@@ -173,6 +173,12 @@ function renderChart(animate = false) {
     point.cumulativeUsd != null && (point.cumulativeTokens > 0 || point.cumulativeUsd !== 0)
   );
   paintChartAxis(measured, summary);
+  const chartData = JSON.stringify([scope, w, h, flat, hasUsd, measured]);
+  if (!animate && wrap._renderedData === chartData && svg.childElementCount) {
+    if (wrap._scrubIdx != null) scrubTo(wrap._scrubIdx);
+    return;
+  }
+  wrap._renderedData = chartData;
   if (!flat && measured.length < 2) {
     svg.innerHTML = `
       <line x1="5" y1="${h - 3}" x2="${w - 5}" y2="${h - 3}" class="ch-grid" stroke-width="1" stroke-dasharray="2.5 2.5"/>

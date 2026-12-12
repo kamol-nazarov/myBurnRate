@@ -29,6 +29,30 @@ import json
 import struct
 import zlib
 
+# Schema 16. This registry is an on-disk format. Never reorder or reuse
+# an assigned byte. BLOBs and TEXT are distinct SQLite storage classes,
+# so even a literal one-character source name cannot collide with a code.
+# The full digest and the value codec are unchanged.
+SOURCE_CODES = {
+    "claude_local": b"\x01",
+    "codex_local": b"\x02",
+    "opencode_local": b"\x03",
+    "antigravity_local": b"\x04",
+    "zcode_local": b"\x05",
+    "traycer_local": b"\x06",
+    "grok_local": b"\x07",
+    "muse_local": b"\x08",
+    "copilot_local": b"\x09",
+    "qoder_local": b"\x0a",
+    "minimax_local": b"\x0b",
+}
+_SOURCE_NAMES = {code: name for name, code in SOURCE_CODES.items()}
+
+
+def decode_source(source: str | bytes) -> str:
+    return _SOURCE_NAMES[source] if isinstance(source, bytes) else source
+
+
 TOKEN_HEADS = (
     "claude-message:",
     "codex-counter:",

@@ -27,7 +27,7 @@ from spend_app.subscriptions import (
 )
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 class UserFacingError(ValueError):
@@ -2631,10 +2631,12 @@ _LOG = logging.getLogger(__name__)
 # above. The cursor and done markers live in app_meta; the cursor advances
 # in the same transaction as the batch it records, so a crash rolls both
 # back together and the next step simply redoes or skips the batch.
-USAGE_KEYS_COMPACT_MARKER = "usage_keys.compact.v2"
-USAGE_KEYS_COMPACT_CURSOR_KEY = "usage_keys.compact.v2.cursor"
-USAGE_KEYS_COMPACT_RECLAIMED_KEY = "usage_keys.compact.v2.reclaimed"
-USAGE_KEYS_COMPACT_ATTEMPT_KEY = "usage_keys.compact.v2.reclaim_attempt"
+# Schema 16 folds the source names into stable one-byte identifiers. A
+# completed v2 value pass must not suppress this new key pass.
+USAGE_KEYS_COMPACT_MARKER = "usage_keys.compact.v3"
+USAGE_KEYS_COMPACT_CURSOR_KEY = "usage_keys.compact.v3.cursor"
+USAGE_KEYS_COMPACT_RECLAIMED_KEY = "usage_keys.compact.v3.reclaimed"
+USAGE_KEYS_COMPACT_ATTEMPT_KEY = "usage_keys.compact.v3.reclaim_attempt"
 USAGE_KEYS_COMPACT_STEP_ROWS = 2000
 USAGE_KEYS_COMPACT_STEP_SECONDS = 0.12
 USAGE_KEYS_COMPACT_PASS_BUDGET_SECONDS = 1.5
@@ -2661,6 +2663,17 @@ def encode_usage_value(value) -> bytes:
 
 def decode_usage_value(stored):
     return usage_codec.decode(stored)
+
+
+# An existing text key stays in place until the background pass reaches
+# it. New keys use the compact code only after the schema handoff. Both
+# decisions happen inside the INSERT's snapshot, including legacy imports.
+_SOURCE_CODE_SCHEMA = 16
+USAGE_KEY_VALUES = f"""VALUES(
+    ?1, CASE WHEN (SELECT CAST(value AS INTEGER) FROM app_meta WHERE key='schema_version') >= {_SOURCE_CODE_SCHEMA}
+              AND NOT EXISTS (SELECT 1 FROM usage_keys WHERE kind=?1 AND source=?2 AND digest=?3)
+             THEN ?5 ELSE ?2 END, ?3, ?4
+)"""
 
 
 def migrate_usage_keys(path: Path) -> None:
@@ -2706,8 +2719,13 @@ def migrate_usage_keys_step(path: Path, limit: int = USAGE_KEYS_STEP_ROWS) -> in
             if not batch:
                 continue
             rows = sorted((*split_usage_key(key), encode_usage_value(json.loads(value))) for key, value in batch)
+            coded = [(*row, usage_codec.SOURCE_CODES[row[1]]) for row in rows if row[1] in usage_codec.SOURCE_CODES]
+            if coded:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO usage_keys(kind, source, digest, value) " + USAGE_KEY_VALUES, coded)
             connection.executemany(
-                "INSERT OR IGNORE INTO usage_keys(kind, source, digest, value) VALUES(?,?,?,?)", rows)
+                "INSERT OR IGNORE INTO usage_keys(kind, source, digest, value) VALUES(?,?,?,?)",
+                (row for row in rows if row[1] not in usage_codec.SOURCE_CODES))
             connection.execute("DELETE FROM app_meta WHERE key >= ? AND key <= ?", (low, batch[-1][0]))
             moved += len(batch)
             if moved >= limit:
@@ -2730,7 +2748,7 @@ def compact_usage_keys_step(
     limit: int = USAGE_KEYS_COMPACT_STEP_ROWS,
     deadline_s: float = USAGE_KEYS_COMPACT_STEP_SECONDS,
 ) -> int:
-    """Re-encode up to ``limit`` legacy usage_keys values in one short transaction.
+    """Compact up to ``limit`` legacy usage_keys rows in one short transaction.
 
     Returns how many rows the cursor advanced over (rewritten or already
     v2); 0 once nothing is left (then the done marker is written and later
@@ -2750,6 +2768,11 @@ def compact_usage_keys_step(
     with connect(path) as connection:
         if not _table_exists(connection, "usage_keys"):
             return 0  # not initialized yet; nothing to compact
+        if not connection.execute(
+            "SELECT 1 FROM app_meta WHERE key='schema_version' AND CAST(value AS INTEGER) BETWEEN ? AND ?",
+            (_SOURCE_CODE_SCHEMA, SCHEMA_VERSION),
+        ).fetchone():
+            return 0
         if connection.execute(
             "SELECT 1 FROM app_meta WHERE key=?", (USAGE_KEYS_COMPACT_MARKER,)
         ).fetchone():
@@ -2768,14 +2791,14 @@ def compact_usage_keys_step(
                 cursor = None  # unreadable cursor: rescan (v2 rows are skipped)
         if cursor is None:
             rows = connection.execute(
-                "SELECT kind, source, digest, value FROM usage_keys "
+                "SELECT kind, source, digest, value FROM usage_keys WHERE typeof(source)='text' "
                 "ORDER BY kind, source, digest LIMIT ?",
                 (limit,),
             ).fetchall()
         else:
             rows = connection.execute(
                 "SELECT kind, source, digest, value FROM usage_keys "
-                "WHERE (kind, source, digest) > (?, ?, ?) "
+                "WHERE (kind, source, digest) > (?, ?, ?) AND typeof(source)='text' "
                 "ORDER BY kind, source, digest LIMIT ?",
                 (*cursor, limit),
             ).fetchall()
@@ -2794,14 +2817,15 @@ def compact_usage_keys_step(
                 break
             processed += 1
             last = (kind, source, digest)
-            if _is_compact_usage_value(value):
+            code = usage_codec.SOURCE_CODES.get(source, source)
+            compact = _is_compact_usage_value(value)
+            if compact and code == source:
                 continue
-            updates.append(
-                (encode_usage_value(decode_usage_value(value)), kind, source, digest, value)
-            )
+            encoded = value if compact else encode_usage_value(decode_usage_value(value))
+            updates.append((code, encoded, kind, source, digest, value))
         if updates:
             connection.executemany(
-                "UPDATE usage_keys SET value=? WHERE kind=? AND source=? AND digest=? AND value=?",
+                "UPDATE usage_keys SET source=?, value=? WHERE kind=? AND source=? AND digest=? AND value=?",
                 updates,
             )
         connection.execute(
@@ -3310,6 +3334,47 @@ def schema_is_behind(path: Path, *, require_stored: bool = False) -> bool:
         return False
 
 
+_PASS_SCHEMAS: ContextVar[dict | None] = ContextVar("collection_pass_schemas", default=None)
+
+
+@contextmanager
+def collection_schemas():
+    """Keep initialization receipts only for the duration of a single collector pass."""
+    token = _PASS_SCHEMAS.set({})
+    try:
+        yield
+    finally:
+        _PASS_SCHEMAS.reset(token)
+
+
+def _collection_schema_stamp(path: Path):
+    """Cheap read-only confirmation before reusing that pass's first setup.
+
+    The file identity detects replacement. SQLite's schema cookie changes on
+    DDL (including changes to audit triggers). The application version and
+    migration markers can also change without DDL. Missing state, errors or
+    an in-progress upgrade must fall through to the normal initialization.
+    """
+    try:
+        info = path.stat()
+        if not info.st_ino:
+            return None
+        with connect_readonly(path) as connection:
+            connection.execute("BEGIN")
+            if not schema_is_current(connection):
+                return None
+            cookie = connection.execute("PRAGMA schema_version").fetchone()[0]
+            keys = (*_INITIALIZE_ONCE_MARKERS, SETUP_META_KEY)
+            markers = tuple(
+                row[0] for row in connection.execute(
+                    f"SELECT key FROM app_meta WHERE key IN ({','.join('?' for _ in keys)}) ORDER BY key", keys
+                )
+            )
+            return info.st_dev, info.st_ino, cookie, markers
+    except (OSError, sqlite3.Error):
+        return None
+
+
 def initialize(path: Path) -> None:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
@@ -3320,11 +3385,19 @@ def initialize(path: Path) -> None:
     if resolved is not None:
         with _RECOVERY_CHECKED_LOCK:
             already_checked = resolved in _RECOVERY_CHECKED
+    receipts = _PASS_SCHEMAS.get() if resolved is not None else None
+    if already_checked and receipts is not None and resolved in receipts:
+        schema_handoff.refuse_writes(db_path)
+        if _collection_schema_stamp(db_path) == receipts[resolved]:
+            return
+        del receipts[resolved]
 
     # The first initialize of a process holds the file's start-up lock from the corruption probe to
     # the end of the schema work (see spend_app.db_lock): another process then sees the file only
     # once this one is done with it.
+    began = time.perf_counter_ns()
     with nullcontext() if (is_memory or already_checked) else db_lock.exclusive(db_path):
+        locked = time.perf_counter_ns()
         recovery: dict | None = None
         if not already_checked:
             # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
@@ -3332,6 +3405,7 @@ def initialize(path: Path) -> None:
             # it before clearing caches or running _initialize_steps().
             recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
 
+        checked = time.perf_counter_ns()
         try:
             _initialize_steps(path)
         except schema_handoff.DatabaseUpgradedError as exc:
@@ -3365,6 +3439,15 @@ def initialize(path: Path) -> None:
         if resolved is not None:
             with _RECOVERY_CHECKED_LOCK:
                 _RECOVERY_CHECKED.add(resolved)
+            if receipts is not None:
+                current = _collection_schema_stamp(db_path)
+                if current is not None:
+                    receipts[resolved] = current
+            if not already_checked:
+                _LOG.info(
+                    "Database startup lock_ms=%.1f integrity_and_recovery_ms=%.1f schema_and_setup_ms=%.1f",
+                    (locked - began) / 1e6, (checked - locked) / 1e6, (time.perf_counter_ns() - checked) / 1e6,
+                )
 
 
 def _same_content(existing: sqlite3.Row | None, values: dict) -> bool:

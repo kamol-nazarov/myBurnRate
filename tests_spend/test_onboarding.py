@@ -134,7 +134,7 @@ def test_path_hint_is_in_diagnostics_report_without_database():
 
     class Connection:
         def execute(self, sql, params=()):
-            if "SELECT DISTINCT" in sql or "FROM pricing_gaps" in sql:
+            if "GROUP BY source" in sql or "FROM pricing_gaps" in sql:
                 return []
             if "SELECT MAX(finished_at)" in sql:
                 return Mock(fetchone=lambda: (None,))

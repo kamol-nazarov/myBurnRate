@@ -34,6 +34,7 @@ const dragState = {
 /* Read the DOM order back into state and persist it (shared by drag and Alt+Arrow). */
 function commitProviderOrder() {
   const list = document.getElementById("providerList");
+  list._limitsMarkup = null;
   const newOrder = Array.from(list.querySelectorAll(".provider-item"))
     .map(el => el.dataset.key)
     .filter(Boolean);
@@ -322,6 +323,12 @@ let usageInFlight = 0;
 const USAGE_CACHE_TTL_MS = 20000;
 const usageReportCache = new Map();
 
+function rememberClientView(cache, key, entry) {
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > 12) cache.delete(cache.keys().next().value);
+}
+
 function setHeroSwitching(active) {
   const hero = document.getElementById("heroSection");
   if (!hero) return;
@@ -333,6 +340,8 @@ function setHeroSwitching(active) {
 function clearClientViewCaches() {
   usageReportCache.clear();
   if (typeof h9SummaryCache !== "undefined") h9SummaryCache.clear();
+  state.h9Request++;
+  state.h9Deferred = true;
 }
 
 async function loadUsage(restart = false, animateChart = false, opts = {}) {
@@ -382,15 +391,19 @@ async function loadUsage(restart = false, animateChart = false, opts = {}) {
       const res = await window.pywebview.api.fetch_usage(targetPeriod, targetMachine, restart);
       if (request !== usageRequest) return;
       if (res && res.ok) {
-        usageReportCache.set(cacheKey, { at: Date.now(), report: res.report });
+        rememberClientView(usageReportCache, cacheKey, { at: Date.now(), report: res.report });
         clearUpgradeState();
         renderReport(res.report, !paintedFromCache && animateChart);
         checkSuggestedPlan();
-        if (state.diagnosticsOpen) loadDiagnostics(true);
-        if (state.h9View === "detail" && state.h9Entity) {
-          if (!state.diagnosticsOpen) loadH9Detail(restart);
-        } else {
+        if (state.diagnosticsOpen) {
+          state.h9Deferred = true;
+          if (!opts.refreshDiagnostics) loadDiagnostics(true);
+        } else if (state.h9View === "detail" && state.h9Entity) {
+          loadH9Detail(restart);
+        } else if (h9NeedsSummary()) {
           loadH9Analytics(false, { fromSwitch: !!opts.fromSwitch });
+        } else {
+          state.h9Deferred = true;
         }
       } else {
         const errParts = loadErrorParts(res, "Could not refresh usage");
