@@ -106,6 +106,70 @@ def test_upgrade_after_v2_pass_preserves_current_writer_and_backup(tmp_path):
         assert c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
 
+@pytest.mark.parametrize("custom", [False, True])
+def test_only_obsolete_project_index_removed_after_backup(tmp_path, custom):
+    path = tmp_path / "index.db"
+    db.initialize(path)
+    check = "SELECT sql FROM sqlite_master WHERE name='idx_usage_events_project'"
+    with db.connect(path) as c:
+        assert c.execute(check).fetchone() is None
+        if custom:
+            c.execute(
+                "CREATE INDEX idx_usage_events_project ON usage_events(project, tool_key)"
+            )
+        else:
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_usage_events_project ON usage_events(project)"
+            )
+        c.execute("UPDATE app_meta SET value='15' WHERE key='schema_version'")
+        original = c.execute(check).fetchone()[0]
+    db._clear_database_caches(path)
+    db.initialize(path)
+    (backup,) = (tmp_path / "backups").glob("*.db")
+    with db.connect_readonly(backup) as c:
+        assert c.execute(check).fetchone()[0] == original
+    with db.connect_readonly(path) as c:
+        result = c.execute(check).fetchone()
+        if custom:
+            assert result[0] == original
+        else:
+            assert result is None
+
+
+def test_upgrade_still_requires_a_verified_backup(tmp_path, monkeypatch):
+    path = tmp_path / "check.db"
+    db.initialize(path)
+    with db.connect(path) as c:
+        c.execute("UPDATE app_meta SET value='15' WHERE key='schema_version'")
+        c.execute("CREATE INDEX idx_usage_events_project ON usage_events(project)")
+    db._clear_database_caches(path)
+    original = db.full_integrity_ok
+    seen = []
+
+    def reject(c):
+        assert c.execute("PRAGMA query_only").fetchone()[0] == 1
+        c.set_trace_callback(seen.append)
+        assert original(c)
+        assert c.execute("PRAGMA cache_size").fetchone()[0] == -32768
+        return False
+
+    monkeypatch.setattr(db, "full_integrity_ok", reject)
+    with pytest.raises(RuntimeError, match="backup failed"):
+        db.initialize(path)
+    assert "PRAGMA integrity_check" in seen
+    with db.connect_readonly(path) as c:
+        assert c.execute("PRAGMA cache_size").fetchone()[0] == -2000
+        assert c.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='idx_usage_events_project'"
+        ).fetchone()
+        assert (
+            c.execute(
+                "SELECT value FROM app_meta WHERE key='schema_version'"
+            ).fetchone()[0]
+            == "15"
+        )
+
+
 def test_mid_batch_abort_rolls_back_key_and_cursor_together(tmp_path):
     path = tmp_path / "abort.db"
     db.initialize(path)

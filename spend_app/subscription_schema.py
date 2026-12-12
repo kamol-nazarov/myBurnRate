@@ -47,8 +47,11 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
         ensure_quota_pace_table,
         ensure_sweep_tracking,
         ensure_traycer_source_indexes,
+        ensure_usage_cache_links,
+        full_integrity_ok,
         migrate_release_a,
         sweep_tracking_ready,
+        usage_cache_links_ready,
     )
 
     path = Path(path)
@@ -126,7 +129,9 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     f"WHERE type='index' AND name IN ({','.join('?' for _ in expected_perf_indexes)})",
                     expected_perf_indexes,
                 ).fetchone()[0] == len(expected_perf_indexes)
-                inspected_pending_ready = sweep_tracking_ready(source)
+                inspected_pending_ready = sweep_tracking_ready(
+                    source
+                ) and usage_cache_links_ready(source)
                 inspected_current = (
                     inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns
@@ -225,6 +230,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                         ensure_traycer_source_indexes(connection)
                     if not pending_ready:
                         ensure_sweep_tracking(connection)
+                        ensure_usage_cache_links(connection)
             return
         if not may_create:
             raise _NeedsCreation
@@ -243,7 +249,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
             try:
                 backup_database(path, target)
                 with connect_readonly(target) as backup:
-                    if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    if not full_integrity_ok(backup):
                         raise RuntimeError("Invalid backup")
             except Exception as exc:
                 raise RuntimeError(
@@ -323,6 +329,18 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
         migrate_release_a(connection)
         backfill_event_epochs(connection)
         ensure_sweep_tracking(connection)
+        ensure_usage_cache_links(connection)
+        # Reports fetch the project of selected sessions, never search by
+        # project. Retire only the original index, after the verified backup.
+        legacy = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_events_project'"
+        ).fetchone()
+        if (
+            legacy
+            and legacy[0]
+            == "CREATE INDEX idx_usage_events_project ON usage_events(project)"
+        ):
+            connection.execute("DROP INDEX idx_usage_events_project")
         connection.execute(
             "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

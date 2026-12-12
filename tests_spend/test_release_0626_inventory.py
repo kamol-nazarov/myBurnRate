@@ -210,8 +210,76 @@ def test_local_coverage_excludes_legacy_twins_and_incomplete_pricing(
     with db.connect_readonly(path) as c:
         coverage = local_coverage(c, now=CLOCK)
         preview = pricing_preview(c, pricing_engine, start=when, end=CLOCK)
+        audit = pricing_audit.coverage_by_source(c, pricing_engine, now=CLOCK)
+        assert audit["codex_local"]["records"] == 2
+        assert audit["codex_local"]["incompleteRecords"] == 1
+        c.execute("BEGIN")
+        assert pricing_audit.coverage_by_source(c, pricing_engine, now=CLOCK) == audit
         assert c.total_changes == 0
     assert coverage["total"]["events"] == 2
     assert coverage["total"]["incompleteEvents"] == 1
     assert coverage["total"]["pendingRateEvents"] == 0
     assert preview["events"] == 0 and preview["apiEquivalentUsd"] is None
+
+
+def test_cross_hour_twins_invalidate_warm_reports_on_insert_rename_delete(
+    tmp_path, pricing_engine
+):
+    from spend_app import native_usage
+    from tests_spend.test_harness_coverage_0623 import _settings
+
+    path = tmp_path / "old.db"
+    db.initialize(path)
+    args = {
+        "database_path": path,
+        "pricing": pricing_engine,
+        "now": CLOCK,
+        "timezone": "UTC",
+        "tool": "all",
+        "window_key": "1w",
+        "cache_threshold": 0.75,
+    }
+
+    def add(c, raw_id, *, hours, count, priced):
+        when = CLOCK - timedelta(hours=hours)
+        (_insert_priced_row if priced else _insert_unpriced_row)(
+            c,
+            raw_id=raw_id,
+            tool_key="codex",
+            model_key="gpt-6.3-astra",
+            occurred_at=iso_utc(when),
+            occurred_epoch_us=epoch_micros(when),
+            input_tokens=count,
+            output_tokens=100,
+        )
+
+    def check(count, tokens):
+        assert aggregate.aggregate_summary_cached(**args)["totals"]["tokens"] == tokens
+        native = native_usage.usage_report(
+            _settings(path), pricing_engine, period="all", now=CLOCK
+        )
+        assert (native["total"]["events"], native["total"]["tokens"]) == (count, tokens)
+        with db.connect_readonly(path) as c:
+            audit = pricing_audit.coverage_by_source(c, pricing_engine, now=CLOCK)
+            assert audit["codex_local"]["records"] == count
+            assert (
+                c.execute("SELECT COUNT(*) FROM unpriced_usage_events").fetchone()[0]
+                == 2
+            )
+            assert c.total_changes == 0
+
+    aggregate.reset_memo()
+    with db.connect(path) as c:
+        add(c, "first", hours=3, count=800, priced=False)
+        add(c, "second", hours=27, count=1700, priced=False)
+    check(2, 2700)
+    with db.connect(path) as c:
+        add(c, "first", hours=1, count=2150, priced=True)
+    check(2, 4050)
+    with db.connect(path) as c:
+        c.execute("UPDATE usage_events SET raw_id='second' WHERE raw_id='first'")
+    check(2, 3150)
+    with db.connect(path) as c:
+        c.execute("DELETE FROM usage_events WHERE raw_id='second'")
+    check(2, 2700)
+    aggregate.reset_memo()

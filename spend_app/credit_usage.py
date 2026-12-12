@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 QODER_USD_PER_CREDIT = Decimal(20) / Decimal(1500)
@@ -93,3 +94,57 @@ def decode_credit(raw: object) -> CreditProvenance | None:
     value = CreditProvenance(flag, _amount(credits), _amount(original))
     # Reject arbitrary text, numeric coercions and noncanonical encodings.
     return value if value.encode() == raw else None
+
+
+def reconcile_credit(
+    readings: list[tuple[datetime, CreditProvenance, bool]],
+) -> tuple[datetime, CreditProvenance, bool]:
+    """Resolve one call, keeping list and billed quantities distinct.
+
+    Smaller interim list values are superseded. Join complementary fields
+    only at the same observation time. A contradictory reading is sticky
+    across replay. Only a later complete measurement can resolve it.
+    """
+    listed = max(c.list_credits for _, c, _ in readings)
+    batches = {}
+    for at, credit, conflict in readings:
+        batches.setdefault(at, []).append((credit, conflict))
+
+    def candidates():
+        for at, batch in batches.items():
+            same = [(c, bad) for c, bad in batch if c.list_credits == listed]
+            if not same:
+                continue
+            # A different explicit list price identifies an interim frame.
+            # A charge-only frame can complete a list-only observation.
+            if not any(c.credits is not None for c, _ in same):
+                same.extend(
+                    (c, bad)
+                    for c, bad in batch
+                    if c.original_credits is None and c.credits is not None
+                )
+            flags = {c.billable for c, _ in same if c.billable is not None}
+            amounts = {c.credits for c, _ in same if c.credits is not None}
+            conflict = any(bad for _, bad in same) or len(flags) > 1 or len(amounts) > 1
+            # Equivalent decimals can carry different trailing zeros. Prefer
+            # the most precise representation regardless of input order.
+            original = min(
+                (c.original_credits for c, _ in same if c.original_credits is not None),
+                key=lambda n: n.as_tuple().exponent,
+                default=None,
+            )
+            amount = min(
+                (c.credits for c, _ in same if c.credits is not None),
+                key=lambda n: n.as_tuple().exponent,
+                default=None,
+            )
+            value = CreditProvenance(
+                None if conflict else next(iter(flags), None),
+                None if conflict and original else amount,
+                original,
+            )
+            yield at, value, conflict
+
+    return max(
+        candidates(), key=lambda r: (r[2] or r[1].billed_credits is not None, r[0])
+    )

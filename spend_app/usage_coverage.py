@@ -172,6 +172,29 @@ def _sync_state(connection, now):
     }
 
 
+def _changed_batches(connection):
+    """Most recent retained batch with source-local changes, across profiles.
+
+    Older databases know only the legacy insert count. It may include
+    other sources' repricing, so it cannot substantiate a changed batch.
+    """
+    if not any(
+        col[1] == "usage_rows_changed"
+        for col in connection.execute("PRAGMA table_info(ingest_runs)")
+    ):
+        return {}
+    rows = connection.execute(
+        "SELECT source,finished_at,usage_rows_changed FROM ingest_runs "
+        "WHERE id IN (SELECT MAX(id) FROM ingest_runs "
+        "WHERE usage_rows_changed>0 AND status IN ('success','partial') GROUP BY source)"
+    )
+    return {
+        source: {"at": iso_utc(at), "rows": n}
+        for source, stamp, n in rows
+        if type(n) is int and (at := parse_utc(stamp)) is not None
+    }
+
+
 def local_coverage(
     connection: sqlite3.Connection, *, now: datetime, days: int = 7
 ) -> dict:
@@ -204,7 +227,7 @@ def local_coverage(
         )
         rows = connection.execute(
             f"SELECT source,{model_expr},{complete},COUNT(*),"
-            f"SUM(input_tokens+cache_write_tokens+output_tokens+{unclassified}),MAX(occurred_epoch_us) "
+            f"SUM(MAX(input_tokens,cached_input_tokens)+cache_write_tokens+output_tokens+{unclassified}),MAX(occurred_epoch_us) "
             f"FROM {table} e WHERE {filters}{unique} GROUP BY 1,2,3",
             bounds,
         )
@@ -231,6 +254,7 @@ def local_coverage(
                 )
 
     standing = ingest_standing.read_all(connection)
+    changed = _changed_batches(connection)
     sources = []
     total = Counter()
     for source in sorted(LOCAL_PATHS):
@@ -251,6 +275,8 @@ def local_coverage(
         last = _last_read(connection, source)
         if last is not None:
             report["lastChangedRead"] = last
+        if source in changed:
+            report["lastChangedBatch"] = changed[source]
         if facts:
             report["standing"] = [
                 {"kind": item["kind"], "count": item["count"]}

@@ -71,11 +71,13 @@ On a paired spoke, HUD reads serve the cached hub snapshot immediately (up to `H
 
 Backups use SQLite's online backup API (`spend_app.db.backup_database()`); see [troubleshooting.md](troubleshooting.md#backup-and-restore).
 
-Schema 15 added an optional `credit_usage` field to both usage tables. Qoder list credits and reported billed credits are separate measures. Only the three allowed numeric or boolean fields cross the sync boundary. Schema 16 encodes common identity-table source names as one-byte SQLite BLOBs. Unknown names stay TEXT. The code registry is append-only. A single lookup reads either representation during conversion. Key changes and the resume cursor commit together. The existing backup and space-reclaim checks still apply.
+Schema 15 added an optional `credit_usage` field to both usage tables. Qoder list credits and reported billed credits are separate measures. Only the three allowed numeric or boolean fields cross the sync boundary. Schema 16 encodes common identity-table source names as one-byte SQLite BLOBs. Unknown names stay TEXT. The code registry is append-only. A single lookup reads either representation during conversion. Key changes and the resume cursor commit together. The existing backup and space-reclaim checks still apply. Only the original single-column project index is retired. Session records retain their project names. A dedicated verification connection uses a temporary 32 MiB cache for the full integrity check.
 
 ### Report reuse
 
 Readers take a SQLite snapshot for each revision list and the matching usage slices. The cache is process-local and bounded by both entry count and content size. A time slice is split at chart, calendar or price boundaries as needed. Complete hour revisions change on both sides of a moved event. The report cache includes the price-card digest, computer and time zone. Session counts combine distinct identifiers. Cache savings preserve event order across changes in rates. A range containing a shared organization or Cursor identity uses whole-range reconciliation.
+
+A matching summary can supply up to 256 row IDs for a model in each slice and table. Larger groups use the existing time index. IDs are valid only inside the original time range, scope and revision. A priced row takes precedence over a legacy staged copy with the same raw ID. Inserts, deletions and renames invalidate the other copy’s hour too.
 
 ## Scheduler & provider boundary
 

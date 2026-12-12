@@ -31,6 +31,7 @@ def _schema10_database(path: Path) -> dict:
             "cache_usage_events_insert", "cache_usage_events_update", "cache_usage_events_delete",
             "cache_unpriced_usage_events_insert", "cache_unpriced_usage_events_update",
             "cache_unpriced_usage_events_delete",
+            "cache_staged_insert", "cache_staged_delete", "cache_staged_rename",
         ):
             connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         connection.execute("DROP TABLE IF EXISTS usage_cache_revisions")

@@ -18,7 +18,9 @@ This project is licensed under Apache-2.0.
 - Changes in supported local logs and databases can bring a quiet source forward to the next scheduled pass. Periodic collection continues independently. Optional summary preparation runs after sync.
 - Schema 16 stores known source names in the identity table as one-byte codes. The upgrade preserves full digests and existing values and processes older keys in resumable batches. Older builds require the pre-upgrade backup for rollback.
 - Local coverage counts a legacy staged copy only when no priced row has its ID. Unclassified tokens remain visible as incomplete measurements.
-- Corrections and duplicate removals count as collection activity. Applying new prices to older records no longer marks an unrelated source active. Diagnostics breaks down Copilot and Qoder corrections.
+- Corrections and duplicate removals count as collection activity. Applying new prices to older records no longer marks an unrelated source active. Diagnostics breaks down Copilot and Qoder corrections and shows each source’s latest changed batch.
+- Qoder combines matching list and billing records. Conflicts keep the billed amount unknown. The default Codex CLI backfill includes the same active and archived rollouts as scheduled collection.
+- Large upgrade backups use a temporary verification cache. Removing the unused project index preserves all project names and releases pages for reuse.
 
 ## [0.6.25] - Unreleased
 

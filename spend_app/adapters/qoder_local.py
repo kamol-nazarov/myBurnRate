@@ -40,23 +40,25 @@ from spend_app.adapters.call_reconcile import (
     reconcile_calls,
 )
 from spend_app.adapters.common import UsageRow, failed_result, public_error
-from spend_app.credit_usage import (
-    CreditProvenance as CreditProvenance,
-    credit_provenance,
-)
 from spend_app.adapters.local_common import (
     count,
+    iter_jsonl_records,
     number,
     parse_iso_time,
     project_name,
-    iter_jsonl_records,
+)
+from spend_app.credit_usage import (
+    CreditProvenance as CreditProvenance,  # noqa: PLC0414 - retain the public adapter import
+)
+from spend_app.credit_usage import (
+    credit_provenance,
 )
 from spend_app.pricing import PricingEngine
 
 SOURCE = "qoder_local"
 TOOL_KEY = "qoder"
 MODEL_PREFIX = "qoder:"
-PARSER_VERSION = "qoder-local-v2"
+PARSER_VERSION = "qoder-local-v3"
 
 QODER_PACK_USD = Decimal(20)
 QODER_PACK_CREDITS = Decimal(1500)

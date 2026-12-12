@@ -5,6 +5,7 @@ import os
 import sqlite3
 import threading
 import time as time_module
+from array import array
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
@@ -679,7 +680,7 @@ class ResolvedWindow:
     previous_label: str
 
 
-@dataclass
+@dataclass(slots=True)
 class TokenMix:
     cached: int = 0
     fresh: int = 0
@@ -702,7 +703,7 @@ class TokenMix:
             self.telemetry_complete = False
 
 
-@dataclass
+@dataclass(slots=True)
 class TrackedParts:
     """Three separate economic quantities over one window/scope (contract 4.1).
 
@@ -1006,7 +1007,12 @@ def _reported_charges_for_tool(authority: dict[str, Decimal], tool: str) -> floa
     return float(sum(matched, Decimal(0))) if matched else None
 
 
-def _iter_usage_table(connection, start, end, tool, machine, *, staged=False, projection=None, model=None):
+_DETAIL_SEEK_LIMIT = 256
+
+
+def _iter_usage_table(
+    connection, start, end, tool, machine, *, staged=False, projection=None, model=None, row_ids=None,
+):
     """Yield ordered rows directly from SQLite, discarding other machines before allocation."""
     table = "unpriced_usage_events" if staged else "usage_events"
     fields = "*"
@@ -1023,6 +1029,8 @@ def _iter_usage_table(connection, start, end, tool, machine, *, staged=False, pr
             fields += ",session_id"
             if projection == "detail":
                 fields += ",project"
+            elif projection == "summary":
+                fields += ",id"
             if not staged:
                 fields += ",computed_cost_usd"
         if staged:
@@ -1034,11 +1042,20 @@ def _iter_usage_table(connection, start, end, tool, machine, *, staged=False, pr
     # index would walk a tool's entire history and sort it for each
     # slice. Use the range index required by the current schema here.
     index = " INDEXED BY idx_usage_events_epoch" if projection and not staged and tool != "all" else ""
-    models = ""
+    filters = ""
     if model is not None:
         aliases = sorted(reporting_model_keys(model))
-        models = f" AND model_key IN ({','.join('?' for _ in aliases)})"
+        filters = f" AND model_key IN ({','.join('?' for _ in aliases)})"
         params.extend(aliases)
+    if row_ids:
+        # Keep the range and scope filters on this revision's primary-key
+        # seeks. Padding IN with its last ID bounds the number of SQL shapes
+        # to nine and never duplicates a result. Explicitly order time ties.
+        index = " NOT INDEXED"
+        slots = 1 << (len(row_ids) - 1).bit_length()
+        params.extend(row_ids)
+        params.extend([row_ids[-1]] * (slots - len(row_ids)))
+        filters += f" AND event.id IN ({','.join('?' for _ in range(slots))})"
     cursor = connection.cursor()
     cursor.row_factory = None
     try:
@@ -1046,12 +1063,12 @@ def _iter_usage_table(connection, start, end, tool, machine, *, staged=False, pr
             f"SELECT {fields} FROM {table} AS event{index} "
             "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ?"
             + (" AND tool_key = ?" if tool != "all" else "")
-            + models
+            + filters
             # Current upserts keep the tables mutually exclusive. The priced
             # copy takes precedence if a historical database still has both.
             + (" AND NOT EXISTS (SELECT 1 FROM usage_events AS priced WHERE priced.raw_id = event.raw_id)"
                if staged else "")
-            + " ORDER BY occurred_epoch_us",
+            + (" ORDER BY occurred_epoch_us, id" if row_ids else " ORDER BY occurred_epoch_us"),
             params,
         )
         columns = [d[0] for d in cursor.description]
@@ -1142,10 +1159,12 @@ def _coverage_inventory(connection, observations=None) -> list[dict]:
                 FROM usage_events GROUP BY model_key,tool_key
                 UNION ALL
                 SELECT model_key,tool_key,COUNT(*) AS events,
-                       SUM(CASE WHEN telemetry_complete=0 THEN 1 ELSE 0 END) AS incomplete,
+                       SUM(CASE WHEN telemetry_complete=0 OR unclassified_tokens>0 THEN 1 ELSE 0 END) AS incomplete,
                        SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS missing_cost,
                        MAX(occurred_at) AS last_seen
-                FROM unpriced_usage_events GROUP BY model_key,tool_key
+                FROM unpriced_usage_events e
+                WHERE NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)
+                GROUP BY model_key,tool_key
             )
             GROUP BY model_key,tool_key
             """
@@ -1766,12 +1785,20 @@ class _UsageGroup:
     mix: TokenMix = field(default_factory=TokenMix)
     cache: CacheReadings = field(default_factory=CacheReadings)
     heat: dict = field(default_factory=dict)
+    # A model opened from the summary can seek straight to sparse matches.
+    # Dense groups go back to the existing time index.
+    row_ids: array | None = field(default_factory=lambda: array("q"))
     exact_events: int = 0
     api_value: Decimal = Decimal(0)
     api_tokens: int = 0
     api_complete: bool = True
 
     def add(self, event, zone):
+        if self.row_ids is not None:
+            if len(self.row_ids) >= _DETAIL_SEEK_LIMIT:
+                self.row_ids = None
+            else:
+                self.row_ids.append(event["id"])
         measured = _measured(event)
         spend = event["spend"]
         exact = spend is not None and _event_is_exact(event)
@@ -1795,11 +1822,11 @@ class _SharedIdentity(Exception):
     """An organization or Cursor event needs reconciliation over the entire range."""
 
 
-def _plain_batches(connection, pricing, start, end, machine, *, staged, projection="summary", selection=None):
+def _plain_batches(connection, pricing, start, end, machine, *, staged, projection="summary", selection=None, row_ids=None):
     """Bound temporary row allocations even when a single hour contains a large import."""
     tool, model = selection or ("all", None)
     rows = _iter_usage_table(
-        connection, start, end, tool, machine, staged=staged, projection=projection, model=model
+        connection, start, end, tool, machine, staged=staged, projection=projection, model=model, row_ids=row_ids
     )
     try:
         while batch := list(islice(rows, 512)):
@@ -1810,7 +1837,7 @@ def _plain_batches(connection, pricing, start, end, machine, *, staged, projecti
         rows.close()
 
 
-def _group_slice(connection, pricing, start, end, machine, zone):
+def _group_slice(connection, pricing, start, end, machine, zone, sessions):
     # Keep table order separate. Stable tie ordering and proportional cache
     # allocation must see all priced events before the staged events.
     tables = ({}, {})
@@ -1818,6 +1845,13 @@ def _group_slice(connection, pricing, start, end, machine, zone):
         for staged, groups in enumerate(tables):
             for batch in _plain_batches(connection, pricing, start, end, machine, staged=staged):
                 for event in batch:
+                    # A session can span dozens of hours and model groups. Share its
+                    # string within a report without a permanent intern table.
+                    sid = event.get("session_id")
+                    if sid:
+                        if len(sessions) >= 8192:
+                            sessions.clear()
+                        event["session_id"] = sessions.setdefault(sid, sid)
                     key = reporting_model_key(event["model_key"]), event["tool_key"]
                     group = groups.get(key)
                     if group is None:
@@ -1831,7 +1865,8 @@ def _group_slice(connection, pricing, start, end, machine, zone):
 def _slice_weight(tables):
     if tables is None:
         return 1
-    return sum(16 + len(g.parts.session_ids) + len(g.cache.runs) + len(g.heat)
+    # Eight signed 64-bit rowids occupy one 64-byte unit in the cache budget.
+    return sum(16 + len(g.parts.session_ids) + len(g.cache.runs) + len(g.heat) + (len(g.row_ids or ()) + 7) // 8
                for groups in tables for g in groups.values())
 
 
@@ -1849,8 +1884,11 @@ def _usage_slices(connection, pricing, start, end, machine, zone, *, cuts=(), de
             return _detail_slice(connection, pricing, a, b, machine, detail, summary)
         name, weight = "detail_slice", _detail_weight
     else:
+        sessions = {}
+
         def compute(a, b, key):
-            return _group_slice(connection, pricing, a, b, machine, zone)
+            return _group_slice(connection, pricing, a, b, machine, zone, sessions)
+
         name, weight = "usage_slice", _slice_weight
     return _cached_slices(connection, start, end, name=name, weight=weight, compute=compute, cuts=cuts,
                           scope=scope, detail=detail)
@@ -3897,9 +3935,11 @@ def _detail_slice(connection, pricing, start, end, machine, selection, summary):
     try:
         for staged in (False, True):
             detail = _DetailSlice()
+            row_ids = None
             if summary is not None:
                 selected_tool, selected_model = selection
                 matched = False
+                row_ids = []
                 for (model, tool), group in summary[staged].items():
                     _combine_parts(detail.scope, group.parts, sessions=False)
                     if group.parts.valued_records:
@@ -3908,12 +3948,17 @@ def _detail_slice(connection, pricing, start, end, machine, selection, summary):
                         selected_model is None or selected_model == model
                     ):
                         matched = True
+                        if row_ids is not None:
+                            if group.row_ids is None or len(row_ids) + len(group.row_ids) > _DETAIL_SEEK_LIMIT:
+                                row_ids = None
+                            else:
+                                row_ids.extend(group.row_ids)
                 if not matched:
                     tables.append(detail if detail.scope.records else None)
                     continue
             for batch in _plain_batches(
                 connection, pricing, start, end, machine, staged=staged, projection="detail",
-                selection=selection if summary is not None else None,
+                selection=selection if summary is not None else None, row_ids=row_ids,
             ):
                 for row in batch:
                     detail.add(row, selection, track_scope=summary is None)
@@ -4222,8 +4267,10 @@ def aggregate_health(
                     recent[item.source] += item.events
         else:
             for table in ("usage_events", "unpriced_usage_events"):
+                visible = (" AND NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)"
+                           if table == "unpriced_usage_events" else "")
                 for name, n in connection.execute(
-                    f"SELECT source,COUNT(*) FROM {table} WHERE occurred_at>=? AND occurred_at<? GROUP BY source",
+                    f"SELECT source,COUNT(*) FROM {table} e WHERE occurred_at>=? AND occurred_at<?{visible} GROUP BY source",
                     (_iso(since), _iso(now)),
                 ):
                     recent[name] += n

@@ -30,15 +30,22 @@ def _read(connection, lo, hi):
     rows = []
     for table in _TABLES:
         staged = table == "unpriced_usage_events"
-        complete = "telemetry_complete" if staged else "1"
+        complete = "telemetry_complete AND unclassified_tokens=0" if staged else "1"
         missing = "SUM(cost_usd IS NULL)" if staged else "0"
+        unknown = "+unclassified_tokens" if staged else ""
+        visible = (
+            " AND NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)"
+            if staged
+            else ""
+        )
         rows.extend(
             Observation(lo, staged, *row)
             for row in connection.execute(
                 f"SELECT source, tool_key, model_key, {complete}, COUNT(*), "
-                "SUM(COALESCE(input_tokens,0)+COALESCE(cache_write_tokens,0)+COALESCE(output_tokens,0)), "
-                f"{missing}, MAX(occurred_at) FROM {table} "
-                "WHERE occurred_epoch_us>=? AND occurred_epoch_us<? GROUP BY 1,2,3,4",
+                "SUM(MAX(COALESCE(input_tokens,0),COALESCE(cached_input_tokens,0))"
+                f"+COALESCE(cache_write_tokens,0)+COALESCE(output_tokens,0){unknown}), "
+                f"{missing}, MAX(occurred_at) FROM {table} e "
+                f"WHERE occurred_epoch_us>=? AND occurred_epoch_us<?{visible} GROUP BY 1,2,3,4",
                 (lo, hi),
             )
         )

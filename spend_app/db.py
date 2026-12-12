@@ -219,7 +219,6 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_events_occurred_at ON usage_events(occurred_at);
 CREATE INDEX IF NOT EXISTS idx_usage_events_tool_model ON usage_events(tool_key, model_key);
 CREATE INDEX IF NOT EXISTS idx_usage_events_session ON usage_events(session_id);
-CREATE INDEX IF NOT EXISTS idx_usage_events_project ON usage_events(project);
 
 CREATE TABLE IF NOT EXISTS model_prices (
     model_key TEXT NOT NULL,
@@ -910,6 +909,18 @@ def _as_utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=UTC)
     return moment.astimezone(UTC)
+
+
+def full_integrity_ok(connection: sqlite3.Connection) -> bool:
+    """Check the complete database, including every index, on a short-lived reader.
+
+    The default 2 MiB cache repeatedly evicts index pages during verification
+    of large histories. The larger working set lasts only for this reader.
+    """
+    connection.execute("PRAGMA cache_size=-32768")
+    results = connection.execute("PRAGMA integrity_check")
+    first = results.fetchone()
+    return first is not None and tuple(first) == ("ok",) and results.fetchone() is None
 
 
 def backup_database(src: Path, dst: Path) -> Path:
@@ -2113,12 +2124,48 @@ def _once_meta_migration(path: Path, marker: str) -> Iterator[sqlite3.Connection
         yield connection
 
 
+_USAGE_CACHE_TABLE = (
+    "CREATE TABLE IF NOT EXISTS usage_cache_revisions ("
+    "bucket INTEGER PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
+)
+
+_PRICED_LINKS = (
+    ("insert", "INSERT", "NEW.raw_id"),
+    ("delete", "DELETE", "OLD.raw_id"),
+    ("rename", "UPDATE OF raw_id", "OLD.raw_id,NEW.raw_id"),
+)
+
+
+def usage_cache_links_ready(connection: sqlite3.Connection) -> bool:
+    return connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='usage_events' "
+        "AND name IN ('cache_staged_insert','cache_staged_delete','cache_staged_rename')"
+    ).fetchone()[0] == len(_PRICED_LINKS)
+
+
+def ensure_usage_cache_links(connection: sqlite3.Connection) -> None:
+    """Invalidate a staged event's hour when its priced copy appears or disappears.
+
+    Today's upserts remove the opposite copy. An older store can contain
+    both, in different hours. Look up just the affected IDs via the unique
+    index. Never delete the older evidence or scan the history for twins.
+    """
+    connection.execute(_USAGE_CACHE_TABLE)
+    for name, action, ids in _PRICED_LINKS:
+        guard = "WHEN NEW.raw_id != OLD.raw_id " if name == "rename" else ""
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS cache_staged_{name} "
+            f"AFTER {action} ON usage_events {guard}BEGIN "
+            "INSERT INTO usage_cache_revisions(bucket, revision) "
+            f"SELECT {_usage_cache_bucket_sql('')},1 FROM unpriced_usage_events "
+            f"WHERE raw_id IN ({ids}) AND occurred_epoch_us IS NOT NULL "
+            "ON CONFLICT(bucket) DO UPDATE SET revision=usage_cache_revisions.revision+1; END"
+        )
+
+
 def _apply_usage_cache_revisions(connection: sqlite3.Connection) -> None:
     marker = "cache.usage-revisions.v1"
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS usage_cache_revisions ("
-        "bucket INTEGER PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
-    )
+    connection.execute(_USAGE_CACHE_TABLE)
 
     def touch(reference: str, condition: str) -> str:
         return (
@@ -2895,7 +2942,7 @@ def _run_one_time_repair(
             )
             backup_database(path, target)
             with closing(sqlite3.connect(target)) as backup:
-                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                if not full_integrity_ok(backup):
                     raise RuntimeError(backup_error)
         with connect(path) as connection:
             connection.execute("BEGIN IMMEDIATE")

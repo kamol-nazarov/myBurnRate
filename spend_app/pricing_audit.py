@@ -157,12 +157,25 @@ def _direct_counts(connection, has_rate):
     connection.create_function("burnrate_pricing_epoch", 1, _epoch, deterministic=True)
     connection.create_function("burnrate_has_rate", 2, has_rate, deterministic=True)
     selects = []
+    priced_ids = False
     for table in ("usage_events", "unpriced_usage_events"):
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
         if not columns:
             continue
         source = "source" if "source" in columns else "'unknown'"
         complete = "telemetry_complete" if "telemetry_complete" in columns else "1"
+        measured_input = "COALESCE(input_tokens,0)"
+        if "cached_input_tokens" in columns:
+            measured_input = f"MAX({measured_input},COALESCE(cached_input_tokens,0))"
+        unknown = ""
+        if "unclassified_tokens" in columns:
+            complete += " AND COALESCE(unclassified_tokens,0)=0"
+            unknown = "+COALESCE(unclassified_tokens,0)"
+        visible = ""
+        if table == "usage_events":
+            priced_ids = "raw_id" in columns
+        elif priced_ids and "raw_id" in columns:
+            visible = " WHERE NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)"
         parsed = "burnrate_pricing_epoch(occurred_at)"
         epoch = (
             f"COALESCE(occurred_epoch_us, {parsed})"
@@ -171,9 +184,9 @@ def _direct_counts(connection, has_rate):
         )
         selects.append(
             f"SELECT {source} AS source, model_key, {epoch} AS epoch, "
-            f"{complete} AS complete, COALESCE(input_tokens,0) + "
-            "COALESCE(cache_write_tokens,0) + COALESCE(output_tokens,0) AS tokens "
-            f"FROM {table}"
+            f"{complete} AS complete, {measured_input} + "
+            f"COALESCE(cache_write_tokens,0) + COALESCE(output_tokens,0){unknown} AS tokens "
+            f"FROM {table} e{visible}"
         )
     if not selects:
         return ()

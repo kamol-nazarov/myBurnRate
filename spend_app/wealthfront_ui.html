@@ -15919,6 +15919,9 @@ async function loadLocalCoverage() {
       const last = row.lastRead ? "Last check " + fmtDiagTimestamp(row.lastRead) : "No completed check recorded";
       const success = row.lastSuccessfulRead && row.lastSuccessfulRead !== row.lastRead ? "Last successful read " + fmtDiagTimestamp(row.lastSuccessfulRead) : "";
       const newest = row.lastEvent ? "Latest event " + fmtDiagTimestamp(row.lastEvent) : "";
+      const batch = row.lastChangedBatch;
+      const updated = batch?.rows ? "Last update " + fmtDiagTimestamp(batch.at) + " · " + fmt(batch.rows) +
+        (batch.rows === 1 ? " row changed" : " rows changed") : "";
       const read = row.lastChangedRead;
       const activity = read ? ["Read " + fmtDiagTimestamp(read.at), read.observations ? fmt(read.observations) + " records" : "",
         read.calls ? fmt(read.calls) + " calls" : "", read.merged ? fmt(read.merged) + " repeats merged" : "",
@@ -15926,7 +15929,7 @@ async function loadLocalCoverage() {
         read.duplicateRows ? fmt(read.duplicateRows) + (read.duplicateRows === 1 ? " stored duplicate removed" : " stored duplicates removed") : "",
         read.unresolved ? fmt(read.unresolved) + " unresolved" : "", read.readIssues ? fmt(read.readIssues) + " read issues" : ""
       ].filter(Boolean).join(" · ") : "";
-      const lines = [row.events ? counts(row) : "No recorded usage in this window", last, success, newest, activity, ...rates,
+      const lines = [row.events ? counts(row) : "No recorded usage in this window", last, success, newest, updated, activity, ...rates,
         reasons.length ? "History · " + reasons.join(" · ") : ""];
       return '<div class="diag-item"><div class="diag-item-main"><strong>' + esc(diagDisplayName(row.source)) +
         '</strong>' + lines.filter(Boolean).map(line => "<small>" + esc(line) + "</small>").join("") +

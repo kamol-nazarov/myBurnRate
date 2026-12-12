@@ -10,4 +10,4 @@ The tracker reads compressed Codex rollouts, prices GPT-6.3 Astra from December 
 
 Update the hub before paired computers so it can retain the credit measurements introduced in 0.6.25. The first launch backs up older databases before moving to schema 16. Allow time for that backup on large histories.
 
-The identity table stores repeated source names more compactly. Existing keys convert in the background and keep their complete digests. Disk space returns when normal maintenance can safely reclaim it. For rollback, stop the newer version and restore the [pre-upgrade backup](../troubleshooting.md#backup-and-restore) before starting an older build.
+The identity table stores repeated source names more compactly. The upgrade also removes an unused index without removing any project names. Existing keys convert in the background and keep their complete digests. Disk space returns when normal maintenance can safely reclaim it. For rollback, stop the newer version and restore the [pre-upgrade backup](../troubleshooting.md#backup-and-restore) before starting an older build.

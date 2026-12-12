@@ -151,6 +151,38 @@ def test_archive_only_default_home_and_single_file_scope(
     assert probe["files"] == 1 and probe["eventsWritten"] == 0
 
 
+def test_cli_default_backfill_finds_archived_only_but_keeps_explicit_scope(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+    import sys
+
+    from spend_app import cli
+    from tests_spend.test_harness_coverage_0623 import _settings
+
+    db = tmp_path / "backfill.db"
+    home = tmp_path / "custom-codex"
+    make_archive(home / "archived_sessions")
+    unrelated = home / "other.jsonl"
+    write_session(unrelated)
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setattr(cli, "load_settings", lambda: _settings(db))
+    base = ["burnrate", "backfill", "codex-local"]
+
+    def run(*extra):
+        monkeypatch.setattr(sys, "argv", [*base, *extra])
+        assert cli.main() == 0
+        return json.loads(capsys.readouterr().out)
+
+    assert run("--session-glob", str(selected / "*.jsonl"))["eventsWritten"] == 0
+    result = run()
+    assert result["files"] == 1 and result["eventsWritten"] == 2
+    replay = run()
+    assert replay["filesSkippedUnchanged"] == 1 and replay["usageRowsChanged"] == 0
+
+
 @pytest.mark.parametrize("problem", ["bad", "truncated", "record", "total"])
 def test_archive_failure_isolated_and_retried(
     tmp_path, pricing_engine, monkeypatch, problem

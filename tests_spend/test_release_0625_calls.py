@@ -413,3 +413,74 @@ def test_qoder_complementary_token_fields_and_credit_only_frame(
         assert row["cost_usd"] is None
         assert str(decode_credit(row["credit_usage"]).billed_credits) == "1.2"
         assert "telemetry_complete" not in row
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mode", ["charge_only", "missing_flag"])
+def test_same_call_can_complete_split_billing_evidence(
+    tmp_path, pricing_engine, reverse, mode
+):
+    path = tmp_path / "credits.db"
+    pair = (
+        (qod(credits=None, billable=None), qod(original=None))
+        if mode == "charge_only"
+        else (qod(credits=None), qod(billable=None))
+    )
+    if reverse:
+        pair = pair[::-1]
+    ingest(path, pricing_engine, qoder, pair[0])
+    restart(path, qoder)
+    ingest(path, pricing_engine, qoder, pair[1], name="other")
+    for frames in (pair, pair[::-1], (pair[0],)):
+        restart(path, qoder)
+        replay = ingest(path, pricing_engine, qoder, *frames, name="replay")
+        (row,) = events(path)
+        credit = decode_credit(row["credit_usage"])
+        assert replay["usageRowsChanged"] == 0
+        assert str(credit.list_credits) == "1.5"
+        assert str(credit.billed_credits) == "1.2"
+        assert row["cost_usd"] == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize("other", [qod(credits=1.1), qod(billable=False)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_charge_remains_unknown_after_restarts_until_newer_measurement(
+    tmp_path, pricing_engine, other, reverse
+):
+    path = tmp_path / "credits.db"
+    a, b = (qod(), other) if reverse else (other, qod())
+    ingest(path, pricing_engine, qoder, a)
+    for i, frame in enumerate((b, a, b)):
+        restart(path, qoder)
+        res = ingest(path, pricing_engine, qoder, frame, name=f"retry{i}")
+        assert "qoder_conflicting_credit_readings" in res["issues"]
+        (row,) = events(path)
+        credit = decode_credit(row["credit_usage"])
+        assert credit.billed_credits is None
+        assert str(credit.list_credits) == "1.5"
+        assert row["cost_usd"] == pytest.approx(0.02)
+    total = native_usage.usage_report(
+        _settings(path), pricing_engine, period="all", now=NOW
+    )["total"]
+    assert total["billedCredits"] is None and total["unknownBilledCreditEvents"] == 1
+    later = qod(credits=0, billable=False)
+    later["timestamp"] = "2026-12-11T15:05:00Z"
+    restart(path, qoder)
+    clean = ingest(path, pricing_engine, qoder, later, name="later")
+    assert clean["usageRowsChanged"] == 1 and not clean["issues"]
+    (row,) = events(path)
+    assert decode_credit(row["credit_usage"]).billed_credits == 0
+
+
+def test_distinct_timestamps_do_not_fabricate_a_charge(tmp_path, pricing_engine):
+    path = tmp_path / "credits.db"
+    final = qod(credits=None, billable=None)
+    final["timestamp"] = "2026-12-11T15:05:00Z"
+    token_frame = qod(tokens=100, original=None, credits=None)
+    ingest(path, pricing_engine, qoder, final, token_frame)
+    restart(path, qoder)
+    ingest(path, pricing_engine, qoder, qod(original=None), name="charge")
+    (row,) = events(path)
+    credit = decode_credit(row["credit_usage"])
+    assert credit.billed_credits is None and str(credit.list_credits) == "1.5"
+    assert row["input_tokens"] == 100 and row["cost_usd"] is None

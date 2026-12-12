@@ -20,7 +20,8 @@ api.get_usage_coverage=async()=>{
   window.coverageCalls++;
   const counts={events:123,tokens:100000,pendingRateTokens:10500,pendingRateEvents:2,incompleteEvents:3};
   return {ok:true,report:{scope:"local",days:7,total:counts,sync:{lastSyncAt:"2026-12-11T15:00:00Z",pending:true},sources:[
-    {...counts,source:"codex_local",collection:"recorded",missingRates:[{model:"<fake-element>test",events:2}]},
+    {...counts,source:"codex_local",collection:"recorded",missingRates:[{model:"<fake-element>test",events:2}],
+      lastChangedBatch:{at:"2026-12-11T14:00:00Z",rows:21}},
     {...counts,source:"claude_local",collection:"partial",reasons:{unfinished_tail:1,claude_older_usage_revision:3}},
     {...counts,source:"qoder_local",collection:"recorded",lastChangedRead:{at:"2026-12-11T13:00:00Z",observations:4,
       calls:3,newCalls:2,correctedCalls:1,duplicateRows:1,merged:1}}
@@ -47,6 +48,7 @@ report({initial,loaded,text,overflow,safe,background,closed:!panel.open});
     assert r["closed"] and r["safe"] and r["overflow"] <= 1
     assert "older revisions" in r["text"] and "unfinished lines" in r["text"]
     assert "awaiting a rate" in r["text"]
+    assert "21 rows changed" in r["text"]
     assert "2 new" in r["text"] and "1 corrected" in r["text"]
     assert "1 stored duplicate removed" in r["text"]
     assert "Last sync" in r["text"] and "Changes waiting to sync" in r["text"]

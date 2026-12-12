@@ -271,8 +271,13 @@ def source_reports(connection, now, detected=None, settings=None, *, pricing=Non
         totals = {source: data["records"] for source, data in coverage.items()}
     else:
         for table in ("usage_events", "unpriced_usage_events"):
+            visible = (
+                " e WHERE NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)"
+                if table == "unpriced_usage_events"
+                else ""
+            )
             for source, n in connection.execute(
-                f"SELECT source,COUNT(*) FROM {table} GROUP BY source"
+                f"SELECT source,COUNT(*) FROM {table}{visible} GROUP BY source"
             ):
                 if table == "usage_events":
                     stored_sources.add(source)

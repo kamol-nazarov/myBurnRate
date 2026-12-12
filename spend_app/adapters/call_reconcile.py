@@ -2,20 +2,21 @@
 
 Strong identifiers win over fallbacks. An edge exists only when the source
 provided both identifiers on a single record. Never match on text, time, token
-totals or model. Only scoped hashes and field-presence bits are stored here.
+totals or model. Store scoped hashes and measurement metadata only.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from datetime import datetime
 
 from spend_app.adapters.common import INCOMPLETE_TELEMETRY_ISSUE, UsageRow, stable_id
 from spend_app.adapters.event_identity import stored_event
 from spend_app.adapters.usage_repair import delete_event, read_meta, write_meta
-from spend_app.credit_usage import decode_credit
+from spend_app.credit_usage import decode_credit, reconcile_credit
 from spend_app.db import TOOL_KEY_OVERRIDES
-from spend_app.timeutil import parse_utc
+from spend_app.timeutil import iso_utc, parse_utc
 
 # An index in this tuple is the rank of the identifier, strongest first.
 Key = tuple[int, str]
@@ -29,6 +30,8 @@ class Call:
     legacy: str | None
     measured: int = 0
     charge: int = 0  # missing, reconstructed from rates, or provider-metered
+    credit_at: datetime | None = None
+    credit_conflict: bool = False
 
 
 def identifiers(
@@ -173,20 +176,21 @@ def _merge_qoder(calls, issues):
         best = replace(best, row=row, measured=measured)
     # Tokens and credit evidence can arrive on separate frames. Preserve
     # both, but the token-bearing call still has only one valuation.
-    credits = [item for item in calls if item.row.credit_usage]
+    credits = [
+        (item.credit_at or item.row.occurred_at, value, item.credit_conflict)
+        for item in calls
+        if (value := decode_credit(item.row.credit_usage)) is not None
+    ]
     if credits:
-
-        def credit_rank(item):
-            evidence = decode_credit(item.row.credit_usage)
-            return (
-                evidence.list_credits,
-                evidence.billed_credits is not None,
-                item.row.occurred_at,
-                item.row.credit_usage,
-            )
-
-        credit = max(credits, key=credit_rank).row.credit_usage
-        best = replace(best, row=replace(best.row, credit_usage=credit))
+        at, credit, conflict = reconcile_credit(credits)
+        if conflict:
+            issues.append("qoder_conflicting_credit_readings")
+        best = replace(
+            best,
+            row=replace(best.row, credit_usage=credit.encode()),
+            credit_at=at,
+            credit_conflict=conflict,
+        )
     return best
 
 
@@ -228,6 +232,8 @@ def _saved(connection, raw_id, incoming, meta):
         None,
         meta.get("measured", mask),
         meta.get("charge", int(row.cost_usd is not None)),
+        parse_utc(meta.get("credit_at")),
+        meta.get("credit_conflict", False),
     )
 
 
@@ -369,6 +375,10 @@ def reconcile_calls(
                 "measured": best.measured,
                 "charge": best.charge,
             }
+            if best.credit_at and best.credit_at != result.occurred_at:
+                state["credit_at"] = iso_utc(best.credit_at)
+            if best.credit_conflict:
+                state["credit_conflict"] = True
             if state != current:
                 put("identity", owner[1], state)
         rows.append(result)

@@ -218,6 +218,14 @@ def test_only_observed_usage_wakes_a_source(tmp_path, pricing_engine, monkeypatc
             ("codex_local", 0, 0),
         ]
     assert set(cadence.last_writes(path)) == {"codex_local"}
+    from spend_app.usage_coverage import local_coverage
+
+    with db.connect_readonly(path) as conn:
+        all_sources = local_coverage(conn, now=event.occurred_at)["sources"]
+        sources = {item["source"]: item for item in all_sources}
+        assert sources["codex_local"]["lastChangedBatch"]["rows"] == 1
+        assert "lastChangedBatch" not in sources["claude_local"]
+        assert not conn.total_changes
     observed = {}
     wakeups = []
     results = {"codex_local": changed, "claude_local": quiet}

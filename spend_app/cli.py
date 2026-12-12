@@ -19,8 +19,7 @@ from spend_app.adapters.opencode_local import ingest as ingest_opencode_local
 from spend_app.adapters.openai_admin import ingest as ingest_openai_admin
 from spend_app.adapters.traycer_local import ingest as ingest_traycer_local
 from spend_app.config import Settings, load_settings
-from spend_app.db import initialize
-from spend_app.db import connect
+from spend_app.db import connect, full_integrity_ok, initialize
 from spend_app.exposure import trusted_proxies, validate_bind_host
 from spend_app.pricing import PricingEngine
 from spend_app.subscriptions import add_subscription, materialize_subscription_days
@@ -186,12 +185,12 @@ def _check_database(database_path: Path) -> dict[str, str]:
         uri_path = quote(database_path.resolve().as_posix(), safe="/:.")
         connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
         try:
-            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            integrity = full_integrity_ok(connection)
         finally:
             connection.close()
     except Exception:
         return {"id": "database", "status": "fail", "detail": "database_check_failed"}
-    if integrity != "ok":
+    if not integrity:
         return {"id": "database", "status": "fail", "detail": "database_integrity_failed"}
     return {"id": "database", "status": "ok", "detail": _display_path(database_path)}
 
@@ -602,7 +601,10 @@ def _main() -> int:
         spec = REGISTRY.get(source)
         if spec and spec.connection:
             managed = Store(settings.database_path).read()["bindings"].get(source)
-            if managed:
+            # A default Codex backfill must discover the same active and
+            # archived rollouts as a scheduled pass, including CODEX_HOME.
+            # Explicit file selections keep their original narrow scope.
+            if managed or (source == "codex_local" and not args.session_glob):
                 if args.session_glob:
                     print(json.dumps({"error": "Change the managed location in Connect harness before overriding it."}))
                     return 2

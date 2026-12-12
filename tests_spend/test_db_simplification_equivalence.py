@@ -673,6 +673,9 @@ def _prepare_legacy_schema(seed_path: Path, kind: str) -> None:
                 "cache_unpriced_usage_events_insert",
                 "cache_unpriced_usage_events_update",
                 "cache_unpriced_usage_events_delete",
+                "cache_staged_insert",
+                "cache_staged_delete",
+                "cache_staged_rename",
             ):
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             conn.execute("DROP TABLE IF EXISTS usage_cache_revisions")
@@ -886,6 +889,9 @@ def _prepare_current_with_removed_markers(seed_db: Path, removed_markers: set[st
                 "cache_unpriced_usage_events_insert",
                 "cache_unpriced_usage_events_update",
                 "cache_unpriced_usage_events_delete",
+                "cache_staged_insert",
+                "cache_staged_delete",
+                "cache_staged_rename",
             ):
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             conn.execute("DROP TABLE IF EXISTS usage_cache_revisions")
@@ -1708,6 +1714,10 @@ def test_recover_corrupt_database_paths_equivalence(
             assert norm_old == norm_new
             expected = _snapshot_db(old_dir / "spend.db")
             if mode == "reinit_fresh":
+                expected["sqlite_master"].remove((
+                    "index", "idx_usage_events_project", "usage_events",
+                    "CREATE INDEX idx_usage_events_project ON usage_events(project)",
+                ))
                 # Only the empty tables in a fresh recovery gain the nullable
                 # credit and activity fields. A verified restore must stay byte-compatible.
                 for index, (kind, name, table, sql) in enumerate(expected["sqlite_master"]):
@@ -1822,6 +1832,11 @@ def test_statement_level_sql_equivalence_path_functions(
         if sql.startswith("INSERT OR IGNORE INTO unpriced_usage_events(") else sql
         for sql in sql_init_old
     ]
+    # The frozen initializer creates this exact index, then the shared
+    # upgrader retires it. The candidate never creates it in the first place.
+    legacy_index = "\nCREATE INDEX IF NOT EXISTS idx_usage_events_project ON usage_events(project);"
+    expected.remove(legacy_index)
+    expected.remove("DROP INDEX idx_usage_events_project")
     assert _usage_migration_trace(expected, expect_alter=True, activity_probes=1) == _usage_migration_trace(
         sql_init_new, expect_alter=True, activity_probes=2
     )
@@ -1888,6 +1903,7 @@ def test_statement_level_sql_equivalence_path_functions(
     _, sql_rec_new = _run_with_sql_trace(
         monkeypatch, lambda: new_db.recover_corrupt_database(tmp_path / "rec_new" / "spend.db", allow_fresh_reinit=True)
     )
+    sql_rec_old.remove(legacy_index)
     assert _usage_migration_trace(sql_rec_old, expect_alter=False, activity_probes=0) == _usage_migration_trace(
         sql_rec_new, expect_alter=True, activity_probes=1
     )

@@ -73,7 +73,7 @@ class DiagnosticConnection:
             return [(r["source"], r["last_success_at"]) for r in SUCCESSES]
         if "SELECT source,COUNT(*) FROM usage_events GROUP BY source" in statement:
             return [("codex_local", 2)]
-        if "SELECT source,COUNT(*) FROM unpriced_usage_events GROUP BY source" in statement:
+        if "SELECT source,COUNT(*) FROM unpriced_usage_events e WHERE NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id) GROUP BY source" in statement:
             return [("grok_local", 1)]
         if statement == "SELECT source,model_key FROM pricing_gaps":
             return [("grok_local", "synthetic-model")]

@@ -321,6 +321,99 @@ def test_model_after_summary_loads_only_its_rows_and_invalidates_moved_data(
     assert detail() == actual
 
 
+@pytest.mark.parametrize("count", [1, 3, 256, 257, 513])
+def test_sparse_detail_and_dense_fallback_keep_time_ties_and_table_scope(
+    tmp_path, pricing_engine, monkeypatch, count
+):
+    path = tmp_path / "seek.db"
+    db.initialize(path)
+    when = BASE_TIME + timedelta(minutes=17)
+    model = "antigravity:gemini-3.8-flash"
+    with db.connect(path) as c:
+        for n in range(count):
+            # Equal times and crossed tool groups make the first project and
+            # stable session ordering observable in the final payload.
+            _insert_priced_row(
+                c,
+                raw_id=f"p{n}",
+                tool_key="antigravity" if n % 3 else "work",
+                model_key=model + ("-high" if n % 2 else ""),
+                occurred_at=iso_utc(when),
+                occurred_epoch_us=epoch_micros(when),
+                session_id=f"session-{n % 11}",
+                project=f"project-{n}",
+                cost_usd=0.031,
+            )
+        _insert_unpriced_row(
+            c,
+            raw_id="u1",
+            tool_key="antigravity",
+            model_key=model,
+            occurred_at=iso_utc(when),
+            occurred_epoch_us=epoch_micros(when),
+            session_id="staged",
+        )
+        for raw_id, key in (("m:remote:1", model), ("irrelevant", "other-model")):
+            _insert_priced_row(
+                c,
+                raw_id=raw_id,
+                tool_key="antigravity",
+                model_key=key,
+                occurred_at=iso_utc(when),
+                occurred_epoch_us=epoch_micros(when),
+                cost_usd=2,
+            )
+
+    args = {
+        "database_path": path,
+        "pricing": pricing_engine,
+        "window_key": "1w",
+        "timezone": "UTC",
+        "cache_threshold": 0.75,
+        "machine": "local",
+        "now": BASE_TIME + timedelta(days=3, minutes=1),
+    }
+
+    def report():
+        return agg.aggregate_entity(kind="model", key=model, **args)
+
+    with monkeypatch.context() as m:
+        m.setattr(agg, "_usage_slices", lambda *args, **kwargs: None)
+        reference = report()
+    agg.reset_memo()
+    agg.aggregate_summary(tool="all", **args)
+    captured = []
+    original = agg._iter_usage_table
+
+    def traced(*args, **kwargs):
+        if kwargs.get("projection") == "detail":
+            captured.append((kwargs["staged"], kwargs.get("row_ids")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(agg, "_iter_usage_table", traced)
+    assert report() == reference
+    assert (True, [1]) in captured
+    if count > 256:
+        assert (False, None) in captured
+    else:
+        assert any(
+            not staged and ids and sorted(ids) == list(range(1, count + 1))
+            for staged, ids in captured
+        )
+
+    # A cached row id cannot select a replacement outside the requested range.
+    with db.connect(path) as c:
+        moved = BASE_TIME - timedelta(days=30)
+        c.execute(
+            "UPDATE usage_events SET occurred_at=?, occurred_epoch_us=? WHERE raw_id='p0'",
+            (iso_utc(moved), epoch_micros(moved)),
+        )
+    after = report()
+    assert after["tokens"] < reference["tokens"]
+    agg.reset_memo()
+    assert report() == after
+
+
 def test_rolling_cutoffs_advance_even_without_any_writes(tmp_path, pricing_engine):
     from zoneinfo import ZoneInfo
 
