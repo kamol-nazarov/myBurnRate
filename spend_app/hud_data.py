@@ -5,6 +5,7 @@ import calendar
 from collections import defaultdict
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
+from itertools import chain
 from zoneinfo import ZoneInfo
 
 from spend_app import aggregate
@@ -16,9 +17,9 @@ from spend_app.capacity_forecast import (
 )
 from spend_app.db import connect_readonly, has_usage_cache_revisions, usage_cache_revision
 from spend_app.native_usage import ORGANIZATION_SOURCES
-from spend_app.pricing import snapshot_pricing
+from spend_app.pricing import pricing_digest, snapshot_pricing
 from spend_app.sync import list_machines
-from spend_app.timeutil import epoch_micros
+from spend_app.timeutil import epoch_micros, from_epoch_micros
 
 # Telemetry that draws on each plan's quota windows. An extra Claude account
 # or OpenCode profile records its sessions under its own card key.
@@ -68,20 +69,21 @@ def _compact_burn_rows(rows_by_tool: dict[str, list[tuple]], cuts: tuple[int, ..
             compacted[tool] = []
             continue
         totals: dict[tuple[int, str], list[int]] = {}
-        for when, model, cache_read, new_input, out in tool_rows:
+        for when, model, cache_read, new_input, out, unknown in tool_rows:
             idx = bisect.bisect_right(cuts, when) - 1
             if idx < 0:
                 idx = 0
             key = (cuts[idx], model)
             acc = totals.get(key)
             if acc is None:
-                totals[key] = [cache_read, new_input, out]
+                totals[key] = [cache_read, new_input, out, unknown]
             else:
                 acc[0] += cache_read
                 acc[1] += new_input
                 acc[2] += out
+                acc[3] += unknown
         compacted[tool] = [
-            (bucket_us, model, acc[0], acc[1], acc[2])
+            (bucket_us, model, *acc)
             for (bucket_us, model), acc in totals.items()
         ]
     return compacted
@@ -123,23 +125,43 @@ def _fetch_open_lane_burn_rows(
     if floor_since is not None:
         raw_cuts.add(epoch_micros(floor_since))
     cuts = tuple(sorted({c for c in raw_cuts if c < cutoff_us} | {since_us}))
-    key = (
-        aggregate._connection_identity(connection),
-        *( (memo_tag,) if memo_tag else () ),
-        machine,
-        tools,
-        since,
-        cutoff,
-        cuts,
-        _usage_fingerprint(connection, since, cutoff),
-    )
-    settled = aggregate._memo(
-        "hud_burn_rows",
-        key,
-        lambda: _compact_burn_rows(_burn_rows(connection, tools, since, cutoff, machine), cuts),
-    )
-    recent = _burn_rows(connection, tools, cutoff, now, machine)
-    return lanes, {tool: settled[tool] + recent[tool] for tool in tools}
+
+    def interval(a, b, key):
+        rows = _burn_rows(connection, tools, a, b, machine)
+        return _compact_burn_rows(rows, (epoch_micros(a),)), None
+
+    def settled_counts():
+        pieces = aggregate._cached_slices(
+            connection, since, cutoff, name="hud_lane_slice",
+            weight=lambda pair: 1 + sum(len(rows) for rows in pair[0].values()),
+            compute=interval, scope=(machine, tools),
+            cuts=[from_epoch_micros(cut) for cut in cuts],
+        )
+        if pieces is None:
+            return _compact_burn_rows(_burn_rows(connection, tools, since, cutoff, machine), cuts)
+        grouped = {tool: [] for tool in tools}
+        for _, part in pieces:
+            for tool in tools:
+                grouped[tool].extend(part[tool])
+        return _compact_burn_rows(grouped, cuts)
+
+    with aggregate._report_snapshot(connection):
+        key = (
+            aggregate._connection_identity(connection), memo_tag, machine, tools,
+            since, cutoff, cuts, _usage_fingerprint(connection, since, cutoff),
+        )
+        try:
+            if aggregate._REPORT_DB.get() is connection and key[0]:
+                settled = aggregate._memo("hud_burn_rows", key, settled_counts)
+            else:
+                # A read within a writer's transaction can use an unchanged
+                # settled result, but must not publish uncommitted changes.
+                hits = aggregate._memo_snapshot("hud_burn_rows", [key]) if key[0] else {}
+                settled = hits[key] if key in hits else settled_counts()
+            recent = _burn_rows(connection, tools, cutoff, now, machine)
+        except aggregate._SharedIdentity:
+            return lanes, _reconciled_burn_rows(connection, tools, since, now, machine)
+        return lanes, {tool: settled[tool] + recent[tool] for tool in tools}
 
 
 def lane_usage_pace(connection, capacity: list[dict], *, now: datetime, machine: str = "all") -> dict[tuple[str, str], dict]:
@@ -169,10 +191,10 @@ def lane_usage_pace(connection, capacity: list[dict], *, now: datetime, machine:
         start_us = epoch_micros(start)
         tokens = recent_tokens = 0
         for tool in _burn_tools(provider_key):
-            for when, model, cache_read, new_input, out in rows_by_tool[tool]:
+            for when, model, cache_read, new_input, out, unknown in rows_by_tool[tool]:
                 if not takes(model) or when < start_us:
                     continue
-                total = cache_read + new_input + out
+                total = cache_read + new_input + out + unknown
                 tokens += total
                 if when >= hour_ago_us:
                     recent_tokens += total
@@ -306,25 +328,84 @@ def live_snapshot(settings, *, now: datetime, machine: str = "all") -> dict:
             "stale": is_stale}
 
 
+def _add_project(totals, name, amount, tokens):
+    row = totals.get(name)
+    if row is None:
+        totals[name] = [amount, tokens]
+    else:
+        if amount is not None:
+            row[0] = amount if row[0] is None else row[0] + amount
+        row[1] += tokens
+
+
+def _hud_slice(connection, pricing, start, end, machine):
+    """Fold each table in time order, retaining no per-event payloads."""
+    tables = []
+    try:
+        for staged in (False, True):
+            parts = aggregate.TrackedParts()
+            mix = aggregate.TokenMix()
+            projects = {}
+            for group in aggregate._plain_batches(
+                connection, pricing, start, end, machine, staged=staged, projection="detail"
+            ):
+                for event in group:
+                    measured = aggregate._measured(event)
+                    aggregate._record(parts, event, measured, exact=aggregate._event_is_exact(event), sessions=False)
+                    mix.add_event(event)
+                    _add_project(projects, event["project"] or None, event["spend"], measured)
+            tables.append((parts, mix, projects) if parts.records else None)
+    except aggregate._SharedIdentity:
+        return None
+    return tables
+
+
+def _hud_weight(tables):
+    if tables is None:
+        return 1
+    return sum(4 + len(s[2]) + len(s[0].unpriced_models) for s in tables if s)
+
+
+def _recorded_totals(connection, pricing, today_start, now, timezone, machine):
+    # On a DST transition the local day may contain 23 or 25 hours. Split
+    # at both cutoffs to keep the rolling cache ratio and calendar day exact.
+    recent_start = now - timedelta(days=1)
+    since = min(today_start, recent_start)
+    slices = aggregate._cached_slices(
+        connection, since, now, name="hud_slice", weight=_hud_weight,
+        scope=(pricing_digest(pricing), machine), cuts=(today_start, recent_start),
+        compute=lambda a, b, key: _hud_slice(connection, pricing, a, b, machine),
+    )
+    mix = aggregate.TokenMix()
+    if slices is None:
+        # Shared identities must be resolved separately for each original range.
+        today = aggregate._tracked_value(connection, pricing, today_start, now, "all", timezone,
+                                         cap_date=now.astimezone(ZoneInfo(timezone)).date(), machine=machine)
+        recent = aggregate.usage_projection(connection, pricing, since, now, machine=machine)
+        for event in recent:
+            if event["when"] >= recent_start:
+                mix.add_event(event)
+        return today, mix, repo_breakdown([e for e in recent if e["when"] >= today_start])
+    today = aggregate.TrackedParts()
+    totals = {}
+    for begin, (parts, segment_mix, projects) in slices:
+        if begin >= recent_start:
+            aggregate._combine_mix(mix, segment_mix)
+        if begin >= today_start:
+            aggregate._combine_parts(today, parts, sessions=False)
+            for name, (amount, tokens) in projects.items():
+                _add_project(totals, name, amount, tokens)
+    return today, mix, _project_report(totals, limit=5)
+
+
 def recorded_usage(settings, pricing, *, now: datetime, machine: str = "all") -> dict:
     pricing = snapshot_pricing(pricing)
     zone = ZoneInfo(settings.timezone)
     local_now = now.astimezone(zone)
     today_start = datetime.combine(local_now.date(), time.min, zone).astimezone(UTC)
-    with connect_readonly(settings.database_path) as connection:
-        today = aggregate._tracked_value(connection, pricing, today_start, now, "all", settings.timezone,
-                                         cap_date=local_now.date(), machine=machine)
+    with connect_readonly(settings.database_path) as connection, aggregate._report_snapshot(connection):
+        today, mix, repos = _recorded_totals(connection, pricing, today_start, now, settings.timezone, machine)
         burn, average = aggregate._seven_day_pace(connection, pricing, now, settings.timezone, machine)
-        mix = aggregate.TokenMix()
-        # The local day can exceed 24 hours at a DST transition. Keep the
-        # cache statistic's rolling day and the repository calendar day apart.
-        recent_start = now - timedelta(days=1)
-        recent = aggregate.usage_projection(connection, pricing, min(today_start, recent_start), now, machine=machine)
-        for event in recent:
-            if event["when"] < recent_start:
-                continue
-            mix.add_event(event)
-        repos = repo_breakdown([event for event in recent if event["when"] >= today_start])
         last_import = _last_success_stamp(connection)
         capacity = apply_antigravity_hud_quota(
             aggregate._capacity_from_rows(
@@ -356,16 +437,30 @@ def week_card(settings, pricing, *, now: datetime, machine: str = "all") -> dict
     """
     pricing = snapshot_pricing(pricing)
     start = now - timedelta(days=7)
-    with connect_readonly(settings.database_path) as connection:
-        parts = aggregate._tracked_value(connection, pricing, start, now, "all", settings.timezone, machine=machine)
-        events = aggregate.usage_projection(connection, pricing, start, now, machine=machine)
     mix = aggregate.TokenMix()
-    for event in events:
-        mix.add_event(event)
     by_tool: dict[str, Decimal] = defaultdict(Decimal)
-    for event in events:
-        if event.get("spend") is not None:
-            by_tool[event["tool_key"]] += event["spend"]
+    with connect_readonly(settings.database_path) as connection, aggregate._report_snapshot(connection):
+        subscriptions, _ = aggregate._subscription_cost(connection, start, now, settings.timezone)
+        slices = aggregate._usage_slices(
+            connection, pricing, start, now, machine, ZoneInfo(settings.timezone)
+        )
+        if slices is None:
+            events = aggregate.usage_projection(connection, pricing, start, now, machine=machine)
+            parts = aggregate._tracked_from_loaded(
+                enriched=events, subscriptions=subscriptions, pricing=pricing, enriched_unpriced=[]
+            )
+            for event in events:
+                mix.add_event(event)
+                if event["spend"] is not None:
+                    by_tool[event["tool_key"]] += event["spend"]
+        else:
+            parts = aggregate.TrackedParts(subscriptions=subscriptions)
+            for _, groups in slices:
+                for (_, key), group in groups.items():
+                    aggregate._combine_parts(parts, group.parts)
+                    aggregate._combine_mix(mix, group.mix)
+                    if group.parts.valued_records:
+                        by_tool[key] += group.parts.priced + group.parts.published
     total = sum(by_tool.values(), Decimal(0))
     tools = sorted(by_tool.items(), key=lambda item: item[1], reverse=True)[:4]
     return {
@@ -386,15 +481,16 @@ def repo_breakdown(enriched: list[dict], *, limit: int = 5) -> dict:
     The top ``limit`` repositories are listed; the rest, and usage with no
     known project, are summed as ``other``.
     """
-    totals: dict[str | None, list] = {}
-    valued_projects: set[str | None] = set()
+    totals = {}
     for event in enriched:
-        project = event.get("project") or None
-        row = totals.setdefault(project, [Decimal(0), 0])
-        if event.get("spend") is not None:
-            row[0] += event["spend"]
-            valued_projects.add(project)
-        row[1] += aggregate._measured(event)
+        _add_project(totals, event.get("project") or None, event.get("spend"), aggregate._measured(event))
+    return _project_report(totals, limit)
+
+
+def _project_report(totals, limit):
+    valued_projects = {name for name, (value, _) in totals.items() if value is not None}
+    totals = {name: (value if value is not None else Decimal(0), tokens)
+              for name, (value, tokens) in totals.items()}
     total = sum((value for value, _tokens in totals.values()), Decimal(0))
     ranked = sorted(((name, row) for name, row in totals.items() if name), key=lambda item: (item[1][0], item[1][1]),
                     reverse=True)
@@ -402,7 +498,7 @@ def repo_breakdown(enriched: list[dict], *, limit: int = 5) -> dict:
     other_value = sum((row[0] for _name, row in rest), Decimal(0))
     return {
         "period": "today",
-        "totalUsd": float(total) if valued_projects or not enriched else None,
+        "totalUsd": float(total) if valued_projects or not totals else None,
         "rows": [{"project": name, "usd": float(value) if name in valued_projects else None, "tokens": tokens,
                   "sharePct": float(value / total * 100) if total and name in valued_projects else None}
                  for name, (value, tokens) in ranked[:limit]],
@@ -514,7 +610,7 @@ def _usage_fingerprint(connection, start: datetime, end: datetime) -> tuple:
     ).fetchone()
     unpriced = connection.execute(
         "SELECT COUNT(*), MAX(id), MAX(ingested_at), SUM(input_tokens), "
-        "SUM(cached_input_tokens), SUM(cache_write_tokens), SUM(output_tokens) "
+        "SUM(cached_input_tokens), SUM(cache_write_tokens), SUM(output_tokens), SUM(unclassified_tokens) "
         "FROM unpriced_usage_events "
         "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ?",
         bounds,
@@ -522,37 +618,29 @@ def _usage_fingerprint(connection, start: datetime, end: datetime) -> tuple:
     return tuple(usage), tuple(unpriced), usage_cache_revision(connection, start, end)
 
 
+def _reconciled_burn_rows(connection, tools, start, end, machine):
+    """A shared pair may straddle any cutoff, including the live edge."""
+    rows = {}
+    for tool in tools:
+        priced, staged = aggregate._load_usage_events(connection, start, end, tool, machine)
+        rows[tool] = [
+            (int(event["occurred_epoch_us"]), str(event.get("model_key") or "unknown"),
+             int(event.get("cached_input_tokens") or 0),
+             aggregate._fresh(event) + int(event.get("cache_write_tokens") or 0),
+             int(event.get("output_tokens") or 0), int(event.get("unclassified_tokens") or 0))
+            for event in chain(priced, staged)
+            if event.get("source") not in ORGANIZATION_SOURCES
+        ]
+    return rows
+
+
 def _burn_rows(connection, tools, start: datetime, end: datetime, machine: str) -> dict[str, list[tuple]]:
-    """(epoch_us, model, cache reads, fresh input + cache writes, output) per tool."""
+    """(epoch_us, model, cache reads, fresh input + writes, output, unclassified) per tool."""
     rows: dict[str, list[tuple]] = {}
     start_us = epoch_micros(start)
     end_us = epoch_micros(end)
     if start_us >= end_us or not tools:
         return {tool: [] for tool in tools}
-    cursor_sources = tuple(aggregate._CURSOR_EVENT_SOURCE_SET)
-    cursor_marks = ",".join("?" for _ in cursor_sources)
-    has_reconcilable = (
-        connection.execute(
-            "SELECT 1 FROM usage_events "
-            "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ? "
-            f"AND (organization_scope IS NOT NULL OR source IN ({cursor_marks})) LIMIT 1",
-            (start_us, end_us, *cursor_sources),
-        ).fetchone()
-        is not None
-    )
-    if has_reconcilable:
-        for tool in tools:
-            events = [*aggregate._load_events(connection, start, end, tool, machine),
-                      *aggregate._load_unpriced_events(connection, start, end, tool, machine)]
-            rows[tool] = [
-                (int(event["occurred_epoch_us"]), str(event.get("model_key") or "unknown"),
-                 int(event.get("cached_input_tokens") or 0),
-                 aggregate._fresh(event) + int(event.get("cache_write_tokens") or 0),
-                 int(event.get("output_tokens") or 0))
-                for event in events
-                if event.get("source") not in ORGANIZATION_SOURCES
-            ]
-        return rows
     # Fast column-projected single-range path: one idx_usage_events_epoch scan
     # partitioned by tool_key in Python instead of N per-tool queries that let
     # SQLite choose idx_usage_events_tool_model and scan full tool history.
@@ -563,21 +651,24 @@ def _burn_rows(connection, tools, start: datetime, end: datetime, machine: str) 
     row_machine = aggregate.row_machine_id
     for sql in (
         "SELECT tool_key, occurred_epoch_us, model_key, input_tokens, cached_input_tokens, "
-        "cache_write_tokens, output_tokens, raw_id, source FROM usage_events "
+        "cache_write_tokens, output_tokens, raw_id, source, 0, organization_scope FROM usage_events "
         "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ?",
         "SELECT tool_key, occurred_epoch_us, model_key, input_tokens, cached_input_tokens, "
-        "cache_write_tokens, output_tokens, raw_id, source FROM unpriced_usage_events AS staged "
+        "cache_write_tokens, output_tokens, raw_id, source, unclassified_tokens, organization_scope FROM unpriced_usage_events AS staged "
         "WHERE occurred_epoch_us IS NOT NULL AND occurred_epoch_us >= ? AND occurred_epoch_us < ? "
         "AND NOT EXISTS (SELECT 1 FROM usage_events AS priced WHERE priced.raw_id = staged.raw_id)",
     ):
         cur = connection.cursor()
         cur.row_factory = None
         cur.execute(sql, (start_us, end_us))
-        for tool_key, when_us, model_key, inp, cached, cache_write, out, raw_id, source in cur:
+        for tool_key, when_us, model_key, inp, cached, cache_write, out, raw_id, source, unknown, scope in cur:
             if tool_key not in tool_set or source in org_sources:
                 continue
             if filter_machine and row_machine(raw_id) != machine:
                 continue
+            if scope or source in aggregate._CURSOR_EVENT_SOURCE_SET:
+                cur.close()
+                raise aggregate._SharedIdentity
             cached_int = int(cached or 0)
             fresh = max(int(inp or 0) - cached_int, 0)
             rows[tool_key].append(
@@ -587,6 +678,7 @@ def _burn_rows(connection, tools, start: datetime, end: datetime, machine: str) 
                     cached_int,
                     fresh + int(cache_write or 0),
                     int(out or 0),
+                    int(unknown or 0),
                 )
             )
         cur.close()
@@ -599,20 +691,23 @@ def _burn_lanes(lanes, rows: dict[str, list[tuple]], today_start: datetime) -> d
     for provider_key, limit_key, start in lanes:
         takes = _lane_takes(provider_key, limit_key)
         start_us = epoch_micros(start)
-        cached = fresh = output = 0
+        cached = fresh = output = unclassified = 0
         today_by_model: dict[str, int] = defaultdict(int)
         for tool in _burn_tools(provider_key):
-            for when, model, cache_read, new_input, out in rows[tool]:
+            for when, model, cache_read, new_input, out, unknown in rows[tool]:
                 if not takes(model):
                     continue
                 if when >= start_us:
                     cached += cache_read
                     fresh += new_input
                     output += out
+                    unclassified += unknown
                 if when >= today_us:
-                    today_by_model[model] += cache_read + new_input + out
-        lane = {"since": aggregate._iso(start), "tokens": cached + fresh + output,
+                    today_by_model[model] += cache_read + new_input + out + unknown
+        lane = {"since": aggregate._iso(start), "tokens": cached + fresh + output + unclassified,
                 "input": fresh, "cached": cached, "output": output}
+        if unclassified:
+            lane["unclassified"] = unclassified
         if limit_key.rsplit("-", 1)[-1] == "weekly":
             named: dict[str, int] = defaultdict(int)
             for model, tokens in today_by_model.items():

@@ -182,7 +182,14 @@ def test_ingest_cycle_prewarms_only_recently_requested_windows(tmp_path: Path, m
     assert warmed == [], "a single one-off request (a probe) does not drive pre-warming"
     record_summary_request("15m", "all")
     record_summary_request("1w", "codex")
+    for _ in range(2):
+        record_summary_request("all", "all")
+        record_summary_request("30d", "codex")
     job.func()
+    assert not warmed, "the collection path must not wait for a summary"
+    queued = [job for job in scheduler.get_jobs() if job.id == "summary-prewarm"]
+    assert len(queued) == 1 and queued[0].max_instances == 1
+    queued[0].func()
     assert warmed == [("15m", "all"), ("1w", "codex")]
     aggregate.reset_memo()
 

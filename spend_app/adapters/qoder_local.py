@@ -26,24 +26,39 @@ Official vs observed:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
-from spend_app.adapters.common import UsageRow, failed_result, public_error, stable_id
+from spend_app.adapters.call_reconcile import (
+    INPUT,
+    OUTPUT,
+    READ,
+    WRITE,
+    Call,
+    identifiers,
+    reconcile_calls,
+)
+from spend_app.adapters.common import UsageRow, failed_result, public_error
 from spend_app.adapters.local_common import (
+    count,
+    iter_jsonl_records,
     number,
     parse_iso_time,
     project_name,
-    read_jsonl_records,
+)
+from spend_app.credit_usage import (
+    CreditProvenance as CreditProvenance,  # noqa: PLC0414 - retain the public adapter import
+)
+from spend_app.credit_usage import (
+    credit_provenance,
 )
 from spend_app.pricing import PricingEngine
 
 SOURCE = "qoder_local"
 TOOL_KEY = "qoder"
 MODEL_PREFIX = "qoder:"
-PARSER_VERSION = "qoder-local-v1"
+PARSER_VERSION = "qoder-local-v3"
 
 QODER_PACK_USD = Decimal(20)
 QODER_PACK_CREDITS = Decimal(1500)
@@ -84,67 +99,18 @@ def canonical_model(value: object) -> str:
     return MODEL_PREFIX + text
 
 
-def _nonneg_decimal(value: object) -> Decimal:
-    if value is None or isinstance(value, bool):
-        return Decimal(0)
-    try:
-        dec = Decimal(str(value))
-    except InvalidOperation:
-        return Decimal(0)
-    return dec if dec.is_finite() and dec > 0 else Decimal(0)
-
-
-@dataclass(frozen=True)
-class CreditProvenance:
-    """Distinguishes Qoder list-value credits from billed/promo credits."""
-
-    billable: bool
-    credits: Decimal
-    original_credits: Decimal
-
-    @property
-    def list_credits(self) -> Decimal:
-        return self.original_credits if self.original_credits > 0 else self.credits
-
-    @property
-    def billed_credits(self) -> Decimal:
-        return self.credits if self.billable else Decimal(0)
-
-    @property
-    def list_value_usd(self) -> Decimal:
-        return self.list_credits * QODER_USD_PER_CREDIT
-
-    @property
-    def billed_value_usd(self) -> Decimal:
-        return self.billed_credits * QODER_USD_PER_CREDIT
-
-
-def credit_provenance(usage: dict) -> CreditProvenance:
-    billable_raw = usage.get("billable")
-    billable = True if billable_raw is None else bool(billable_raw)
-    credits = _nonneg_decimal(usage.get("credits"))
-    original_credits = _nonneg_decimal(usage.get("original_credits"))
-    return CreditProvenance(
-        billable=billable,
-        credits=credits,
-        original_credits=original_credits,
-    )
-
-
-def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
+def _read_calls(path: Path):
     from spend_app.source_health import SourceHealth
 
     health = SourceHealth()
-    records = read_jsonl_records(path, "qoder", health)
+    records = iter_jsonl_records(path, "qoder", health)
     session_id = path.stem
     project: str | None = None
     started_at: datetime | None = None
     ended_at: datetime | None = None
     last_model: str | None = None
 
-    # Streaming / repeated assistant entries share (sessionId, request_id) or
-    # (sessionId, message.id); keep the richest completion record per identity.
-    chosen: dict[str, tuple[tuple, UsageRow]] = {}
+    rows: list[Call] = []
     usage_records_seen = 0
 
     for rec in records:
@@ -169,12 +135,21 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
             health.quarantined += 1
             continue
 
-        fresh = number(usage.get("input_tokens"))
-        cache_read = number(usage.get("cache_read_input_tokens"))
-        cache_write = number(usage.get("cache_creation_input_tokens"))
-        output = number(usage.get("output_tokens"))
-        cache_creation = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
-        cache_write_1h = min(cache_write, number(cache_creation.get("ephemeral_1h_input_tokens")))
+        parts = (
+            (INPUT, count(usage.get("input_tokens"))),
+            (READ, count(usage.get("cache_read_input_tokens"))),
+            (WRITE, count(usage.get("cache_creation_input_tokens"))),
+            (OUTPUT, count(usage.get("output_tokens"))),
+        )
+        fresh, cache_read, cache_write, output = (value or 0 for _, value in parts)
+        cache_creation = (
+            usage.get("cache_creation")
+            if isinstance(usage.get("cache_creation"), dict)
+            else {}
+        )
+        cache_write_1h = min(
+            cache_write, number(cache_creation.get("ephemeral_1h_input_tokens"))
+        )
         total_tokens = fresh + cache_read + cache_write + output
 
         prov = credit_provenance(usage)
@@ -182,24 +157,34 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
             # Skip empty intermediate streaming frames without quarantining.
             continue
 
-        request_id = str(usage.get("request_id") or "").strip()
-        message_id = str(message.get("id") or "").strip()
-        entry_uuid = str(rec.get("uuid") or "").strip()
-        identity_part = request_id or message_id or entry_uuid
-        if not identity_part:
+        row_session = (
+            sid_raw.strip()
+            if isinstance(sid_raw, str) and sid_raw.strip()
+            else session_id
+        )
+        keys, legacy = identifiers(
+            TOOL_KEY,
+            row_session,
+            (usage.get("request_id"), message.get("id"), rec.get("uuid")),
+        )
+        if not keys:
             health.quarantined += 1
             continue
 
         usage_records_seen += 1
-        row_session = sid_raw.strip() if isinstance(sid_raw, str) and sid_raw.strip() else session_id
-        raw_id = stable_id("qoder-local", row_session, identity_part)
         model_key = canonical_model(message.get("model"))
-        row_project = project_name(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw.strip() else project
+        row_project = (
+            project_name(cwd_raw)
+            if isinstance(cwd_raw, str) and cwd_raw.strip()
+            else project
+        )
         when_utc = when.astimezone(UTC)
 
         # Token-bearing rows price via YAML cards; credit-only rows preserve
         # Qoder's published credit-pack list value ($20 / 1,500 credits).
-        cost_usd: float | None = None if total_tokens > 0 else float(prov.list_value_usd)
+        cost_usd: float | None = (
+            None if total_tokens > 0 else float(prov.list_value_usd)
+        )
 
         row = UsageRow(
             source=SOURCE,
@@ -215,16 +200,15 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
             output_tokens=output,
             reasoning_tokens=None,
             cost_usd=cost_usd,
-            raw_id=raw_id,
+            raw_id=keys[0][1],
+            credit_usage=prov.encode() if prov.list_credits > 0 else None,
         )
-        rank = (total_tokens, prov.list_credits, prov.billed_credits, when_utc)
-        previous = chosen.get(raw_id)
-        if previous is not None and rank <= previous[0]:
-            continue
-        chosen[raw_id] = (rank, row)
-
-    rows = sorted((item[1] for item in chosen.values()), key=lambda r: (r.occurred_at, r.raw_id))
-    for row in rows:
+        # A credit-only frame's zeroes are placeholders. They must not
+        # complete a later fragment that only supplies one token class.
+        mask = sum(bit for bit, n in parts if n is not None) if total_tokens else 0
+        rows.append(Call(row, keys, legacy, mask))
+    for item in rows:
+        row = item.row
         if started_at is None or row.occurred_at < started_at:
             started_at = row.occurred_at
         if ended_at is None or row.occurred_at > ended_at:
@@ -246,9 +230,16 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
     return session, rows, health
 
 
+def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
+    session, calls, health = _read_calls(path)
+    return session, reconcile_calls(calls, health.issues), health
+
+
 def ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -> dict:
     try:
-        return _ingest(database_path=database_path, pricing=pricing, session_glob=session_glob)
+        return _ingest(
+            database_path=database_path, pricing=pricing, session_glob=session_glob
+        )
     except Exception as exc:  # noqa: BLE001 - top-level adapter boundary maps unexpected errors to failed source health
         return failed_result(
             database_path=database_path, source=SOURCE, reason=public_error(exc)
@@ -268,6 +259,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         session_glob=session_glob,
         signatures=_FILE_SIGNATURES,
         counts=_FILE_COUNTS,
-        parse_file=parse_file_with_health,
+        parse_file=_read_calls,
+        prepare_calls=reconcile_calls,
         track_duplicates=True,
     )

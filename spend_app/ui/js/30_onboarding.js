@@ -121,6 +121,14 @@ function setOnboardingChrome(on) {
   document.getElementById("providersCard").classList.toggle("is-onboarding", on);
   document.getElementById("providersTitle").textContent = on ? "Get started" : "Active quotas";
   document.getElementById("providersSub").hidden = on;
+  if (on) {
+    document.getElementById("providerFilters").hidden = true;
+    document.getElementById("providerEmpty").hidden = true;
+    state.providerFilter = "all";
+    const list = document.getElementById("providerList");
+    list._providersByKey = null;
+    list._limitsMarkup = null;
+  }
   document.getElementById("footerStatus").hidden = on;
 }
 

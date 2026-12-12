@@ -673,6 +673,9 @@ def _prepare_legacy_schema(seed_path: Path, kind: str) -> None:
                 "cache_unpriced_usage_events_insert",
                 "cache_unpriced_usage_events_update",
                 "cache_unpriced_usage_events_delete",
+                "cache_staged_insert",
+                "cache_staged_delete",
+                "cache_staged_rename",
             ):
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             conn.execute("DROP TABLE IF EXISTS usage_cache_revisions")
@@ -886,6 +889,9 @@ def _prepare_current_with_removed_markers(seed_db: Path, removed_markers: set[st
                 "cache_unpriced_usage_events_insert",
                 "cache_unpriced_usage_events_update",
                 "cache_unpriced_usage_events_delete",
+                "cache_staged_insert",
+                "cache_staged_delete",
+                "cache_staged_rename",
             ):
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             conn.execute("DROP TABLE IF EXISTS usage_cache_revisions")
@@ -1706,9 +1712,21 @@ def test_recover_corrupt_database_paths_equivalence(
             norm_old = {**res_old, "quarantineDir": Path(res_old["quarantineDir"]).name}
             norm_new = {**res_new, "quarantineDir": Path(res_new["quarantineDir"]).name}
             assert norm_old == norm_new
-            assert _snapshot_db(old_dir / "spend.db") == _snapshot_db(new_dir / "spend.db")
-            # WS2 (schema 14): restored spend.db bytes differ only by the
-            # schema_version stamp (content compared just above); every
+            expected = _snapshot_db(old_dir / "spend.db")
+            if mode == "reinit_fresh":
+                expected["sqlite_master"].remove((
+                    "index", "idx_usage_events_project", "usage_events",
+                    "CREATE INDEX idx_usage_events_project ON usage_events(project)",
+                ))
+                # Only the empty tables in a fresh recovery gain the nullable
+                # credit and activity fields. A verified restore must stay byte-compatible.
+                for index, (kind, name, table, sql) in enumerate(expected["sqlite_master"]):
+                    if kind == "table" and name in ("usage_events", "unpriced_usage_events", "ingest_runs"):
+                        assert sql.endswith(")") and expected["tables"][name] == []
+                        added = "usage_rows_changed INTEGER" if name == "ingest_runs" else "credit_usage TEXT"
+                        expected["sqlite_master"][index] = (kind, name, table, sql[:-1] + f", {added})")
+            assert expected == _snapshot_db(new_dir / "spend.db")
+            # Compare the schema stamp and new field explicitly above. Every
             # other file in the tree must still match byte for byte.
             tree_old = _snapshot_tree(old_dir)
             tree_new = _snapshot_tree(new_dir)
@@ -1779,6 +1797,22 @@ def test_recover_corrupt_database_failed_staging_and_quarantine_rollback_equival
 # ---------------------------------------------------------------------------
 
 
+def _usage_migration_trace(statements, *, expect_alter, activity_probes):
+    """Check the schema 15 and 16 additions and compare every prior statement.
+
+    The shared upgrade runs after both initializers. In the new build the
+    first initializer already adds the columns. In the frozen base the
+    shared upgrade adds them. Fresh recovery runs only its own initializer.
+    """
+    expected = [f"ALTER TABLE {t} ADD COLUMN credit_usage TEXT"
+                for t in ("usage_events", "unpriced_usage_events")]
+    expected.append("ALTER TABLE ingest_runs ADD COLUMN usage_rows_changed INTEGER")
+    probe = "PRAGMA table_info('ingest_runs')"
+    assert statements.count(probe) == activity_probes
+    assert [s for s in statements if s in expected] == (expected if expect_alter else [])
+    return [s for s in statements if s not in expected and s != probe]
+
+
 def test_statement_level_sql_equivalence_path_functions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1792,7 +1826,20 @@ def test_statement_level_sql_equivalence_path_functions(
 
     _, sql_init_old = _run_with_sql_trace(monkeypatch, lambda: old_db._initialize_steps(old_v8))
     _, sql_init_new = _run_with_sql_trace(monkeypatch, lambda: new_db._initialize_steps(new_v8))
-    assert sql_init_old == sql_init_new
+    # Preserve the additional field on both sides of the unpriced promotion.
+    expected = [
+        sql.replace("occurred_epoch_us,grok_turn_elapsed_ms", "occurred_epoch_us,grok_turn_elapsed_ms,credit_usage")
+        if sql.startswith("INSERT OR IGNORE INTO unpriced_usage_events(") else sql
+        for sql in sql_init_old
+    ]
+    # The frozen initializer creates this exact index, then the shared
+    # upgrader retires it. The candidate never creates it in the first place.
+    legacy_index = "\nCREATE INDEX IF NOT EXISTS idx_usage_events_project ON usage_events(project);"
+    expected.remove(legacy_index)
+    expected.remove("DROP INDEX idx_usage_events_project")
+    assert _usage_migration_trace(expected, expect_alter=True, activity_probes=1) == _usage_migration_trace(
+        sql_init_new, expect_alter=True, activity_probes=2
+    )
 
     _, sql_noop_old = _run_with_sql_trace(monkeypatch, lambda: old_db._initialize_steps(old_v8))
     _, sql_noop_new = _run_with_sql_trace(monkeypatch, lambda: new_db._initialize_steps(new_v8))
@@ -1856,7 +1903,10 @@ def test_statement_level_sql_equivalence_path_functions(
     _, sql_rec_new = _run_with_sql_trace(
         monkeypatch, lambda: new_db.recover_corrupt_database(tmp_path / "rec_new" / "spend.db", allow_fresh_reinit=True)
     )
-    assert sql_rec_old == sql_rec_new
+    sql_rec_old.remove(legacy_index)
+    assert _usage_migration_trace(sql_rec_old, expect_alter=False, activity_probes=0) == _usage_migration_trace(
+        sql_rec_new, expect_alter=True, activity_probes=1
+    )
 
     # 7. maybe_create_verified_backup SQL trace
     monkeypatch.setattr(old_db.uuid, "uuid4", _make_deterministic_uuid_fn())

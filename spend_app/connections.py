@@ -170,6 +170,17 @@ def default_location(spec, settings):
     return value
 
 
+def codex_collection_root(location: str | Path) -> Path:
+    """An unbound default Codex home can contain active and archived sessions.
+
+    Explicitly saved folders never go through this expansion.
+    """
+    root = Path(location).expanduser()
+    if root.name == "sessions" and _safe_is_dir(root.parent / "archived_sessions"):
+        return root.parent
+    return root
+
+
 def external_key(spec, settings):
     name = spec.connection.credential_env
     attribute = {"OPENAI_ADMIN_KEY": "openai_admin_key", "ANTHROPIC_ADMIN_KEY": "anthropic_admin_key"}.get(name)
@@ -280,7 +291,7 @@ def _default_folder_info(spec, settings) -> tuple[bool, Path, str]:
         folder = Path(configured).expanduser() if configured else Path.home() / ".codex"
         exists = _safe_is_dir(folder)
         sessions = folder / "sessions"
-        loc = str(sessions if _safe_is_dir(sessions) else folder)
+        loc = str(codex_collection_root(sessions) if _safe_is_dir(sessions) else folder)
         return exists, folder, loc
     if key == "opencode_local":
         db_path = default_opencode_database()
@@ -1583,9 +1594,16 @@ def execute(settings, pricing, spec, ingest, window=None, profile="default"):
                 if kwargs is None:
                     return {"status": "skipped", "eventsSeen": 0}
                 root = binding["location"] if binding and spec.connection.shape != "api" else None
+                patterns = binding.get("patterns") if binding else None
                 if not binding and spec.connection and spec.connection.shape != "api" and not spec.connection.manual_only:
-                    root = service.inspector.normalize(default_location(spec, settings), spec.connection)
-            with approved(root, binding["revision"] if binding else 0, binding.get("patterns") if binding else None):
+                    location = default_location(spec, settings)
+                    if spec.key == "codex_local":
+                        candidate = codex_collection_root(location)
+                        if candidate != Path(location):
+                            location = str(candidate)
+                            patterns = ["sessions/**/*.jsonl", "archived_sessions/**/*.jsonl"]
+                    root = service.inspector.normalize(location, spec.connection)
+            with approved(root, binding["revision"] if binding else 0, patterns):
                 result = ingest(**kwargs)
         except _LocationChanged:
             if binding and service:

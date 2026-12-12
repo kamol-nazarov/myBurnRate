@@ -256,6 +256,9 @@ def test_limits_without_readings_render_muted_bars_dash_headline_and_reason(tmp_
 CARD_STATES_PROBE = """
 await until(() => document.querySelectorAll('#providerList .provider-item').length >= 3);
 const cards = [...document.querySelectorAll('#providerList .provider-item')];
+const initial=cards.map(c=>c.querySelector('.drawer-box'));
+if(initial.some(Boolean)) throw new Error("closed drawers were mounted on load");
+for (const c of cards) c.querySelector('.provider-row').click();
 report(cards.map(c => ({
   key: c.dataset.key,
   bars: c.querySelectorAll('.pc-bar').length,
@@ -336,8 +339,8 @@ def test_not_used_today_qoder_credits_and_antigravity_quota_note_render(tmp_path
     assert r["qoder"]["burnCells"] == ["0", "1.4K"]
     assert r["qoder"]["burnNote"] == "— Not used today"
     assert r["qoder"]["hover"] == "No credits recorded today"
-    assert any("685 credits" in row and "≈ $9.13" in row for row in r["qoder"]["rows"])
-    assert any("586 credits" in row and "≈ $7.82" in row for row in r["qoder"]["rows"])
+    assert any("684.9414 credits" in row and "≈ $9.13" in row for row in r["qoder"]["rows"])
+    assert any("586.1582 credits" in row and "≈ $7.82" in row for row in r["qoder"]["rows"])
 
     assert r["antigravity"]["bars"] == 0
     assert r["antigravity"]["note"] == plain
@@ -350,6 +353,7 @@ def test_not_used_today_qoder_credits_and_antigravity_quota_note_render(tmp_path
 MISSING_TODAY_PROBE = """
 await until(() => document.querySelectorAll('#providerList .provider-item').length >= 1);
 const c = document.querySelector('#providerList .provider-item');
+c.querySelector('.provider-row').click();
 report({
   burnCells: [...c.querySelectorAll('.burn-stat-val')].map(e => e.textContent),
   burnNote: c.querySelector('.burn-note')?.textContent || null,

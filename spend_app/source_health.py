@@ -14,6 +14,14 @@ from dataclasses import dataclass, field
 
 from spend_app.source_evidence import sanitize_reason as sanitize_reason
 
+# Only these codes can appear in a persisted diagnostic. No input fragments,
+# paths, request identifiers or free-form parser messages.
+PARSER_REASONS = frozenset({
+    "claude_request_identity_missing", "claude_usage_time_missing", "claude_older_usage_revision",
+    "claude_optional_cache_metadata_invalid", "claude_equal_authority_field_conflict",
+    "claude_cache_duration_conflict", "claude_cache_duration_unknown",
+    "unfinished_tail", "invalid_json", "invalid_shape", "other",
+})
 
 @dataclass
 class RecordOutcome:
@@ -34,6 +42,11 @@ class SourceHealth:
     quarantined: int = 0
     skipped: int = 0
     reasons: list[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+    reason_counts: dict[str, int] = field(default_factory=dict)
+
+    def count_reason(self, code: str) -> None:
+        self.reason_counts[code] = self.reason_counts.get(code, 0) + 1
 
     def note(self, outcome: RecordOutcome) -> None:
         if outcome.status == "ok":
@@ -43,6 +56,8 @@ class SourceHealth:
             self.quarantined += 1
         else:
             self.skipped += 1
+        code = outcome.reason if outcome.reason in PARSER_REASONS else "other"
+        self.count_reason(code)
         detail = " · ".join(part for part in (outcome.reason, outcome.location) if part)
         if detail and detail not in self.reasons and len(self.reasons) < 8:
             self.reasons.append(detail)
@@ -80,19 +95,19 @@ def parse_jsonl_record(
 ) -> tuple[dict | None, RecordOutcome]:
     """Isolate one JSONL line: syntax errors quarantine, never abort.
 
-    A final unfinished line (no trailing newline, invalid JSON) is reported
-    as skipped and retriable — the writer's next flush completes it — not
-    permanent data loss.
+    An invalid line without a newline is counted as quarantined and separately
+    labelled as a possible unfinished tail. The next file change retries it.
     """
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
     where = f"{location}:{line_number}"
     try:
         record = json.loads(text)
-    except ValueError as exc:
-        health.note(quarantine(f"invalid JSON syntax ({exc.msg})", where))
+    except (ValueError, RecursionError) as exc:
+        pending = isinstance(exc, json.JSONDecodeError) and not text.endswith("\n")
+        health.note(quarantine("unfinished_tail" if pending else "invalid_json", where))
         return None, RecordOutcome(status="quarantined")
     if not isinstance(record, dict):
-        health.note(quarantine("JSON value is not an object", where))
+        health.note(quarantine("invalid_shape", where))
         return None, RecordOutcome(status="quarantined")
     health.note(ok())
     return record, ok()

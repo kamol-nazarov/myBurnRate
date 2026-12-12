@@ -659,7 +659,6 @@ def create_app(
     ) -> dict:
         resolved = resolve_spend_window(window)
         request_history(request)
-        record_summary_request(resolved, tool)
         from spend_app.sync import fetch_from_configured_hub
         hub_data = await asyncio.to_thread(
             fetch_from_configured_hub,
@@ -670,6 +669,8 @@ def create_app(
         )
         if hub_data is not None:
             return hub_data
+        if machine == "all":
+            record_summary_request(resolved, tool)
         return await _run_bounded_read(_spend_summary_sync, resolved, tool, machine)
 
     @app.get("/api/spend/nav")
@@ -773,6 +774,16 @@ def create_app(
             pricing=pricing,
         )
         return {**payload, "sources": source_guidance()}
+
+    @app.get("/api/spend/coverage")
+    def spend_coverage(days: int = Query(default=7, ge=1, le=366)) -> dict:
+        """On-demand diagnostics on this computer. Do not proxy or open provider files."""
+        from spend_app.db import connect_readonly
+        from spend_app.usage_coverage import local_coverage
+
+        with connect_readonly(settings.database_path) as connection:
+            connection.execute("BEGIN")
+            return local_coverage(connection, now=current_now(), days=days)
 
     @app.get("/api/spend/freshness")
     def spend_freshness(view: str = Query(default="dashboard", pattern="^(dashboard|hud)$")) -> dict:

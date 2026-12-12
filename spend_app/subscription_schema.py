@@ -4,6 +4,7 @@ epoch/progress objects (schema 11)."""
 
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +13,54 @@ from spend_app.schema_handoff import DatabaseUpgradedError
 
 class _NeedsCreation(Exception):
     """The database is not current: the schema work must be done under the first-create lock."""
+
+
+def _matches_first_creation(source: sqlite3.Connection) -> bool:
+    """Only a known prefix of BURNRATE's schema may resume after a killed creator.
+
+    Called only under the startup lock with a matching file identity, before
+    a schema version was committed. Compare the actual DDL to an empty store
+    built by this version without making any changes to the original file.
+    """
+    from spend_app.db import (
+        SCHEMA_SQL,
+        ensure_activity_table_shapes,
+        ensure_quota_pace_table,
+        migrate_release_a,
+    )
+
+    def objects(connection):
+        return {
+            tuple(row)
+            for row in connection.execute(
+                "SELECT type,name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+            )
+        }
+
+    if (
+        source.execute("PRAGMA user_version").fetchone()[0]
+        or source.execute("PRAGMA application_id").fetchone()[0]
+    ):
+        return False
+    actual = objects(source)
+    if not actual:
+        return True
+    if not any(kind == "table" and name == "app_meta" for kind, name, _ in actual):
+        return False
+    with closing(sqlite3.connect(":memory:")) as baseline:
+        baseline.executescript(SCHEMA_SQL)
+        allowed = objects(baseline)
+        ensure_activity_table_shapes(baseline)
+        ensure_quota_pace_table(baseline)
+        migrate_release_a(baseline)
+        allowed.update(objects(baseline))
+    return (
+        actual <= allowed
+        and source.execute(
+            "SELECT 1 FROM app_meta WHERE key='schema_version'"
+        ).fetchone()
+        is None
+    )
 
 
 def upgrade_database(path: Path, initialize_base):
@@ -32,6 +81,7 @@ def upgrade_database(path: Path, initialize_base):
 
 
 def _upgrade(path: Path, initialize_base, *, may_create: bool):
+    from spend_app import db_lock
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
@@ -47,8 +97,11 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
         ensure_quota_pace_table,
         ensure_sweep_tracking,
         ensure_traycer_source_indexes,
+        ensure_usage_cache_links,
+        full_integrity_ok,
         migrate_release_a,
         sweep_tracking_ready,
+        usage_cache_links_ready,
     )
 
     path = Path(path)
@@ -126,13 +179,22 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     f"WHERE type='index' AND name IN ({','.join('?' for _ in expected_perf_indexes)})",
                     expected_perf_indexes,
                 ).fetchone()[0] == len(expected_perf_indexes)
-                inspected_pending_ready = sweep_tracking_ready(source)
+                inspected_pending_ready = sweep_tracking_ready(
+                    source
+                ) and usage_cache_links_ready(source)
                 inspected_current = (
                     inspected_version == SCHEMA_VERSION
                     and "plan_id" in columns
                     and "end_date" in plan_columns
                     and "request_id" in mutation_columns
                     and "cost_decimal" in daily_columns
+                    and "usage_rows_changed"
+                    in {c[1] for c in source.execute("PRAGMA table_info(ingest_runs)")}
+                    and all(
+                        "credit_usage"
+                        in {c[1] for c in source.execute(f"PRAGMA table_info({table})")}
+                        for table in ("usage_events", "unpriced_usage_events")
+                    )
                 )
             except (sqlite3.Error, TypeError, ValueError) as exc:
                 if allow_rw_fallback and _is_readonly_recovery_error(path, exc):
@@ -159,6 +221,14 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                 # but never initialize an unrelated database in place.
                 if tables - {"sqlite_sequence"} == {"quotas", "agent_runs"}:
                     inspected_unknown = False
+                elif (
+                    inspected_unknown
+                    and may_create
+                    and db_lock.interrupted_creation(path)
+                    and _matches_first_creation(source)
+                ):
+                    inspected_unknown = False
+                    inspected_version = 0
             return (
                 inspected_version,
                 inspected_unknown,
@@ -218,6 +288,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                         ensure_traycer_source_indexes(connection)
                     if not pending_ready:
                         ensure_sweep_tracking(connection)
+                        ensure_usage_cache_links(connection)
             return
         if not may_create:
             raise _NeedsCreation
@@ -236,7 +307,7 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
             try:
                 backup_database(path, target)
                 with connect_readonly(target) as backup:
-                    if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    if not full_integrity_ok(backup):
                         raise RuntimeError("Invalid backup")
             except Exception as exc:
                 raise RuntimeError(
@@ -249,6 +320,8 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
     if not may_create:
         raise _NeedsCreation
     if version < 9:
+        if not existing:
+            db_lock.mark_creating(path)
         initialize_base(path)
     with connect(path) as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -316,8 +389,22 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
         migrate_release_a(connection)
         backfill_event_epochs(connection)
         ensure_sweep_tracking(connection)
+        ensure_usage_cache_links(connection)
+        # Reports fetch the project of selected sessions, never search by
+        # project. Retire only the original index, after the verified backup.
+        legacy = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_events_project'"
+        ).fetchone()
+        if (
+            legacy
+            and legacy[0]
+            == "CREATE INDEX idx_usage_events_project ON usage_events(project)"
+        ):
+            connection.execute("DROP INDEX idx_usage_events_project")
         connection.execute(
             "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
         )
+    if version < 9:
+        db_lock.finish_creation(path)

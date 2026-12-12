@@ -295,6 +295,7 @@ class CollectionScheduler(BackgroundScheduler):
 
     # Set by create_scheduler: the SourceCadence deciding which sources each pass runs.
     cadence = None
+    source_signals = None
 
     def __init__(self, *, worker=None, database_path=None):
         self._jobs_lock = threading.Lock()
@@ -362,6 +363,8 @@ class CollectionScheduler(BackgroundScheduler):
         The holdoff is the process lifetime, not a pause.
         """
         self.collection_stopping.set()
+        if self.source_signals is not None:
+            self.source_signals.close()
         try:
             self._executor.stop_accepting()
         except Exception:
@@ -444,6 +447,8 @@ class CollectionScheduler(BackgroundScheduler):
         # Stop admission atomically BEFORE pause() and drain so APScheduler's
         # _main_loop cannot submit new jobs while we wait on _idle_event.
         self.collection_stopping.set()
+        if self.source_signals is not None:
+            self.source_signals.close()
         self._executor.stop_accepting()
         is_owner = False
         with self._shutdown_lock:
@@ -612,10 +617,12 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
     # waits on viewers (see HistoryDemand).
     from spend_app import collector
     from spend_app.cadence import SourceCadence, last_writes
+    from spend_app.source_signals import SourceSignals
     # The windowless service reads transcripts in a worker process so a long
     # pass cannot starve the web server (see spend_app.collector).
     worker = collector.CollectorWorker(settings) if collector.enabled() else None
     scheduler = CollectionScheduler(worker=worker, database_path=settings.database_path)
+    scheduler.source_signals = signals = SourceSignals()
     # Which sources each pass runs. API handlers reach it through the scheduler (a refresh).
     # A start reads back when each source last wrote, so a tool used an hour ago is not left idle.
     scheduler.cadence = cadence = SourceCadence(
@@ -637,19 +644,17 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         "misfire_grace_time": max(5, settings.local_ingest_interval_seconds * 2),
     }
 
-    def local_keys() -> tuple[tuple[str, ...], list[str]]:
+    def local_plan():
         """Registry sources, and the extra profile lanes by their cadence keys."""
         from spend_app.adapters import profiles_local
 
         sources = tuple(spec.key for spec in REGISTRY if spec.kind in {"local", "manual"})
         try:
-            lanes = [
-                profiles_local.lane_key(profile)
-                for profile in profiles_local.lanes(settings.database_path)
-            ]
+            profiles = profiles_local.lanes(settings.database_path)
         except Exception:
-            lanes = []  # unreadable settings: no lane can be matched this pass
-        return sources, lanes
+            profiles = []  # unreadable settings: no lane can be matched this pass
+        lanes = [profiles_local.lane_key(profile) for profile in profiles]
+        return cadence.plan(sources, lanes, changed=signals.take_changes(settings, profiles))
 
     def local_ingest_jobs() -> None:
         nonlocal last_maintenance_mono, in_process_passes, prune_clock
@@ -673,7 +678,7 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
         pass_started(settings.database_path)
         # Every source runs on the first pass and after a refresh. Afterwards each one runs at
         # the cadence its own writes justify, so a quiet store is read every five minutes.
-        planned = cadence.plan((), ()) if is_central else cadence.plan(*local_keys())
+        planned = cadence.plan((), ()) if is_central else local_plan()
         if not is_central and worker is not None:
             try:
                 reply = worker.run_pass(only=planned.due)
@@ -792,27 +797,36 @@ def create_scheduler(settings: Settings, pricing: PricingEngine, *, history_acti
                     scheduler.resume_after_reclaim()
                 except Exception:
                     pass
-        warm_summaries()
         if not is_central:
             maybe_run_configured_spoke_sync(settings, pricing)
         STREAM_BROKER.publish({"type": "ingest"})
+        queue_warm_summaries()
         if errors:
             raise RuntimeError(f"{len(errors)} local ingest job(s) failed") from errors[0]
 
-    def warm_summaries() -> None:
-        # Optional derived-cache work; ingestion and sync continue unchanged.
+    def queue_warm_summaries() -> None:
+        # Optional, replaceable work on the scheduler's bounded executor.
+        # Never queue history simply because this computer is a hub.
         if os.getenv("BURNRATE_SUMMARY_PREWARM", "1") == "0" or os.getenv("BURNRATE_USAGE_ONLY") == "1":
             return
-        # Compute the summaries viewers are currently watching right after the
-        # cycle that could have changed them, so their next poll is a memo hit.
-        is_central = os.getenv("BURNRATE_CENTRAL_SERVER", "").strip().lower() in {"1", "true", "yes"}
-        pending = recently_requested_summaries()
-        if is_central and ("1d", "all") not in pending:
-            pending = [("1d", "all"), *pending]
-        if not pending:
+        pending = [item for item in recently_requested_summaries()
+                   if item[0] in {"15m", "30m", "1h", "3h", "6h", "12h", "1d", "1w"}][:2]
+        if not pending or scheduler.collection_stopping.is_set():
             return
+        try:
+            scheduler.add_job(
+                lambda: warm_summaries(pending), "date", id="summary-prewarm",
+                replace_existing=True, max_instances=1,
+                misfire_grace_time=max(1, settings.local_ingest_interval_seconds),
+            )
+        except Exception:
+            logger.debug("Skipping optional summary warm-up", exc_info=True)
+
+    def warm_summaries(pending) -> None:
         clock = data_clock(settings.database_path, settings.local_ingest_interval_seconds)
         for window_key, tool in pending:
+            if scheduler.collection_stopping.is_set():
+                return
             try:
                 aggregate_summary_cached(
                     database_path=settings.database_path,

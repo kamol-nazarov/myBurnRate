@@ -29,7 +29,6 @@
 
 .provider-item {
   position: relative;
-  will-change: transform;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -432,6 +431,11 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
   padding-top: 3px;
   border-top: 1px solid var(--hair-faint);
 }
+
+.model-row.with-credits { flex-wrap: wrap; }
+.model-row.with-credits .model-name { flex-basis: 104px; }
+.model-row.with-credits .model-metrics { flex-wrap: wrap; max-width: 100%; }
+.model-row.with-credits .model-tok { white-space: normal; overflow-wrap: anywhere; }
 
 .model-row:first-child {
   padding-top: 0;
@@ -927,11 +931,18 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
 .cloud-drawer .toggle-row:first-child { border-top: 1px solid var(--divider); }
 
 .toggle-row.wrap { flex-wrap: wrap; }
+.toggle-row.wrap > .opacity-pills { flex: 0 0 auto; }
+@media (max-width: 430px) {
+  #generalSettingsCard .toggle-row.wrap > div:first-child { flex: 1 0 100%; }
+  #generalSettingsCard .opacity-pills { flex: 1 0 100%; }
+  #generalSettingsCard .opacity-pills button { flex: 1; }
+  #generalSettingsCard .opacity-presets { flex-wrap: wrap; }
+}
 
 .switch {
   position: relative;
   width: 38px;
-  height: 22px;
+  height: 24px;
   border-radius: 999px;
   background: var(--switch-off);
   border: none;
@@ -943,7 +954,7 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
 .switch::after {
   content: "";
   position: absolute;
-  top: 2px;
+  top: 3px;
   left: 2px;
   width: 18px;
   height: 18px;
@@ -969,16 +980,18 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
 
 .toast {
   position: fixed;
-  bottom: 12px;
+  bottom: 66px;
+  width: max-content;
+  overflow-wrap: anywhere;
   left: 50%;
   transform: translateX(-50%) translateY(16px);
   background: var(--toast-bg);
   color: var(--toast-fg);
   box-shadow: 0 0 0 1px var(--toast-ring);
-  padding: 6px 12px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 550;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.2s ease, transform 0.22s var(--spring);
@@ -986,6 +999,7 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
   max-width: 90%;
   text-align: center;
 }
+html.is-diagnostics .toast, .settings-sheet.open ~ .toast { bottom: 14px; }
 .toast.show {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
@@ -998,8 +1012,8 @@ body:not(.dragging-active) .provider-row:hover .logo-badge {
 .ch-grid { stroke: var(--chart-grid); }
 .ch-flat { opacity: 0.5; }
 .ch-scrub { stroke: var(--chart-scrub); }
-.ch-bar { fill: var(--chart-line); opacity: var(--chart-bar-opacity); transition: opacity 0.12s ease; }
-.ch-bar.on { opacity: 0.62; }
+.ch-bar { fill: var(--chart-bars); opacity: var(--chart-bar-opacity); transition: opacity 0.12s ease; }
+.ch-bar.on { opacity: 1; }
 .ch-fill-top { stop-color: var(--chart-line); stop-opacity: var(--chart-fill-top); }
 .ch-fill-bottom { stop-color: var(--chart-line); stop-opacity: 0; }
 
@@ -1023,6 +1037,8 @@ html[data-theme="dark"] .brand-chip { background: var(--bd-bg); color: var(--bd-
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
+select:focus-visible,
+summary:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;

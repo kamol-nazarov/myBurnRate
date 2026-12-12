@@ -78,8 +78,9 @@ document.getElementById("scopePopover").addEventListener("keydown", (e) => {
 window.selectScope = function(machineId) {
   if (machineId !== state.machine && state.h9View === "detail") resetH9DetailData();
   state.machine = machineId;
+  state.providerFilter = "all";
   closeScopePopover(true);
-  loadUsage(false, true);
+  loadUsage(false, true, { fromSwitch: true });
 };
 
 /* Settings Sheet */
@@ -88,7 +89,10 @@ window.openSettings = async function(tab = "sources", trigger = null) {
   closeH9RangePopover(false);
   const sheet = document.getElementById("settingsSheet");
   const wasOpen = state.settingsOpen;
-  if (!wasOpen) state.settingsTrigger = trigger;
+  if (!wasOpen) {
+    state.settingsTrigger = trigger;
+    document.getElementById("sourceQuery").value = "";
+  }
   state.settingsOpen = true;
   syncUiBusy();
   setSettingsTab(tab, false);
@@ -197,6 +201,55 @@ async function refreshSettingsData() {
   if (state.settingsOpen) h11EnsureSettingsTabExtras(state.settingsTab);
 }
 
+// Limit search to the display names. Keep paths, detected folders, connection
+// details, and the contents of any editor out of the search index.
+function filterSources(resetScroll = false) {
+  const finder = document.getElementById("sourceFinder");
+  const groups = document.getElementById("sourceGroups");
+  const conns = state.settingsData?.connections || [];
+  if (state.settingsTab !== "sources" || !groups || !conns.length) {
+    finder.hidden = true;
+    return;
+  }
+  const input = document.getElementById("sourceQuery");
+  const editing = !!(state.editingSource || state.addingProvider);
+  const profiles = conns.map(connectionProfiles);
+  const many = profiles.reduce((count, items) => count + items.length, 0) >= 4;
+  if (!many) input.value = "";
+  finder.hidden = !many || editing;
+  const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let visible = 0;
+  conns.forEach((c, i) => {
+    const row = groups.children[i];
+    if (!row) return;
+    const names = [c.name, ...profiles[i].map(p => p.name)].filter(Boolean).join(" ").toLowerCase();
+    const active = state.editingProfile?.source === c.source || state.addingProvider === c.source;
+    row.hidden = !active && !terms.every(term => names.includes(term));
+    if (!row.hidden) visible++;
+  });
+  document.getElementById("sourceMatches").textContent = terms.length ? visible + " of " + conns.length : "";
+  document.getElementById("clearSources").hidden = !input.value;
+  document.getElementById("sourceEmpty").hidden = visible !== 0;
+  if (resetScroll) document.getElementById("sheetBody").scrollTop = 0;
+}
+
+function resetSourceSearch() {
+  const input = document.getElementById("sourceQuery");
+  input.value = "";
+  filterSources(true);
+  input.focus({ preventScroll: true });
+}
+document.getElementById("sourceQuery").addEventListener("input", () => filterSources(true));
+document.getElementById("clearSources").addEventListener("click", resetSourceSearch);
+document.addEventListener("keydown", e => {
+  if (!state.settingsOpen || state.settingsTab !== "sources" || document.getElementById("sourceFinder").hidden ||
+      !(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== "f") return;
+  e.preventDefault();
+  const input = document.getElementById("sourceQuery");
+  input.focus();
+  input.select();
+});
+
 function renderSettingsBody() {
   const body = document.getElementById("sheetBody");
   const active = document.activeElement;
@@ -207,6 +260,7 @@ function renderSettingsBody() {
     else focusIdx = Array.from(body.querySelectorAll("button, input, a")).indexOf(active);
   }
   paintSettingsBody();
+  filterSources();
   let target = null;
   if (focusId) target = document.getElementById(focusId);
   else if (focusIdx >= 0) target = body.querySelectorAll("button, input, a")[focusIdx];
@@ -391,10 +445,10 @@ function planSettingsHtml() {
   const rows = [];
   const endedRows = [];
   const termMonthly = term => planMonthlyEquiv({ amountUsd: Number(term.amount_usd) || null, cadence: term.cadence });
-  const activeMonthlyTotal = data.plans.reduce((sum, plan) => {
-    const active = plan.terms.find(term => term.status === "active");
-    return sum + (active ? termMonthly(active) || 0 : 0);
-  }, 0);
+  const activeTerms = data.plans.map(plan => plan.terms.find(term => term.status === "active")).filter(Boolean);
+  const activeMonthlyTotal = activeTerms.reduce((sum, item) => sum + (termMonthly(item) || 0), 0);
+  const shared = sharedPlanSources(activeTerms.map(item => item.tool_key));
+  const provList = state.report ? getNormalizedProviders(state.report).filter(p => !p.organization) : [];
   for (const plan of data.plans) {
     const current = plan.terms.find(term => term.status === "active");
     const term = current || plan.terms.find(item => item.status === "scheduled") || plan.terms.at(-1);
@@ -403,16 +457,17 @@ function planSettingsHtml() {
     const where = term.status === "ended" ? endedRows : rows;
     const lastDay = plan.end_date || (term.status === "ended" ? term.end_date : null);
     const statusText = lastDay ? `${term.status} · last active ${lastDay}` : term.status;
-    const provList = state.report ? getNormalizedProviders(state.report).filter(p => !p.organization) : [];
-    const roiChip = current && state.machine === "all"
+    const roiChip = current && state.machine === "all" && state.report?.scope !== "local-fallback" && !usageScopeChanging
       ? (() => {
+          if (shared.has(planSourceKey(term.tool_key))) return '<span class="plan-roi-badge">Shared usage</span>';
           const pCost = planAccruedCost(termMonthly(term), activeMonthlyTotal, state.report && state.report.plans);
           const val = matchProvidersValue(term.tool_key, provList);
           if (pCost === null) return "";
-          if (val <= 0 && matchProvidersUnpriced(term.tool_key, provList)) return '<span class="plan-roi-badge">—</span>';
+          const partial = matchProvidersUnpriced(term.tool_key, provList);
+          if (val <= 0 && partial) return '<span class="plan-roi-badge">—</span>';
           const mult = val / pCost;
           const cls = mult >= 1 ? "is-good" : "is-warn";
-          return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)} · ${fmtMoney(val)}` : "0×")}</span>`;
+          return `<span class="plan-roi-badge ${cls}">${esc(val > 0 ? `${fmtMultiple(mult)}${partial ? "+" : ""} · ${fmtMoney(val)}` : "0×")}</span>`;
         })()
       : "";
     where.push(`<div class="plan-settings-row">
@@ -547,9 +602,10 @@ function paintSettingsBody() {
           <span class="card-title">Usage &amp; balance sources</span>
           <span class="card-subtitle">${hdrSub}</span>
         </div>
-        <div>
+        <div id="sourceGroups">
           ${conns.map(c => renderConnectionGroup(c)).join("")}
         </div>
+        <p id="sourceEmpty" hidden>No matching providers. Try a different name.</p>
       </div>
       ${apiHas("get_setup_scan") ? h11SourcesScanCardHtml() : ""}
     `;
@@ -769,7 +825,7 @@ function connectionProfiles(c) {
 }
 
 function profileBadgeClass(st) {
-  if (st === "receiving" || st === "connected" || st === "active" || st === "ready") return "ok";
+  if (["receiving", "receiving_usage", "connected", "active", "ready"].includes(st)) return "ok";
   if (st === "added") return "accent";
   if (st === "error" || st === "needs_attention") return "warn";
   return "";
@@ -793,7 +849,7 @@ function suggestProfileNameFromFolder(folder) {
 
 function renderApiConnectionRow(c) {
   const st = String(c.state || "unknown");
-  const ok = st.includes("receiving") || st.includes("connected") || st === "active" || st === "ready";
+  const ok = profileBadgeClass(st) === "ok";
   const needsAttn = st === "needs_attention" || st === "error";
   const badgeCls = ok ? "ok" : (needsAttn ? "warn" : "");
   const label = st.replace(/_/g, " ");
@@ -1102,6 +1158,11 @@ window.toggleSourceEdit = function(source, profileKey = "default") {
     state.addDraft = null;
   }
   renderSettingsBody();
+  if (state.editingSource) {
+    const field = document.getElementById("srcInput_" + edKey);
+    field?.focus({ preventScroll: true });
+    field?.scrollIntoView({ block: "nearest" });
+  }
 };
 
 window.openUpdateApiKey = async function(sourceKey) {
@@ -1203,6 +1264,9 @@ window.openAddProfile = function(source, candidateId = null) {
     busy: false
   };
   renderSettingsBody();
+  const field = document.getElementById("addPath_" + source) || document.getElementById("addName_" + source);
+  field?.focus({ preventScroll: true });
+  field?.scrollIntoView({ block: "nearest" });
 };
 
 window.cancelAddProfile = function() {

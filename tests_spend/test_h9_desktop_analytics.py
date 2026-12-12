@@ -270,6 +270,11 @@ def test_bridge_fetch_analytics_summary_forwarding_and_errors(tmp_path):
     }
     assert res["health"] == {"status": "ok", "pricingGaps": [{"model": "x"}]}
 
+    client.calls.clear()
+    lean = bridge.fetch_analytics_summary("1d", "all", "all", False)
+    assert lean["ok"] and lean["health"] is None
+    assert client.calls == ["/api/spend/summary?window=1d&tool=all&machine=all"]
+
     # Health failure should degrade gracefully without failing summary.
     health_err_client = RecordingClient(health_exc=DesktopError("health down"))
     bridge_h = DesktopBridge(health_err_client, preferences=prefs, demo=False)
@@ -443,6 +448,13 @@ def _h9_api_js(fixtures: dict | None = None, *, health: dict | None = None) -> s
     """
 
 
+# Spend now mounts on demand. Drive the real tab before probing its controls.
+OPEN_SPEND = """
+await until(() => state.report);
+document.querySelector('#viewNavBar [data-view="spend"]').click();
+"""
+
+
 @browser
 @needs_chrome
 def test_model_click_keyboard_and_refresh_keep_profile(tmp_path):
@@ -459,7 +471,7 @@ def test_model_click_keyboard_and_refresh_keep_profile(tmp_path):
         init={"analyticsWindow": "1d"},
         api_js=_h9_api_js(fixtures),
         extra_css=FAST,
-        probe="""
+        probe=OPEN_SPEND + """
 const selector = '[data-h9-entity-key="claude-opus-4-6"][data-h9-entity-tool="claude-code-work"]';
 await until(() => document.querySelector('.h9-model-row' + selector));
 document.querySelector('.h9-model-row' + selector).dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
@@ -555,7 +567,7 @@ def _exact_coverage_fixture() -> dict:
 # ---------------------------------------------------------------------------
 
 
-RANGE_AND_TOOL_PROBE = """
+RANGE_AND_TOOL_PROBE = OPEN_SPEND + """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && !document.getElementById('h9MoreRangeBtn').hidden);
 const out = {};
 const periodBar = document.getElementById('periodBar');
@@ -727,7 +739,7 @@ def test_h9_more_window_updates_hero_card_without_redundant_usage_fetch(tmp_path
           return __origFetchUsage.apply(null, arguments);
         };
         """,
-        probe="""
+        probe=OPEN_SPEND + """
 await until(() => !document.getElementById('h9MoreRangeBtn').hidden && document.getElementById('heroValue').textContent === '$127.34');
 const usageCountBefore = window.__fetchUsageCount;
 document.getElementById('h9MoreRangeBtn').click();
@@ -768,12 +780,14 @@ report({ after6h, afterToday });
     }
 
 
-COVERAGE_AND_KPI_PROBE = """
+COVERAGE_AND_KPI_PROBE = OPEN_SPEND + """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && document.getElementById('h9KpiTrackedVal').textContent !== '—');
 report({
   bannerState: document.getElementById('h9CoverageBanner').dataset.state,
   bannerTitle: document.getElementById('h9CoverageTitle').textContent,
   bannerExact: document.getElementById('h9CoverageExact').textContent,
+  actionsHidden: document.getElementById('h9CoverageActions').hidden,
+  bannerNote: document.getElementById('h9CoverageNote').textContent,
   unpricedHidden: document.getElementById('h9CoverageUnpriced').hidden,
   unpricedText: document.getElementById('h9CoverageUnpriced').textContent,
   trackedMarker: document.getElementById('h9KpiTrackedMarker').textContent,
@@ -824,8 +838,10 @@ def test_h9_ui_coverage_exact_mixed_and_partial_lower_bound(tmp_path):
         extra_css=FAST,
     )
     mixed = probe(mixed_html, 960, tmp_path / "mixed", height=900)
-    assert mixed["bannerState"] == "partial"
-    assert mixed["bannerTitle"] == "Partial pricing coverage"
+    assert mixed["bannerState"] == "mixed"
+    assert mixed["bannerTitle"] == "Published rates included"
+    assert "All usage here has a price" in mixed["bannerNote"]
+    assert mixed["actionsHidden"] and mixed["unpricedHidden"]
     assert mixed["trackedChip"] == "mixed"
     assert mixed["trackedMarker"] == "≈"
     assert mixed["rateChip"] == "API rates"
@@ -839,6 +855,7 @@ def test_h9_ui_coverage_exact_mixed_and_partial_lower_bound(tmp_path):
     )
     partial = probe(partial_html, 960, tmp_path / "partial", height=900)
     assert partial["bannerState"] == "partial"
+    assert partial["bannerTitle"] == "Partial pricing coverage"
     assert partial["unpricedHidden"] is False
     assert "Unpriced models in window: Mystery Model" in partial["unpricedText"]
     assert partial["trackedChip"] == "partial"
@@ -855,22 +872,22 @@ def test_h9_ui_coverage_exact_mixed_and_partial_lower_bound(tmp_path):
     assert "Mystery Model unpriced, so this is a lower bound." in partial["forecastNote"]
 
 
-CHARTS_INSIGHTS_MIX_MODELS_PROBE = """
+CHARTS_INSIGHTS_MIX_MODELS_PROBE = OPEN_SPEND + """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && document.querySelectorAll('#h9ChartHits [data-h9-hit]').length > 0);
 const out = {};
 
 // 1. Stacked vs Cumulative chart toggle
 out.initialStacked = {
-  stackedHidden: document.getElementById('h9StackedPlot').hidden,
-  cumHidden: document.getElementById('h9CumulativePlot').hidden,
+  stackedHidden: getComputedStyle(document.getElementById('h9StackedPlot')).display === 'none',
+  cumHidden: getComputedStyle(document.getElementById('h9CumulativePlot')).display === 'none',
   cols: document.querySelectorAll('#h9StackedPlot .h9-col').length,
   tableRows: document.querySelectorAll('#h9ChartTableBody tr').length,
 };
 document.querySelector('#h9ChartMode [data-mode="cumulative"]').click();
 await wait(20);
 out.afterCum = {
-  stackedHidden: document.getElementById('h9StackedPlot').hidden,
-  cumHidden: document.getElementById('h9CumulativePlot').hidden,
+  stackedHidden: getComputedStyle(document.getElementById('h9StackedPlot')).display === 'none',
+  cumHidden: getComputedStyle(document.getElementById('h9CumulativePlot')).display === 'none',
   cumActive: document.querySelector('#h9ChartMode [data-mode="cumulative"]').classList.contains('active'),
   lineD: document.getElementById('h9CumLine').getAttribute('d') || '',
   areaD: document.getElementById('h9CumArea').getAttribute('d') || '',
@@ -996,9 +1013,8 @@ def test_h9_ui_charts_insights_mix_prices_and_models(tmp_path):
     assert r["modelsTokAsc"][0] == "grok-4-fast"
 
 
-HEATMAP_PROBE = """
+HEATMAP_PROBE = OPEN_SPEND + """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && document.querySelectorAll('#h9Heatmap .h9-heat-cell').length === 168);
-document.querySelector('#viewNavBar [data-view="spend"]').click();
 await wait(40);
 const out = {};
 out.cells = document.querySelectorAll('#h9Heatmap .h9-heat-cell').length;
@@ -1080,7 +1096,7 @@ def test_h9_ui_heatmap_and_roving_keyboard(tmp_path):
     assert rv["heatLabel"]
 
 
-DETAIL_DRILLDOWN_PROBE = """
+DETAIL_DRILLDOWN_PROBE = OPEN_SPEND + """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && document.querySelectorAll('#h9ModelBody .h9-model-row').length > 0);
 const out = {};
 const scrollBody = document.getElementById('scrollBody');
@@ -1274,7 +1290,7 @@ def test_h9_ui_entity_detail_drilldown_and_navigation(tmp_path):
     assert dr["sessions"] == 3
 
 
-RESPONSIVE_PROBE = """
+RESPONSIVE_PROBE = OPEN_SPEND + """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && document.querySelectorAll('#h9ModelBody .h9-model-card').length > 0);
 const out = {};
 out.theme = document.documentElement.dataset.theme;
@@ -1325,7 +1341,7 @@ def test_h9_ui_responsive_fit_and_font_floor_in_light_and_dark(
     assert r["detail"]["smallText"] == [], (pref, width, r["detail"]["smallText"])
 
 
-NARROW_OVERFLOW_PROBE = """
+NARROW_OVERFLOW_PROBE = OPEN_SPEND + """
 await until(() =>
   !document.getElementById('h9AnalyticsSection').hidden &&
   !document.getElementById('h9MoreRangeBtn').hidden &&
@@ -1408,7 +1424,7 @@ def test_h9_hero_chart_scrub_respects_tool_filter(tmp_path, legacy_summary):
             api_js=_h9_api_js(fixtures),
             extra_css=FAST,
             motion="reduce",
-            probe="""
+            probe=OPEN_SPEND + """
 await until(() => state.h9Summary?.tools?.length > 1);
 const chart = document.getElementById('chartWrap');
 const snap = () => ({
@@ -1479,7 +1495,7 @@ def test_h9_detail_poll_preserves_scroll_focus_and_current_entity(tmp_path):
             init={"analyticsWindow": "1d"},
             api_js=api_js,
             extra_css=FAST,
-            probe="""
+            probe=OPEN_SPEND + """
 await until(() => state.h9Summary && window.__usagePoll);
 const scroll = document.getElementById('scrollBody');
 scroll.style.scrollBehavior = 'auto';
@@ -1535,7 +1551,7 @@ report(out);
     }
 
 
-H9_H10_DIAGNOSTICS_ESCAPE_PROBE = """
+H9_H10_DIAGNOSTICS_ESCAPE_PROBE = OPEN_SPEND + """
 await until(() => !document.getElementById('h9AnalyticsSection').hidden && document.querySelectorAll('#h9ModelBody .h9-model-row').length > 0);
 const scrollBody = document.getElementById('scrollBody');
 const detail = document.getElementById('h9DetailView');
@@ -1638,7 +1654,7 @@ def test_h9_ui_diagnostics_detail_popover_escape_and_scroll_restore(tmp_path):
     assert abs(e2["overviewScrollRestored"] - r["overviewScrollBefore"]) <= 4
 
 
-NARROW_OPS_AND_ANALYTICS_PROBE = """
+NARROW_OPS_AND_ANALYTICS_PROBE = OPEN_SPEND + """
 await until(() =>
   !document.getElementById('h9AnalyticsSection').hidden &&
   !document.getElementById('hudQuickPlan').hidden &&

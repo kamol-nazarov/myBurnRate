@@ -4,6 +4,20 @@
 provider: openai
 exactness: exact
 prices:
+  - model_key: gpt-6.3-astra
+    aliases: [opencode:gpt-6.3-astra, opencode:openai/gpt-6.3-astra]
+    # December 11 release per https://developers.openai.com/api/docs/changelog
+    # Standard API equivalent, 30-minute cache writes. No inference of
+    # Fast, Batch or 12-hour retention from a local Codex subscription.
+    input_per_mtok: 8.00
+    cached_input_per_mtok: 0.40
+    cache_write_per_mtok: 10.00
+    output_per_mtok: 40.00
+    long_context_threshold: 272000
+    long_input_multiplier: 2
+    long_output_multiplier: 1.5
+    effective_from: 2026-12-11T00:00:00Z
+    source_url: https://developers.openai.com/api/docs/models/gpt-6.3-astra
   - model_key: gpt-6.2-astra
     aliases: [opencode:gpt-6.2-astra, opencode:openai/gpt-6.2-astra]
     # November 17 launch: https://developers.openai.com/api/docs/changelog

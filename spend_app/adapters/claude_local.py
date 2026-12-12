@@ -25,7 +25,7 @@ Live-session rule:
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import hashlib
 import os
 import stat as _stat_module
@@ -444,7 +444,7 @@ def _stream_jsonl_into(raw_handle, stem: str, health: SourceHealth, tail: dict |
     )
 
 
-def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[Observation], int, int, bool, int, dict | None]:
+def _parse_for_ingest(path: Path, stat, tail: dict | None, *, reasons=None) -> tuple[dict, list[Observation], int, int, bool, int, dict | None]:
     """Parse a transcript, reading only newly appended bytes when safe.
 
     Returns ``(session, changed_events, total_events, total_unusable, is_partial, raw_usage_lines, next_tail)``.
@@ -456,6 +456,8 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
     ):
         session, events, health = parse_file_with_health(path)
         unusable = health.quarantined + health.skipped
+        if reasons is not None:
+            reasons.update(health.reason_counts)
         return session, events, len(events), unusable, health.partial, health.parsed, None
 
     ino = getattr(stat, "st_ino", 0)
@@ -502,6 +504,10 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
                             latest_time=latest_time,
                             retired_events=retired_events,
                         )
+                        if reasons is not None:
+                            reasons.update(tail.get("reason_counts", {}))
+                            reasons.update(delta_health.reason_counts)
+                            next_tail["reason_counts"] = dict(reasons)
                         return (
                             stream.session,
                             changed_events,
@@ -543,6 +549,10 @@ def _parse_for_ingest(path: Path, stat, tail: dict | None) -> tuple[dict, list[O
         if stream.offset >= _TAIL_MIN_BYTES and stream.last_ended_nl
         else None
     )
+    if reasons is not None:
+        reasons.update(health.reason_counts)
+        if next_tail is not None:
+            next_tail["reason_counts"] = dict(reasons)
     return stream.session, events, len(events), unusable, health.partial, stream.parsed_lines, next_tail
 
 
@@ -590,6 +600,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
     # tally in diagnostics. Only the default lane writes it: profile runs read
     # other accounts' folders and would replace the main store's count.
     standing: dict = {}
+    reason_updates: dict = {}
     write_standing = not TOOL_KEY_OVERRIDES.get()
     batch: dict[str, list] = {"usage_rows": [], "observations": [], "session_rows": [], "pending": [], "tails": []}
     attributed: dict[str, str] = {}
@@ -648,6 +659,9 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
                 # mid-batch flush would record a partial count (or zero) and
                 # restart the standing fact's first-seen time.
                 _note_standing(connection, standing)
+                from spend_app.usage_coverage import update_claude_reasons
+
+                update_claude_reasons(connection, standing, reason_updates)
 
         results.append(persist_rows(
             database_path=database_path, pricing=pricing, source=SOURCE, usage_rows=usage_rows,
@@ -735,8 +749,9 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
             continue
         path = path or Path(file_name)
         try:
+            reasons = Counter()
             session, events, total_events, unusable, _partial_history, raw_usage_lines, next_tail = _parse_for_ingest(
-                path, stat, cached_tail
+                path, stat, cached_tail, reasons=reasons
             )
         except OSError:
             issues.append("claude_file_unavailable")
@@ -748,6 +763,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         quarantined += unusable
         if unusable:
             standing[cache_key] = unusable
+            reason_updates[cache_key] = dict(reasons)
         else:
             standing.pop(cache_key, None)
         if not session:

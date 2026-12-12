@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from spend_app.ingest_runner import usage_writes
+
 NAME = "profiles_local"
 
 
@@ -167,7 +169,7 @@ def ingest(*, database_path: Path, pricing, only=None, lane_results=None, known=
             }
         if lane_results is not None:
             lane_results[lane_key(profile)] = {
-                "written": (result.get("eventsWritten") or 0) + (result.get("unpricedEventsWritten") or 0),
+                "written": usage_writes(result),
                 "status": result.get("status"),
             }
         if result.get("status") != "skipped":

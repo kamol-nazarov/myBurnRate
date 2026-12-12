@@ -80,18 +80,20 @@ def _model_reasons(model, counts, current, known_models):
 
 
 def coverage_by_source(
-    connection: sqlite3.Connection, pricing: PricingEngine, *, now: datetime
+    connection: sqlite3.Connection,
+    pricing: PricingEngine,
+    *,
+    now: datetime,
+    stored_sources=None,
 ) -> dict:
-    """Group all observed model coverage in two scans, not one scan per source.
+    """Group observations at each effective rate boundary, including aliases.
 
-    SQL groups exact half-open interval counts, including aliases, instead
-    of loading or repricing every event in Python. The interval predicate has
-    a model lookup and binary search, not a scan over all rate cards for each
-    event. There is no result cache:
-    in-place corrections, deletions, newly verified cards and date boundaries
-    are reflected on the next read. Existing epoch columns avoid date parsing;
-    older/read-only databases use the same canonical parser without migration.
+    Only revision-checked counts are reusable. Current and historical price
+    decisions are always recomputed, including on an in-place rate reload.
+    Older databases use the original SQL implementation without migration.
     """
+    from spend_app.usage_inventory import observations
+
     intervals = sorted(
         {
             (
@@ -119,15 +121,61 @@ def coverage_by_source(
         index = bisect_right(starts[model], epoch) - 1
         return int(index >= 0 and epoch < by_model[model][index][1])
 
+    cuts = {
+        dt
+        for p in pricing.prices
+        for dt in (p.effective_from, p.effective_to)
+        if dt is not None
+    }
+    history = observations(connection, cuts=cuts)
+    if history is None:
+        rows = _direct_counts(connection, has_rate)
+        if stored_sources is not None:
+            stored_sources.update(
+                r[0]
+                for r in connection.execute("SELECT DISTINCT source FROM usage_events")
+            )
+    else:
+        if stored_sources is not None:
+            stored_sources.update(r.source for r in history if not r.staged)
+        rows = (
+            (
+                r.source,
+                r.model,
+                r.complete,
+                has_rate(r.model, r.start_us),
+                False,
+                r.events,
+                r.tokens,
+            )
+            for r in history
+        )
+    return _report(rows, known_models, pricing, now)
+
+
+def _direct_counts(connection, has_rate):
     connection.create_function("burnrate_pricing_epoch", 1, _epoch, deterministic=True)
     connection.create_function("burnrate_has_rate", 2, has_rate, deterministic=True)
     selects = []
+    priced_ids = False
     for table in ("usage_events", "unpriced_usage_events"):
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
         if not columns:
             continue
         source = "source" if "source" in columns else "'unknown'"
         complete = "telemetry_complete" if "telemetry_complete" in columns else "1"
+        measured_input = "COALESCE(input_tokens,0)"
+        if "cached_input_tokens" in columns:
+            measured_input = f"MAX({measured_input},COALESCE(cached_input_tokens,0))"
+        unknown = ""
+        if "unclassified_tokens" in columns:
+            complete += " AND COALESCE(unclassified_tokens,0)=0"
+            unknown = "+COALESCE(unclassified_tokens,0)"
+        visible = ""
+        if table == "usage_events":
+            priced_ids = "raw_id" in columns
+        elif priced_ids and "raw_id" in columns:
+            visible = " WHERE NOT EXISTS (SELECT 1 FROM usage_events p WHERE p.raw_id=e.raw_id)"
         parsed = "burnrate_pricing_epoch(occurred_at)"
         epoch = (
             f"COALESCE(occurred_epoch_us, {parsed})"
@@ -136,13 +184,13 @@ def coverage_by_source(
         )
         selects.append(
             f"SELECT {source} AS source, model_key, {epoch} AS epoch, "
-            f"{complete} AS complete, COALESCE(input_tokens,0) + "
-            "COALESCE(cache_write_tokens,0) + COALESCE(output_tokens,0) AS tokens "
-            f"FROM {table}"
+            f"{complete} AS complete, {measured_input} + "
+            f"COALESCE(cache_write_tokens,0) + COALESCE(output_tokens,0){unknown} AS tokens "
+            f"FROM {table} e{visible}"
         )
     if not selects:
-        return {}
-    rows = connection.execute(
+        return ()
+    return connection.execute(
         "WITH observations AS ("
         + " UNION ALL ".join(selects)
         + ") SELECT source, model_key, complete, "
@@ -150,6 +198,9 @@ def coverage_by_source(
         "COUNT(*), SUM(tokens) FROM observations "
         "GROUP BY source, model_key, complete, covered, invalid"
     ).fetchall()
+
+
+def _report(rows, known_models, pricing, now):
     counts_by_model = defaultdict(lambda: dict.fromkeys(_COUNT_FIELDS, 0))
     for source, model, complete, covered, invalid, records, tokens in rows:
         counts = counts_by_model[(source, model)]
@@ -160,7 +211,8 @@ def coverage_by_source(
         counts["incompleteRecords"] += 0 if complete else records
         counts["invalidTimestampRecords"] += records if invalid else 0
     grouped = defaultdict(list)
-    for (source, model), counts in counts_by_model.items():
+    for source, model in sorted(counts_by_model):
+        counts = counts_by_model[source, model]
         current = _current(model, pricing, now)
         grouped[source].append(
             {

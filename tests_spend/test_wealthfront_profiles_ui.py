@@ -857,6 +857,9 @@ renderReport({
   machines: [],
 }, false);
 await wait(40);
+// Model labels are created on demand. Inspect both the collapsed card and the open ledger.
+out.fallbackClosed = checkDomClean();
+document.querySelector('#providerList .provider-row').click();
 out.fallbackMain = checkDomClean();
 const cardText = document.getElementById('providerList').textContent;
 out.fallbackLiteral = cardText.includes('Claude ' + pImg) && cardText.includes('Sub ' + pImg) && cardText.includes('Model ' + pImg);
@@ -879,7 +882,7 @@ def test_p6_xss_escaping_and_quoted_identifiers_work_safely(tmp_path: Path):
         extra_css=FAST,
     )
     r = probe(html, 380, tmp_path, height=900)
-    for stage in ("initial", "inAddPanel", "inConfigure", "fallbackMain"):
+    for stage in ("initial", "inAddPanel", "inConfigure", "fallbackClosed", "fallbackMain"):
         assert r[stage] == {
             "xssFlag": None,
             "injectedImgs": 0,

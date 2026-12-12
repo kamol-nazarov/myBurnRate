@@ -493,11 +493,26 @@ def test_promotion_equals_a_real_7c90b0d_checkout_for_rows_with_inconsistent_epo
     card = next(price for price in engine.prices if price.model_key == "gpt-5.6-sol")
     when = max(card.effective_from, T_OPEN) + timedelta(days=30)
     seed = tmp_path / "seed.db"
-    db.initialize(seed)
+    # Make the seed with the real older build. The new build can upgrade
+    # that schema, but an older build must never open a newer store.
+    from dataclasses import asdict
+
+    py = Path(baseline) / ".venv" / "Scripts" / "python.exe"
+    if not py.is_file():
+        py = Path(baseline) / ".venv" / "bin" / "python"
+    subprocess.run(
+        [str(py), "-c", "from spend_app.db import initialize; from pathlib import Path; "
+         "import sys; initialize(Path(sys.argv[1]))", str(seed)],
+        cwd=baseline, env={**os.environ, "PYTHONPATH": baseline}, check=True, timeout=120,
+    )
     with db.connect(seed) as connection:
         for raw_id in ("stale", "canonical", "very-stale"):
-            db.upsert_unpriced_event(
-                connection, _complete_unpriced(raw_id, "gpt-5.6-sol", when),
+            event = asdict(_complete_unpriced(raw_id, "gpt-5.6-sol", when))
+            assert event.pop("credit_usage") is None
+            event["occurred_epoch_us"] = epoch_micros(when)
+            connection.execute(
+                f"INSERT INTO unpriced_usage_events ({','.join(event)}) VALUES ({','.join('?' for _ in event)})",
+                tuple(event.values()),
             )
         connection.execute(
             "UPDATE unpriced_usage_events SET occurred_epoch_us=? WHERE raw_id='stale'",
@@ -520,7 +535,7 @@ def test_promotion_equals_a_real_7c90b0d_checkout_for_rows_with_inconsistent_epo
         " source='grok_local', usage_rows=[])\n"
     )
     result = subprocess.run(
-        [str(Path(baseline) / ".venv" / "Scripts" / "python.exe"), "-c", script, str(theirs), str(pricing_dir)],
+        [str(py), "-c", script, str(theirs), str(pricing_dir)],
         cwd=baseline, env={**os.environ, "PYTHONPATH": baseline}, capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stderr

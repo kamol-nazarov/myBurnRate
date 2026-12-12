@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from spend_app import connection_paths, db_lock, schema_handoff, usage_codec
+from spend_app import connection_paths, db_lock, db_recovery, schema_handoff, usage_codec
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -27,7 +27,7 @@ from spend_app.subscriptions import (
 )
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 16
 
 
 class UserFacingError(ValueError):
@@ -219,7 +219,6 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_events_occurred_at ON usage_events(occurred_at);
 CREATE INDEX IF NOT EXISTS idx_usage_events_tool_model ON usage_events(tool_key, model_key);
 CREATE INDEX IF NOT EXISTS idx_usage_events_session ON usage_events(session_id);
-CREATE INDEX IF NOT EXISTS idx_usage_events_project ON usage_events(project);
 
 CREATE TABLE IF NOT EXISTS model_prices (
     model_key TEXT NOT NULL,
@@ -458,6 +457,7 @@ class UsageEvent:
     admin_context_window: str | None = None
     organization_scope: str | None = None
     grok_turn_elapsed_ms: int | None = None
+    credit_usage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -497,6 +497,7 @@ class UnpricedUsageEvent:
     admin_context_window: str | None = None
     organization_scope: str | None = None
     grok_turn_elapsed_ms: int | None = None
+    credit_usage: str | None = None
 
 
 def utc_now() -> str:
@@ -517,25 +518,37 @@ def _is_symlink_or_surrogate(path: Path) -> bool:
 def connect(path: Path) -> Iterator[sqlite3.Connection]:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
+    first = False
+    wait = False
     if not is_memory:
         # Once this process has seen the database at a newer schema, it never writes to it:
         # the newer version owns these rows (see spend_app.schema_handoff).
         schema_handoff.refuse_writes(db_path)
-    lock = None if is_memory else _recovery_lock(db_path)
-    if lock is not None:
-        lock.acquire()
-    try:
-        if not is_memory:
+        missing = not db_path.is_file()
+        wait = missing or db_recovery.pending(db_path)
+        if missing:
+            resolved = str(db_path.resolve())
+            with _RECOVERY_CHECKED_LOCK:
+                first = resolved not in _RECOVERY_CHECKED
+    admission = db_lock.exclusive(db_path) if wait else nullcontext()
+    with admission, nullcontext() if is_memory else _recovery_lock(db_path):
+        if is_memory:
+            connection = sqlite3.connect(path, timeout=30)
+        elif db_recovery.pending(db_path):
+            raise sqlite3.OperationalError("An interrupted restore requires database initialization")
+        elif first and not db_path.exists():
+            # Allow bootstrap callers to create a new store only under the
+            # OS lock. A connection to an initialized file must never create it.
             db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(path, timeout=30)
+            connection = sqlite3.connect(path, timeout=30)
+        else:
+            uri = db_path.absolute().as_uri() + "?mode=rw"
+            connection = sqlite3.connect(uri, uri=True, timeout=30)
         if os.name != "nt" and not is_memory:
             try:
                 os.chmod(path, 0o600)
             except OSError:
                 pass
-    finally:
-        if lock is not None:
-            lock.release()
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=30000")
@@ -910,6 +923,18 @@ def _as_utc(moment: datetime) -> datetime:
     return moment.astimezone(UTC)
 
 
+def full_integrity_ok(connection: sqlite3.Connection) -> bool:
+    """Check the complete database, including every index, on a short-lived reader.
+
+    The default 2 MiB cache repeatedly evicts index pages during verification
+    of large histories. The larger working set lasts only for this reader.
+    """
+    connection.execute("PRAGMA cache_size=-32768")
+    results = connection.execute("PRAGMA integrity_check")
+    first = results.fetchone()
+    return first is not None and tuple(first) == ("ok",) and results.fetchone() is None
+
+
 def backup_database(src: Path, dst: Path) -> Path:
     """Copy ``src`` to ``dst`` using SQLite's Online Backup API.
 
@@ -1180,6 +1205,15 @@ _RECOVERY_LOCKS_GUARD = threading.Lock()
 _RECOVERY_LOCKS: dict[str, threading.RLock] = {}
 _RECOVERY_CHECKED_LOCK = threading.Lock()
 _RECOVERY_CHECKED: set[str] = set()
+_OPEN_FILES: dict[str, tuple[int, int]] = {}
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino
 
 
 def _recovery_lock(path: Path) -> threading.RLock:
@@ -1267,6 +1301,8 @@ def _clear_database_caches(path: Path) -> None:
     targets = {resolved, str(path)}
     with _RECOVERY_CHECKED_LOCK:
         _RECOVERY_CHECKED.difference_update(targets)
+        for key in targets:
+            _OPEN_FILES.pop(key, None)
     with _USAGE_KEYS_LOCK:
         _USAGE_KEYS_READY.difference_update(targets)
         _USAGE_KEYS_DONE.difference_update(targets)
@@ -1429,9 +1465,7 @@ def recover_corrupt_database(
     # Python's import lock while holding the recovery lock.
     from spend_app.local_access import protect_file
 
-    result: dict | None = None
-    # The OS lock first, then the in-process leaf lock: nothing is waited for while holding the leaf.
-    with db_lock.exclusive(db_path), _recovery_lock(db_path):
+    def restore(*, allow_fresh_reinit: bool) -> dict | None:
         if _is_symlink_or_surrogate(db_path):
             raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
         if not db_path.exists():
@@ -1479,6 +1513,7 @@ def recover_corrupt_database(
 
         moved_artifacts: list[tuple[Path, Path]] = []
         qdir: Path | None = None
+        marked = False
         try:
             current_dt = _as_utc(now or datetime.now(UTC))
             stamp = current_dt.strftime("%Y%m%dT%H%M%SZ")
@@ -1495,6 +1530,8 @@ def recover_corrupt_database(
                     except OSError:
                         pass
 
+            db_recovery.begin(db_path, qdir, staging_path, candidate)
+            marked = True
             # Quarantine sidecars BEFORE moving db_path so a concurrent connect()
             # can never create a fresh DB file next to a still-present corrupt -wal.
             for artifact in (wal_path, shm_path, journal_path, db_path):
@@ -1504,7 +1541,13 @@ def recover_corrupt_database(
                     continue
                 dest = qdir / artifact.name
                 try:
-                    artifact.replace(dest)
+                    db_recovery.move(artifact, dest)
+                except FileNotFoundError:
+                    # The last SQLite reader can checkpoint and retire its
+                    # sidecars while we wait for Windows to release them.
+                    if artifact != db_path and not os.path.lexists(artifact) and qdir.is_dir():
+                        continue
+                    raise
                 except OSError as exc:
                     if exc.errno != errno.EXDEV:
                         raise
@@ -1520,7 +1563,7 @@ def recover_corrupt_database(
                             pass
 
             if staging_path is not None:
-                staging_path.replace(db_path)
+                db_recovery.move(staging_path, db_path)
                 staging_path = None
                 try:
                     protect_file(db_path)
@@ -1531,11 +1574,15 @@ def recover_corrupt_database(
                         except OSError:
                             pass
         except Exception:
+            if staging_path is None:
+                # The replacement was already published. Its marker allows
+                # a later initializer to finish without reverting new writes.
+                raise
             # Roll back ALL moved artifacts regardless of allow_fresh_reinit.
             for orig, qdest in reversed(moved_artifacts):
                 if qdest.exists() and not orig.exists():
                     try:
-                        qdest.replace(orig)
+                        db_recovery.move(qdest, orig)
                     except OSError as rb_exc:
                         if rb_exc.errno == errno.EXDEV:
                             try:
@@ -1548,6 +1595,8 @@ def recover_corrupt_database(
                     for orig, qdest in moved_artifacts
                     if qdest.exists() and not orig.exists()
                 }
+                if marked and not unrestored:
+                    db_recovery.finish(db_path)
                 try:
                     for leftover in list(qdir.iterdir()):
                         if leftover in unrestored:
@@ -1567,24 +1616,31 @@ def recover_corrupt_database(
             if staging_path is not None:
                 _remove_database_file(staging_path)
 
-        if candidate is not None:
-            result = {
-                "recovered": True,
-                "action": "restored_backup",
-                "quarantineDir": str(qdir),
-                "restoredFrom": candidate.name,
-            }
+        db_recovery.finish(db_path)
+        return receipt(qdir, candidate.name if candidate else None)
+
+    def receipt(folder: Path, backup: str | None) -> dict:
+        return {
+            "recovered": True,
+            "action": "restored_backup" if backup else "reinitialized_fresh",
+            "quarantineDir": str(folder),
+            "restoredFrom": backup,
+        }
+
+    # Resume before the existence check. A missing file can be the interval
+    # between quarantine and publication, not a first launch.
+    with db_lock.exclusive(db_path), _recovery_lock(db_path):
+        interrupted = db_recovery.resume(db_path, _find_verified_backup_candidate)
+        if interrupted and interrupted.published:
+            result = receipt(interrupted.folder, interrupted.backup)
         else:
-            result = {
-                "recovered": True,
-                "action": "reinitialized_fresh",
-                "quarantineDir": str(qdir),
-                "restoredFrom": None,
-            }
+            require_backup = interrupted is not None and interrupted.backup is not None
+            result = restore(allow_fresh_reinit=allow_fresh_reinit and not require_backup)
 
     # Strictly AFTER releasing leaf _recovery_lock(db_path): clear higher-level caches
     # so no lock-order inversion with file_cache._LOCK, _USAGE_KEYS_LOCK, etc. is possible.
-    _clear_database_caches(db_path)
+    if interrupted or result is not None:
+        _clear_database_caches(db_path)
     return result
 
 
@@ -2111,12 +2167,48 @@ def _once_meta_migration(path: Path, marker: str) -> Iterator[sqlite3.Connection
         yield connection
 
 
+_USAGE_CACHE_TABLE = (
+    "CREATE TABLE IF NOT EXISTS usage_cache_revisions ("
+    "bucket INTEGER PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
+)
+
+_PRICED_LINKS = (
+    ("insert", "INSERT", "NEW.raw_id"),
+    ("delete", "DELETE", "OLD.raw_id"),
+    ("rename", "UPDATE OF raw_id", "OLD.raw_id,NEW.raw_id"),
+)
+
+
+def usage_cache_links_ready(connection: sqlite3.Connection) -> bool:
+    return connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='usage_events' "
+        "AND name IN ('cache_staged_insert','cache_staged_delete','cache_staged_rename')"
+    ).fetchone()[0] == len(_PRICED_LINKS)
+
+
+def ensure_usage_cache_links(connection: sqlite3.Connection) -> None:
+    """Invalidate a staged event's hour when its priced copy appears or disappears.
+
+    Today's upserts remove the opposite copy. An older store can contain
+    both, in different hours. Look up just the affected IDs via the unique
+    index. Never delete the older evidence or scan the history for twins.
+    """
+    connection.execute(_USAGE_CACHE_TABLE)
+    for name, action, ids in _PRICED_LINKS:
+        guard = "WHEN NEW.raw_id != OLD.raw_id " if name == "rename" else ""
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS cache_staged_{name} "
+            f"AFTER {action} ON usage_events {guard}BEGIN "
+            "INSERT INTO usage_cache_revisions(bucket, revision) "
+            f"SELECT {_usage_cache_bucket_sql('')},1 FROM unpriced_usage_events "
+            f"WHERE raw_id IN ({ids}) AND occurred_epoch_us IS NOT NULL "
+            "ON CONFLICT(bucket) DO UPDATE SET revision=usage_cache_revisions.revision+1; END"
+        )
+
+
 def _apply_usage_cache_revisions(connection: sqlite3.Connection) -> None:
     marker = "cache.usage-revisions.v1"
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS usage_cache_revisions ("
-        "bucket INTEGER PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
-    )
+    connection.execute(_USAGE_CACHE_TABLE)
 
     def touch(reference: str, condition: str) -> str:
         return (
@@ -2441,7 +2533,7 @@ def _apply_sync_storage(connection: sqlite3.Connection) -> None:
     event_fields = (
         "source,tool_key,model_key,occurred_at,session_id,project,input_tokens,cached_input_tokens,"
         "cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,raw_id,ingested_at,"
-        "admin_request_count,admin_context_window,organization_scope,occurred_epoch_us,grok_turn_elapsed_ms"
+        "admin_request_count,admin_context_window,organization_scope,occurred_epoch_us,grok_turn_elapsed_ms,credit_usage"
     )
     connection.execute(
         f"INSERT OR IGNORE INTO unpriced_usage_events({event_fields},telemetry_complete,unclassified_tokens,cost_usd) "
@@ -2629,10 +2721,12 @@ _LOG = logging.getLogger(__name__)
 # above. The cursor and done markers live in app_meta; the cursor advances
 # in the same transaction as the batch it records, so a crash rolls both
 # back together and the next step simply redoes or skips the batch.
-USAGE_KEYS_COMPACT_MARKER = "usage_keys.compact.v2"
-USAGE_KEYS_COMPACT_CURSOR_KEY = "usage_keys.compact.v2.cursor"
-USAGE_KEYS_COMPACT_RECLAIMED_KEY = "usage_keys.compact.v2.reclaimed"
-USAGE_KEYS_COMPACT_ATTEMPT_KEY = "usage_keys.compact.v2.reclaim_attempt"
+# Schema 16 folds the source names into stable one-byte identifiers. A
+# completed v2 value pass must not suppress this new key pass.
+USAGE_KEYS_COMPACT_MARKER = "usage_keys.compact.v3"
+USAGE_KEYS_COMPACT_CURSOR_KEY = "usage_keys.compact.v3.cursor"
+USAGE_KEYS_COMPACT_RECLAIMED_KEY = "usage_keys.compact.v3.reclaimed"
+USAGE_KEYS_COMPACT_ATTEMPT_KEY = "usage_keys.compact.v3.reclaim_attempt"
 USAGE_KEYS_COMPACT_STEP_ROWS = 2000
 USAGE_KEYS_COMPACT_STEP_SECONDS = 0.12
 USAGE_KEYS_COMPACT_PASS_BUDGET_SECONDS = 1.5
@@ -2659,6 +2753,17 @@ def encode_usage_value(value) -> bytes:
 
 def decode_usage_value(stored):
     return usage_codec.decode(stored)
+
+
+# An existing text key stays in place until the background pass reaches
+# it. New keys use the compact code only after the schema handoff. Both
+# decisions happen inside the INSERT's snapshot, including legacy imports.
+_SOURCE_CODE_SCHEMA = 16
+USAGE_KEY_VALUES = f"""VALUES(
+    ?1, CASE WHEN (SELECT CAST(value AS INTEGER) FROM app_meta WHERE key='schema_version') >= {_SOURCE_CODE_SCHEMA}
+              AND NOT EXISTS (SELECT 1 FROM usage_keys WHERE kind=?1 AND source=?2 AND digest=?3)
+             THEN ?5 ELSE ?2 END, ?3, ?4
+)"""
 
 
 def migrate_usage_keys(path: Path) -> None:
@@ -2704,8 +2809,13 @@ def migrate_usage_keys_step(path: Path, limit: int = USAGE_KEYS_STEP_ROWS) -> in
             if not batch:
                 continue
             rows = sorted((*split_usage_key(key), encode_usage_value(json.loads(value))) for key, value in batch)
+            coded = [(*row, usage_codec.SOURCE_CODES[row[1]]) for row in rows if row[1] in usage_codec.SOURCE_CODES]
+            if coded:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO usage_keys(kind, source, digest, value) " + USAGE_KEY_VALUES, coded)
             connection.executemany(
-                "INSERT OR IGNORE INTO usage_keys(kind, source, digest, value) VALUES(?,?,?,?)", rows)
+                "INSERT OR IGNORE INTO usage_keys(kind, source, digest, value) VALUES(?,?,?,?)",
+                (row for row in rows if row[1] not in usage_codec.SOURCE_CODES))
             connection.execute("DELETE FROM app_meta WHERE key >= ? AND key <= ?", (low, batch[-1][0]))
             moved += len(batch)
             if moved >= limit:
@@ -2728,7 +2838,7 @@ def compact_usage_keys_step(
     limit: int = USAGE_KEYS_COMPACT_STEP_ROWS,
     deadline_s: float = USAGE_KEYS_COMPACT_STEP_SECONDS,
 ) -> int:
-    """Re-encode up to ``limit`` legacy usage_keys values in one short transaction.
+    """Compact up to ``limit`` legacy usage_keys rows in one short transaction.
 
     Returns how many rows the cursor advanced over (rewritten or already
     v2); 0 once nothing is left (then the done marker is written and later
@@ -2748,6 +2858,11 @@ def compact_usage_keys_step(
     with connect(path) as connection:
         if not _table_exists(connection, "usage_keys"):
             return 0  # not initialized yet; nothing to compact
+        if not connection.execute(
+            "SELECT 1 FROM app_meta WHERE key='schema_version' AND CAST(value AS INTEGER) BETWEEN ? AND ?",
+            (_SOURCE_CODE_SCHEMA, SCHEMA_VERSION),
+        ).fetchone():
+            return 0
         if connection.execute(
             "SELECT 1 FROM app_meta WHERE key=?", (USAGE_KEYS_COMPACT_MARKER,)
         ).fetchone():
@@ -2766,14 +2881,14 @@ def compact_usage_keys_step(
                 cursor = None  # unreadable cursor: rescan (v2 rows are skipped)
         if cursor is None:
             rows = connection.execute(
-                "SELECT kind, source, digest, value FROM usage_keys "
+                "SELECT kind, source, digest, value FROM usage_keys WHERE typeof(source)='text' "
                 "ORDER BY kind, source, digest LIMIT ?",
                 (limit,),
             ).fetchall()
         else:
             rows = connection.execute(
                 "SELECT kind, source, digest, value FROM usage_keys "
-                "WHERE (kind, source, digest) > (?, ?, ?) "
+                "WHERE (kind, source, digest) > (?, ?, ?) AND typeof(source)='text' "
                 "ORDER BY kind, source, digest LIMIT ?",
                 (*cursor, limit),
             ).fetchall()
@@ -2792,14 +2907,15 @@ def compact_usage_keys_step(
                 break
             processed += 1
             last = (kind, source, digest)
-            if _is_compact_usage_value(value):
+            code = usage_codec.SOURCE_CODES.get(source, source)
+            compact = _is_compact_usage_value(value)
+            if compact and code == source:
                 continue
-            updates.append(
-                (encode_usage_value(decode_usage_value(value)), kind, source, digest, value)
-            )
+            encoded = value if compact else encode_usage_value(decode_usage_value(value))
+            updates.append((code, encoded, kind, source, digest, value))
         if updates:
             connection.executemany(
-                "UPDATE usage_keys SET value=? WHERE kind=? AND source=? AND digest=? AND value=?",
+                "UPDATE usage_keys SET source=?, value=? WHERE kind=? AND source=? AND digest=? AND value=?",
                 updates,
             )
         connection.execute(
@@ -2869,7 +2985,7 @@ def _run_one_time_repair(
             )
             backup_database(path, target)
             with closing(sqlite3.connect(target)) as backup:
-                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                if not full_integrity_ok(backup):
                     raise RuntimeError(backup_error)
         with connect(path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -3308,6 +3424,47 @@ def schema_is_behind(path: Path, *, require_stored: bool = False) -> bool:
         return False
 
 
+_PASS_SCHEMAS: ContextVar[dict | None] = ContextVar("collection_pass_schemas", default=None)
+
+
+@contextmanager
+def collection_schemas():
+    """Keep initialization receipts only for the duration of a single collector pass."""
+    token = _PASS_SCHEMAS.set({})
+    try:
+        yield
+    finally:
+        _PASS_SCHEMAS.reset(token)
+
+
+def _collection_schema_stamp(path: Path):
+    """Cheap read-only confirmation before reusing that pass's first setup.
+
+    The file identity detects replacement. SQLite's schema cookie changes on
+    DDL (including changes to audit triggers). The application version and
+    migration markers can also change without DDL. Missing state, errors or
+    an in-progress upgrade must fall through to the normal initialization.
+    """
+    try:
+        info = path.stat()
+        if not info.st_ino:
+            return None
+        with connect_readonly(path) as connection:
+            connection.execute("BEGIN")
+            if not schema_is_current(connection):
+                return None
+            cookie = connection.execute("PRAGMA schema_version").fetchone()[0]
+            keys = (*_INITIALIZE_ONCE_MARKERS, SETUP_META_KEY)
+            markers = tuple(
+                row[0] for row in connection.execute(
+                    f"SELECT key FROM app_meta WHERE key IN ({','.join('?' for _ in keys)}) ORDER BY key", keys
+                )
+            )
+            return info.st_dev, info.st_ino, cookie, markers
+    except (OSError, sqlite3.Error):
+        return None
+
+
 def initialize(path: Path) -> None:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
@@ -3315,21 +3472,39 @@ def initialize(path: Path) -> None:
         raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
     resolved = None if is_memory else str(db_path.resolve())
     already_checked = False
+    replaced = False
     if resolved is not None:
         with _RECOVERY_CHECKED_LOCK:
             already_checked = resolved in _RECOVERY_CHECKED
+            known = _OPEN_FILES.get(resolved)
+        if already_checked:
+            actual = _file_identity(db_path)
+            replaced = actual is None or (known is not None and known != actual) or db_recovery.pending(db_path)
+            if replaced:
+                already_checked = False
+    receipts = _PASS_SCHEMAS.get() if resolved is not None else None
+    if already_checked and receipts is not None and resolved in receipts:
+        schema_handoff.refuse_writes(db_path)
+        if _collection_schema_stamp(db_path) == receipts[resolved]:
+            return
+        del receipts[resolved]
 
     # The first initialize of a process holds the file's start-up lock from the corruption probe to
     # the end of the schema work (see spend_app.db_lock): another process then sees the file only
     # once this one is done with it.
+    began = time.perf_counter_ns()
     with nullcontext() if (is_memory or already_checked) else db_lock.exclusive(db_path):
+        locked = time.perf_counter_ns()
         recovery: dict | None = None
+        if replaced:
+            _clear_database_caches(db_path)
         if not already_checked:
             # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
             # around the corruption probe + filesystem swap/fresh-seed and releases
             # it before clearing caches or running _initialize_steps().
             recovery = recover_corrupt_database(path, allow_fresh_reinit=True)
 
+        checked = time.perf_counter_ns()
         try:
             _initialize_steps(path)
         except schema_handoff.DatabaseUpgradedError as exc:
@@ -3361,8 +3536,20 @@ def initialize(path: Path) -> None:
                     (json.dumps(receipt, sort_keys=True),),
                 )
         if resolved is not None:
+            identity = _file_identity(db_path)
             with _RECOVERY_CHECKED_LOCK:
                 _RECOVERY_CHECKED.add(resolved)
+                if identity is not None:
+                    _OPEN_FILES[resolved] = identity
+            if receipts is not None:
+                current = _collection_schema_stamp(db_path)
+                if current is not None:
+                    receipts[resolved] = current
+            if not already_checked:
+                _LOG.info(
+                    "Database startup lock_ms=%.1f integrity_and_recovery_ms=%.1f schema_and_setup_ms=%.1f",
+                    (locked - began) / 1e6, (checked - locked) / 1e6, (time.perf_counter_ns() - checked) / 1e6,
+                )
 
 
 def _same_content(existing: sqlite3.Row | None, values: dict) -> bool:
@@ -3421,9 +3608,16 @@ def migrate_release_a(connection: sqlite3.Connection) -> None:
             ("admin_request_count", "INTEGER"),
             ("admin_context_window", "TEXT"),
             ("organization_scope", "TEXT"),
+            # Added last on fresh and upgraded stores so both have the same layout.
+            ("credit_usage", "TEXT"),
         ):
             if key not in columns:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {key} {sql_type}")
+    # Older runs keep their original insertion count. A NULL delta means
+    # this run did not distinguish source changes from global price sweeps.
+    run_columns = {row[1] for row in connection.execute("PRAGMA table_info('ingest_runs')")}
+    if run_columns and "usage_rows_changed" not in run_columns:
+        connection.execute("ALTER TABLE ingest_runs ADD COLUMN usage_rows_changed INTEGER")
     cost_columns = {row[1] for row in connection.execute("PRAGMA table_info('provider_cost_buckets')")}
     if cost_columns and "organization_scope" not in cost_columns:
         connection.execute("ALTER TABLE provider_cost_buckets ADD COLUMN organization_scope TEXT")

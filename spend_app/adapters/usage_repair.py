@@ -3,8 +3,8 @@ import json
 from dataclasses import replace
 from decimal import Decimal
 
-from spend_app import session_state
-from spend_app.db import decode_usage_value, encode_usage_value, split_usage_key
+from spend_app import session_state, usage_codec
+from spend_app.db import USAGE_KEY_VALUES, decode_usage_value, encode_usage_value, split_usage_key
 
 COUNTS = ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens", "unclassified_tokens")
 
@@ -12,9 +12,16 @@ COUNTS = ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_t
 def read_meta(connection, key, default):
     split = split_usage_key(key)
     if split is not None:
-        row = connection.execute("SELECT value FROM usage_keys WHERE kind=? AND source=? AND digest=?", split).fetchone()
-        if row:
-            return decode_usage_value(row[0])
+        # One statement sees exactly one side of a concurrent key move.
+        code = usage_codec.SOURCE_CODES.get(split[1])
+        sql = ""
+        if code is not None:
+            sql = "SELECT value FROM usage_keys WHERE kind=?1 AND source=?5 AND digest=?3 UNION ALL "
+        sql += "SELECT value FROM usage_keys WHERE kind=?1 AND source=?2 AND digest=?3 "
+        sql += "UNION ALL SELECT value FROM app_meta WHERE key=?4 LIMIT 1"
+        params = (*split, key) if code is None else (*split, key, code)
+        row = connection.execute(sql, params).fetchone()
+        return decode_usage_value(row[0]) if row else default
     if session_state.is_state_key(key):
         # Per-session state: a compressed BLOB, or the JSON text earlier versions stored.
         return session_state.read(connection, key, default)
@@ -26,10 +33,14 @@ def read_meta(connection, key, default):
 def write_meta(connection, key, value):
     split = split_usage_key(key)
     if split is not None:
+        params = (*split, encode_usage_value(value))
+        code = usage_codec.SOURCE_CODES.get(split[1])
+        values = "VALUES(?,?,?,?)" if code is None else USAGE_KEY_VALUES
         connection.execute(
-            "INSERT INTO usage_keys(kind, source, digest, value) VALUES(?,?,?,?) "
-            "ON CONFLICT(kind, source, digest) DO UPDATE SET value=excluded.value",
-            (*split, encode_usage_value(value)),
+            "INSERT INTO usage_keys(kind, source, digest, value) " + values +
+            " ON CONFLICT(kind, source, digest) DO UPDATE SET value=excluded.value "
+            "WHERE usage_keys.value IS NOT excluded.value",
+            params if code is None else (*params, code),
         )
         return
     if session_state.is_state_key(key):

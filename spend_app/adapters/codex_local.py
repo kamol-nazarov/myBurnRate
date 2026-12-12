@@ -28,7 +28,7 @@ from pathlib import Path
 
 from spend_app.adapters.common import failed_result, public_error
 from spend_app.adapters.event_identity import Observation
-from spend_app.adapters.local_common import read_jsonl_records
+from spend_app.adapters.local_common import iter_jsonl_records
 from spend_app.pricing import PricingEngine
 from spend_app.source_health import SourceHealth
 
@@ -62,8 +62,15 @@ def parse_file(path: Path) -> tuple[dict, list[Observation]]:
 def parse_file_with_health(path: Path) -> tuple[dict, list[Observation], SourceHealth]:
     from spend_app.adapters.codex_records import reduce_records
     health = SourceHealth()
-    records = read_jsonl_records(path, "codex", health)
-    session, observations = reduce_records(records, health, path.stem)
+    if path.name.lower().endswith(".jsonl.zst"):
+        from spend_app.adapters.codex_archives import records as archived_records
+
+        records = archived_records(path, health)
+        fallback = path.with_suffix("").stem
+    else:
+        records = iter_jsonl_records(path, "codex", health)
+        fallback = path.stem
+    session, observations = reduce_records(records, health, fallback)
     return session, observations, health
 
 
@@ -109,6 +116,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         signatures=_FILE_SIGNATURES,
         counts=_FILE_COUNTS,
         parse_file=parse_file_with_health,
+        codex_archives=True,
         batched=True,
         resolve_parents=True,
         use_reconcile=True,

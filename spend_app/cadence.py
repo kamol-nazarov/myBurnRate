@@ -81,7 +81,7 @@ class SourceCadence:
         with self._lock:
             self._forced = True
 
-    def plan(self, sources, lanes=()) -> PlannedPass:
+    def plan(self, sources, lanes=(), *, changed=()) -> PlannedPass:
         """The sources and profile lanes the pass starting now runs, and why the rest wait."""
         with self._lock:
             now = self.clock()
@@ -98,7 +98,9 @@ class SourceCadence:
                 intervals[key], tiers[key] = interval, tier
                 ran = self._runs.get(key)
                 # A run is never more than one interval late: passes start a little apart.
-                if forced or ran is None or now - ran[0] >= interval - self.pass_seconds / 2:
+                # A change is a hint to check one source early. Only a
+                # successful write can change its longer-term cadence.
+                if forced or key in changed or ran is None or now - ran[0] >= interval - self.pass_seconds / 2:
                     due.append(key)
                 else:
                     deferred.append(key)
@@ -193,8 +195,8 @@ def last_writes(database_path) -> dict[str, datetime]:
     """When each source, and each extra profile lane, last wrote a row: for a start that forgot.
 
     A run that wrote rows keeps them (folding never touches such a row), so ``ingest_runs`` says
-    when a source last wrote. A run that wrote only rows with no price leaves ``events_written``
-    at 0, so the unpriced rows are read by source as well. A lane's rows carry the lane's own tool
+    when a source last wrote. Older collectors recorded zero for runs with only unpriced
+    rows, so those rows are read by source as well. A lane's rows carry the lane's own tool
     key. Whatever cannot be read is left out; nothing here raises. Read once, at the first plan.
     """
     from spend_app.db import connect_readonly
@@ -208,7 +210,8 @@ def last_writes(database_path) -> dict[str, datetime]:
     try:
         with connect_readonly(database_path) as connection:
             for source, finished in connection.execute(
-                "SELECT source, MAX(finished_at) FROM ingest_runs WHERE events_written > 0 GROUP BY source"
+                "SELECT source, MAX(finished_at) FROM ingest_runs "
+                "WHERE COALESCE(usage_rows_changed,events_written)>0 GROUP BY source"
             ):
                 keep(source, parse_utc(finished))
             for source, ingested in connection.execute(

@@ -19,7 +19,7 @@ Auto-detect runs only on request, on the computer running myBurnRate, without sc
 
 | Source | Accepted locations | Default location gives | Custom location gives |
 | --- | --- | --- | --- |
-| Codex | `~/.codex`, `sessions`, `archived_sessions`, or a `.jsonl` file | Usage, activity, weekly quota | Usage only |
+| Codex | `~/.codex`, `sessions`, `archived_sessions`, or a `.jsonl` or `.jsonl.zst` file | Usage, activity, weekly quota | Usage only |
 | Claude Code | `~/.claude`, `projects`, `transcripts`, or a `.jsonl` file | Usage, activity, cached plan quota | Usage only |
 | OpenCode | `~/.local/share/opencode`, `opencode*.db`, or `storage/message` JSON | Usage, Z.AI / Go quota | Usage only |
 | ZCode | `~/.zcode`, `cli/db/db.sqlite`, or `projects` transcripts | Usage, activity, shared Z.AI quota | Usage only |
@@ -44,6 +44,28 @@ A **custom** or disabled binding suppresses the default-profile quota and activi
 | DeepSeek | API key (`DEEPSEEK_BALANCE_KEY`) | Prepaid USD balance (CNY-only reports unavailable) | [DeepSeek Balance](https://api-docs.deepseek.com/api/get-user-balance) |
 
 **Test and connect** makes at most two bounded requests to the fixed official endpoint: no inference, redirects, history pagination or auth retries. Keys entered in the app live only in the OS credential store (Credential Manager, Keychain or Secret Service); SQLite holds opaque references. Credential-bearing clients use 15–30 s timeouts, `trust_env=False` and `follow_redirects=False`.
+
+## Check what was counted
+
+Open **Diagnostics → What was counted?** for seven days of usage on this computer. Each source shows its latest check and recorded event, incomplete readings and any models awaiting a rate. The last update counts rows changed by the latest retained batch for that source, across its profiles. Repricing alone does not count. Older runs cannot supply this figure. For Copilot and Qoder, the last changed-file read also separates new and corrected calls, repeated observations, and previously stored duplicates removed. These read counts cover the files parsed in that pass. They are separate from the seven-day event totals. Claude shows a breakdown of historical read issues as files are parsed. Older counts may be unclassified until the next read.
+
+Qoder can supply original and billed credits separately on the same call at the same time. Conflicting readings leave the billed amount unknown until a later complete measurement arrives. The list value remains available.
+
+For a read-only preview, use the following commands. They never start collection, reprice history or push data. Use `--database` to specify a different existing tracker database.
+
+```powershell
+burnrate coverage --days 7
+burnrate coverage --compare-source codex --location "~/.codex"
+burnrate coverage --compare-source claude --location "~/.claude/projects"
+burnrate coverage --compare-source copilot --location "~/.copilot/session-state"
+burnrate coverage --compare-source qoder --location "~/.qoder/projects"
+```
+
+The date window applies to the local totals and pricing preview. The optional comparison examines the selected default profile's files across dates. It stops after a bounded scan and reports `limited` when it cannot cover everything. Unmatched transcript identities are candidates for review. Unsupported origins, historic IDs and sessions without reported usage can prevent a match. Keep organization feeds and synced computers separate when reconciling a provider statement.
+
+The default Codex home includes active and archived sessions. Selecting a single file or subfolder limits collection to that selection. Packed copies use the same event identities as plain JSONL. The decoder limits each archive to a 64 MiB window, 32 MiB per line and 1 GiB of decoded data. Incomplete or oversized archives are retried without storing a partial prefix.
+
+For Copilot CLI, an itemized token count takes precedence for its class. Missing classes can be filled from the same call's top-level measurements. The metered charge remains separate. Qoder shows list credits and billed credits separately when available. A missing billing flag stays unknown. A promotion with an explicit non-billable flag has zero billed credits. A call with tokens and credit evidence is valued only once.
 
 ## Supported sources matrix
 

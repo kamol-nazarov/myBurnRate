@@ -771,13 +771,13 @@ def test_other_app_meta_scans_and_steps_leave_the_values_alone(tmp_path: Path):
 
 
 def test_code_a_schema_back_refuses_the_migrated_database(tmp_path: Path, monkeypatch):
-    assert db.SCHEMA_VERSION == 14
+    assert db.SCHEMA_VERSION == 16
     path = _db(tmp_path / "spend.db")
     _seed_text(path, {STATE_KEYS[0]: _codex_value(30)})
     while session_state.migrate_step(path):
         pass
     before = _raw(path)
-    monkeypatch.setattr(db, "SCHEMA_VERSION", db.SCHEMA_VERSION - 1)  # what 0.6.23 is
+    monkeypatch.setattr(db, "SCHEMA_VERSION", db.SCHEMA_VERSION - 1)  # 0.6.25
     with pytest.raises(RuntimeError, match="newer schema"):
         db.initialize(path)
     assert _raw(path) == before

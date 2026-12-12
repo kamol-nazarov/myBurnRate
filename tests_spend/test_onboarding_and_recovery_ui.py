@@ -1252,9 +1252,17 @@ def test_browser_recovery_hotkey_health_repair_and_export_controls(
     await wait(40);
     out.syncRetried = window.__rec.syncRetried;
 
-    // 2. Subtotal pill triggers refresh_pricing
-    document.getElementById('subtotalPill').click();
+    // 2. Inspection is read-only. Refreshing prices needs a separate explicit click.
+    const subtotal = document.getElementById('subtotalPill');
+    subtotal.click();
     await wait(40);
+    const pricingPanel = document.getElementById('pricingExplanation');
+    out.inspected = !pricingPanel.hidden && subtotal.getAttribute('aria-expanded') === 'true';
+    out.callsOnInspection = window.__rec.pricing;
+    document.getElementById('heroRefreshPricing').click();
+    await wait(40);
+    if (!pricingPanel.hidden) subtotal.click();
+    out.collapsed = pricingPanel.hidden && subtotal.getAttribute('aria-expanded') === 'false';
     out.pricingCalls = window.__rec.pricing;
     out.pricingToast = document.getElementById('toast').textContent;
 
@@ -1337,6 +1345,8 @@ def test_browser_recovery_hotkey_health_repair_and_export_controls(
     assert res["noticeHasPending"] is True
     assert res["noticeHasRetry"] is True
     assert res["syncRetried"] == 1
+    assert res["inspected"] and res["collapsed"]
+    assert res["callsOnInspection"] == 0
     assert res["pricingCalls"] == 1
     assert "Repriced 3" in res["pricingToast"]
     assert res["hasRestartBtn"] is True

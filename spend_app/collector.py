@@ -103,6 +103,7 @@ def run_profile_pass(settings, pricing, timings: dict, results: dict, errors: li
     import time
 
     from spend_app.adapters import profiles_local
+    from spend_app.ingest_runner import usage_writes
 
     if only is not None:
         try:
@@ -123,7 +124,7 @@ def run_profile_pass(settings, pricing, timings: dict, results: dict, errors: li
                 database_path=settings.database_path, pricing=pricing,
                 only=only, lane_results=lane_results, known=due_lanes,
             )
-        written = (result.get("eventsWritten") or 0) + (result.get("unpricedEventsWritten") or 0)
+        written = usage_writes(result)
         results[profiles_local.NAME] = {"written": written, "status": result.get("status")}
     except Exception as exc:
         errors.append(f"extra profile collection failed ({type(exc).__name__})")

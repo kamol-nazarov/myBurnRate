@@ -1,5 +1,4 @@
-"""Documented gaps of recovery, inherited from v0.6.21 and left unchanged by this PR (they are expected
-to fail; each XPASS of a strict one means the gap was closed and the marker should go).
+"""Recovery across live writers, interrupted starts and interrupted swaps.
 
 Recovery should never lose or hide data: a writer during a restore, a recoverer killed at any step,
 a creator killed mid-create, and the first creation raced by two threads (second review of PR #86).
@@ -9,7 +8,7 @@ Real processes with files as barriers; the kill points are the real ``Path.repla
 
 from __future__ import annotations
 
-import errno
+import json
 import os
 import sqlite3
 import subprocess
@@ -17,15 +16,14 @@ import sys
 import textwrap
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 import pytest
 
-from spend_app import db, db_lock
+from spend_app import db, db_lock, db_recovery
 
 REPO = Path(__file__).resolve().parents[1]
-GAP = "inherited from v0.6.21 and unchanged here: needs a writer admission fence and a durable restore phase (planned PR D)"
 
 
 CHILD = textwrap.dedent(
@@ -65,6 +63,10 @@ CHILD = textwrap.dedent(
         def base(p):
             with db.connect(p) as connection:   # the file exists, with no schema
                 connection.execute("PRAGMA user_version")
+                statements = int(os.environ.get("CREATE_STATEMENTS", "0"))
+                if statements:
+                    connection.executescript(";".join(db.SCHEMA_SQL.split(";")[:statements]) + ";")
+                    connection.execute("INSERT INTO app_meta(key,value) VALUES('kept','1')")
             os._exit(23)
         db._initialize_base = base
 
@@ -103,10 +105,8 @@ def _no_child_outlives_its_test():
         child = _CHILDREN.pop()
         if child.poll() is None:
             child.kill()
-        try:
+        with suppress(OSError, subprocess.SubprocessError):
             child.communicate(timeout=30)
-        except Exception:  # noqa: BLE001 - cleanup only
-            pass
 
 
 def _spawn(path: Path, role: str, barrier: Path, **env: str) -> subprocess.Popen:
@@ -174,7 +174,6 @@ def _assert_whole(path: Path) -> None:
 # ---------------------------------------------------------------- C1: a writer during the restore
 
 
-@pytest.mark.xfail(reason=GAP, strict=True)
 def test_a_warmed_writer_during_a_restore_waits_and_its_commit_survives(tmp_path):
     path = _healthy_database_with_backup(tmp_path)
     barrier = tmp_path / "barrier"
@@ -198,15 +197,13 @@ def test_a_warmed_writer_during_a_restore_waits_and_its_commit_survives(tmp_path
     assert _leftovers(tmp_path) == []
 
 
-@pytest.mark.xfail(reason=GAP, strict=True)
 def test_a_connection_to_a_path_this_process_initialized_never_creates_a_database(tmp_path):
     path = tmp_path / "spend.db"
     db.initialize(path)
     for suffix in ("", "-wal", "-shm"):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
-    with pytest.raises(sqlite3.OperationalError):
-        with db.connect(path) as connection:  # nothing is restoring it
-            connection.execute("SELECT 1")
+    with pytest.raises(sqlite3.OperationalError), db.connect(path) as connection:
+        connection.execute("SELECT 1")
     assert not path.exists()  # and nothing was created
     db.initialize(path)  # creating is initialize's job
     assert path.exists()
@@ -215,7 +212,6 @@ def test_a_connection_to_a_path_this_process_initialized_never_creates_a_databas
 # --------------------------------------------------------------- C2: a recoverer killed mid-swap
 
 
-@pytest.mark.xfail(reason=GAP, strict=False)
 @pytest.mark.parametrize("n", [1, 2, 3, 4])
 @pytest.mark.parametrize("when", ["BEFORE", "AFTER"])
 @pytest.mark.parametrize("staging", ["intact", "missing", "partial"])
@@ -244,19 +240,22 @@ def test_a_recoverer_killed_at_any_step_never_leaves_an_empty_history(tmp_path, 
 # ---------------------------------------------------------------- C3: first creation, threads
 
 
-@pytest.mark.xfail(reason=GAP, strict=True)
-def test_a_creator_killed_mid_create_does_not_leave_a_database_that_never_starts(tmp_path):
+@pytest.mark.parametrize("statements", [0, 1, 2, 8, 15, 26])
+def test_a_creator_killed_mid_create_does_not_leave_a_database_that_never_starts(tmp_path, statements):
     path = tmp_path / "spend.db"
     barrier = tmp_path / "barrier"
     barrier.mkdir()
-    code, out = _finish(_spawn(path, "X", barrier, DIE_MID_CREATE="1"))
+    code, out = _finish(_spawn(path, "X", barrier, DIE_MID_CREATE="1", CREATE_STATEMENTS=str(statements)))
     assert code == 23, out
-    assert path.exists() and path.stat().st_size > 0  # an empty-schema file is all that is left
+    assert path.exists() and path.stat().st_size > 0
     db._RECOVERY_CHECKED.clear()
     db.initialize(path)
     _assert_whole(path)
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT 1 FROM app_meta WHERE key='schema_version'").fetchone()
+    if statements:
+        assert _rows(path) == {"kept"}
+    assert Path(f"{path}{db_lock.SUFFIX}").stat().st_size == 1
 
 
 # --------------------------------------------- a connection held open across the restore (Windows)
@@ -269,7 +268,6 @@ def _damaged_with_backup(tmp_path: Path) -> Path:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move an open file")
-@pytest.mark.xfail(reason=GAP, strict=True)
 def test_a_reader_released_while_the_restore_waits_lets_it_finish(tmp_path):
     path = _damaged_with_backup(tmp_path)
     reader = sqlite3.connect(path, check_same_thread=False)
@@ -302,3 +300,120 @@ def test_a_reader_held_across_the_restore_makes_it_fail_with_the_database_intact
     result = db.recover_corrupt_database(path)  # the next start, with the reader gone
     assert result and "kept" in _rows(path)
     _assert_whole(path)
+    assert _leftovers(tmp_path) == []
+
+
+def _pause_after_quarantine(tmp_path):
+    """Stop between moving the original and publishing the replacement."""
+    path = _healthy_database_with_backup(tmp_path)
+    saved = next((tmp_path / "backups").glob("auto-*.db"))
+    _corrupt(path)
+    folder = tmp_path / "backups" / "corrupt-20261212T090000Z"
+    folder.mkdir()
+    stage = tmp_path / ".burnrate-restore-abc12345"
+    db.backup_database(saved, stage)
+    with db_lock.exclusive(path), db._recovery_lock(path):
+        db_recovery.begin(path, folder, stage, saved)
+        path.replace(folder / path.name)
+    assert not path.exists()
+    return path, saved, folder, stage
+
+
+def test_missing_backup_never_changes_an_interrupted_restore_into_an_empty_one(tmp_path):
+    path, saved, folder, stage = _pause_after_quarantine(tmp_path)
+    held = tmp_path / "temporarily-unavailable.db"
+    saved.replace(held)
+    stage.write_bytes(b"interrupted copy")
+    original = (folder / path.name).read_bytes()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="requires a verified backup"):
+            db.initialize(path)
+        assert db_recovery.pending(path)
+        assert not path.exists()
+        assert (folder / path.name).read_bytes() == original
+        assert stage.read_bytes() == b"interrupted copy"
+        with pytest.raises(sqlite3.OperationalError), db.connect(path):
+            pytest.fail("pending recovery cannot accept writes")
+        assert not path.exists()
+    held.replace(saved)
+    db.initialize(path)
+    assert _rows(path) == {"kept"}
+    _assert_whole(path)
+    assert not _leftovers(tmp_path)
+
+
+def test_unrelated_live_file_is_never_replaced_when_restarting_a_swap(tmp_path):
+    path, _, folder, stage = _pause_after_quarantine(tmp_path)
+    external = tmp_path / "other.db"
+    with closing(sqlite3.connect(external)) as c:
+        c.execute("CREATE TABLE keep_me (key TEXT)")
+    external.replace(path)
+    before = [p.read_bytes() for p in (path, folder / path.name, stage)]
+    with pytest.raises(RuntimeError, match="Cannot verify"):
+        db.initialize(path)
+    assert [p.read_bytes() for p in (path, folder / path.name, stage)] == before
+    assert db_recovery.pending(path)
+
+
+def test_incomplete_restore_marker_refuses_to_create_a_new_database(tmp_path):
+    path = tmp_path / "spend.db"
+    note = db_recovery.marker(path)
+    note.write_bytes(b'{"version":1,')
+    with pytest.raises(RuntimeError, match="Cannot verify"):
+        db.initialize(path)
+    assert not path.exists()
+    assert note.read_bytes() == b'{"version":1,'
+
+
+def test_interrupted_creation_cannot_authorize_a_different_unknown_database(tmp_path):
+    path = tmp_path / "spend.db"
+    with db_lock.exclusive(path), db_lock.first_create(path):
+        db_lock.mark_creating(path)
+        assert db_lock.interrupted_creation(path)
+        replacement = tmp_path / "other.db"
+        with closing(sqlite3.connect(replacement)) as c:
+            c.execute("PRAGMA user_version=123")
+        replacement.replace(path)
+        assert not db_lock.interrupted_creation(path)
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="could not be identified"):
+        db.initialize(path)
+    assert path.read_bytes() == before
+
+
+def test_two_openers_padding_the_same_empty_lock_still_allow_first_creation(tmp_path):
+    path = tmp_path / "new.db"
+    sidecar = Path(f"{path}{db_lock.SUFFIX}")
+    sidecar.write_bytes(b"\0\0")
+    db.initialize(path)
+    _assert_whole(path)
+    assert sidecar.read_bytes() == b"\0"
+
+
+def test_receipt_does_not_authorize_unrecognized_tables_in_the_same_file(tmp_path):
+    path = tmp_path / "spend.db"
+    with db_lock.exclusive(path), db_lock.first_create(path):
+        db_lock.mark_creating(path)
+        with closing(sqlite3.connect(path)) as c:
+            c.executescript(db.SCHEMA_SQL.split(";")[0] + ";")
+            c.execute("CREATE TABLE other_data (value TEXT)")
+        assert db_lock.interrupted_creation(path)
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="could not be identified"):
+        db.initialize(path)
+    assert path.read_bytes() == before
+
+
+def test_restart_after_publication_preserves_later_commits_and_recovery_record(tmp_path):
+    path, saved, folder, stage = _pause_after_quarantine(tmp_path)
+    stage.replace(path)
+    with closing(sqlite3.connect(path)) as c:
+        c.execute("INSERT INTO app_meta(key,value) VALUES('row-later','1')")
+        c.commit()
+    db.initialize(path)
+    assert _rows(path) == {"kept", "row-later"}
+    with db.connect_readonly(path) as c:
+        receipt = json.loads(c.execute("SELECT value FROM app_meta WHERE key='db_recovery.last'").fetchone()[0])
+    assert receipt["restoredFrom"] == saved.name
+    assert receipt["quarantineDir"] == str(folder)
+    assert not _leftovers(tmp_path)

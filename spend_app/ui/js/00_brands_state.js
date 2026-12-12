@@ -77,12 +77,23 @@ function fmtTokens(val) {
   return Math.round(n).toLocaleString();
 }
 
+function formatUnits(value) {
+  const n = finiteOrNull(value);
+  return n == null ? "—" : n.toLocaleString("en-US", { maximumFractionDigits: 6 });
+}
+
+function creditReading(row) {
+  if (!row?.creditEvents) return "";
+  const billed = row.billedCredits == null ? "Billed amount unknown" : formatUnits(row.billedCredits) + " billed credits";
+  return formatUnits(row.credits) + " list credits · " + billed;
+}
+
 function fmtCredits(val) {
-  const n = Number(val);
-  if (!Number.isFinite(n)) return "—";
+  const n = finiteOrNull(val);
+  if (n == null) return "—";
   if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(1) + "M";
   if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + "K";
-  return Math.round(n).toLocaleString();
+  return formatUnits(n);
 }
 
 function fmtMoney(val) {
@@ -122,10 +133,14 @@ const state = {
   h9Entity: null,
   h9Summary: null,
   h9SummaryScope: null,
+  h9Deferred: true,
   h9EntityData: null,
-  h9Health: null,
   h9SortKey: "value",
   h9SortDir: -1,
+  h9OnlyUnpriced: false,
+  h9ModelsExpanded: false,
+  providerFilter: "all",
+  chartUnit: "usd",
   h9MixOpen: true,
   h9HeatFocus: 0,
   h9HeatCell: null,

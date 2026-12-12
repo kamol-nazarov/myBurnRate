@@ -1,10 +1,10 @@
-  <!-- Floating Frosted-Glass Copilot Pulse Capsule Dock -->
+  <!-- Navigation and desktop controls -->
   <div class="dock-wrap" id="dockWrap">
     <div class="dock-capsule">
       <nav class="view-tabs" id="viewNavBar" aria-label="Primary navigation">
-        <button class="view-tab active" data-view="limits" type="button" aria-current="true">Overview<span class="view-tab-badge" id="glanceUrgentBadge" hidden></span></button>
-        <button class="view-tab" data-view="spend" type="button">Spend</button>
-        <button class="view-tab" data-view="plans" type="button">Plans<span class="view-tab-meta" id="glancePlansMeta"></span></button>
+        <button class="view-tab active" data-view="limits" type="button" aria-current="true"><svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Overview<span class="view-tab-badge" id="glanceUrgentBadge" hidden></span></button>
+        <button class="view-tab" data-view="spend" type="button"><svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20v-7m8 7V4m8 16V9"/></svg>Spend</button>
+        <button class="view-tab" data-view="plans" type="button"><svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M2 10h20M6 15h4"/></svg>Plans<span class="view-tab-meta" id="glancePlansMeta"></span></button>
       </nav>
       <span class="dock-sep" aria-hidden="true"></span>
       <div class="foot" id="opsBar" role="toolbar" aria-label="Window actions">
@@ -30,9 +30,21 @@
   <section class="diagnostics-view" id="diagnosticsView" aria-label="Diagnostics" hidden>
     <div class="diag-topbar">
       <button class="diag-back-btn" id="diagnosticsBackBtn" type="button">← Overview</button>
-      <span class="diag-view-title">Diagnostics</span>
+      <h2 class="diag-view-title">Diagnostics</h2>
       <button class="ops-pill" id="diagRefreshBtn" type="button" aria-label="Refresh diagnostics">Refresh</button>
     </div>
+
+    <details class="diag-card" id="diagCoverage" hidden>
+      <summary class="diag-heading">What was counted?</summary>
+      <p class="diag-note">This computer · last 7 days. Organization feeds and other computers are separate.</p>
+      <p class="diag-note" id="diagCoverageStatus" role="status"></p>
+      <div id="diagCoverageFilters" class="coverage-filters" role="group" aria-label="Local coverage filters" hidden>
+        <button type="button" id="diagOnlyIssues" aria-pressed="false" aria-controls="diagCoverageList">Needs review</button>
+        <span id="diagSourceCount" role="status"></span>
+      </div>
+      <div class="diag-list" id="diagCoverageList"></div>
+      <p class="diag-note">Read issues can include older revisions and unfinished lines. They do not measure lost calls.</p>
+    </details>
 
     <article class="diag-card" id="diagHealthRepairCard">
       <div class="diag-card-head">
@@ -105,6 +117,14 @@
     <button class="sheet-tab" data-tab="computers" type="button" role="tab" aria-selected="false" tabindex="-1">Computers</button>
     <button class="sheet-tab" data-tab="plans" type="button" role="tab" aria-selected="false" tabindex="-1">Plans</button>
     <button class="sheet-tab" data-tab="general" type="button" role="tab" aria-selected="false" tabindex="-1">General</button>
+  </div>
+  <div id="sourceFinder" role="search" aria-label="Sources" hidden>
+    <label class="source-search">
+      <svg width="14" height="14" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.8"/><path d="m13 13 4 4"/></svg>
+      <input type="search" id="sourceQuery" placeholder="Find a source or profile" aria-label="Find a source or profile" aria-controls="sourceGroups" aria-keyshortcuts="Control+f Meta+f" autocomplete="off" spellcheck="false" maxlength="100"/>
+    </label>
+    <span id="sourceMatches" role="status"></span>
+    <button type="button" id="clearSources" class="btn-secondary" hidden>Clear</button>
   </div>
   <div class="sheet-body" id="sheetBody"></div>
 </aside>

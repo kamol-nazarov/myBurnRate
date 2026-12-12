@@ -71,7 +71,7 @@ def test_machine_reads_are_own_projection_and_other_actions_forbidden(hub):
         assert client.get(path, params={"machine": other_id}, headers=headers).status_code == 403
         assert client.get(path, headers=headers).status_code == 403
         assert client.get(path, params=[("machine", mid), ("machine", "all")], headers=headers).status_code == 403
-    for path in ("/api/spend/nav", "/api/subscriptions", "/api/setup/state", "/api/auth/sessions", "/api/auth/audit"):
+    for path in ("/api/spend/nav", "/api/spend/coverage", "/api/subscriptions", "/api/setup/state", "/api/auth/sessions", "/api/auth/audit"):
         assert client.get(path, headers=headers).status_code == 403
     machines = client.get("/api/machines", headers=headers).json()["machines"]
     assert [m["id"] for m in machines] == [mid]

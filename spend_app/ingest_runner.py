@@ -15,6 +15,15 @@ from collections.abc import Callable
 LOGGER = logging.getLogger(__name__)
 
 
+def usage_writes(result: dict) -> int:
+    """Count local usage changes, with a fallback for older collectors."""
+    if "usageRowsChanged" in result:
+        return result["usageRowsChanged"]
+    return sum(result.get(key) or 0 for key in (
+        "eventsWritten", "unpricedEventsWritten", "coverageGapsWritten"
+    ))
+
+
 def _default_resolve_ingest(spec):
     """Resolve a provider's ingest callable, honoring already-loaded scheduler aliases."""
     alias = getattr(spec, "scheduler_alias", None)
@@ -58,10 +67,7 @@ def run_ingest_specs(
                 from spend_app.connections import execute
 
                 result = execute(settings, pricing, spec, ingest, window)
-                written = (
-                    (result.get("eventsWritten") or 0)
-                    + (result.get("unpricedEventsWritten") or 0)
-                ) if isinstance(result, dict) else 0
+                written = usage_writes(result) if isinstance(result, dict) else 0
                 if results is not None and isinstance(result, dict):
                     results[spec.key] = {
                         "written": written,

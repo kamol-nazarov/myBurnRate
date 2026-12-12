@@ -12,9 +12,9 @@
   <!-- Frameless title bar -->
   <header class="topbar pywebview-drag-region" id="dragHeader">
     <div class="brand-group">
-      <div class="brand-mark">
-        <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M7 17L17 7M9 7h8v8"/>
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 17.5 9.5 11l4 4L21 6.5M14.5 6.5H21V13"/>
         </svg>
       </div>
       <span class="brand-title">BURNRATE</span>
@@ -46,38 +46,34 @@
   </header>
 
   <!-- Main scrollable feed -->
-  <div class="scroll-body" id="scrollBody">
+  <main class="scroll-body" id="scrollBody">
     <div class="section-stack" id="sectionStack" data-active-view="limits">
       <div class="notice-banner" id="noticeBanner"></div>
       <div class="err-banner" id="errorBanner" role="alert" hidden></div>
+      <div class="analysis-notice" id="reportNotice" hidden>
+        <span id="reportMessage" role="status"></span>
+        <button id="retryReport" type="button" hidden>Retry</button>
+      </div>
 
-      <!-- Limits: one group per provider or profile, most urgent first -->
-      <section class="sec providers-section" id="providersCard" aria-label="Limits">
-        <div class="sh" title="Click a provider for its tokens and models. Drag to sort, or focus a provider and press Alt+Up or Alt+Down to move it.">
-          <h2 class="sec-title" id="providersTitle">Active quotas</h2>
-          <span class="sec-sub" id="providersSub">most urgent first</span>
-        </div>
-        <div class="provider-list" id="providerList">
-          <div class="limits-skel" role="status">
-            <span class="sr-only">Loading your AI providers…</span>
-            <div class="skel-group" aria-hidden="true"><i class="skel skel-logo"></i><i class="skel skel-line skel-w40"></i></div>
-            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
-            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
-            <div class="skel-group" aria-hidden="true"><i class="skel skel-logo"></i><i class="skel skel-line skel-w40"></i></div>
-            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
-          </div>
-        </div>
-      </section>
-
+      <div class="overview-column">
       <!-- Today: value, tokens, chart, range -->
       <section class="sec hero is-loading" id="heroSection" aria-busy="true" aria-label="Spend">
         <div class="sh">
-          <h2 class="sec-title" id="heroTitle">Today</h2>
-          <span class="sec-sub" id="heroEyebrow">API-equivalent value</span>
+          <div class="hero-label"><h2 class="sec-title" id="heroTitle">Today</h2><span class="sec-sub" id="heroEyebrow">API-equivalent value</span></div>
+          <div id="chartUnit" role="group" aria-label="Timeline units" hidden>
+            <button type="button" data-chart-unit="usd" aria-pressed="true" aria-controls="chartWrap">Value</button>
+            <button type="button" data-chart-unit="tokens" aria-pressed="false" aria-controls="chartWrap">Tokens</button>
+          </div>
         </div>
         <div class="hv">
           <div class="balance-value" id="heroValue">—</div>
-          <button class="subtotal-pill" id="subtotalPill" type="button" style="display:none" data-recovery-action="refresh_pricing" title="Some recorded events used models without a configured rate card — click to refresh pricing">Subtotal</button>
+          <button class="subtotal-pill" id="subtotalPill" type="button" style="display:none" hidden aria-expanded="false" aria-controls="pricingExplanation" title="Why is this a subtotal?">
+            <span>Subtotal</span>
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+          </button>
+          <button type="button" id="heroToolReset" aria-label="Clear tool filter" hidden>
+            <span></span><svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.5"><path d="m2 2 8 8m0-8-8 8"/></svg>
+          </button>
           <div class="hero-stats">
             <div class="stat-primary">
               <span id="heroTokens">Loading usage…</span>
@@ -85,20 +81,38 @@
             </div>
             <div class="stat-secondary" id="heroMeta">Starting local tracker…</div>
           </div>
+          <div class="stat-secondary" id="heroCredits" hidden></div>
         </div>
 
-        <!-- Spend per interval (bars) and running total (line) -->
+        <section class="pricing-explanation" id="pricingExplanation" aria-labelledby="pricingReason" hidden>
+          <h3 id="pricingReason">Some usage has no price</h3>
+          <p id="pricingScope"></p>
+          <ul id="pricingGaps" aria-label="Models with unpriced usage"></ul>
+          <p id="pricingHelp"></p>
+          <div class="price-actions">
+            <button type="button" id="reviewCoverage" hidden>What was counted?</button>
+            <button type="button" id="heroRefreshPricing" data-recovery-action="refresh_pricing" hidden>Refresh pricing</button>
+          </div>
+        </section>
+
+        <!-- Bars are per interval. The line shows a running total on its own scale. -->
         <div class="hero-mini-chart">
           <div class="chart-wrap" id="chartWrap" tabindex="0" role="group" aria-label="Usage timeline. Use the left and right arrow keys to inspect each interval.">
             <svg class="chart-svg" id="chartSvg" aria-hidden="true"></svg>
             <div class="chart-empty" id="chartEmpty">No timeline</div>
           </div>
-          <div class="chart-axis" aria-hidden="true"><span id="chartAxisStart"></span><span id="chartAxisEnd"></span></div>
+          <div class="chart-axis" aria-hidden="true">
+            <span id="chartAxisStart"></span>
+            <div id="chartKey" class="chart-key" hidden>
+              <span class="interval-key">Interval</span><span class="total-key">Total</span>
+            </div>
+            <span id="chartAxisEnd"></span>
+          </div>
         </div>
 
-        <!-- Time-range pills -->
+        <!-- Time ranges -->
         <div class="h9-period-row">
-          <div class="period-bar" id="periodBar">
+          <div class="period-bar" id="periodBar" role="group" aria-label="Time range">
             <div class="period-indicator" id="periodIndicator"></div>
             <button class="period-pill active" data-period="today" type="button">Today</button>
             <button class="period-pill" data-period="week" type="button">7 days</button>
@@ -109,11 +123,6 @@
             <span id="h9MoreRangeLabel">More</span>
             <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
-        </div>
-
-        <!-- H9 analytics -->
-        <div class="h9-controls" id="h9Controls" hidden>
-          <div class="h9-tool-bar" id="h9ToolBar" role="radiogroup" aria-label="Tool filter" hidden></div>
         </div>
 
         <!-- Rate, cache and plan summary -->
@@ -136,6 +145,42 @@
         </div>
       </section>
 
+      <section id="usageLeaders" class="sec" aria-label="Top tools by tokens" hidden>
+        <div class="sh">
+          <h2 class="sec-title">Top tools by tokens</h2>
+          <span class="sec-sub" id="leadersWindow"></span>
+        </div>
+        <div id="leadersList"></div>
+      </section>
+      </div>
+
+      <div class="limits-column">
+      <!-- Limits: one group per provider or profile, most urgent first -->
+      <section class="sec providers-section" id="providersCard" aria-label="Limits">
+        <div class="sh" title="Click a provider for its tokens and models. Drag to sort, or focus a provider and press Alt+Up or Alt+Down to move it.">
+          <h2 class="sec-title" id="providersTitle">Active quotas</h2>
+          <span class="sec-sub" id="providersSub">most urgent first</span>
+        </div>
+        <div id="providerFilters" class="provider-filters" role="group" aria-label="Show providers" hidden>
+          <button type="button" data-provider-filter="all" aria-pressed="true">All <span id="allCount"></span></button>
+          <button type="button" data-provider-filter="attention" aria-pressed="false">At risk <span id="attentionCount"></span></button>
+          <button type="button" data-provider-filter="active" aria-pressed="false">In use <span id="activeCount"></span></button>
+        </div>
+        <p id="providerEmpty" class="results-empty" hidden>
+          <span></span> <button type="button" id="resetProviders">Show all providers</button>
+        </p>
+        <div class="provider-list" id="providerList">
+          <div class="limits-skel" role="status">
+            <span class="sr-only">Loading your AI providers…</span>
+            <div class="skel-group" aria-hidden="true"><i class="skel skel-logo"></i><i class="skel skel-line skel-w40"></i></div>
+            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
+            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
+            <div class="skel-group" aria-hidden="true"><i class="skel skel-logo"></i><i class="skel skel-line skel-w40"></i></div>
+            <div class="skel-lane" aria-hidden="true"><i class="skel skel-line skel-w15"></i><i class="skel skel-bar"></i></div>
+          </div>
+        </div>
+      </section>
+
       <!-- H10 ops/hud -->
       <section class="sec running-section" id="runningNowCard" aria-label="Running now" hidden>
         <div class="sh">
@@ -145,3 +190,4 @@
         <p class="sec-hint" id="runningNowHint" hidden></p>
         <div class="running-list" id="runningNowList"></div>
       </section>
+      </div>

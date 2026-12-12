@@ -481,6 +481,101 @@ def _plans_card(
 CODEX_20 = [_subscription("Codex", "codex", 20)]
 
 
+def test_shared_plans_do_not_each_claim_the_whole_usage_value(tmp_path):
+    report = _plan_report(
+        70,
+        [
+            _provider("opencode", 10),
+            _provider("zcode", 20),
+            _provider("opencode-go", 30),
+            _provider("opencode-go-work", 10),
+        ],
+        {"accruedUsd": 30, "multiple": 70 / 30, "basis": "ratio"},
+    )
+    settings = _plan_settings(
+        _term("Plan A", "opencode", "20"),
+        _term("Plan B", "zcode", "20"),
+        _term("Go", "opencode-go", "20"),
+    )
+    subscriptions = [
+        _subscription("Plan A", "opencode", 20),
+        _subscription("Plan B", "zcode", 20),
+        _subscription("Go", "opencode-go", 20),
+    ]
+    assert _plans_card(tmp_path, "month", report, subscriptions)["chips"] == [
+        "Shared usage",
+        "Shared usage",
+        "4.0× · $40.00 value",
+    ]
+    assert _settings_chips(tmp_path, "month", report, settings) == [
+        "Shared usage",
+        "Shared usage",
+        "4.0× · $40.00",
+    ]
+    assert _plans_card(tmp_path, "month", report, subscriptions[1:])["chips"] == [
+        "2.0× · $30.00 value",
+        "2.7× · $40.00 value",
+    ]
+
+
+def test_missing_rates_and_published_rates_are_distinct_in_the_selected_window(
+    tmp_path,
+):
+    result = run_page(
+        tmp_path,
+        """
+const scope = { coverage: { derivedProviders: ["Elsewhere"] },
+  tools: [{value: 3, isExact:true}], models: [{value:3, isExact:true}],
+  health: {pricingGaps:["history"]} };
+const kind = (extra) => h9PricingState({...scope,
+  totals: {records: 2, trackedValue:3, priced:3, ...extra}}).kind;
+return [kind({}), kind({publishedRate:1}), kind({unpricedTokens:1}),
+  kind({trackedValue:null, knownValue:3}), h9PricingState({totals:{records:0}}).kind];
+""",
+    )
+    assert result == ["exact", "mixed", "partial", "partial", "quiet"]
+
+
+def test_unclassified_tokens_survive_combined_and_individual_desktop_cards():
+    from spend_app.wealthfront.providers import merge_provider_entries
+
+    tools = [
+        {"key": "opencode", "tokens": 80, "unclassified": 13},
+        {"key": "zcode", "tokens": 20, "unclassified": 2},
+        {"key": "codex", "tokens": 90, "unclassified": 10},
+    ]
+    providers = merge_provider_entries(
+        {"tools": tools},
+        {"capacity": [{"providerKey": "opencode", "title": "OpenCode", "rows": []}]},
+    )
+    assert {p["key"]: (p["tokens"], p["unclassified"]) for p in providers} == {
+        "opencode": (100, 15),
+        "codex": (90, 10),
+    }
+
+
+def test_missing_credits_stay_unknown_and_fractional_readings_survive(tmp_path):
+    assert run_page(
+        tmp_path,
+        """
+return [fmtCredits(.25),fmtCredits(null),fmtCredits(0),
+  creditReading({creditEvents:1,credits:1.25,billedCredits:0}),
+  creditReading({creditEvents:1,credits:1.25,billedCredits:null}),
+  providerCountText([{tokens:0}, {tokens:10}, {tokens:20,organization:true}]),
+  h9MatchToolKey("codex-work", "codex"), h9MatchToolKey("opencode-go", "opencode")];
+""",
+    ) == [
+        "0.25",
+        "—",
+        "0",
+        "1.25 list credits · 0 billed credits",
+        "1.25 list credits · Billed amount unknown",
+        "across 1 provider",
+        False,
+        False,
+    ]
+
+
 def test_all_time_chip_divides_by_plan_cost_accrued_over_the_whole_span(tmp_path):
     # $600 of value over six months of a $20 a month plan: $120 accrued, so 5x, not 30x.
     report = _plan_report(
@@ -966,6 +1061,8 @@ def test_window_all_time_plan_chip_divides_by_the_accrued_plan_cost(tmp_path):
         init={"period": "all", "analyticsWindow": "all"},
         api_js=_h9_api_js(fixtures),
         probe="""
+await until(() => state.report);
+document.querySelector('#viewNavBar [data-view="plans"]').click();
 await until(() => state.h9Summary && document.querySelector('#plansList .plan-roi-badge'));
 report({
   title: document.getElementById('heroTitle').textContent,

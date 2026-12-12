@@ -884,7 +884,9 @@ def test_transcript_patterns_treats_lstat_permission_error_on_subroots_as_links(
     sessions.mkdir(parents=True)
     projects.mkdir(parents=True)
 
-    assert paths.transcript_patterns("codex_local", root) == ["sessions/**/*.jsonl", "archived_sessions/**/*.jsonl"]
+    assert paths.transcript_patterns("codex_local", root) == [
+        "sessions/**/*.jsonl", "archived_sessions/**/*.jsonl", "sessions/**/*.jsonl.zst", "archived_sessions/**/*.jsonl.zst"
+    ]
     assert paths.transcript_patterns("claude_local", root) == ["projects/**/*.jsonl", "transcripts/**/*.jsonl"]
 
     real_lstat = os.lstat
@@ -896,5 +898,5 @@ def test_transcript_patterns_treats_lstat_permission_error_on_subroots_as_links(
         return real_lstat(target)
 
     monkeypatch.setattr(paths.os, "lstat", blocked_subroots)
-    assert paths.transcript_patterns("codex_local", root) == ["**/*.jsonl"]
+    assert paths.transcript_patterns("codex_local", root) == ["**/*.jsonl", "**/*.jsonl.zst"]
     assert paths.transcript_patterns("claude_local", root) == ["**/*.jsonl"]

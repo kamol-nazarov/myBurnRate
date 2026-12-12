@@ -54,7 +54,7 @@ document.getElementById("sheetBody").addEventListener("keydown", (e) => {
 
 /* Escape closes the topmost layer: scope menu, then an open editor or form, then the settings sheet. */
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || e.defaultPrevented) return;
   if (closeCpSelect(true)) { e.preventDefault(); return; }
   if (closeScopePopover(true)) { e.preventDefault(); return; }
   if (closeH9RangePopover(true)) { e.preventDefault(); return; }
@@ -78,6 +78,8 @@ document.addEventListener("keydown", (e) => {
       state.addDraft = null;
       renderSettingsBody();
       document.getElementById("addProfBtn_" + src)?.focus();
+    } else if (state.settingsTab === "sources" && document.getElementById("sourceQuery").value) {
+      resetSourceSearch();
     } else if (state.settingsTab === "computers" && state.removeConfirmId) {
       state.removeConfirmId = null;
       renderSettingsBody();
@@ -90,6 +92,11 @@ document.addEventListener("keydown", (e) => {
     } else {
       closeSettings(true);
     }
+    return;
+  }
+  if (!state.diagnosticsOpen && state.h9View !== "detail" && !document.getElementById("pricingExplanation").hidden) {
+    e.preventDefault();
+    closePriceDisclosure(true);
     return;
   }
   const ob = state.onboarding;
@@ -160,12 +167,15 @@ document.querySelectorAll(".rz").forEach(el => {
 
 let _segResizeRaf = 0;
 window.addEventListener("resize", () => {
-  if (state.report) renderChart(false);
   if (document.getElementById("scopePopover").classList.contains("open")) positionScopePopover();
   if (document.getElementById("h9RangePopover")?.classList.contains("open")) positionH9RangePopover();
   if (!_segResizeRaf) {
     _segResizeRaf = requestAnimationFrame(() => {
       _segResizeRaf = 0;
+      if (state.report) {
+        renderChart(false);
+        renderUsageLeaders();
+      }
       const acctCard = document.getElementById("h5AccountCard");
       if (acctCard && state.settingsOpen && state.settingsTab === "computers") h5SyncSegThumbs(acctCard, false);
       const obPanel = document.querySelector("#providerList .h5-ob-account");

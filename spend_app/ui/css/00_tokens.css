@@ -1,8 +1,27 @@
 /*__EMBEDDED_FONTS__*/
 
-/* Copilot Pulse Light: crisp cool-alabaster canvas, pure white cards, electric cobalt accent. */
+/* The two canvas colors also match the frame painted by the native host. */
 :root {
+  color-scheme: light;
   --bg-hero: #ffffff;
+  --overview-bg: #13213d;
+  --overview-tint: radial-gradient(ellipse at 105% 0%, #203e78, transparent 66%);
+  --overview-ink: #f7faff;
+  --overview-meta: #c1cee7;
+  --overview-quiet: #b8c6e0;
+  --overview-divider: rgba(208, 224, 255, 0.17);
+  --overview-tile: rgba(3, 12, 32, 0.32);
+  --overview-active: #355588;
+  --overview-line: #72e2db;
+  --overview-bars: #73abff;
+  --overview-warn: #ffda96;
+  --overview-warn-bg: rgba(255, 194, 82, 0.13);
+  --overview-accent: #b4d6ff;
+  --overview-border: rgba(171, 205, 255, 0.3);
+  --overview-highlight: rgba(215, 230, 255, 0.11);
+  --overview-focus: #95e9ff;
+  --chart-bars: var(--chart-line);
+  --soft-focus: #e0ebff;
   --bg-canvas: #f2f5fa;
   --surface: #ffffff;
   --surface-subtle: #f8fafd;
@@ -12,22 +31,22 @@
   --hero-grad: linear-gradient(180deg, #ffffff 0%, #f7faff 100%);
   --ink: #0f172a;
   --ink-secondary: #475569;
-  --ink-tertiary: #64748b;
-  --accent: #2563eb;
+  --ink-tertiary: #536580;
+  --accent: #2057cb;
   --accent-hover: #1d4ed8;
   --accent-soft: #eff6ff;
   --accent-border: #bfdbfe;
   --accent-glow: 0 0 0 3px rgba(37, 99, 235, 0.14);
   --on-accent: #ffffff;
   --focus-ring: #2563eb;
-  --mint: #047857;
+  --mint: #036847;
   --mint-bg: #ecfdf5;
   --mint-border: #a7f3d0;
-  --warn: #b45309;
+  --warn: #9d4607;
   --warn-bg: #fffbeb;
   --warn-border: #fde68a;
   --amber: #d97706;
-  --danger: #e11d48;
+  --danger: #c91743;
   --danger-bg: #fff1f2;
   --danger-border: rgba(225, 29, 72, 0.24);
   --danger-quiet-bg: #fff5f6;
@@ -54,8 +73,8 @@
   --scroll-thumb: rgba(15, 23, 42, 0.14);
   --live: #16a34a;
   --live-ring: rgba(22, 163, 74, 0.18);
-  --brand-1: #2563eb;
-  --brand-2: #4f46e5;
+  --brand-1: #2074eb;
+  --brand-2: #284fd4;
   --brand-ink: #ffffff;
   --toast-bg: #0f172a;
   --toast-fg: #f8fafc;
@@ -65,7 +84,7 @@
   --chart-grid: #e8eef6;
   --chart-scrub: #93c5fd;
   --chart-bar-opacity: 0.20;
-  --shadow-card: 0 3px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.045);
   --shadow-pop: 0 18px 40px rgba(15, 23, 42, 0.15), 0 4px 10px rgba(15, 23, 42, 0.07);
   --shadow-drag: 0 22px 44px rgba(15, 23, 42, 0.18), 0 6px 14px rgba(37, 99, 235, 0.14);
   --shadow-brand: 0 2px 8px rgba(37, 99, 235, 0.28);
@@ -78,7 +97,7 @@
   --dock-sep: rgba(15, 23, 42, 0.10);
   --dock-fade: linear-gradient(180deg, rgba(242, 245, 250, 0), var(--bg-canvas) 38%);
   --shadow-dock: 0 12px 30px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.05);
-  --shadow-dock-active: 0 4px 14px rgba(37, 99, 235, 0.34);
+  --shadow-dock-active: none;
   --dock-active-bg: #2563eb;
   --dock-active-fg: #ffffff;
   --dock-badge-bg: #e11d48;
@@ -121,10 +140,13 @@
   --h9-tip-fg: #f8fafc;
 }
 
-/* Copilot Pulse Dark: deep midnight blue-slate canvas, elevated slate surfaces, electric blue accent. */
+/* Dark */
 html[data-theme="dark"] {
   color-scheme: dark;
   --bg-hero: #101520;
+  --overview-bg: #111c31;
+  --overview-tint: radial-gradient(ellipse at 105% 0%, #1b365f, transparent 66%);
+  --soft-focus: #1b3356;
   --bg-canvas: #0b0e14;
   --surface: #131823;
   --surface-subtle: #181f2e;
@@ -133,8 +155,8 @@ html[data-theme="dark"] {
   --inner-hi: inset 0 1px 0 rgba(255, 255, 255, 0.065);
   --hero-grad: linear-gradient(180deg, #161d2c 0%, #111622 100%);
   --ink: #f1f5f9;
-  --ink-secondary: #94a3b8;
-  --ink-tertiary: #75849e;
+  --ink-secondary: #b6c3d8;
+  --ink-tertiary: #a0adc3;
   --accent: #60a5fa;
   --accent-hover: #93c5fd;
   --accent-soft: rgba(59, 130, 246, 0.16);
@@ -199,7 +221,7 @@ html[data-theme="dark"] {
   --dock-sep: rgba(255, 255, 255, 0.10);
   --dock-fade: linear-gradient(180deg, rgba(11, 14, 20, 0), var(--bg-canvas) 38%);
   --shadow-dock: 0 14px 36px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.32);
-  --shadow-dock-active: 0 4px 14px rgba(59, 130, 246, 0.42);
+  --shadow-dock-active: none;
   --dock-active-bg: #2563eb;
   --dock-active-fg: #ffffff;
   --dock-badge-bg: #e11d48;

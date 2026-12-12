@@ -231,14 +231,13 @@ function isCalmProvider(prov) {
   return true;
 }
 
-function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
+function renderLimitGroup(prov, idx, allowCalm = false) {
   const key = String(prov.key || "");
   const isOpen = state.expandedTools.has(key);
   const burn = prov.burn || {};
   const level = prov.urgency && prov.urgency.level ? String(prov.urgency.level) : "";
   const isCalm = allowCalm && isCalmProvider(prov);
   const windows = Array.isArray(prov.windows) ? prov.windows : [];
-  const models = Array.isArray(prov.models) ? prov.models : [];
   const profile = prov.profile ? String(prov.profile) : "";
   const title = prov.name || "Unknown provider";
   /* An older service names the profile only through the badge; keep showing it as a tag. */
@@ -251,47 +250,11 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
 
   const creditMetered = !!burn.creditMetered;
   const dayValue = creditMetered ? burn.dayCredits : burn.dayTokens;
-  const weekValue = creditMetered ? burn.weekCredits : burn.weekTokens;
   const hoverSummary = dayValue === null || dayValue === undefined
     ? (creditMetered ? "No credit data for today" : "No token data for today")
     : Number(dayValue) === 0
       ? (creditMetered ? "No credits recorded today" : "No tokens recorded today")
       : creditMetered ? `Today: ${fmtCredits(dayValue)} credits` : `Today: ${fmtTokens(dayValue)} tokens`;
-  const burnCells = [
-    ["Today", dayValue],
-    ...(!creditMetered && burn.hasSession ? [["5-hour", burn.sessionTokens, "5-hour window"]] : []),
-    [burn.weekBasis === "window" ? "Weekly" : "7 days", weekValue, burn.weekBasis === "window" ? "Weekly window" : "Last 7 days"]
-  ];
-  const fmtBurn = (val) => val === null || val === undefined || val === "" ? "—" : creditMetered ? fmtCredits(val) : fmtTokens(val);
-  const periodLabel = ({today: "Today", week: "Last 7 days", month: "This month", all: "All time"})[state.period] || "Selected period";
-  const hasApiValue = prov.valueUsd !== null && prov.valueUsd !== undefined && Number(prov.valueUsd) > 0;
-  const fallbackModels = Array.isArray(prov.fallbackModels) ? prov.fallbackModels : [];
-  const fallbackPeriod = prov.fallbackPeriod ? String(prov.fallbackPeriod) : "Last 7 days";
-  const periodHasUsage = models.length > 0 || Number(prov.tokens || 0) > 0 || hasApiValue;
-  const hasBurnReading = (v) => v !== null && v !== undefined;
-  const anyBurnReading = hasBurnReading(dayValue) || hasBurnReading(weekValue);
-  const notUsedText = {today: "Not used today", week: "Not used in the last 7 days", month: "Not used this month", all: "No usage recorded yet"}[state.period] || "Not used in this period";
-  /* A measured zero for the selected period says "not used"; a missing
-     day or week reading (its report was never fetched) is no reading at
-     all and must never be dressed up as a measured zero. */
-  const selectedCellValue = state.period === "today" ? dayValue : state.period === "week" ? weekValue : null;
-  const selectedMeasuredZero = (state.period === "today" || state.period === "week")
-    ? hasBurnReading(selectedCellValue) && Number(selectedCellValue) === 0
-    : anyBurnReading;
-  const burnNote = !periodHasUsage && fallbackModels.length && hasBurnReading(dayValue) && Number(dayValue) === 0
-    ? "Not used today"
-    : !periodHasUsage && selectedMeasuredZero
-      ? notUsedText
-      : !hasBurnReading(dayValue) || !hasBurnReading(weekValue)
-        ? "No reading available for this period"
-        : "";
-  const chips = [];
-  if (Number(prov.tokens || 0) > 0) {
-    chips.push(["Fresh input", prov.input], ["Cached input", prov.cached], ["Output", prov.output]);
-    if (Number(prov.writes || 0) > 0) chips.push(["Cache writes", prov.writes]);
-    if (prov.reasoning !== null && prov.reasoning !== undefined) chips.push(["Reasoning", prov.reasoning, "Reasoning tokens (included in output)"]);
-  }
-
   const summary = cardSummary(prov, windows);
   const creditWin = windows.find(w => w.unit === "credits" && w.remainingCredits !== null && w.remainingCredits !== undefined);
   /* The reading's age is always in the quiet line; an old reading on a tool in use gets its own warning line instead. */
@@ -300,20 +263,9 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
   const quiet = [plan, prov.inUse ? "in use" : "", creditWin ? `${fmtCredits(creditWin.remainingCredits)} credits left` : "", summary.extra || "", age && !age.flagged ? age.text : ""].filter(Boolean).join(" · ");
   const cols = summary.bars.length <= 3 ? Math.max(1, summary.bars.length) : (summary.bars.length === 4 ? 2 : 3);
 
-  const modelRowHtml = (m) => `
-    <div class="model-row">
-      <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
-      <span class="model-metrics">
-        ${m.credits !== null && m.credits !== undefined
-          ? `<span class="model-tok">${fmtCredits(m.credits)} credits</span><span class="model-val">≈ ${esc(fmtMoney(m.valueUsd))}</span>`
-          : `<span class="model-tok">${fmtTokens(m.tokens || 0)}</span><span class="model-val">${esc(fmtMoney(m.valueUsd))}</span>`}
-      </span>
-    </div>`;
-
-  const enterStyle = doStagger ? `style="animation-delay:${Math.min(idx * 26, 220)}ms"` : "";
   return `
-    <div class="provider-item ${isCalm ? "is-calm" : ""} ${isOpen ? "open" : ""} ${doStagger ? "enter-anim" : ""}" data-key="${esc(key)}" data-level="${esc(level)}" ${enterStyle}>
-      <button class="provider-row" type="button" data-row-key="${esc(key)}" aria-expanded="${isOpen}" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" title="${esc(hoverSummary)}">
+    <div class="provider-item ${isCalm ? "is-calm" : ""} ${isOpen ? "open" : ""}" data-key="${esc(key)}" data-level="${esc(level)}" data-active="${!!prov.inUse}">
+      <button class="provider-row" type="button" data-row-key="${esc(key)}" aria-expanded="${isOpen}" aria-controls="providerDrawer${idx}" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" title="${esc(hoverSummary)}">
         ${logoHtml(key, "logo-badge", !!prov.inUse)}
         <span class="tile-ident">
           <span class="pc-nameline">
@@ -353,54 +305,114 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
       ${oldReading ? `<div class="pc-age" title="${esc(`${title} is in use, but the reading shown here was taken ${age.span}. It is replaced as soon as a newer reading arrives.`)}">${esc(oldReading)}</div>` : ""}
       ${summary.bars.length ? `<div class="pc-bars" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${summary.bars.join("")}</div>` : ""}
       ${summary.note ? `<div class="pc-note">${esc(summary.note)}</div>` : ""}
-      <div class="drawer-collapse">
-        <div class="drawer-inner">
-          <div class="model-drawer">
-            <div class="drawer-box">
-              <div class="burn-section-label burn-first">${creditMetered ? "Credits used" : "Tokens recorded"}</div>
-              <div class="drawer-burn-strip">
-                ${burnCells.map(([lbl, val, full]) => `
-                  <div class="burn-stat" title="${esc(full || lbl)}">
-                    <span class="burn-stat-lbl">${esc(lbl)}</span>
-                    <span class="burn-stat-val">${esc(fmtBurn(val))}</span>
-                  </div>
-                `).join("")}
+      <div class="drawer-collapse" id="providerDrawer${idx}">${isOpen ? providerDrawerHtml(prov) : ""}</div>
+    </div>`;
+}
+
+/* Build the token ledger and the potentially long model list only on demand. */
+function providerDrawerHtml(prov) {
+  const burn = prov.burn || {};
+  const creditMetered = !!burn.creditMetered;
+  const dayValue = creditMetered ? burn.dayCredits : burn.dayTokens;
+  const weekValue = creditMetered ? burn.weekCredits : burn.weekTokens;
+  const models = Array.isArray(prov.models) ? prov.models : [];
+  const creditDetail = prov.creditEvents
+    ? [creditReading(prov), prov.tokens > 0 ? fmtTokens(prov.tokens) + " tokens" : ""].filter(Boolean).join(" · ")
+    : "";
+  const burnCells = [
+    ["Today", dayValue],
+    ...(!creditMetered && burn.hasSession ? [["5-hour", burn.sessionTokens, "5-hour window"]] : []),
+    [burn.weekBasis === "window" ? "Weekly" : "7 days", weekValue, burn.weekBasis === "window" ? "Weekly window" : "Last 7 days"]
+  ];
+  const fmtBurn = (val) => val === null || val === undefined || val === "" ? "—" : creditMetered ? fmtCredits(val) : fmtTokens(val);
+  const period = state.report?.period || state.period;
+  const periodLabel = ({today: "Today", week: "Last 7 days", month: "This month", all: "All time"})[period] || "Selected period";
+  const hasApiValue = prov.valueUsd !== null && prov.valueUsd !== undefined && Number(prov.valueUsd) > 0;
+  const fallbackModels = Array.isArray(prov.fallbackModels) ? prov.fallbackModels : [];
+  const fallbackPeriod = prov.fallbackPeriod ? String(prov.fallbackPeriod) : "Last 7 days";
+  const periodHasUsage = models.length > 0 || Number(prov.tokens || 0) > 0 || hasApiValue;
+  const hasBurnReading = (v) => v !== null && v !== undefined;
+  const anyBurnReading = hasBurnReading(dayValue) || hasBurnReading(weekValue);
+  const notUsedText = {today: "Not used today", week: "Not used in the last 7 days", month: "Not used this month", all: "No usage recorded yet"}[period] || "Not used in this period";
+  /* A measured zero for the selected period says "not used"; a missing
+     day or week reading (its report was never fetched) is no reading at
+     all and must never be dressed up as a measured zero. */
+  const selectedCellValue = period === "today" ? dayValue : period === "week" ? weekValue : null;
+  const selectedMeasuredZero = (period === "today" || period === "week")
+    ? hasBurnReading(selectedCellValue) && Number(selectedCellValue) === 0
+    : anyBurnReading;
+  const burnNote = !periodHasUsage && fallbackModels.length && hasBurnReading(dayValue) && Number(dayValue) === 0
+    ? "Not used today"
+    : !periodHasUsage && selectedMeasuredZero
+      ? notUsedText
+      : !hasBurnReading(dayValue) || !hasBurnReading(weekValue)
+        ? "No reading available for this period"
+        : "";
+  const chips = [];
+  if (Number(prov.tokens || 0) > 0) {
+    chips.push(["Fresh input", prov.input], ["Cached input", prov.cached], ["Output", prov.output]);
+    if (Number(prov.writes || 0) > 0) chips.push(["Cache writes", prov.writes]);
+    if (prov.unclassified > 0) chips.push(["Unclassified", prov.unclassified, "Recorded tokens without an input or output category"]);
+    if (prov.reasoning !== null && prov.reasoning !== undefined) chips.push(["Reasoning", prov.reasoning, "Reasoning tokens (included in output)"]);
+  }
+
+  const modelRowHtml = (m) => `
+    <div class="model-row${m.credits != null ? " with-credits" : ""}">
+      <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
+      <span class="model-metrics">
+        ${m.credits !== null && m.credits !== undefined
+          ? `<span class="model-tok">${formatUnits(m.credits)} credits${m.tokens > 0 ? " · " + fmtTokens(m.tokens) + " tokens" : ""}</span><span class="model-val">${m.valueUsd == null ? "" : "≈ "}${esc(fmtMoney(m.valueUsd))}${m.complete === false && m.valueUsd != null ? "+" : ""}</span>`
+          : `<span class="model-tok">${fmtTokens(m.tokens || 0)}</span><span class="model-val">${esc(fmtMoney(m.valueUsd))}${m.complete === false && m.valueUsd != null ? "+" : ""}</span>`}
+      </span>
+    </div>`;
+
+  return `
+    <div class="drawer-inner">
+      <div class="model-drawer">
+        <div class="drawer-box">
+          <div class="burn-section-label burn-first">${creditMetered ? "Credits used" : "Tokens recorded"}</div>
+          <div class="drawer-burn-strip">
+            ${burnCells.map(([lbl, val, full]) => `
+              <div class="burn-stat" title="${esc(full || lbl)}${val == null ? "" : " · " + formatUnits(val) + (creditMetered ? " credits" : " tokens")}">
+                <span class="burn-stat-lbl">${esc(lbl)}</span>
+                <span class="burn-stat-val">${esc(fmtBurn(val))}</span>
               </div>
-              ${burnNote ? `<div class="burn-note">&#8212; ${esc(burnNote)}</div>` : ""}
-              ${(chips.length || hasApiValue) ? `
-                <div class="burn-section-label">${esc(periodLabel)} breakdown</div>
-                <div class="breakdown-box">
-                  ${chips.length ? `
-                    <div class="breakdown-grid">
-                      ${chips.map(([lbl, v, tip]) => `
-                        <div class="breakdown-cell"${tip ? ` title="${esc(tip)}"` : ""}>
-                          <span class="breakdown-lbl">${esc(lbl)}</span>
-                          <strong class="breakdown-val">${fmtTokens(v || 0)}</strong>
-                        </div>
-                      `).join("")}
+            `).join("")}
+          </div>
+          ${burnNote ? `<div class="burn-note">&#8212; ${esc(burnNote)}</div>` : ""}
+          ${creditDetail ? `<div class="diag-note">${esc(periodLabel)} · ${esc(creditDetail)}</div>` : ""}
+          ${(chips.length || hasApiValue) ? `
+            <div class="burn-section-label">${esc(periodLabel)} breakdown</div>
+            <div class="breakdown-box">
+              ${chips.length ? `
+                <div class="breakdown-grid">
+                  ${chips.map(([lbl, v, tip]) => `
+                    <div class="breakdown-cell"${tip ? ` title="${esc(tip)}"` : ""}>
+                      <span class="breakdown-lbl">${esc(lbl)}</span>
+                      <strong class="breakdown-val">${fmtTokens(v || 0)}</strong>
                     </div>
-                  ` : ""}
-                  ${hasApiValue ? `
-                    <div class="api-equivalent${chips.length ? " has-sep" : ""}">
-                      <span>API equivalent (${esc(periodLabel)})</span>
-                      <strong>${esc(fmtMoney(prov.valueUsd))}</strong>
-                    </div>
-                  ` : ""}
+                  `).join("")}
                 </div>
               ` : ""}
-              ${models.length ? `
-                <div class="model-rows">
-                  ${models.map(modelRowHtml).join("")}
-                </div>
-              ` : ""}
-              ${!models.length && fallbackModels.length ? `
-                <div class="burn-section-label">${esc(fallbackPeriod)}</div>
-                <div class="model-rows">
-                  ${fallbackModels.map(modelRowHtml).join("")}
+              ${hasApiValue ? `
+                <div class="api-equivalent${chips.length ? " has-sep" : ""}">
+                  <span>API equivalent (${esc(periodLabel)})</span>
+                  <strong>${esc(fmtMoney(prov.valueUsd))}${prov.complete === false ? "+" : ""}</strong>
                 </div>
               ` : ""}
             </div>
-          </div>
+          ` : ""}
+          ${models.length ? `
+            <div class="model-rows">
+              ${models.map(modelRowHtml).join("")}
+            </div>
+          ` : ""}
+          ${!models.length && fallbackModels.length ? `
+            <div class="burn-section-label">${esc(fallbackPeriod)}</div>
+            <div class="model-rows">
+              ${fallbackModels.map(modelRowHtml).join("")}
+            </div>
+          ` : ""}
         </div>
       </div>
     </div>`;
@@ -447,7 +459,7 @@ function showLoadError(res, fallback) {
     return;
   }
   if (upgradeStateLatched()) return;
-  const stale = !!state.report;
+  const stale = !!state.report && !usageScopeChanging;
   const banner = document.getElementById("errorBanner");
   const restartBtn = code === "APP-901"
     ? `<button class="btn-secondary recovery-btn" id="errorRestartServiceBtn" type="button" data-recovery-action="restart_service">Restart service</button>`
@@ -476,8 +488,6 @@ function renderLimits(providers) {
   state.firstRender = false;
   const focusedKey = list.contains(document.activeElement) ? document.activeElement.dataset.rowKey : null;
   const { list: ordered, byUrgency } = orderProviders(providers);
-  document.getElementById("providersSub").textContent =
-    `${ordered.length} ${ordered.length === 1 ? "provider" : "providers"} \u00b7 ${byUrgency ? "most urgent first" : "your order"}`;
   const emptyCard = !ordered.some(hasReading) ? `
     <div class="limits-empty">
       <b>Waiting for the first readings</b>
@@ -485,10 +495,31 @@ function renderLimits(providers) {
       <button class="limits-empty-link" type="button" onclick="openSettings('sources')">Add a source</button>
     </div>` : "";
   list.classList.toggle("is-custom-order", !byUrgency);
-  list.innerHTML = emptyCard + ordered.map((prov, idx) => renderLimitGroup(prov, idx, doStagger, byUrgency)).join("");
-  if (focusedKey) {
+  // A closed drawer never carries a stale reading, even when a changed
+  // token count leaves the visible card exactly as it was.
+  list._providersByKey = new Map(ordered.map(p => [String(p.key), p]));
+  const previous = list._limitsMarkup;
+  const cards = ordered.map((prov, idx) => renderLimitGroup(prov, idx, byUrgency));
+  const current = list.querySelectorAll(".provider-item");
+  if (!previous || previous.emptyCard !== emptyCard || current.length !== cards.length) {
+    list.innerHTML = emptyCard + cards.join("");
+    if (doStagger && !prefersReducedMotion()) {
+      list.querySelectorAll(".provider-item").forEach((item, index) => {
+        item.style.animationDelay = Math.min(index * 26, 220) + "ms";
+        item.classList.add("enter-anim");
+      });
+    }
+  } else {
+    // Keep untouched rows, focus and expanded neighbours mounted on refresh.
+    for (let i = 0; i < cards.length; i++) {
+      if (cards[i] !== previous.cards[i]) current[i].outerHTML = cards[i];
+    }
+  }
+  list._limitsMarkup = { emptyCard, cards };
+  applyProviderView();
+  if (focusedKey && !list.contains(document.activeElement)) {
     const again = Array.from(list.querySelectorAll(".provider-row")).find(el => el.dataset.rowKey === focusedKey);
-    if (again) again.focus();
+    if (again) again.focus({ preventScroll: true });
   }
 }
 
@@ -572,10 +603,10 @@ function paintSummary(data) {
   });
   const prompt = cached + fresh + writes;
   set("metricCache", prompt > 0 ? `${Math.round((cached / prompt) * 100)}%` : "—");
-  set("metricCacheNote", "of input");
+  set("metricCacheNote", data.total?.unclassified > 0 ? "of known input" : "of input");
 
   const plans = data.plans || null;
-  if (state.machine !== "all") {
+  if (state.machine !== "all" || data.scope === "local-fallback") {
     set("metricPlans", "—");
     set("metricPlansNote", "all computers");
   } else if (plans && plans.multiple !== null && plans.multiple !== undefined && Number.isFinite(Number(plans.multiple))) {
@@ -609,12 +640,31 @@ function planMonthlyEquiv(sub) {
   return amt;
 }
 
+function planSourceKey(toolKey) {
+  // Keep the group names in sync with plans_value_groups.py.
+  const key = String(toolKey || "").trim().toLowerCase();
+  return key === "zcode" ? "opencode" : key === "cursor" ? "grok" : key;
+}
+
+function sharedPlanSources(keys) {
+  const seen = new Set();
+  const shared = new Set();
+  for (const raw of keys) {
+    const key = planSourceKey(raw);
+    if (seen.has(key)) shared.add(key);
+    seen.add(key);
+  }
+  return shared;
+}
+
 function matchProviders(toolKey, providers) {
-  const tk = String(toolKey || "").toLowerCase();
+  const tk = planSourceKey(toolKey);
   if (!tk || !Array.isArray(providers)) return [];
+  // OpenCode Go is a separate subscription from OpenCode / ZCode.
   return providers.filter(p => {
     const pk = String(p.key || "").toLowerCase();
-    return pk === tk || pk.startsWith(tk + "-") || (tk === "opencode" && pk === "zcode");
+    if (tk === "opencode") return pk === "opencode" || pk === "zcode";
+    return pk === tk || pk.startsWith(tk + "-");
   });
 }
 
@@ -641,22 +691,22 @@ function planAccruedCost(monthlyEquiv, monthlyTotal, plans) {
 
 function planRoiHtml(toolKey, periodCost, providers, maxVal) {
   const val = matchProvidersValue(toolKey, providers);
-  if (periodCost !== null && periodCost > 0 && state.machine === "all") {
+  if (periodCost !== null && periodCost > 0 && state.machine === "all" && state.report?.scope !== "local-fallback") {
     if (val <= 0 && matchProvidersUnpriced(toolKey, providers)) {
       return `<div class="plan-roi"><div class="plan-roi-track"></div><span class="plan-roi-badge">—</span></div>`;
     }
     const mult = val / periodCost;
-    const pct = Math.max(val > 0 ? 6 : 0, Math.min(100, mult * 100));
+    const pct = Math.max(0, Math.min(100, mult * 100));
     const good = mult >= 1;
     const cls = good ? "is-good" : "is-warn";
     const label = val > 0
-      ? `${fmtMultiple(mult)} · ${fmtMoney(val)} value`
-      : "0× · unused";
+      ? `${fmtMultiple(mult)}${matchProvidersUnpriced(toolKey, providers) ? "+" : ""} · ${fmtMoney(val)} value`
+      : matchProviders(toolKey, providers).some(p => p.tokens > 0 || p.creditEvents > 0) ? "0× · $0.00 value" : "0× · unused";
     return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge ${cls}">${esc(label)}</span></div>`;
   }
   if (val > 0 && maxVal > 0) {
-    const pct = Math.max(8, Math.min(100, (val / maxVal) * 100));
-    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge">${esc(fmtMoney(val))} API value</span></div>`;
+    const pct = Math.min(100, (val / maxVal) * 100);
+    return `<div class="plan-roi"><div class="plan-roi-track"><span class="plan-roi-fill" style="width:${pct.toFixed(1)}%"></span></div><span class="plan-roi-badge">${esc(fmtMoney(val))}${matchProvidersUnpriced(toolKey, providers) ? "+" : ""} API value</span></div>`;
   }
   return "";
 }
@@ -667,18 +717,21 @@ function renderPlans(data, providers) {
   const canManage = !state.demo && apiHas("get_plan_settings");
   document.getElementById("managePlansBtn").hidden = !canManage;
   card.classList.toggle("has-management", canManage);
-  const subs = state.h9Summary && Array.isArray(state.h9Summary.subscriptions)
+  const subs = (!state.h9SummaryScope || state.h9SummaryScope === h9ScopeKey()) && Array.isArray(state.h9Summary?.subscriptions)
     ? state.h9Summary.subscriptions.filter(s => s && s.name) : [];
   const rows = [];
   const maxVal = providers.reduce((m, p) => Math.max(m, Number(p.valueUsd || 0)), 0);
   const plans = data && data.plans || null;
+  const shared = sharedPlanSources(subs.map(s => s.toolKey));
   if (subs.length) {
     const monthlyTotal = subs.reduce((sum, s) => sum + (planMonthlyEquiv(s) || 0), 0);
     for (const s of subs) {
       rows.push({
         label: String(s.name),
         price: planPrice(s),
-        roi: planRoiHtml(s.toolKey, planAccruedCost(planMonthlyEquiv(s), monthlyTotal, plans), providers, maxVal),
+        roi: shared.has(planSourceKey(s.toolKey))
+          ? '<div class="plan-roi"><span class="plan-roi-badge">Shared usage</span></div>'
+          : planRoiHtml(s.toolKey, planAccruedCost(planMonthlyEquiv(s), monthlyTotal, plans), providers, maxVal),
       });
     }
   } else if (!canManage) {
@@ -692,18 +745,23 @@ function renderPlans(data, providers) {
       rows.push({
         label,
         price: p.plan,
-        roi: planRoiHtml(p.key, null, providers, maxVal),
+        roi: planRoiHtml(p.key, null, [p], maxVal),
       });
     }
   }
-  listEl.innerHTML = rows.map(r => `<li><span>${esc(r.label)}</span><b>${esc(r.price)}</b>${r.roi}</li>`).join("");
+  const plansHtml = rows.map(r => `<li><span>${esc(r.label)}</span><b>${esc(r.price)}</b>${r.roi}</li>`).join("");
+  if (listEl._planMarkup !== plansHtml) {
+    listEl.innerHTML = plansHtml;
+    listEl._planMarkup = plansHtml;
+  }
   const accrued = plans && plans.accruedUsd !== null && plans.accruedUsd !== undefined ? Number(plans.accruedUsd) : NaN;
-  const hasAccrued = Number.isFinite(accrued) && accrued > 0;
+  const hasAccrued = state.machine === "all" && data.scope !== "local-fallback" && Number.isFinite(accrued) && accrued > 0;
   document.getElementById("plansSub").textContent = hasAccrued
     ? `${fmtMoney(accrued)} accrued this period` : "";
   const plansMeta = document.getElementById("glancePlansMeta");
   if (plansMeta) plansMeta.textContent = hasAccrued ? `· ${fmtMoney(accrued)}` : "";
   card.classList.toggle("has-rows", rows.length > 0);
+  paintPlanSummary(data, rows.length > 0, canManage, shared.size > 0);
 }
 
 function setActiveViewTab(view, animate = false) {
@@ -727,18 +785,18 @@ function setActiveViewTab(view, animate = false) {
     if (on) btn.setAttribute("aria-current", "true");
     else btn.removeAttribute("aria-current");
   });
+  if (changed && next !== "limits" && !usageScopeChanging) h9EnterView();
+  if (changed && next === "limits") renderUsageLeaders();
 }
 
 function updateGlanceBar(providers) {
   const badgeEl = document.getElementById("glanceUrgentBadge");
   if (!badgeEl) return;
-  const urgent = (providers || []).filter(p => {
-    const lv = p.urgency && p.urgency.level;
-    return lv === "out" || lv === "soon" || lv === "warn";
-  });
+  const urgent = (providers || []).filter(p => Object.hasOwn(LIMIT_TAGS, p.urgency?.level));
   if (urgent.length > 0) {
     const hasDanger = urgent.some(p => p.urgency.level === "out" || p.urgency.level === "soon");
     badgeEl.textContent = String(urgent.length);
+    badgeEl.setAttribute("aria-label", urgent.length + " at risk");
     badgeEl.classList.toggle("is-warn", !hasDanger);
     badgeEl.hidden = false;
   } else {
@@ -848,9 +906,15 @@ function renderNoticeBanner(data, providers = null) {
 }
 
 function renderReport(data, animateChart = false) {
+  const previous = state.report;
+  const sameSelection = !previous || (previous.scope === data.scope && previous.period === data.period &&
+    previous.machine === data.machine);
   state.report = data;
   clearLoadError();
-  paintHeroText(data, true);
+  // Amounts from a custom range cannot be interpolated into a different
+  // period. Show the new amount as soon as its headline changes.
+  paintHeroText(data, sameSelection && !state.heroUsedSummary);
+  state.heroUsedSummary = false;
   renderChart(animateChart);
 
   const total = data.total || {};
@@ -868,6 +932,9 @@ function renderReport(data, animateChart = false) {
     scopeName = found ? (found.name || found.id) : "Selected computer";
   }
   document.getElementById("scopeLabel").textContent = scopeName;
+  document.getElementById("scopeBtn").title = "Computer scope · " + scopeName;
+  updateToolReset();
+  if (!document.getElementById("pricingExplanation").hidden) paintPriceDisclosure();
 
   // Skip rebuilding DOM while holding or actively dragging so pointer state stays intact
   if (dragState.active || dragState.pointerId !== null) {
@@ -878,6 +945,7 @@ function renderReport(data, animateChart = false) {
 
   setOnboardingChrome(!providers.length);
   renderPlans(data, ordinary);
+  renderUsageLeaders();
   updateGlanceBar(providers);
   if ((state.tool && state.tool !== "all") || isMoreWindowActive()) h9SyncHeroFromFilter();
   if (!providers.length) {

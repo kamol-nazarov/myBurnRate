@@ -410,6 +410,19 @@ class _OpsBridgeMixin:
             return {"ok": False, "error": str(exc) or "Could not copy image to clipboard."}
         return {"ok": True}
 
+    def get_usage_coverage(self) -> dict:
+        """Local diagnostics only, requested explicitly from the desktop."""
+        if self._demo:
+            return {"ok": False, "error": "Collection evidence is unavailable in the demo."}
+        try:
+            client = self._ensure_ready()
+            result = self._safe_request("/api/spend/coverage", client=client)
+            if isinstance(result, dict) and result.get("scope") == "local":
+                return {"ok": True, "report": result}
+        except (DesktopError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            pass
+        return {"ok": False, "error": "Could not load local usage coverage."}
+
     def get_diagnostics_data(self) -> dict:
         with self._lock:
             demo = self._demo

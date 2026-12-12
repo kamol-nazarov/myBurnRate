@@ -80,6 +80,8 @@ Invoke-RestMethod http://127.0.0.1:17331/healthz
 
 ## Backup and restore
 
+If the tracker stopped during an automatic restore, leave the database, its `.restoring` and `.init.lock` files, and the `backups` folder together. Close any external SQLite viewer and start the same version again. The tracker checks the interrupted operation before opening the database for writes. If it cannot verify the files or find a required backup, keep the entire folder intact for recovery. Do not delete the marker or initialize a blank database in its place.
+
 - **Live online backup (recommended):** SQLite's online backup API (`spend_app.db.backup_database`) captures committed WAL writes without stopping the service. Docker hub: [self-hosting.md](self-hosting.md#back-up-the-running-hub).
 - **Manual copy:** stop myBurnRate completely, then copy `spend.db` with any `spend.db-wal` and `spend.db-shm` from `%LOCALAPPDATA%\BURNRATE`.
 - **Restore:** stop myBurnRate, replace those files, run `burnrate doctor`, restart.

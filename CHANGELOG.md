@@ -9,6 +9,44 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.27] - 2026-12-12
+
+### Changed
+
+- Overview puts the period total and timeline above the quotas. Inspect intervals by value or tokens and narrow the list to providers at risk or in use. A wide window adds a second column and shortcuts to the top tools by measured tokens.
+- Spend uses one searchable, sortable list of models at every size. Find usage without a price, switch between interval and cumulative totals and inspect both charts with the keyboard. Each main view remembers its scroll position.
+- Opening a subtotal explains the pricing gap for the selected range. Refreshing pricing is a separate action. Diagnostics can filter local sources that need review over the last seven days.
+- Change the comparison period from Plans. Find a provider or profile by name in a long source list. The search stays out of the way while editing.
+- Compact windows keep the theme controls reachable. Charts, long names and screen reader tables stay inside the report. A failed computer or range change offers a retry without showing values from a different selection.
+- Published rates and unpriced usage have distinct labels. A single-profile filter no longer includes other accounts. OpenCode Go usage stays separate from the OpenCode and ZCode plan comparison.
+
+## [0.6.26] - Included in 0.6.27
+
+### Changed
+
+- Long-range reports process records in batches. A correction refreshes the affected time slices and leaves the rest available for reuse. Opening a model from Spend reuses matching account totals while preserving the selected computer and tool.
+- Overview loads detailed analytics when needed for a filter, a custom range or an open tab. Quiet refreshes preserve keyboard focus, chart selection and scroll position. Diagnostics shares source counts across checks.
+- The desktop, quota meters and weekly share card reuse settled counts. Recorded tokens without a known class contribute to quota totals. Usage at the start of a second stays in the correct day even when sources mix whole and fractional timestamps.
+- Changes in supported local logs and databases can bring a quiet source forward to the next scheduled pass. Periodic collection continues independently. Optional summary preparation runs after sync.
+- Schema 16 stores known source names in the identity table as one-byte codes. The upgrade preserves full digests and existing values and processes older keys in resumable batches. Older builds require the pre-upgrade backup for rollback.
+- Local coverage counts a legacy staged copy only when no priced row has its ID. Repricing merges identical copies and protects conflicting observations. Unclassified tokens survive collection, sync and price updates until the source supplies a correction.
+- Corrections and duplicate removals count as collection activity. Applying new prices to older records no longer marks an unrelated source active. Diagnostics breaks down Copilot and Qoder corrections and shows each source’s latest changed batch.
+- Qoder combines matching list and billing records. Conflicts keep the billed amount unknown. The default Codex CLI backfill includes the same active and archived rollouts as scheduled collection.
+- Large upgrade backups use a temporary verification cache. Removing the unused project index preserves all project names and releases pages for reuse.
+- An interrupted first launch can resume a recognized partial schema. A collector waiting for a restore cannot create a blank database during the swap. Restarting after an interrupted restore preserves the original files until a replacement is verified.
+
+## [0.6.25] - Included in 0.6.27
+
+### Added
+
+- Diagnostics shows local usage coverage for the last seven days, separating incomplete measurements from missing prices. The read-only `burnrate coverage` command previews pricing and supports selected Codex, Claude Code, Copilot and Qoder files.
+
+### Changed
+
+- Codex reads compressed JSONL rollouts in place and can reconcile them against plain copies. The GPT-6.3 Astra standard rate card starts on December 11, 2026.
+- Copilot CLI and Qoder reconcile partial usage records by the identifiers the tool actually reports. Late identifiers and replayed files can refine an existing event without adding a second charge.
+- Schema 15 retains reported and original Qoder credits and billing status separately from list value. Older rows with no billing evidence stay unknown.
+
 ## [0.6.24] - 2026-12-11
 
 ### Changed

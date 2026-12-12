@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from array import array
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -16,7 +17,6 @@ from spend_app import aggregate
 from spend_app.db import connect_readonly
 from spend_app.organization import ORGANIZATION_SOURCES, admin_row_pricing_args, verified_bucket_id
 from spend_app.pricing import PricingEngine, UnpricedModelError, pricing_digest, snapshot_pricing
-from spend_app.source_reconcile import reconcile_events
 from spend_app.sync import list_machines
 from spend_app.timeutil import EPOCH, iso_utc, month_start, parse_utc
 
@@ -61,6 +61,8 @@ def _add(target: dict, parts: dict, value: Decimal | None) -> None:
     for key in ("tokens", "input", "cached", "writes", "output", "unclassified"):
         target[key] += parts[key]
     target["events"] += 1
+    if "creditEvents" in parts:
+        _merge_credits(target, parts)
     if parts.get("reasoning") is not None:
         target["reasoning"] += parts["reasoning"]
         target["reasoningEvents"] += 1
@@ -71,22 +73,40 @@ def _add(target: dict, parts: dict, value: Decimal | None) -> None:
         target["knownValue"] += value
 
 
+def _merge_credits(target, src):
+    for key in ("credits", "knownBilledCredits", "creditEvents", "unknownBilledCreditEvents"):
+        target[key] = target.get(key, 0) + src[key]
+
+
 def _public(parts: dict) -> dict:
     value = parts["knownValue"]
-    return {key: val for key, val in parts.items() if key != "knownValue"} | {
+    out = {key: val for key, val in parts.items() if key != "knownValue"} | {
         "valueUsd": float(value) if parts["pricedEvents"] else None,
         "complete": parts["unpricedEvents"] == 0,
         "reasoning": parts["reasoning"] if parts["reasoningEvents"] else None,
         "reasoningComplete": parts["reasoningEvents"] == parts["events"],
     }
+    if parts.get("creditEvents"):
+        out["credits"] = float(parts["credits"])
+        out["knownBilledCredits"] = float(parts["knownBilledCredits"])
+        out["billedCredits"] = None if parts["unknownBilledCreditEvents"] else out["knownBilledCredits"]
+    return out
 
 
-def _rows(connection, start: datetime, end: datetime, machine: str) -> list[dict]:
-    # Existing loaders already preserve identities and half-open UTC ranges.
-    priced = aggregate._load_events(connection, start, end, "all", machine)
-    staged = aggregate._load_unpriced_events(connection, start, end, "all", machine)
-    rows, _ = reconcile_events([*priced, *staged])
-    return [item.row for item in rows]
+def _rows(connection, start: datetime, end: datetime, machine: str, *, staged=None, projection="native_credits") -> Iterable[dict]:
+    # A single-table stream may be folded independently only while it
+    # contains no candidates for cross-source reconciliation.
+    if staged is not None:
+        for row in aggregate._iter_usage_table(
+            connection, start, end, "all", machine, staged=staged, projection=projection
+        ):
+            if aggregate._shared_candidate(row):
+                raise aggregate._SharedIdentity
+            yield row
+        return
+    priced, unpriced = aggregate._load_usage_events(connection, start, end, "all", machine)
+    yield from priced
+    yield from unpriced
 
 
 def _merge_parts(target: dict, src: dict) -> None:
@@ -105,10 +125,12 @@ def _merge_parts(target: dict, src: dict) -> None:
     ):
         target[key] += src[key]
     target["knownValue"] += src["knownValue"]
+    if "creditEvents" in src:
+        _merge_credits(target, src)
 
 
 def _accumulate_rows(
-    rows: list[dict],
+    rows: Iterable[dict],
     pricing: PricingEngine,
 ) -> tuple[dict, dict, int, dict[str, dict], dict[str, dict[str, dict]], array, array, array, float | None]:
     total, organizations = _empty(), _empty()
@@ -135,7 +157,9 @@ def _accumulate_rows(
         fresh = inp - cached
         if fresh < 0:
             fresh = 0
-        tokens = inp + writes + output + unknown
+        # Some partial records only have the cached input count. Keep the
+        # measured lower bound consistent with Spend and local coverage.
+        tokens = fresh + cached + writes + output + unknown
         parts = {
             "input": fresh,
             "cached": cached,
@@ -165,15 +189,28 @@ def _accumulate_rows(
                 )
             except (UnpricedModelError, ValueError):
                 pass
-            src = row.get("source")
-            if src == "copilot_local":
+        src = row.get("source")
+        if src == "copilot_local":
+            # An independently metered call remains valued when tokens are incomplete.
+            stored = aggregate._stored_cost(row.get("cost_usd"))
+            if stored is not None:
+                value = stored
+        elif src == "qoder_local":
+            from spend_app.credit_usage import decode_credit, QODER_USD_PER_CREDIT
+
+            credit = decode_credit(row.get("credit_usage"))
+            listed = credit.list_credits if credit else None
+            billed = credit.billed_credits if credit else None
+            if tokens == 0:
                 stored = aggregate._stored_cost(row.get("cost_usd"))
                 if stored is not None:
                     value = stored
-            elif src == "qoder_local" and tokens == 0:
-                stored = aggregate._stored_cost(row.get("cost_usd"))
-                if stored is not None:
-                    value = stored
+                    if listed is None and stored > 0:
+                        # Pre-upgrade credit-only rows have list value only.
+                        listed = stored / QODER_USD_PER_CREDIT
+            if listed is not None:
+                parts.update(credits=listed, knownBilledCredits=billed or Decimal(0),
+                             creditEvents=1, unknownBilledCreditEvents=int(billed is None))
         org = row.get("source") in ORGANIZATION_SOURCES
         if org and verified_bucket_id(row) is None:
             organization_scope_unknown += 1
@@ -211,6 +248,27 @@ def _accumulate_rows(
     )
 
 
+def _native_slice(connection, start, end, machine, pricing, projection):
+    """Stream ordinary sources in table order. Cross-feed candidates need a full pass."""
+    result = []
+    try:
+        for staged in (False, True):
+            acc = _accumulate_rows(_rows(connection, start, end, machine, staged=staged, projection=projection), pricing)
+            result.append(acc if acc[3] else None)
+    except aggregate._SharedIdentity:
+        return None
+    return result
+
+
+def _native_weight(tables):
+    # Each trace point is three eight-byte array entries. Also charge
+    # fixed overhead for each distinct model/tool counter in the slice.
+    if tables is None:
+        return 1
+    return sum(len(a[5]) + 24 * (len(a[3]) + sum(map(len, a[4].values())))
+               for a in tables if a)
+
+
 def _build_series_from_arrays(
     chunks: list[tuple[array, array, array]],
     *,
@@ -219,6 +277,7 @@ def _build_series_from_arrays(
     start: datetime,
     now: datetime,
     timezone: str,
+    sorted_chunks: bool = False,
 ) -> list[dict]:
     zone = ZoneInfo(timezone)
     if period == "all":
@@ -251,6 +310,20 @@ def _build_series_from_arrays(
     bucket_tok = [0] * bucket_count
     last_bucket = bucket_count - 1
     for ts_arr, usd_arr, tok_arr in chunks:
+        # Most ordered hours or days fit entirely into one chart bucket.
+        # Never assume ordering across tables or on the reconciled path.
+        # Preserve the original left-to-right addition of reported amounts.
+        if sorted_chunks and ts_arr:
+            first = int((ts_arr[0] - span_start_ts) / step)
+            last = int((ts_arr[-1] - span_start_ts) / step)
+            if first == last:
+                idx = min(last_bucket, max(0, first))
+                value = bucket_usd[idx]
+                for amount in usd_arr:
+                    value += amount
+                bucket_usd[idx] = value
+                bucket_tok[idx] += sum(tok_arr)
+                continue
         for i in range(len(ts_arr)):
             idx = int((ts_arr[i] - span_start_ts) / step)
             if idx < 0:
@@ -351,25 +424,37 @@ def usage_report(
         if settled_start < start:
             settled_start += timedelta(hours=1)
 
-        with connect_readonly(settings.database_path) as connection:
+        slices = None
+        with connect_readonly(settings.database_path) as connection, aggregate._report_snapshot(connection):
             if settled_end > settled_start:
-                settled_key = (
-                    db_resolved,
-                    p_digest,
-                    machine,
-                    iso_utc(settled_start),
-                    iso_utc(settled_end),
-                    aggregate._range_fingerprint(connection, settled_start, settled_end, "all"),
+                # A read-only report on a pre-upgrade database must work
+                # without creating credit columns or inferring a billed amount.
+                credits = all(
+                    any(row[1] == "credit_usage" for row in connection.execute(f"PRAGMA table_info({table})"))
+                    for table in ("usage_events", "unpriced_usage_events")
                 )
-                settled_acc = aggregate._memo(
-                    "native_usage_settled",
-                    settled_key,
-                    lambda: _accumulate_rows(_rows(connection, settled_start, settled_end, machine), pricing),
+                projection = "native_credits" if credits else "native"
+                slices = aggregate._cached_slices(
+                    connection, settled_start, settled_end, name="native_slice", weight=_native_weight,
+                    scope=(p_digest, machine, projection),
+                    compute=lambda a, b, key: _native_slice(connection, a, b, machine, pricing, projection),
                 )
-                merge_slice(settled_acc)
-                for edge_start, edge_end in ((start, settled_start), (settled_end, now)):
-                    if edge_end > edge_start:
-                        merge_slice(_accumulate_rows(_rows(connection, edge_start, edge_end, machine), pricing))
+                if slices is not None:
+                    for a, b in ((start, settled_start), (settled_end, now)):
+                        if b <= a:
+                            continue
+                        edge = _native_slice(connection, a, b, machine, pricing, projection)
+                        if edge is None:
+                            slices = None
+                            break
+                        slices.extend((a, acc) for acc in edge if acc)
+                if slices is None:
+                    # A pair can straddle the hour boundary. Reconcile
+                    # every provenance copy in the same read transaction.
+                    merge_slice(_accumulate_rows(_rows(connection, start, now, machine), pricing))
+                else:
+                    for _, acc in slices:
+                        merge_slice(acc)
             else:
                 merge_slice(_accumulate_rows(_rows(connection, start, now, machine), pricing))
 
@@ -413,6 +498,7 @@ def usage_report(
             start=start,
             now=now,
             timezone=settings.timezone,
+            sorted_chunks=slices is not None,
         )
         earliest = datetime.fromtimestamp(earliest_ts, tz=UTC) if earliest_ts is not None else None
         active_from = earliest if period == "all" else start

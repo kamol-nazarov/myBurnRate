@@ -10,15 +10,15 @@ myBurnRate reads the usage your tools already record on your computer, prices it
 [![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4c566a)](#install)
 
-> **Current release:** `v0.6.24` · [Release notes](docs/releases/RELEASE-0.6.24.md) · [Changelog](CHANGELOG.md)
+> **Current release:** `v0.6.27` · [Release notes](docs/releases/RELEASE-0.6.27.md) · [Changelog](CHANGELOG.md)
 
 **Start here:** [connect a provider](docs/providers.md#connecting-sources) · [where a number came from](docs/pricing.md#methodology) · [stale or missing data](docs/troubleshooting.md)
 
 <p align="center">
-  <img src="docs/images/native-desktop.png" width="760" alt="The myBurnRate desktop window in Light and Dark themes: daily-spend header with Limits, Spend and Plans tabs, urgency-sorted pace timelines, two-column provider cards, an expanded Claude Code breakdown, and a docked bottom utility bar">
+  <img src="docs/images/native-desktop.png" width="760" alt="The myBurnRate desktop in light and dark themes, showing the Overview timeline and quota filters alongside the searchable Spend breakdown.">
 </p>
 
-<p align="center"><sub>Screenshots use synthetic sample data from <code>burnrate desktop --demo</code>.</sub></p>
+<p align="center"><sub>Screenshots use synthetic data from <code>burnrate demo</code> with the sample desktop quota forecasts.</sub></p>
 
 ## Why myBurnRate
 

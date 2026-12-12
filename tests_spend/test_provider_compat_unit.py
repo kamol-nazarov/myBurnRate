@@ -126,8 +126,11 @@ class FakeEventDB:
     def execute(self, sql, params=()):
         import json
         from spend_app.db import decode_usage_value
+        if sql.startswith("SELECT COALESCE(MAX(seq),0) FROM usage_changes"):
+            # The rollback fixture inserts one unique event before its failing finalize.
+            return SimpleNamespace(fetchone=lambda: (len(self.events),))
         if sql.startswith("SELECT value FROM usage_keys"):
-            value = self.meta.get(self._usage_key(*params))
+            value = self.meta.get(self._usage_key(*params[:3]))
             return SimpleNamespace(fetchone=lambda: (value,) if value is not None else None)
         if sql.startswith("INSERT INTO usage_keys"):
             self.meta[self._usage_key(*params[:3])] = json.dumps(decode_usage_value(params[3]), sort_keys=True)
@@ -651,8 +654,10 @@ def test_transcript_permission_patterns_preserve_narrow_roots(monkeypatch):
     monkeypatch.setattr(Path, "is_symlink", lambda path: False)
     monkeypatch.setattr("spend_app.connection_paths.is_junction", lambda path: False)
     monkeypatch.setattr(Path, "is_dir", lambda path: False)
-    assert transcript_patterns("codex_local", "C:/user/.codex") == ["sessions/**/*.jsonl", "archived_sessions/**/*.jsonl"]
-    assert transcript_patterns("codex_local", "C:/user/.codex/sessions") == ["**/*.jsonl"]
+    assert transcript_patterns("codex_local", "C:/user/.codex") == [
+        "sessions/**/*.jsonl", "archived_sessions/**/*.jsonl", "sessions/**/*.jsonl.zst", "archived_sessions/**/*.jsonl.zst"
+    ]
+    assert transcript_patterns("codex_local", "C:/user/.codex/sessions") == ["**/*.jsonl", "**/*.jsonl.zst"]
     assert transcript_patterns("claude_local", "C:/user/.claude") == ["projects/**/*.jsonl", "transcripts/**/*.jsonl"]
     assert transcript_patterns("claude_local", "C:/user/.claude/projects") == ["**/*.jsonl"]
 

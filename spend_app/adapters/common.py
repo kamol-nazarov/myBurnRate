@@ -76,6 +76,7 @@ class UsageRow:
     admin_context_window: str | None = None
     organization_scope: str | None = None
     grok_turn_elapsed_ms: int | None = None
+    credit_usage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,8 +163,9 @@ def _unpriced_from_row(row: UsageRow) -> UnpricedUsageEvent:
         output_tokens=row.output_tokens,
         reasoning_tokens=row.reasoning_tokens,
         unclassified_tokens=row.unclassified_tokens,
-        telemetry_complete=row.telemetry_complete,
+        telemetry_complete=row.telemetry_complete and not row.unclassified_tokens,
         grok_turn_elapsed_ms=row.grok_turn_elapsed_ms,
+        credit_usage=row.credit_usage,
         cost_usd=row.cost_usd,
         raw_id=row.raw_id,
         ingested_at=utc_now(),
@@ -199,8 +201,13 @@ def promote_priced_unpriced_events(
     if digest is None or token is None:
         return _promote_scan(connection, pricing, pending_only=False)
     state = _read_sweep_state(connection, PROMOTE_STATE_KEY)
-    promoted = _promote_scan(connection, pricing, pending_only=state == [digest, token])
+    deferred = []
+    promoted = _promote_scan(connection, pricing, pending_only=state == [digest, token], deferred=deferred)
     connection.execute("DELETE FROM unpriced_pending")
+    if deferred:
+        # The priced copy may be withdrawn without a change to the staged
+        # copy. Keep just those older candidates eligible for the next sweep.
+        connection.executemany("INSERT INTO unpriced_pending(uid) VALUES(?)", deferred)
     _write_sweep_state(connection, PROMOTE_STATE_KEY, [digest, token])
     return promoted
 
@@ -233,7 +240,7 @@ def _tracking_token(connection) -> str | None:
         return None
 
 
-def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> int:
+def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool, deferred=None) -> int:
     promoted = 0
     pending_sql = " AND id IN (SELECT uid FROM unpriced_pending)" if pending_only else ""
     earliest: dict[str, datetime] = {}
@@ -273,7 +280,9 @@ def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> 
             "SELECT * FROM unpriced_usage_events WHERE telemetry_complete != 0"
         ).fetchall()
     for row in rows:
-        if not row["telemetry_complete"]:
+        # Older stores may have marked a row complete despite a residual
+        # count. The priced table cannot retain that measurement.
+        if not row["telemetry_complete"] or row["unclassified_tokens"]:
             continue
         occurred = _parse_occurred(row["occurred_at"])
         first_card = earliest.get(row["model_key"])
@@ -291,6 +300,17 @@ def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> 
                 **admin_row_pricing_args(dict(row)),
             )
         except (UnpricedModelError, ValueError):
+            continue
+        # An identical legacy twin can be repriced and folded as before.
+        # Conflicting observations must keep the priced evidence, including
+        # reported charges, credit readings, scope and token components.
+        prior = connection.execute("SELECT * FROM usage_events WHERE raw_id=?", (row["raw_id"],)).fetchone()
+        if prior is not None and any(
+            prior[col] != row[col] for col in prior.keys()
+            if col not in {"id", "ingested_at", "computed_cost_usd", "is_exact", "occurred_epoch_us"}
+        ):
+            if deferred is not None:
+                deferred.append((row["id"],))
             continue
         price = pricing.resolve(row["model_key"], occurred)
         written = upsert_usage_event(
@@ -314,6 +334,7 @@ def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> 
                 ingested_at=utc_now(),
                 is_exact=event_is_exact(row["source"], price),
                 grok_turn_elapsed_ms=row["grok_turn_elapsed_ms"],
+                credit_usage=row["credit_usage"],
                 **admin_event_metadata(dict(row)),
             ),
         )
@@ -499,6 +520,31 @@ def _preserve_existing_tool_keys(
         for row in usage_rows
     )
 
+def _usage_mark(connection: sqlite3.Connection) -> int:
+    return connection.execute("SELECT COALESCE(MAX(seq),0) FROM usage_changes").fetchone()[0]
+
+
+def _usage_delta(connection: sqlite3.Connection, start: int, end: int, *, resumed: int | None) -> int:
+    """Count local identities changed in this batch, including corrections and deletions.
+
+    The run insert holds the SQLite writer lock, so both journal ranges belong to
+    this transaction. A move between tables is one identity. Exclude the global
+    price sweep, then include any adapter-specific repairs made by finalize.
+    """
+    if resumed is None:
+        if start == end:
+            return 0
+        return connection.execute(
+            "SELECT COUNT(DISTINCT raw_id) FROM usage_changes WHERE seq>? AND seq<=?",
+            (start, end),
+        ).fetchone()[0]
+    return connection.execute(
+        "SELECT COUNT(*) FROM (SELECT raw_id FROM usage_changes WHERE seq>? AND seq<=? "
+        "UNION SELECT raw_id FROM usage_changes WHERE seq>?)",
+        (start, end, resumed),
+    ).fetchone()[0]
+
+
 def persist_rows(
     *,
     database_path: Path,
@@ -524,6 +570,7 @@ def persist_rows(
     observed_rows = len(usage_rows)
     cost_rows = tuple(cost_rows)
     unpriced: set[str] = set()
+    priced_written = 0
     unpriced_written = 0
     coverage_written = 0
     cost_buckets_written = 0
@@ -536,6 +583,7 @@ def persist_rows(
         sync_model_prices(connection, pricing)
         run = IngestRun.start(connection, source)
         try:
+            start = _usage_mark(connection)
             if prepare is not None:
                 usage_rows = tuple(prepare(connection, usage_rows))
             from spend_app.db import PRESERVE_EXISTING_TOOL_KEYS, TOOL_KEY_OVERRIDES
@@ -546,7 +594,7 @@ def persist_rows(
                 usage_rows = _preserve_existing_tool_keys(connection, usage_rows)
             issues = tuple(issues)
             for row in usage_rows:
-                if not row.telemetry_complete:
+                if not row.telemetry_complete or row.unclassified_tokens:
                     try:
                         pricing.resolve(row.model_key, row.occurred_at)
                     except UnpricedModelError:
@@ -657,9 +705,10 @@ def persist_rows(
                         admin_context_window=row.admin_context_window,
                         organization_scope=row.organization_scope,
                         grok_turn_elapsed_ms=row.grok_turn_elapsed_ms,
+                        credit_usage=row.credit_usage,
                     ),
                 ):
-                    run.events_written += 1
+                    priced_written += 1
                 if row.source in ORGANIZATION_SOURCES:
                     connection.execute(
                         "DELETE FROM coverage_gap_events WHERE raw_id=? AND issue=?",
@@ -682,11 +731,17 @@ def persist_rows(
                     ),
                 ):
                     cost_buckets_written += 1
+            end = _usage_mark(connection)
             promoted = promote_priced_unpriced_events(connection, pricing, only_pending=True)
-            run.events_written += promoted
             resolve_pricing_gaps(connection, pricing, tracked=True)
+            resumed = None
             if finalize is not None:
+                resumed = _usage_mark(connection)
                 finalize(connection)
+                if resumed == _usage_mark(connection):
+                    resumed = None
+            run.events_written = priced_written + promoted
+            run.usage_rows_changed = _usage_delta(connection, start, end, resumed=resumed)
             error = f"Unpriced models: {', '.join(sorted(unpriced))}" if unpriced else None
             if quarantined and error is None:
                 error = f"Quarantined malformed rows: {quarantined}"
@@ -705,7 +760,11 @@ def persist_rows(
         "source": source,
         "eventsSeen": observed_rows,
         "eventsAccepted": max(0, len(usage_rows) - quarantined),
+        # Preserve the original insertion counter and separate the work
+        # performed by this adapter from the database-wide price sweep.
         "eventsWritten": run.events_written,
+        "usageRowsChanged": run.usage_rows_changed,
+        "repricedEvents": promoted,
         "unpricedEventsWritten": unpriced_written,
         "coverageGapsWritten": coverage_written,
         "costBucketsSeen": len(cost_rows),

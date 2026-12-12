@@ -93,7 +93,7 @@ def _is_safe_file(path: Path) -> bool:
     return not is_junction(path) and is_plain_file(path)
 
 
-def _has_jsonl_sample(root: Path, *, max_entries: int = _MAX_SAMPLE_ENTRIES) -> bool:
+def _has_jsonl_sample(root: Path, *, max_entries: int = _MAX_SAMPLE_ENTRIES, packed: bool = False) -> bool:
     if not _is_safe_dir(root):
         return False
     visited = 0
@@ -113,7 +113,7 @@ def _has_jsonl_sample(root: Path, *, max_entries: int = _MAX_SAMPLE_ENTRIES) -> 
                     if entry.is_symlink() or is_junction(entry.path):
                         continue
                     if entry.is_file(follow_symlinks=False):
-                        if entry.name.lower().endswith(".jsonl"):
+                        if entry.name.lower().endswith((".jsonl", ".jsonl.zst") if packed else ".jsonl"):
                             return True
                     elif entry.is_dir(follow_symlinks=False):
                         stack.append(Path(entry.path))
@@ -550,11 +550,12 @@ def _detect_codex(home: Path, environ) -> list[Candidate]:
             Candidate(
                 provider="codex_local",
                 folder=folder,
-                location=str(folder / "sessions"),
+                location=str(folder if (folder / "archived_sessions").is_dir() else folder / "sessions"),
                 key=key,
                 account_digest=account_digest,
                 plan=None,
-                has_sample=_has_jsonl_sample(folder / "sessions"),
+                has_sample=(_has_jsonl_sample(folder / "sessions", packed=True)
+                            or _has_jsonl_sample(folder / "archived_sessions", packed=True)),
                 is_default=is_default,
                 candidate_id=account_digest or _folder_id(resolved),
             )

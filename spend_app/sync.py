@@ -692,6 +692,8 @@ def _price_pushed_event(pricing: PricingEngine, item: dict) -> tuple[float, bool
 
 
 def _pushed_telemetry_complete(item: dict) -> bool:
+    if item.get("unclassified_tokens"):
+        return False
     original = item.get("admin_telemetry_complete")
     if item.get("source") in ORGANIZATION_SOURCES and type(original) is bool:
         return original
@@ -699,6 +701,8 @@ def _pushed_telemetry_complete(item: dict) -> bool:
 
 
 def _wire_unpriced_admin_event(item: dict) -> dict:
+    if item.get("unclassified_tokens"):
+        item = {**item, "telemetry_complete": False}
     # A pre-evidence hub uses telemetry_complete to decide whether to
     # reprice a staged row. Keep that reader conservative without losing
     # the distinction between missing tokens and missing pricing evidence.
@@ -931,6 +935,19 @@ def apply_sync_push(
             def _common_pushed_fields(item: dict) -> dict:
                 _validate_usage_timestamp(item)
                 raw_id = prefix_machine_id(machine_id, str(item["raw_id"]))
+                credit_usage = item.get("credit_usage")
+                if item.get("source") == "qoder_local" and "credit_usage" not in item:
+                    # A replay from an older spoke carries no credit fields.
+                    # Keep measurements only for the same event on this machine.
+                    for table in ("usage_events", "unpriced_usage_events"):
+                        saved = connection.execute(
+                            f"SELECT credit_usage FROM {table} WHERE raw_id=? AND source='qoder_local' "
+                            "AND occurred_at=? AND model_key=? AND cost_usd IS ?",
+                            (raw_id, item["occurred_at"], item["model_key"], item.get("cost_usd")),
+                        ).fetchone()
+                        if saved:
+                            credit_usage = saved[0]
+                            break
                 session_id = prefix_machine_id(
                     machine_id,
                     str(item["session_id"]) if item.get("session_id") else None,
@@ -948,6 +965,7 @@ def apply_sync_push(
                     "raw_id": raw_id,
                     "ingested_at": str(item.get("ingested_at") or stamp),
                     "grok_turn_elapsed_ms": pushed_turn_elapsed_ms(connection, item, raw_id),
+                    "credit_usage": credit_usage,
                     **admin_event_metadata(item),
                 }
 
@@ -960,6 +978,12 @@ def apply_sync_push(
 
             for item in usage_items:
                 common = _common_pushed_fields(item)
+                # Older clients can include unresolved components alongside
+                # a computed cost. The priced table has no residual column.
+                if not _pushed_telemetry_complete(item):
+                    if upsert_unpriced_event(connection, _build_pushed_unpriced(item, common)):
+                        written += 1
+                    continue
                 try:
                     computed_cost, is_exact = _price_pushed_event(pricing, item)
                 except UnpricedModelError:
