@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
-from spend_app import connection_paths, db_lock, schema_handoff, usage_codec
+from spend_app import connection_paths, db_lock, db_recovery, schema_handoff, usage_codec
 from spend_app.subscriptions import (
     SUBSCRIPTION_SEED_VERSION_KEY,
     migrate_legacy_subscription_identities,
@@ -518,25 +518,37 @@ def _is_symlink_or_surrogate(path: Path) -> bool:
 def connect(path: Path) -> Iterator[sqlite3.Connection]:
     is_memory = str(path) == ":memory:"
     db_path = Path(path)
+    first = False
+    wait = False
     if not is_memory:
         # Once this process has seen the database at a newer schema, it never writes to it:
         # the newer version owns these rows (see spend_app.schema_handoff).
         schema_handoff.refuse_writes(db_path)
-    lock = None if is_memory else _recovery_lock(db_path)
-    if lock is not None:
-        lock.acquire()
-    try:
-        if not is_memory:
+        missing = not db_path.is_file()
+        wait = missing or db_recovery.pending(db_path)
+        if missing:
+            resolved = str(db_path.resolve())
+            with _RECOVERY_CHECKED_LOCK:
+                first = resolved not in _RECOVERY_CHECKED
+    admission = db_lock.exclusive(db_path) if wait else nullcontext()
+    with admission, nullcontext() if is_memory else _recovery_lock(db_path):
+        if is_memory:
+            connection = sqlite3.connect(path, timeout=30)
+        elif db_recovery.pending(db_path):
+            raise sqlite3.OperationalError("An interrupted restore requires database initialization")
+        elif first and not db_path.exists():
+            # Allow bootstrap callers to create a new store only under the
+            # OS lock. A connection to an initialized file must never create it.
             db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(path, timeout=30)
+            connection = sqlite3.connect(path, timeout=30)
+        else:
+            uri = db_path.absolute().as_uri() + "?mode=rw"
+            connection = sqlite3.connect(uri, uri=True, timeout=30)
         if os.name != "nt" and not is_memory:
             try:
                 os.chmod(path, 0o600)
             except OSError:
                 pass
-    finally:
-        if lock is not None:
-            lock.release()
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=30000")
@@ -1193,6 +1205,15 @@ _RECOVERY_LOCKS_GUARD = threading.Lock()
 _RECOVERY_LOCKS: dict[str, threading.RLock] = {}
 _RECOVERY_CHECKED_LOCK = threading.Lock()
 _RECOVERY_CHECKED: set[str] = set()
+_OPEN_FILES: dict[str, tuple[int, int]] = {}
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino
 
 
 def _recovery_lock(path: Path) -> threading.RLock:
@@ -1280,6 +1301,8 @@ def _clear_database_caches(path: Path) -> None:
     targets = {resolved, str(path)}
     with _RECOVERY_CHECKED_LOCK:
         _RECOVERY_CHECKED.difference_update(targets)
+        for key in targets:
+            _OPEN_FILES.pop(key, None)
     with _USAGE_KEYS_LOCK:
         _USAGE_KEYS_READY.difference_update(targets)
         _USAGE_KEYS_DONE.difference_update(targets)
@@ -1442,9 +1465,7 @@ def recover_corrupt_database(
     # Python's import lock while holding the recovery lock.
     from spend_app.local_access import protect_file
 
-    result: dict | None = None
-    # The OS lock first, then the in-process leaf lock: nothing is waited for while holding the leaf.
-    with db_lock.exclusive(db_path), _recovery_lock(db_path):
+    def restore(*, allow_fresh_reinit: bool) -> dict | None:
         if _is_symlink_or_surrogate(db_path):
             raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
         if not db_path.exists():
@@ -1492,6 +1513,7 @@ def recover_corrupt_database(
 
         moved_artifacts: list[tuple[Path, Path]] = []
         qdir: Path | None = None
+        marked = False
         try:
             current_dt = _as_utc(now or datetime.now(UTC))
             stamp = current_dt.strftime("%Y%m%dT%H%M%SZ")
@@ -1508,6 +1530,8 @@ def recover_corrupt_database(
                     except OSError:
                         pass
 
+            db_recovery.begin(db_path, qdir, staging_path, candidate)
+            marked = True
             # Quarantine sidecars BEFORE moving db_path so a concurrent connect()
             # can never create a fresh DB file next to a still-present corrupt -wal.
             for artifact in (wal_path, shm_path, journal_path, db_path):
@@ -1517,7 +1541,13 @@ def recover_corrupt_database(
                     continue
                 dest = qdir / artifact.name
                 try:
-                    artifact.replace(dest)
+                    db_recovery.move(artifact, dest)
+                except FileNotFoundError:
+                    # The last SQLite reader can checkpoint and retire its
+                    # sidecars while we wait for Windows to release them.
+                    if artifact != db_path and not os.path.lexists(artifact) and qdir.is_dir():
+                        continue
+                    raise
                 except OSError as exc:
                     if exc.errno != errno.EXDEV:
                         raise
@@ -1533,7 +1563,7 @@ def recover_corrupt_database(
                             pass
 
             if staging_path is not None:
-                staging_path.replace(db_path)
+                db_recovery.move(staging_path, db_path)
                 staging_path = None
                 try:
                     protect_file(db_path)
@@ -1544,11 +1574,15 @@ def recover_corrupt_database(
                         except OSError:
                             pass
         except Exception:
+            if staging_path is None:
+                # The replacement was already published. Its marker allows
+                # a later initializer to finish without reverting new writes.
+                raise
             # Roll back ALL moved artifacts regardless of allow_fresh_reinit.
             for orig, qdest in reversed(moved_artifacts):
                 if qdest.exists() and not orig.exists():
                     try:
-                        qdest.replace(orig)
+                        db_recovery.move(qdest, orig)
                     except OSError as rb_exc:
                         if rb_exc.errno == errno.EXDEV:
                             try:
@@ -1561,6 +1595,8 @@ def recover_corrupt_database(
                     for orig, qdest in moved_artifacts
                     if qdest.exists() and not orig.exists()
                 }
+                if marked and not unrestored:
+                    db_recovery.finish(db_path)
                 try:
                     for leftover in list(qdir.iterdir()):
                         if leftover in unrestored:
@@ -1580,24 +1616,31 @@ def recover_corrupt_database(
             if staging_path is not None:
                 _remove_database_file(staging_path)
 
-        if candidate is not None:
-            result = {
-                "recovered": True,
-                "action": "restored_backup",
-                "quarantineDir": str(qdir),
-                "restoredFrom": candidate.name,
-            }
+        db_recovery.finish(db_path)
+        return receipt(qdir, candidate.name if candidate else None)
+
+    def receipt(folder: Path, backup: str | None) -> dict:
+        return {
+            "recovered": True,
+            "action": "restored_backup" if backup else "reinitialized_fresh",
+            "quarantineDir": str(folder),
+            "restoredFrom": backup,
+        }
+
+    # Resume before the existence check. A missing file can be the interval
+    # between quarantine and publication, not a first launch.
+    with db_lock.exclusive(db_path), _recovery_lock(db_path):
+        interrupted = db_recovery.resume(db_path, _find_verified_backup_candidate)
+        if interrupted and interrupted.published:
+            result = receipt(interrupted.folder, interrupted.backup)
         else:
-            result = {
-                "recovered": True,
-                "action": "reinitialized_fresh",
-                "quarantineDir": str(qdir),
-                "restoredFrom": None,
-            }
+            require_backup = interrupted is not None and interrupted.backup is not None
+            result = restore(allow_fresh_reinit=allow_fresh_reinit and not require_backup)
 
     # Strictly AFTER releasing leaf _recovery_lock(db_path): clear higher-level caches
     # so no lock-order inversion with file_cache._LOCK, _USAGE_KEYS_LOCK, etc. is possible.
-    _clear_database_caches(db_path)
+    if interrupted or result is not None:
+        _clear_database_caches(db_path)
     return result
 
 
@@ -3429,9 +3472,16 @@ def initialize(path: Path) -> None:
         raise RuntimeError(f"Refusing to access symlinked or reparse database: {db_path}")
     resolved = None if is_memory else str(db_path.resolve())
     already_checked = False
+    replaced = False
     if resolved is not None:
         with _RECOVERY_CHECKED_LOCK:
             already_checked = resolved in _RECOVERY_CHECKED
+            known = _OPEN_FILES.get(resolved)
+        if already_checked:
+            actual = _file_identity(db_path)
+            replaced = actual is None or (known is not None and known != actual) or db_recovery.pending(db_path)
+            if replaced:
+                already_checked = False
     receipts = _PASS_SCHEMAS.get() if resolved is not None else None
     if already_checked and receipts is not None and resolved in receipts:
         schema_handoff.refuse_writes(db_path)
@@ -3446,6 +3496,8 @@ def initialize(path: Path) -> None:
     with nullcontext() if (is_memory or already_checked) else db_lock.exclusive(db_path):
         locked = time.perf_counter_ns()
         recovery: dict | None = None
+        if replaced:
+            _clear_database_caches(db_path)
         if not already_checked:
             # recover_corrupt_database() acquires leaf _recovery_lock(db_path) ONLY
             # around the corruption probe + filesystem swap/fresh-seed and releases
@@ -3484,8 +3536,11 @@ def initialize(path: Path) -> None:
                     (json.dumps(receipt, sort_keys=True),),
                 )
         if resolved is not None:
+            identity = _file_identity(db_path)
             with _RECOVERY_CHECKED_LOCK:
                 _RECOVERY_CHECKED.add(resolved)
+                if identity is not None:
+                    _OPEN_FILES[resolved] = identity
             if receipts is not None:
                 current = _collection_schema_stamp(db_path)
                 if current is not None:

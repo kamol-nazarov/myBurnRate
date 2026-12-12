@@ -34,14 +34,16 @@ TIMEOUT_SECONDS = 600.0
 FIRST_CREATE_SECONDS = 30.0
 
 _GUARD = threading.Lock()
-_STATES: dict[str, "_State"] = {}
+_STATES: dict[str, _State] = {}
 
 
 class _State:
     """The lock as one process holds it: shared by its threads, so a thread never waits for a thread."""
 
     def __init__(self) -> None:
-        self.mutex = threading.Lock()  # held only while the operating-system lock is taken or dropped
+        self.mutex = (
+            threading.Lock()
+        )  # held only while the operating-system lock is taken or dropped
         self.depth = 0
         self.handle = None
 
@@ -79,7 +81,10 @@ def _try_lock(handle) -> bool:
             contended = exc.errno in _CRT_CONTENTION or exc.errno == errno.EAGAIN
         if contended:
             return False
-        raise OSError(exc.errno, f"cannot take the start-up lock {handle.name}: {exc.strerror or exc}") from exc
+        raise OSError(
+            exc.errno,
+            f"cannot take the start-up lock {handle.name}: {exc.strerror or exc}",
+        ) from exc
     return True
 
 
@@ -154,7 +159,9 @@ def exclusive(db_path: Path, *, timeout: float | None = None):
     # Another thread of this process may be waiting for the operating-system lock: that wait is part
     # of this caller's own time budget.
     if not state.mutex.acquire(timeout=max(0.0, limit)):
-        raise TimeoutError(f"another thread has been taking the start-up lock of {path.name} for {limit:.0f} s")
+        raise TimeoutError(
+            f"another thread has been taking the start-up lock of {path.name} for {limit:.0f} s"
+        )
     try:
         if state.depth == 0:
             state.handle = _take(path, max(0.0, deadline - time.monotonic()))
@@ -179,7 +186,8 @@ def _take(path: Path, limit: float):
         handle = open(lock_path, "a+b")  # noqa: SIM115 - closed by the caller, or here on failure
     except OSError as exc:
         raise OSError(
-            exc.errno, f"cannot create or open the start-up lock file {lock_path}: {exc.strerror or exc}"
+            exc.errno,
+            f"cannot create or open the start-up lock file {lock_path}: {exc.strerror or exc}",
         ) from exc
     try:
         if os.fstat(handle.fileno()).st_size == 0:
@@ -188,7 +196,9 @@ def _take(path: Path, limit: float):
         deadline = time.monotonic() + limit
         while not _try_lock(handle):
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"another process has held the start-up lock of {path.name} for {limit:.0f} s")
+                raise TimeoutError(
+                    f"another process has held the start-up lock of {path.name} for {limit:.0f} s"
+                )
             time.sleep(0.02)
     except BaseException:
         handle.close()
@@ -197,6 +207,71 @@ def _take(path: Path, limit: float):
 
 
 _FIRST_CREATE: dict[str, threading.Lock] = {}
+
+
+def _owned_handle(path: Path):
+    """The first-create mutex serializes changes to the receipt after the lock byte."""
+    if str(path) == ":memory:":
+        return None
+    key = _key(path)
+    with _GUARD:
+        state = _STATES.get(key)
+    return state.handle if state is not None and state.depth else None
+
+
+def _creation_id(path: Path) -> bytes:
+    info = path.stat()
+    if not info.st_ino:
+        return b""
+    return f"create-v1:{info.st_dev}:{info.st_ino}".encode("ascii")
+
+
+def mark_creating(path: Path) -> None:
+    """Identify a new empty file before SQLite can leave a header without a schema.
+
+    Only an initializer holding the startup lock may leave this receipt. The
+    lock file already outlives process crashes. Byte zero stays reserved for
+    the OS lock. No path or application data is stored on the sidecar.
+    """
+    handle = _owned_handle(path)
+    if handle is None:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        if path.stat().st_size:
+            raise FileExistsError("Database appeared during first creation") from None
+    else:
+        os.close(fd)
+    receipt = _creation_id(path)
+    if receipt:
+        handle.seek(1)
+        existing = handle.read(128)
+        # Two first-openers can both append the initial zero before one
+        # obtains the lock. Only that padding or our receipt may be replaced.
+        if existing.strip(b"\0") and not existing.startswith(b"create-v1:"):
+            raise RuntimeError("Unrecognized database creation receipt")
+        handle.truncate(1)
+        handle.write(receipt)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def interrupted_creation(path: Path) -> bool:
+    """Require both ownership of the OS lock and an exact match to the empty file."""
+    handle = _owned_handle(path)
+    if handle is None:
+        return False
+    expected = _creation_id(path)
+    handle.seek(1)
+    return bool(expected) and handle.read(128) == expected
+
+
+def finish_creation(path: Path) -> None:
+    handle = _owned_handle(path)
+    if handle is not None and interrupted_creation(path):
+        handle.truncate(1)
+        handle.flush()
 
 
 @contextmanager
@@ -216,7 +291,9 @@ def first_create(db_path: Path, *, timeout: float = FIRST_CREATE_SECONDS):
     with _GUARD:
         lock = _FIRST_CREATE.setdefault(key, threading.Lock())
     if not lock.acquire(timeout=timeout):
-        raise TimeoutError(f"another thread has been creating or migrating {path.name} for {timeout:.0f} s")
+        raise TimeoutError(
+            f"another thread has been creating or migrating {path.name} for {timeout:.0f} s"
+        )
     try:
         yield
     finally:

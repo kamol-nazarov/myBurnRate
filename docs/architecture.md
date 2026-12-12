@@ -73,6 +73,12 @@ Backups use SQLite's online backup API (`spend_app.db.backup_database()`); see [
 
 Schema 15 added an optional `credit_usage` field to both usage tables. Qoder list credits and reported billed credits are separate measures. Only the three allowed numeric or boolean fields cross the sync boundary. Schema 16 encodes common identity-table source names as one-byte SQLite BLOBs. Unknown names stay TEXT. The code registry is append-only. A single lookup reads either representation during conversion. Key changes and the resume cursor commit together. The existing backup and space-reclaim checks still apply. Only the original single-column project index is retired. Session records retain their project names. A dedicated verification connection uses a temporary 32 MiB cache for the full integrity check.
 
+### Interrupted creation and recovery
+
+The operating system owns the first byte of the startup lock while a process initializes a database. During first creation the rest of that file can hold a temporary file identity. Restarting a partial creation requires the same identity and a schema matching the application’s own definitions. A completed store keeps only the lock byte.
+
+Before moving a damaged database into quarantine, the tracker records the original, staging and quarantine identities in a `.restoring` file. After an interruption, a published replacement keeps any later commits. An incomplete swap rolls the originals back and repeats normal validation. A missing required backup or an unrecognized file leaves the restore pending. Writers reopening a known store use SQLite’s read-write mode without implicit creation.
+
 ### Report reuse
 
 Readers take a SQLite snapshot for each revision list and the matching usage slices. The cache is process-local and bounded by both entry count and content size. A time slice is split at chart, calendar or price boundaries as needed. Complete hour revisions change on both sides of a moved event. The report cache includes the price-card digest, computer and time zone. Session counts combine distinct identifiers. Cache savings preserve event order across changes in rates. A range containing a shared organization or Cursor identity uses whole-range reconciliation.

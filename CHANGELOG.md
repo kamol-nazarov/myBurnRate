@@ -21,6 +21,7 @@ This project is licensed under Apache-2.0.
 - Corrections and duplicate removals count as collection activity. Applying new prices to older records no longer marks an unrelated source active. Diagnostics breaks down Copilot and Qoder corrections and shows each source’s latest changed batch.
 - Qoder combines matching list and billing records. Conflicts keep the billed amount unknown. The default Codex CLI backfill includes the same active and archived rollouts as scheduled collection.
 - Large upgrade backups use a temporary verification cache. Removing the unused project index preserves all project names and releases pages for reuse.
+- An interrupted first launch can resume a recognized partial schema. A collector waiting for a restore cannot create a blank database during the swap. Restarting after an interrupted restore preserves the original files until a replacement is verified.
 
 ## [0.6.25] - Unreleased
 

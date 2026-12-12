@@ -4,6 +4,7 @@ epoch/progress objects (schema 11)."""
 
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +13,54 @@ from spend_app.schema_handoff import DatabaseUpgradedError
 
 class _NeedsCreation(Exception):
     """The database is not current: the schema work must be done under the first-create lock."""
+
+
+def _matches_first_creation(source: sqlite3.Connection) -> bool:
+    """Only a known prefix of BURNRATE's schema may resume after a killed creator.
+
+    Called only under the startup lock with a matching file identity, before
+    a schema version was committed. Compare the actual DDL to an empty store
+    built by this version without making any changes to the original file.
+    """
+    from spend_app.db import (
+        SCHEMA_SQL,
+        ensure_activity_table_shapes,
+        ensure_quota_pace_table,
+        migrate_release_a,
+    )
+
+    def objects(connection):
+        return {
+            tuple(row)
+            for row in connection.execute(
+                "SELECT type,name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+            )
+        }
+
+    if (
+        source.execute("PRAGMA user_version").fetchone()[0]
+        or source.execute("PRAGMA application_id").fetchone()[0]
+    ):
+        return False
+    actual = objects(source)
+    if not actual:
+        return True
+    if not any(kind == "table" and name == "app_meta" for kind, name, _ in actual):
+        return False
+    with closing(sqlite3.connect(":memory:")) as baseline:
+        baseline.executescript(SCHEMA_SQL)
+        allowed = objects(baseline)
+        ensure_activity_table_shapes(baseline)
+        ensure_quota_pace_table(baseline)
+        migrate_release_a(baseline)
+        allowed.update(objects(baseline))
+    return (
+        actual <= allowed
+        and source.execute(
+            "SELECT 1 FROM app_meta WHERE key='schema_version'"
+        ).fetchone()
+        is None
+    )
 
 
 def upgrade_database(path: Path, initialize_base):
@@ -32,6 +81,7 @@ def upgrade_database(path: Path, initialize_base):
 
 
 def _upgrade(path: Path, initialize_base, *, may_create: bool):
+    from spend_app import db_lock
     from spend_app.db import (
         LOCAL_USAGE_HISTORY_INDEXES,
         SCHEMA_VERSION,
@@ -171,6 +221,14 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                 # but never initialize an unrelated database in place.
                 if tables - {"sqlite_sequence"} == {"quotas", "agent_runs"}:
                     inspected_unknown = False
+                elif (
+                    inspected_unknown
+                    and may_create
+                    and db_lock.interrupted_creation(path)
+                    and _matches_first_creation(source)
+                ):
+                    inspected_unknown = False
+                    inspected_version = 0
             return (
                 inspected_version,
                 inspected_unknown,
@@ -262,6 +320,8 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
     if not may_create:
         raise _NeedsCreation
     if version < 9:
+        if not existing:
+            db_lock.mark_creating(path)
         initialize_base(path)
     with connect(path) as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -346,3 +406,5 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
         )
+    if version < 9:
+        db_lock.finish_creation(path)

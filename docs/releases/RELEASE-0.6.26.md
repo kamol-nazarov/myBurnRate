@@ -8,6 +8,6 @@ Open **Diagnostics → What was counted?** to check this computer's recorded usa
 
 The tracker reads compressed Codex rollouts, prices GPT-6.3 Astra from December 11, and reconciles partial Copilot and Qoder records. Qoder credit readings now distinguish list value from billed credits when the source provides both.
 
-Update the hub before paired computers so it can retain the credit measurements introduced in 0.6.25. The first launch backs up older databases before moving to schema 16. Allow time for that backup on large histories.
+Update the hub before paired computers so it can retain the credit measurements introduced in 0.6.25. The first launch backs up older databases before moving to schema 16. Allow time for that backup on large histories. If recovery is interrupted, keep the data folder intact and restart the tracker to resume verification.
 
 The identity table stores repeated source names more compactly. The upgrade also removes an unused index without removing any project names. Existing keys convert in the background and keep their complete digests. Disk space returns when normal maintenance can safely reclaim it. For rollback, stop the newer version and restore the [pre-upgrade backup](../troubleshooting.md#backup-and-restore) before starting an older build.
