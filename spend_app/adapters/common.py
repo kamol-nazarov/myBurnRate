@@ -76,6 +76,7 @@ class UsageRow:
     admin_context_window: str | None = None
     organization_scope: str | None = None
     grok_turn_elapsed_ms: int | None = None
+    credit_usage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,7 @@ def _unpriced_from_row(row: UsageRow) -> UnpricedUsageEvent:
         unclassified_tokens=row.unclassified_tokens,
         telemetry_complete=row.telemetry_complete,
         grok_turn_elapsed_ms=row.grok_turn_elapsed_ms,
+        credit_usage=row.credit_usage,
         cost_usd=row.cost_usd,
         raw_id=row.raw_id,
         ingested_at=utc_now(),
@@ -314,6 +316,7 @@ def _promote_scan(connection, pricing: PricingEngine, *, pending_only: bool) -> 
                 ingested_at=utc_now(),
                 is_exact=event_is_exact(row["source"], price),
                 grok_turn_elapsed_ms=row["grok_turn_elapsed_ms"],
+                credit_usage=row["credit_usage"],
                 **admin_event_metadata(dict(row)),
             ),
         )
@@ -657,6 +660,7 @@ def persist_rows(
                         admin_context_window=row.admin_context_window,
                         organization_scope=row.organization_scope,
                         grok_turn_elapsed_ms=row.grok_turn_elapsed_ms,
+                        credit_usage=row.credit_usage,
                     ),
                 ):
                     run.events_written += 1

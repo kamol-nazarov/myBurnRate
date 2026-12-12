@@ -245,7 +245,8 @@ def normalize(raw, meta):
         raise LocationError("Select the harness folder, not a whole drive or user home.")
     if path.is_file():
         allowed = {"sqlite": {".db", ".sqlite"}, "grok": {".jsonl", ".json"}, "zcode": {".db", ".sqlite", ".jsonl"}, "opencode": {".db", ".sqlite", ".json"}, "jsonl": {".jsonl"}}[meta.shape]
-        if path.suffix.lower() not in allowed:
+        packed = meta.home_name == ".codex" and path.name.lower().endswith(".jsonl.zst")
+        if not packed and path.suffix.lower() not in allowed:
             raise LocationError("Choose the expected database, usage log or CSV file for this source.")
     if not meta.suffix and meta.shape not in {"opencode", "zcode", "grok"} and not path.is_file():
         raise LocationError("This source requires its database or log file, not a home folder.")
@@ -674,7 +675,13 @@ def _walk_pattern_files(pattern: str, *, skip_dirs=frozenset()) -> list[str] | N
     return found
 
 
-def adapter_files(pattern, *, skip_dirs=frozenset(), unreadable=None):
+def codex_log_patterns(patterns):
+    """Include packed copies in the same approved folders. A single file stays a single file."""
+    items = [patterns] if isinstance(patterns, str) else list(patterns)
+    return list(dict.fromkeys([*items, *(p + ".zst" for p in items if "*" in p and p.endswith(".jsonl"))]))
+
+
+def adapter_files(pattern, *, skip_dirs=frozenset(), unreadable=None, codex_archives=False):
     """Files matching ``pattern``. ``unreadable`` goes to the scan of an approved root (``source_file_entries``)."""
     root = APPROVED_ROOT.get()
     if not root:
@@ -683,6 +690,8 @@ def adapter_files(pattern, *, skip_dirs=frozenset(), unreadable=None):
             if walked is not None:
                 return walked
         import glob
+        if codex_archives:
+            return [name for pat in codex_log_patterns([str(pattern)]) for name in glob.glob(pat, recursive=True)]
         return glob.glob(pattern, recursive=True)
     patterns = APPROVED_PATTERNS.get()
     if not patterns:
@@ -690,6 +699,8 @@ def adapter_files(pattern, *, skip_dirs=frozenset(), unreadable=None):
         if relative is None:
             return []
         patterns = relative
+    if codex_archives:
+        patterns = codex_log_patterns(patterns)
     return [str(p) for p, _info in source_file_entries(root, patterns, skip_dirs=skip_dirs, unreadable=unreadable)]
 
 
@@ -703,7 +714,8 @@ def transcript_patterns(source, root, fallback="**/*.jsonl"):
             child = root / name
             if not child.is_symlink() and not is_junction(child) and child.is_dir():
                 broader = True
-    return [name + "/**/*.jsonl" for name in names] if broader else [fallback]
+    patterns = [name + "/**/*.jsonl" for name in names] if broader else [fallback]
+    return codex_log_patterns(patterns) if source == "codex_local" else patterns
 
 
 class Inspector:
@@ -773,8 +785,20 @@ class Inspector:
                         column = meta.columns[0]
                         usable |= db.execute(f'SELECT "{column}" FROM "{meta.table}" LIMIT 1').fetchone() is not None
                 else:
-                    with file.open("rb") as handle:
-                        sample = handle.read(131072)
+                    if source == "codex_local" and file.name.lower().endswith(".jsonl.zst"):
+                        from spend_app.adapters.codex_archives import ArchiveError, sample as archive_sample
+
+                        try:
+                            sample = archive_sample(file)
+                        except ArchiveError:
+                            # The collector isolates bad files and reports the exact archive issue.
+                            # Do not let a damaged old archive block other sessions in this folder.
+                            if Path(path).is_file():
+                                raise LocationError("The Codex archive is incomplete or unreadable.") from None
+                            continue
+                    else:
+                        with file.open("rb") as handle:
+                            sample = handle.read(131072)
                     if source == "grok_local" and file.name == "signals.json":
                         from spend_app.adapters.grok_native import signal_row
                         from datetime import datetime, UTC

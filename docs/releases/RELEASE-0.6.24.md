@@ -1,7 +1,0 @@
-# BURNRATE 0.6.24
-
-- **Much less background work, and a smaller database.** Each source is now read on its own schedule: every pass while in use, every minute if used in the last day, every 5 minutes when idle. Unchanged Claude history is checked about 10× faster. The database is upgraded to schema 14, which stores usage keys and session state compactly and reclaims the space once: about 27 % smaller on a real 748 MB database. Versions 0.6.23 and earlier cannot open a schema-14 database.
-- **The first start after updating takes a little longer, and now says so.** The window shows "Updating your data — this happens once after an update." while the data is upgraded, and waits for it instead of giving up.
-- **Honest status and new alerts.** A collection is marked partial only for a problem it actually met. A source whose files change while nothing is recorded, or whose folder disappears, now alerts you once ("Not recording", "Folder gone").
-- **Clearer provider cards.** A tool you did not use today says "Not used today" and lists the last 7 days' models. Qoder shows credits. The Antigravity card, tab and HUD read the real account quota from the official `agy` CLI (1.5.28 or later), and show how to fix it when that is not possible.
-- **Fixes:** the Quick-Peek hotkey works again; no Antigravity placeholder bars on the standalone HUD; an older version now steps aside cleanly when a newer one has upgraded the database; on macOS and Linux, no `agy` processes are left behind; and older Muse Spark 1.3 and Wonder 1.0 usage is priced.

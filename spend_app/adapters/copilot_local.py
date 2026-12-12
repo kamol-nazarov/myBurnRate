@@ -23,20 +23,21 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from spend_app.adapters.common import UsageRow, failed_result, public_error, stable_id
+from spend_app.adapters.call_reconcile import Call, identifiers, reconcile_calls
+from spend_app.adapters.common import UsageRow, failed_result, public_error
 from spend_app.adapters.local_common import (
-    number,
+    count,
     optional_number,
     parse_iso_time,
     project_name,
-    read_jsonl_records,
+    iter_jsonl_records,
 )
 from spend_app.pricing import PricingEngine
 
 SOURCE = "copilot_local"
 TOOL_KEY = "copilot"
 MODEL_PREFIX = "copilot:"
-PARSER_VERSION = "copilot-local-v1"
+PARSER_VERSION = "copilot-local-v2"
 NANO_AIU_PER_USD = Decimal(100000000000)
 
 _FILE_COUNTS: dict[tuple, int] = {}
@@ -73,80 +74,84 @@ def _decimal(value: object) -> Decimal | None:
         dec = Decimal(str(value))
     except InvalidOperation:
         return None
-    return dec if dec.is_finite() and dec >= 0 else None
+    return (
+        dec
+        if dec.is_finite() and 0 <= dec <= 10**24 and dec.as_tuple().exponent >= -24
+        else None
+    )
+
+
+def _components(usage: dict, issues: list[str]):
+    """Use itemized counts per class, falling back only for classes not itemized."""
+    data = usage.get("copilotUsage")
+    data = data if isinstance(data, dict) else {}
+    details = data.get("tokenDetails")
+    details = details if isinstance(details, list) else []
+    fields = {
+        "input": "inputTokens",
+        "cache_read": "cacheReadTokens",
+        "cache_write": "cacheWriteTokens",
+        "output": "outputTokens",
+    }
+    amounts: dict[str, int] = {}
+    rates_complete = bool(details)
+    derived_nano = Decimal(0)
+    for item in details:
+        if not isinstance(item, dict):
+            rates_complete = False
+            continue
+        kind = str(item.get("tokenType") or "").strip().lower()
+        n = count(item.get("tokenCount"))
+        if kind not in fields or n is None:
+            rates_complete = False
+            issues.append("copilot_unrecognized_token_detail")
+            continue
+        amounts[kind] = amounts.get(kind, 0) + n
+        rate = _decimal(item.get("costPerBatch"))
+        size = _decimal(item.get("batchSize"))
+        if rate is None or size is None or not size:
+            rates_complete = False
+        else:
+            derived_nano += Decimal(n) * rate / size
+
+    for kind, field in fields.items():
+        top = count(usage.get(field))
+        if top is None:
+            continue
+        if kind in amounts:
+            if amounts[kind] != top:
+                issues.append("copilot_conflicting_token_counts")
+        else:
+            amounts[kind] = top
+            if top:
+                rates_complete = False
+
+    measured = sum(1 << i for i, name in enumerate(fields) if name in amounts)
+    nano = _decimal(data.get("totalNanoAiu"))
+    authority = 2 if nano is not None else 1 if rates_complete else 0
+    if authority == 1:
+        nano = derived_nano
+    cost = float(nano / NANO_AIU_PER_USD) if nano is not None else None
+    return (*(amounts.get(k, 0) for k in fields), cost, measured, authority)
 
 
 def _tokens_and_cost(usage: dict) -> tuple[int, int, int, int, float | None]:
-    copilot_usage = usage.get("copilotUsage") if isinstance(usage.get("copilotUsage"), dict) else {}
-    details = copilot_usage.get("tokenDetails") if isinstance(copilot_usage.get("tokenDetails"), list) else []
-
-    fresh = cache_read = cache_write = output = 0
-    derived_nano = Decimal(0)
-    has_detail_tokens = False
-    has_detail_rates = bool(details)
-
-    for item in details:
-        if not isinstance(item, dict):
-            has_detail_rates = False
-            continue
-        kind = str(item.get("tokenType") or "").strip().lower()
-        count = number(item.get("tokenCount"))
-        if kind == "input":
-            fresh += count
-            has_detail_tokens = True
-        elif kind == "cache_read":
-            cache_read += count
-            has_detail_tokens = True
-        elif kind == "cache_write":
-            cache_write += count
-            has_detail_tokens = True
-        elif kind == "output":
-            output += count
-            has_detail_tokens = True
-        else:
-            has_detail_rates = False
-            continue
-
-        cost_per_batch = _decimal(item.get("costPerBatch"))
-        batch_size = _decimal(item.get("batchSize"))
-        if cost_per_batch is not None and batch_size is not None and batch_size > 0:
-            derived_nano += Decimal(count) * cost_per_batch / batch_size
-        else:
-            has_detail_rates = False
-
-    if not has_detail_tokens:
-        raw_input = number(usage.get("inputTokens"))
-        cache_read = number(usage.get("cacheReadTokens"))
-        cache_write = number(usage.get("cacheWriteTokens"))
-        output = number(usage.get("outputTokens"))
-        # Fallback when tokenDetails is absent: Copilot's usage.inputTokens is
-        # non-cached input tokens (separate from cacheReadTokens).
-        fresh = raw_input
-
-    total_nano = _decimal(copilot_usage.get("totalNanoAiu"))
-    if total_nano is not None:
-        cost_usd: float | None = float(total_nano / NANO_AIU_PER_USD)
-    elif has_detail_rates:
-        cost_usd = float(derived_nano / NANO_AIU_PER_USD)
-    else:
-        cost_usd = None
-
-    return fresh, cache_read, cache_write, output, cost_usd
+    return _components(usage, [])[:5]
 
 
-def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
+def _read_calls(path: Path):
     from spend_app.source_health import SourceHealth
 
     health = SourceHealth()
-    records = read_jsonl_records(path, "copilot", health)
+    records = iter_jsonl_records(path, "copilot", health)
     session_id = path.parent.name or path.stem
     project: str | None = None
     started_at: datetime | None = None
     ended_at: datetime | None = None
     last_model: str | None = None
 
-    rows: list[UsageRow] = []
-    seen_ids: set[str] = set()
+    rows: list[Call] = []
+    issues = []
     usage_records_seen = 0
 
     for rec in records:
@@ -156,7 +161,9 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
             sid = data.get("sessionId")
             if isinstance(sid, str) and sid.strip():
                 session_id = sid.strip()
-            context = data.get("context") if isinstance(data.get("context"), dict) else {}
+            context = (
+                data.get("context") if isinstance(data.get("context"), dict) else {}
+            )
             root = context.get("gitRoot") or context.get("cwd")
             if isinstance(root, str) and root.strip():
                 project = project_name(root)
@@ -177,27 +184,30 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
             health.quarantined += 1
             continue
 
-        accounting = usage.get("accounting") if isinstance(usage.get("accounting"), dict) else {}
-        source_session = str(accounting.get("sourceSessionId") or session_id or path.parent.name)
+        accounting = (
+            usage.get("accounting") if isinstance(usage.get("accounting"), dict) else {}
+        )
+        source_session = str(
+            accounting.get("sourceSessionId") or session_id or path.parent.name
+        )
         sequence = accounting.get("sequence")
-        usage_id = accounting.get("usageId") or rec.get("id")
-        if sequence is not None and not isinstance(sequence, bool):
-            raw_id = stable_id("copilot-local", source_session, sequence)
-        elif usage_id:
-            raw_id = stable_id("copilot-local", source_session, str(usage_id))
-        else:
+        keys, legacy = identifiers(
+            TOOL_KEY,
+            source_session,
+            (sequence, accounting.get("usageId"), rec.get("id")),
+        )
+        if not keys:
             health.quarantined += 1
             continue
 
-        fresh, cache_read, cache_write, output, cost_usd = _tokens_and_cost(usage)
-        if fresh + cache_read + cache_write + output <= 0 and (cost_usd is None or cost_usd <= 0):
+        fresh, cache_read, cache_write, output, cost_usd, measured, authority = (
+            _components(usage, issues)
+        )
+        if fresh + cache_read + cache_write + output <= 0 and (
+            cost_usd is None or cost_usd <= 0
+        ):
             continue
-
         usage_records_seen += 1
-        if raw_id in seen_ids:
-            continue
-        seen_ids.add(raw_id)
-
         model_key = canonical_model(usage.get("model"))
         reasoning = optional_number(usage.get("reasoningTokens"))
         when_utc = when.astimezone(UTC)
@@ -207,27 +217,27 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
             ended_at = when_utc
         last_model = model_key
 
-        rows.append(
-            UsageRow(
-                source=SOURCE,
-                tool_key=TOOL_KEY,
-                model_key=model_key,
-                occurred_at=when_utc,
-                session_id=source_session,
-                project=project,
-                # Normalized storage: input includes fresh + cached reads.
-                input_tokens=fresh + cache_read,
-                cached_input_tokens=cache_read,
-                cache_write_tokens=cache_write,
-                cache_write_1h_tokens=0,
-                output_tokens=output,
-                # Copilot reasoningTokens is already included inside outputTokens.
-                reasoning_tokens=reasoning,
-                cost_usd=cost_usd,
-                raw_id=raw_id,
-            )
+        row = UsageRow(
+            source=SOURCE,
+            tool_key=TOOL_KEY,
+            model_key=model_key,
+            occurred_at=when_utc,
+            session_id=source_session,
+            project=project,
+            # Normalized storage: input includes fresh + cached reads.
+            input_tokens=fresh + cache_read,
+            cached_input_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cache_write_1h_tokens=0,
+            output_tokens=output,
+            # Copilot reasoningTokens is already included inside outputTokens.
+            reasoning_tokens=reasoning,
+            cost_usd=cost_usd,
+            raw_id=keys[0][1],
         )
+        rows.append(Call(row, keys, legacy, measured, authority))
 
+    health.issues = sorted(set(issues))
     health.parsed = usage_records_seen
     session = (
         {
@@ -243,9 +253,16 @@ def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
     return session, rows, health
 
 
+def parse_file_with_health(path: Path) -> tuple[dict, list[UsageRow], object]:
+    session, calls, health = _read_calls(path)
+    return session, reconcile_calls(calls, health.issues), health
+
+
 def ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -> dict:
     try:
-        return _ingest(database_path=database_path, pricing=pricing, session_glob=session_glob)
+        return _ingest(
+            database_path=database_path, pricing=pricing, session_glob=session_glob
+        )
     except Exception as exc:  # noqa: BLE001 - top-level adapter boundary maps unexpected errors to failed source health
         return failed_result(
             database_path=database_path, source=SOURCE, reason=public_error(exc)
@@ -265,6 +282,7 @@ def _ingest(*, database_path: Path, pricing: PricingEngine, session_glob: str) -
         session_glob=session_glob,
         signatures=_FILE_SIGNATURES,
         counts=_FILE_COUNTS,
-        parse_file=parse_file_with_health,
+        parse_file=_read_calls,
+        prepare_calls=reconcile_calls,
         track_duplicates=True,
     )

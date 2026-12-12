@@ -382,7 +382,8 @@ function renderH9Coverage(data) {
   const exact = cov.exactProviders || [];
   const derived = cov.derivedProviders || [];
   const unpricedModels = (data.totals?.unpricedModels || []).filter(Boolean);
-  const hasUnpriced = unpricedModels.length > 0 || (data.models || []).some(m => m.value == null) || (state.h9Health?.pricingGaps || []).length > 0;
+  // Health contains historical gaps for every scope. The selected window owns this banner.
+  const hasUnpriced = unpricedModels.length > 0 || (data.models || []).some(m => m.value == null);
   const banner = document.getElementById("h9CoverageBanner");
   if (!banner) return;
   const titleEl = document.getElementById("h9CoverageTitle");

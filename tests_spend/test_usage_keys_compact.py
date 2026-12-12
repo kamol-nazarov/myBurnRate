@@ -229,7 +229,7 @@ def test_reclaim_defers_when_vacuum_estimate_exceeds_busy_wait(
 
 
 def test_older_schema_refuses_migrated_db(tmp_path: Path):
-    assert db.SCHEMA_VERSION == 14
+    assert db.SCHEMA_VERSION == 15
     path = _make_db(tmp_path)
     with db.connect(path) as connection:
         connection.execute(

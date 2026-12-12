@@ -27,7 +27,7 @@ from spend_app.subscriptions import (
 )
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 
 class UserFacingError(ValueError):
@@ -458,6 +458,7 @@ class UsageEvent:
     admin_context_window: str | None = None
     organization_scope: str | None = None
     grok_turn_elapsed_ms: int | None = None
+    credit_usage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -497,6 +498,7 @@ class UnpricedUsageEvent:
     admin_context_window: str | None = None
     organization_scope: str | None = None
     grok_turn_elapsed_ms: int | None = None
+    credit_usage: str | None = None
 
 
 def utc_now() -> str:
@@ -2441,7 +2443,7 @@ def _apply_sync_storage(connection: sqlite3.Connection) -> None:
     event_fields = (
         "source,tool_key,model_key,occurred_at,session_id,project,input_tokens,cached_input_tokens,"
         "cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,raw_id,ingested_at,"
-        "admin_request_count,admin_context_window,organization_scope,occurred_epoch_us,grok_turn_elapsed_ms"
+        "admin_request_count,admin_context_window,organization_scope,occurred_epoch_us,grok_turn_elapsed_ms,credit_usage"
     )
     connection.execute(
         f"INSERT OR IGNORE INTO unpriced_usage_events({event_fields},telemetry_complete,unclassified_tokens,cost_usd) "
@@ -3421,6 +3423,8 @@ def migrate_release_a(connection: sqlite3.Connection) -> None:
             ("admin_request_count", "INTEGER"),
             ("admin_context_window", "TEXT"),
             ("organization_scope", "TEXT"),
+            # Added last on fresh and upgraded stores so both have the same layout.
+            ("credit_usage", "TEXT"),
         ):
             if key not in columns:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {key} {sql_type}")

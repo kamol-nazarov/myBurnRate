@@ -1706,9 +1706,16 @@ def test_recover_corrupt_database_paths_equivalence(
             norm_old = {**res_old, "quarantineDir": Path(res_old["quarantineDir"]).name}
             norm_new = {**res_new, "quarantineDir": Path(res_new["quarantineDir"]).name}
             assert norm_old == norm_new
-            assert _snapshot_db(old_dir / "spend.db") == _snapshot_db(new_dir / "spend.db")
-            # WS2 (schema 14): restored spend.db bytes differ only by the
-            # schema_version stamp (content compared just above); every
+            expected = _snapshot_db(old_dir / "spend.db")
+            if mode == "reinit_fresh":
+                # Schema 15 adds precisely one nullable credit field on each
+                # empty event table. A verified restore must stay byte-compatible.
+                for index, (kind, name, table, sql) in enumerate(expected["sqlite_master"]):
+                    if kind == "table" and name in ("usage_events", "unpriced_usage_events"):
+                        assert sql.endswith(")") and expected["tables"][name] == []
+                        expected["sqlite_master"][index] = (kind, name, table, sql[:-1] + ", credit_usage TEXT)")
+            assert expected == _snapshot_db(new_dir / "spend.db")
+            # Compare the schema stamp and new field explicitly above. Every
             # other file in the tree must still match byte for byte.
             tree_old = _snapshot_tree(old_dir)
             tree_new = _snapshot_tree(new_dir)
@@ -1779,6 +1786,19 @@ def test_recover_corrupt_database_failed_staging_and_quarantine_rollback_equival
 # ---------------------------------------------------------------------------
 
 
+def _credit_migration_trace(statements, *, expect_alter):
+    """Compare every prior statement, accounting only for the two schema-15 ALTERs.
+
+    The shared upgrade runs after both initializers. In the new build the
+    first initializer already adds the columns. In the frozen base the
+    shared upgrade adds them. Fresh recovery runs only its own initializer.
+    """
+    expected = [f"ALTER TABLE {t} ADD COLUMN credit_usage TEXT"
+                for t in ("usage_events", "unpriced_usage_events")]
+    assert [s for s in statements if s in expected] == (expected if expect_alter else [])
+    return [s for s in statements if s not in expected]
+
+
 def test_statement_level_sql_equivalence_path_functions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1792,7 +1812,13 @@ def test_statement_level_sql_equivalence_path_functions(
 
     _, sql_init_old = _run_with_sql_trace(monkeypatch, lambda: old_db._initialize_steps(old_v8))
     _, sql_init_new = _run_with_sql_trace(monkeypatch, lambda: new_db._initialize_steps(new_v8))
-    assert sql_init_old == sql_init_new
+    # Preserve the additional field on both sides of the unpriced promotion.
+    expected = [
+        sql.replace("occurred_epoch_us,grok_turn_elapsed_ms", "occurred_epoch_us,grok_turn_elapsed_ms,credit_usage")
+        if sql.startswith("INSERT OR IGNORE INTO unpriced_usage_events(") else sql
+        for sql in sql_init_old
+    ]
+    assert _credit_migration_trace(expected, expect_alter=True) == _credit_migration_trace(sql_init_new, expect_alter=True)
 
     _, sql_noop_old = _run_with_sql_trace(monkeypatch, lambda: old_db._initialize_steps(old_v8))
     _, sql_noop_new = _run_with_sql_trace(monkeypatch, lambda: new_db._initialize_steps(new_v8))
@@ -1856,7 +1882,7 @@ def test_statement_level_sql_equivalence_path_functions(
     _, sql_rec_new = _run_with_sql_trace(
         monkeypatch, lambda: new_db.recover_corrupt_database(tmp_path / "rec_new" / "spend.db", allow_fresh_reinit=True)
     )
-    assert sql_rec_old == sql_rec_new
+    assert _credit_migration_trace(sql_rec_old, expect_alter=False) == _credit_migration_trace(sql_rec_new, expect_alter=True)
 
     # 7. maybe_create_verified_backup SQL trace
     monkeypatch.setattr(old_db.uuid, "uuid4", _make_deterministic_uuid_fn())

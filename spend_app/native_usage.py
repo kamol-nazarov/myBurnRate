@@ -61,6 +61,8 @@ def _add(target: dict, parts: dict, value: Decimal | None) -> None:
     for key in ("tokens", "input", "cached", "writes", "output", "unclassified"):
         target[key] += parts[key]
     target["events"] += 1
+    if "creditEvents" in parts:
+        _merge_credits(target, parts)
     if parts.get("reasoning") is not None:
         target["reasoning"] += parts["reasoning"]
         target["reasoningEvents"] += 1
@@ -71,14 +73,24 @@ def _add(target: dict, parts: dict, value: Decimal | None) -> None:
         target["knownValue"] += value
 
 
+def _merge_credits(target, src):
+    for key in ("credits", "knownBilledCredits", "creditEvents", "unknownBilledCreditEvents"):
+        target[key] = target.get(key, 0) + src[key]
+
+
 def _public(parts: dict) -> dict:
     value = parts["knownValue"]
-    return {key: val for key, val in parts.items() if key != "knownValue"} | {
+    out = {key: val for key, val in parts.items() if key != "knownValue"} | {
         "valueUsd": float(value) if parts["pricedEvents"] else None,
         "complete": parts["unpricedEvents"] == 0,
         "reasoning": parts["reasoning"] if parts["reasoningEvents"] else None,
         "reasoningComplete": parts["reasoningEvents"] == parts["events"],
     }
+    if parts.get("creditEvents"):
+        out["credits"] = float(parts["credits"])
+        out["knownBilledCredits"] = float(parts["knownBilledCredits"])
+        out["billedCredits"] = None if parts["unknownBilledCreditEvents"] else out["knownBilledCredits"]
+    return out
 
 
 def _rows(connection, start: datetime, end: datetime, machine: str) -> list[dict]:
@@ -105,6 +117,8 @@ def _merge_parts(target: dict, src: dict) -> None:
     ):
         target[key] += src[key]
     target["knownValue"] += src["knownValue"]
+    if "creditEvents" in src:
+        _merge_credits(target, src)
 
 
 def _accumulate_rows(
@@ -165,15 +179,28 @@ def _accumulate_rows(
                 )
             except (UnpricedModelError, ValueError):
                 pass
-            src = row.get("source")
-            if src == "copilot_local":
+        src = row.get("source")
+        if src == "copilot_local":
+            # An independently metered call remains valued when tokens are incomplete.
+            stored = aggregate._stored_cost(row.get("cost_usd"))
+            if stored is not None:
+                value = stored
+        elif src == "qoder_local":
+            from spend_app.credit_usage import decode_credit, QODER_USD_PER_CREDIT
+
+            credit = decode_credit(row.get("credit_usage"))
+            listed = credit.list_credits if credit else None
+            billed = credit.billed_credits if credit else None
+            if tokens == 0:
                 stored = aggregate._stored_cost(row.get("cost_usd"))
                 if stored is not None:
                     value = stored
-            elif src == "qoder_local" and tokens == 0:
-                stored = aggregate._stored_cost(row.get("cost_usd"))
-                if stored is not None:
-                    value = stored
+                    if listed is None and stored > 0:
+                        # Pre-upgrade credit-only rows have list value only.
+                        listed = stored / QODER_USD_PER_CREDIT
+            if listed is not None:
+                parts.update(credits=listed, knownBilledCredits=billed or Decimal(0),
+                             creditEvents=1, unknownBilledCreditEvents=int(billed is None))
         org = row.get("source") in ORGANIZATION_SOURCES
         if org and verified_bucket_id(row) is None:
             organization_scope_unknown += 1

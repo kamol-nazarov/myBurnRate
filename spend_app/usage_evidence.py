@@ -148,12 +148,13 @@ def _registry_root(source: str) -> Path:
                 break
             keep.append(part)
         return Path(*keep) if keep else _home()
-    from spend_app.connections import default_location
+    from spend_app.connections import codex_collection_root, default_location
 
     spec = REGISTRY.get(source)
     if spec is None:
         return _home()
-    return Path(default_location(spec, None)).expanduser()
+    location = default_location(spec, None)
+    return codex_collection_root(location) if source == "codex_local" else Path(location).expanduser()
 
 
 def _walk_spec(source: str, root: Path, *, bound: bool):

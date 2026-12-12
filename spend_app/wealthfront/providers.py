@@ -416,7 +416,7 @@ def _entry_has_usage(entry: dict | None) -> bool:
 
 
 def _credits_for_entry(key: str, entry: dict | None) -> float | None:
-    """List credits for a credit-only Qoder entry, else None.
+    """Reported list credits, including windows with both token and credit calls.
 
     Exact by construction: the adapter stored
     ``list_credits * (20/1500)`` as the row cost, so dividing the summed
@@ -424,6 +424,9 @@ def _credits_for_entry(key: str, entry: dict | None) -> float | None:
     """
     if not entry or not _is_qoder_key(key):
         return None
+    reported = entry.get("credits")
+    if type(reported) in (int, float) and math.isfinite(reported) and reported >= 0:
+        return round(float(reported), 4)
     tokens = entry.get("tokens")
     value = entry.get("valueUsd")
     if (
@@ -514,6 +517,8 @@ def _usage_telemetry(
 ) -> dict:
     credit_metered = day_credits is not None or week_credits is not None
     return {
+        **{key: entry[key] for key in ("credits", "billedCredits", "knownBilledCredits",
+                                      "creditEvents", "unknownBilledCreditEvents") if key in entry},
         "organization": bool(entry.get("organization")),
         "burn": {
             "dayTokens": day_tokens,

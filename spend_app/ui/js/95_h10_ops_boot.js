@@ -593,7 +593,67 @@ function renderDiagnosticsView() {
   renderDiagHealthResults();
 }
 
+const coveragePanel = document.getElementById("diagCoverage");
+let coverageSeq = 0;
+async function loadLocalCoverage() {
+  const seq = ++coverageSeq;
+  if (!coveragePanel?.open || !state.diagnosticsOpen || !apiHas("get_usage_coverage")) return;
+  const status = document.getElementById("diagCoverageStatus");
+  const list = document.getElementById("diagCoverageList");
+  list.replaceChildren();
+  status.textContent = "Checking recorded usage…";
+  try {
+    const reply = await window.pywebview.api.get_usage_coverage();
+    if (seq !== coverageSeq || !coveragePanel.open || !state.diagnosticsOpen) return;
+    const data = reply?.report;
+    if (!reply?.ok || data?.scope !== "local" || !data.total || !Array.isArray(data.sources)) throw new Error();
+    const fmt = n => Number(n).toLocaleString();
+    const counts = row => [
+      fmt(row.events) + " events",
+      fmtTokens(row.tokens) + " tokens",
+      row.pendingRateEvents ? fmtTokens(row.pendingRateTokens) + " tokens awaiting a rate" : "",
+      row.incompleteEvents ? fmt(row.incompleteEvents) + " incomplete" : ""
+    ].filter(Boolean).join(" · ");
+    const sync = data.sync;
+    const latestSync = !sync ? "" : sync.lastSyncAt ? "Last sync " + fmtDiagTimestamp(sync.lastSyncAt) : "No successful sync yet";
+    status.textContent = [counts(data.total), latestSync, sync?.pending ? "Changes waiting to sync" : ""].filter(Boolean).join(" · ");
+    const labels = {
+      unfinished_tail: "possible unfinished lines", invalid_json: "invalid lines", invalid_shape: "unexpected records",
+      claude_request_identity_missing: "missing IDs", claude_usage_time_missing: "missing times",
+      claude_older_usage_revision: "older revisions", claude_optional_cache_metadata_invalid: "invalid cache details",
+      claude_equal_authority_field_conflict: "conflicting readings",
+      claude_cache_duration_conflict: "conflicting cache periods", claude_cache_duration_unknown: "unknown cache periods",
+      other: "unclassified issues"
+    };
+    const sources = [...data.sources].sort((a, b) => b.pendingRateTokens - a.pendingRateTokens || b.tokens - a.tokens);
+    list.innerHTML = sources.map(row => {
+      const rates = (row.missingRates || []).map(m => m.model + " · " + fmt(m.events) + " awaiting a rate");
+      const reasons = Object.entries(row.reasons || {}).map(([k, v]) => fmt(v) + " " + (labels[k] || "other issues"));
+      const last = row.lastRead ? "Last check " + fmtDiagTimestamp(row.lastRead) : "No completed check recorded";
+      const success = row.lastSuccessfulRead && row.lastSuccessfulRead !== row.lastRead ? "Last successful read " + fmtDiagTimestamp(row.lastSuccessfulRead) : "";
+      const newest = row.lastEvent ? "Latest event " + fmtDiagTimestamp(row.lastEvent) : "";
+      const read = row.lastChangedRead;
+      const activity = read ? ["Read " + fmtDiagTimestamp(read.at), read.observations ? fmt(read.observations) + " records" : "",
+        read.calls ? fmt(read.calls) + " calls" : "", read.merged ? fmt(read.merged) + " repeats merged" : "",
+        read.unresolved ? fmt(read.unresolved) + " unresolved" : "", read.readIssues ? fmt(read.readIssues) + " read issues" : ""
+      ].filter(Boolean).join(" · ") : "";
+      const lines = [row.events ? counts(row) : "No recorded usage in this window", last, success, newest, activity, ...rates,
+        reasons.length ? "History · " + reasons.join(" · ") : ""];
+      return '<div class="diag-item"><div class="diag-item-main"><strong>' + esc(diagDisplayName(row.source)) +
+        '</strong>' + lines.filter(Boolean).map(line => "<small>" + esc(line) + "</small>").join("") +
+        '</div><span class="diag-tag">' + esc(row.collection) + "</span></div>";
+    }).join("");
+  } catch (_) {
+    if (seq === coverageSeq) status.textContent = "Could not read local coverage. Refresh diagnostics to retry.";
+  }
+}
+coveragePanel?.addEventListener("toggle", loadLocalCoverage);
+
 async function loadDiagnostics(background = false) {
+  if (coveragePanel) {
+    coveragePanel.hidden = !apiHas("get_usage_coverage") || !!state.demo;
+    if (!background && !coveragePanel.hidden && coveragePanel.open) loadLocalCoverage();
+  }
   if (!apiHas("get_diagnostics_data")) {
     if (!background) showToast("Diagnostics unavailable");
     return;
@@ -632,6 +692,8 @@ window.openDiagnostics = async function() {
 
 window.closeDiagnostics = function(returnFocus = true) {
   if (!state.diagnosticsOpen) return;
+  coverageSeq++;
+  if (coveragePanel) coveragePanel.open = false;
   state.diagnosticsOpen = false;
   document.getElementById("diagnosticsView").hidden = true;
   document.documentElement.classList.remove("is-diagnostics");

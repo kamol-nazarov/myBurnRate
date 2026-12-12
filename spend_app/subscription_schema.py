@@ -133,6 +133,11 @@ def _upgrade(path: Path, initialize_base, *, may_create: bool):
                     and "end_date" in plan_columns
                     and "request_id" in mutation_columns
                     and "cost_decimal" in daily_columns
+                    and all(
+                        "credit_usage"
+                        in {c[1] for c in source.execute(f"PRAGMA table_info({table})")}
+                        for table in ("usage_events", "unpriced_usage_events")
+                    )
                 )
             except (sqlite3.Error, TypeError, ValueError) as exc:
                 if allow_rw_fallback and _is_readonly_recovery_error(path, exc):

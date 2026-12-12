@@ -2949,6 +2949,10 @@ html.is-diagnostics #scrollBody { display: none !important; }
 .diag-back-btn:hover { border-color: var(--accent-border); background: var(--row-hover); }
 .diag-view-title { font-family: var(--display); font-size: 13px; font-weight: 700; color: var(--ink); text-align: center; white-space: nowrap; }
 #diagRefreshBtn { justify-self: end; }
+#diagCoverage[hidden] { display: none; }
+#diagCoverage > summary { cursor: pointer; min-height: 24px; padding-block: 4px; }
+#diagCoverage[open] > * + * { margin-top: 6px; }
+#diagCoverage > summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .diag-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -6092,6 +6096,14 @@ html[data-glass="on"] .dock-capsule .view-tab.active .view-tab-badge {
       <div class="diag-list" id="diagFreshnessList"></div>
     </article>
 
+    <details class="diag-card" id="diagCoverage" hidden>
+      <summary class="diag-heading">What was counted?</summary>
+      <p class="diag-note">This computer · last 7 days. Organization feeds and other computers are separate.</p>
+      <p class="diag-note" id="diagCoverageStatus" role="status"></p>
+      <div class="diag-list" id="diagCoverageList"></div>
+      <p class="diag-note">Read issues can include older revisions and unfinished lines. They do not measure lost calls.</p>
+    </details>
+
     <article class="diag-card">
       <span class="diag-eyebrow">Ingest</span>
       <h2 class="diag-heading">Ingest passes</h2>
@@ -7174,6 +7186,12 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
   const urgencyLabel = LIMIT_TAGS[level] || "";
 
   const creditMetered = !!burn.creditMetered;
+  const measuredCredits = n => Number(n).toLocaleString("en-US", {maximumFractionDigits: 6});
+  const creditDetail = prov.creditEvents
+    ? [measuredCredits(prov.credits) + " list credits",
+       prov.billedCredits == null ? "Billed amount unknown" : measuredCredits(prov.billedCredits) + " billed credits",
+       prov.tokens > 0 ? fmtTokens(prov.tokens) + " tokens" : ""].filter(Boolean).join(" · ")
+    : "";
   const dayValue = creditMetered ? burn.dayCredits : burn.dayTokens;
   const weekValue = creditMetered ? burn.weekCredits : burn.weekTokens;
   const hoverSummary = dayValue === null || dayValue === undefined
@@ -7229,7 +7247,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
       <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
       <span class="model-metrics">
         ${m.credits !== null && m.credits !== undefined
-          ? `<span class="model-tok">${fmtCredits(m.credits)} credits</span><span class="model-val">≈ ${esc(fmtMoney(m.valueUsd))}</span>`
+          ? `<span class="model-tok">${fmtCredits(m.credits)} credits${m.tokens > 0 ? " · " + fmtTokens(m.tokens) + " tokens" : ""}</span><span class="model-val">≈ ${esc(fmtMoney(m.valueUsd))}</span>`
           : `<span class="model-tok">${fmtTokens(m.tokens || 0)}</span><span class="model-val">${esc(fmtMoney(m.valueUsd))}</span>`}
       </span>
     </div>`;
@@ -7291,6 +7309,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
                 `).join("")}
               </div>
               ${burnNote ? `<div class="burn-note">&#8212; ${esc(burnNote)}</div>` : ""}
+              ${creditDetail ? `<div class="diag-note">${esc(periodLabel)} · ${esc(creditDetail)}</div>` : ""}
               ${(chips.length || hasApiValue) ? `
                 <div class="burn-section-label">${esc(periodLabel)} breakdown</div>
                 <div class="breakdown-box">
@@ -14095,7 +14114,8 @@ function renderH9Coverage(data) {
   const exact = cov.exactProviders || [];
   const derived = cov.derivedProviders || [];
   const unpricedModels = (data.totals?.unpricedModels || []).filter(Boolean);
-  const hasUnpriced = unpricedModels.length > 0 || (data.models || []).some(m => m.value == null) || (state.h9Health?.pricingGaps || []).length > 0;
+  // Health contains historical gaps for every scope. The selected window owns this banner.
+  const hasUnpriced = unpricedModels.length > 0 || (data.models || []).some(m => m.value == null);
   const banner = document.getElementById("h9CoverageBanner");
   if (!banner) return;
   const titleEl = document.getElementById("h9CoverageTitle");
@@ -15734,7 +15754,67 @@ function renderDiagnosticsView() {
   renderDiagHealthResults();
 }
 
+const coveragePanel = document.getElementById("diagCoverage");
+let coverageSeq = 0;
+async function loadLocalCoverage() {
+  const seq = ++coverageSeq;
+  if (!coveragePanel?.open || !state.diagnosticsOpen || !apiHas("get_usage_coverage")) return;
+  const status = document.getElementById("diagCoverageStatus");
+  const list = document.getElementById("diagCoverageList");
+  list.replaceChildren();
+  status.textContent = "Checking recorded usage…";
+  try {
+    const reply = await window.pywebview.api.get_usage_coverage();
+    if (seq !== coverageSeq || !coveragePanel.open || !state.diagnosticsOpen) return;
+    const data = reply?.report;
+    if (!reply?.ok || data?.scope !== "local" || !data.total || !Array.isArray(data.sources)) throw new Error();
+    const fmt = n => Number(n).toLocaleString();
+    const counts = row => [
+      fmt(row.events) + " events",
+      fmtTokens(row.tokens) + " tokens",
+      row.pendingRateEvents ? fmtTokens(row.pendingRateTokens) + " tokens awaiting a rate" : "",
+      row.incompleteEvents ? fmt(row.incompleteEvents) + " incomplete" : ""
+    ].filter(Boolean).join(" · ");
+    const sync = data.sync;
+    const latestSync = !sync ? "" : sync.lastSyncAt ? "Last sync " + fmtDiagTimestamp(sync.lastSyncAt) : "No successful sync yet";
+    status.textContent = [counts(data.total), latestSync, sync?.pending ? "Changes waiting to sync" : ""].filter(Boolean).join(" · ");
+    const labels = {
+      unfinished_tail: "possible unfinished lines", invalid_json: "invalid lines", invalid_shape: "unexpected records",
+      claude_request_identity_missing: "missing IDs", claude_usage_time_missing: "missing times",
+      claude_older_usage_revision: "older revisions", claude_optional_cache_metadata_invalid: "invalid cache details",
+      claude_equal_authority_field_conflict: "conflicting readings",
+      claude_cache_duration_conflict: "conflicting cache periods", claude_cache_duration_unknown: "unknown cache periods",
+      other: "unclassified issues"
+    };
+    const sources = [...data.sources].sort((a, b) => b.pendingRateTokens - a.pendingRateTokens || b.tokens - a.tokens);
+    list.innerHTML = sources.map(row => {
+      const rates = (row.missingRates || []).map(m => m.model + " · " + fmt(m.events) + " awaiting a rate");
+      const reasons = Object.entries(row.reasons || {}).map(([k, v]) => fmt(v) + " " + (labels[k] || "other issues"));
+      const last = row.lastRead ? "Last check " + fmtDiagTimestamp(row.lastRead) : "No completed check recorded";
+      const success = row.lastSuccessfulRead && row.lastSuccessfulRead !== row.lastRead ? "Last successful read " + fmtDiagTimestamp(row.lastSuccessfulRead) : "";
+      const newest = row.lastEvent ? "Latest event " + fmtDiagTimestamp(row.lastEvent) : "";
+      const read = row.lastChangedRead;
+      const activity = read ? ["Read " + fmtDiagTimestamp(read.at), read.observations ? fmt(read.observations) + " records" : "",
+        read.calls ? fmt(read.calls) + " calls" : "", read.merged ? fmt(read.merged) + " repeats merged" : "",
+        read.unresolved ? fmt(read.unresolved) + " unresolved" : "", read.readIssues ? fmt(read.readIssues) + " read issues" : ""
+      ].filter(Boolean).join(" · ") : "";
+      const lines = [row.events ? counts(row) : "No recorded usage in this window", last, success, newest, activity, ...rates,
+        reasons.length ? "History · " + reasons.join(" · ") : ""];
+      return '<div class="diag-item"><div class="diag-item-main"><strong>' + esc(diagDisplayName(row.source)) +
+        '</strong>' + lines.filter(Boolean).map(line => "<small>" + esc(line) + "</small>").join("") +
+        '</div><span class="diag-tag">' + esc(row.collection) + "</span></div>";
+    }).join("");
+  } catch (_) {
+    if (seq === coverageSeq) status.textContent = "Could not read local coverage. Refresh diagnostics to retry.";
+  }
+}
+coveragePanel?.addEventListener("toggle", loadLocalCoverage);
+
 async function loadDiagnostics(background = false) {
+  if (coveragePanel) {
+    coveragePanel.hidden = !apiHas("get_usage_coverage") || !!state.demo;
+    if (!background && !coveragePanel.hidden && coveragePanel.open) loadLocalCoverage();
+  }
   if (!apiHas("get_diagnostics_data")) {
     if (!background) showToast("Diagnostics unavailable");
     return;
@@ -15773,6 +15853,8 @@ window.openDiagnostics = async function() {
 
 window.closeDiagnostics = function(returnFocus = true) {
   if (!state.diagnosticsOpen) return;
+  coverageSeq++;
+  if (coveragePanel) coveragePanel.open = false;
   state.diagnosticsOpen = false;
   document.getElementById("diagnosticsView").hidden = true;
   document.documentElement.classList.remove("is-diagnostics");

@@ -39,6 +39,7 @@ DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 17331
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _RUNTIME_IMPORTS = (
+    "backports.zstd",
     "fastapi",
     "uvicorn",
     "apscheduler",
@@ -369,7 +370,10 @@ def database_files(db_path: Path) -> tuple[Path, ...]:
 def main() -> int:
     from spend_app.config import load_user_env
     from spend_app.plan_service import PlanError
-    load_user_env()
+    # The coverage command may run before a first install or an upgrade.
+    # Do not create an environment file or modify its permissions on a read.
+    if sys.argv[1:2] != ["coverage"]:
+        load_user_env()
     try:
         return _main()
     except PlanError as exc:
@@ -381,6 +385,11 @@ def _main() -> int:
     parser = argparse.ArgumentParser(prog="burnrate", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    coverage = subparsers.add_parser("coverage", help="Preview local capture, price coverage and call corrections")
+    coverage.add_argument("--days", type=int, default=7, help="Rolling days of recorded usage, 1 to 366")
+    coverage.add_argument("--database", type=Path, help="Existing BURNRATE database, opened read-only")
+    coverage.add_argument("--compare-source", choices=("copilot", "qoder", "codex", "claude"), help="Compare the selected default profile's local files with recorded history")
+    coverage.add_argument("--location", help="Local source folder or file for --compare-source")
     subparsers.add_parser("init", aliases=["init-db"], help="Create the local database")
     subparsers.add_parser(
         "doctor",
@@ -488,6 +497,35 @@ def _main() -> int:
     demo_parser.add_argument("--data-root", help="Folder for the demo database (default: a new temporary folder)")
     demo_parser.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.command == "coverage":
+        from contextlib import closing
+        from spend_app.config import ROOT, default_database_path
+        from spend_app.usage_coverage import local_coverage, pricing_preview, preview_calls
+
+        if not 1 <= args.days <= 366 or bool(args.compare_source) != bool(args.location):
+            parser.error("Choose 1 to 366 days and supply --compare-source and --location together.")
+        database_path = args.database or default_database_path()
+        try:
+            with closing(sqlite3.connect(database_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+                moment = datetime.now(UTC)
+                report = local_coverage(connection, now=moment, days=args.days)
+                pricing = PricingEngine.load(Path(os.getenv("SPEND_PRICING_PATH", ROOT / "pricing")))
+                report["pricingPreview"] = pricing_preview(
+                    connection, pricing, start=moment - timedelta(days=args.days), end=moment,
+                )
+                if args.compare_source:
+                    report["reconciliation"] = preview_calls(
+                        connection, args.compare_source + "_local", args.location
+                    )
+            print(json.dumps(report, indent=2))
+            return 0
+        except (sqlite3.Error, OSError, ValueError):
+            print(json.dumps({"error": "Could not inspect the selected local database or source. No changes made."}))
+            return 2
 
     if args.command == "serve":
         return _cmd_serve(args.host, args.port)

@@ -65,6 +65,11 @@ def _optional_times(item: dict, now: datetime, keys: tuple[str, ...]) -> None:
 
 def validate_usage(item: object, now: datetime) -> None:
     row = _row(item, required=("raw_id", "tool_key", "model_key", "occurred_at"))
+    if row.get("credit_usage") is not None:
+        from spend_app.credit_usage import decode_credit
+
+        if row.get("source") != "qoder_local" or decode_credit(row["credit_usage"]) is None:
+            raise ValueError("Invalid credit measurement.")
     read_timestamp(row["occurred_at"], now)
     _optional_times(row, now, ("ingested_at",))
     for field in COUNT_FIELDS.intersection(row):
@@ -183,6 +188,13 @@ def reject_json_constant(_: str) -> None:
 
 
 def clean_usage_cost(row: dict) -> dict:
+    if row.get("credit_usage") is None:
+        row.pop("credit_usage", None)
+    else:
+        from spend_app.credit_usage import decode_credit
+
+        if row.get("source") != "qoder_local" or decode_credit(row["credit_usage"]) is None:
+            row.pop("credit_usage", None)
     for field in COST_FIELDS:
         if row.get(field) is not None and not finite_amount(row[field], 0, MAX_COST):
             row[field] = None

@@ -651,8 +651,10 @@ def test_transcript_permission_patterns_preserve_narrow_roots(monkeypatch):
     monkeypatch.setattr(Path, "is_symlink", lambda path: False)
     monkeypatch.setattr("spend_app.connection_paths.is_junction", lambda path: False)
     monkeypatch.setattr(Path, "is_dir", lambda path: False)
-    assert transcript_patterns("codex_local", "C:/user/.codex") == ["sessions/**/*.jsonl", "archived_sessions/**/*.jsonl"]
-    assert transcript_patterns("codex_local", "C:/user/.codex/sessions") == ["**/*.jsonl"]
+    assert transcript_patterns("codex_local", "C:/user/.codex") == [
+        "sessions/**/*.jsonl", "archived_sessions/**/*.jsonl", "sessions/**/*.jsonl.zst", "archived_sessions/**/*.jsonl.zst"
+    ]
+    assert transcript_patterns("codex_local", "C:/user/.codex/sessions") == ["**/*.jsonl", "**/*.jsonl.zst"]
     assert transcript_patterns("claude_local", "C:/user/.claude") == ["projects/**/*.jsonl", "transcripts/**/*.jsonl"]
     assert transcript_patterns("claude_local", "C:/user/.claude/projects") == ["**/*.jsonl"]
 

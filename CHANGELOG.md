@@ -9,6 +9,18 @@ This project is licensed under Apache-2.0.
 
 ## [Unreleased]
 
+## [0.6.25] - Unreleased
+
+### Added
+
+- Diagnostics shows local usage coverage for the last seven days, separating incomplete measurements from missing prices. The read-only `burnrate coverage` command previews pricing and supports selected Codex, Claude Code, Copilot and Qoder files.
+
+### Changed
+
+- Codex reads compressed JSONL rollouts in place and can reconcile them against plain copies. The GPT-6.3 Astra standard rate card starts on December 11, 2026.
+- Copilot CLI and Qoder reconcile partial usage records by the identifiers the tool actually reports. Late identifiers and replayed files can refine an existing event without adding a second charge.
+- Schema 15 retains reported and original Qoder credits and billing status separately from list value. Older rows with no billing evidence stay unknown.
+
 ## [0.6.24] - 2026-12-11
 
 ### Changed

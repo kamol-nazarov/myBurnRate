@@ -170,6 +170,10 @@ html.is-diagnostics #scrollBody { display: none !important; }
 .diag-back-btn:hover { border-color: var(--accent-border); background: var(--row-hover); }
 .diag-view-title { font-family: var(--display); font-size: 13px; font-weight: 700; color: var(--ink); text-align: center; white-space: nowrap; }
 #diagRefreshBtn { justify-self: end; }
+#diagCoverage[hidden] { display: none; }
+#diagCoverage > summary { cursor: pointer; min-height: 24px; padding-block: 4px; }
+#diagCoverage[open] > * + * { margin-top: 6px; }
+#diagCoverage > summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .diag-card {
   background: var(--surface);
   border: 1px solid var(--border);

@@ -911,7 +911,7 @@ def test_lock_probe_cannot_break_a_starting_service(tmp_path: Path) -> None:
             child.wait(timeout=30)
     assert code == 0, child.stderr.read().decode("utf-8", "replace")
     assert probes, "the probe never ran while the child was initializing"
-    assert _schema_version(path) == 14
+    assert _schema_version(path) == db.SCHEMA_VERSION
 
 
 def test_lock_probe_closes_handle_on_every_path(
@@ -1069,7 +1069,7 @@ def test_killing_the_upgrade_keeps_schema_13_and_the_next_start_migrates(
     # The next start finishes the upgrade on its own.
     db._clear_database_caches(path)
     db.initialize(path)
-    assert _schema_version(path) == 14
+    assert _schema_version(path) == db.SCHEMA_VERSION
     assert _quick_check(path) == "ok"
     assert db.migrate_usage_keys_step(path, limit=10000) == len(keys)
     with sqlite3.connect(path) as connection:

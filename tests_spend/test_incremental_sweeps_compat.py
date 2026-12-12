@@ -762,7 +762,9 @@ def test_baseline_build_interoperates_with_new_database(tmp_path: Path) -> None:
     )
     db._clear_database_caches(mixed_db)
 
-    # Phase 2: baseline build initializes & persists batch_2 on mixed_db.
+    # Schema 14+ cannot be opened by 0.6.21. Require a clean refusal and
+    # check the old tables for writes before testing the forward upgrade.
+    before_refusal = _snapshot_tables(mixed_db)
     step2_payload = tmp_path / "step2.json"
     step2_payload.write_text(
         json.dumps(
@@ -783,9 +785,27 @@ def test_baseline_build_interoperates_with_new_database(tmp_path: Path) -> None:
         text=True,
         check=False,
     )
-    assert res2.returncode == 0, (
-        f"Baseline subprocess failed (rc={res2.returncode}):\nSTDOUT:\n{res2.stdout}\nSTDERR:\n{res2.stderr}"
+    assert res2.returncode != 0 and "newer schema" in res2.stderr, res2.stderr
+    assert _snapshot_tables(mixed_db) == before_refusal
+
+    # Start with the baseline's actual schema. Run the first two batches
+    # there, then require a real upgrade with every original value intact.
+    mixed_db = tmp_path / "upgrade.db"
+    payload = json.loads(step2_payload.read_text(encoding="utf-8"))
+    payload["db_path"] = str(mixed_db)
+    payload["batches"].insert(0, {"source": "codex_local", "rows": batch_1})
+    step2_payload.write_text(json.dumps(payload), encoding="utf-8")
+    seeded = subprocess.run(
+        [str(baseline_python), str(script_file), str(step2_payload)],
+        cwd=str(baseline_repo), env=env, capture_output=True, text=True, timeout=120,
     )
+    assert seeded.returncode == 0, seeded.stderr
+    expected = _snapshot_tables(mixed_db)
+    for table in ("usage_events", "unpriced_usage_events"):
+        for row in expected[table]:
+            row["credit_usage"] = None
+    initialize(mixed_db)
+    assert _snapshot_tables(mixed_db) == expected
 
     # Phase 3: new build persists batch_3 back on mixed_db.
     db._clear_database_caches(mixed_db)
@@ -862,4 +882,8 @@ def test_baseline_build_interoperates_with_new_database(tmp_path: Path) -> None:
         assert actual_summary == expected_summary
 
     # Verify full table equality with fresh all-baseline run.
-    assert _snapshot_tables(mixed_db) == _snapshot_tables(baseline_db)
+    reference = _snapshot_tables(baseline_db)
+    for table in ("usage_events", "unpriced_usage_events"):
+        for row in reference[table]:
+            row["credit_usage"] = None
+    assert _snapshot_tables(mixed_db) == reference

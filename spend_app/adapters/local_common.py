@@ -169,16 +169,18 @@ def open_binary_read_only(path: Path):
     return os.fdopen(readonly_fd(confined(path)), "rb")
 
 
-def read_jsonl_records(path: Path, location: str, health) -> list[dict]:
+def iter_jsonl_records(path: Path, location: str, health):
     from spend_app.source_health import parse_jsonl_record
 
-    records: list[dict] = []
     with open_text_read_only(path) as handle:
         for index, line in enumerate(handle, 1):
             record, _ = parse_jsonl_record(line, line_number=index, location=location, health=health)
             if record is not None:
-                records.append(record)
-    return records
+                yield record
+
+
+def read_jsonl_records(path: Path, location: str, health) -> list[dict]:
+    return list(iter_jsonl_records(path, location, health))
 
 
 def parse_iso_time(value: object) -> datetime | None:

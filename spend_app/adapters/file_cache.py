@@ -88,9 +88,11 @@ def ingest_jsonl(
     batched: bool = False,
     resolve_parents: bool = False,
     use_reconcile: bool = False,
+    prepare_calls=None,
     missing_session_issue: str | None = None,
     reject_session=None,
     track_duplicates: bool = False,
+    codex_archives: bool = False,
     extra_result=None,
 ) -> dict:
     """Shared file-cache ingest loop for local JSONL transcript collectors."""
@@ -110,6 +112,7 @@ def ingest_jsonl(
     def flush() -> None:
         usage_rows, observations, session_rows = batch["usage_rows"], batch["observations"], batch["session_rows"]
         pending, empty = batch["pending"], batch["empty"]
+        call_counts = {}
         for name in batch:
             batch[name] = []
 
@@ -130,11 +133,21 @@ def ingest_jsonl(
                     model_key=session["model_key"],
                 )
             save(connection, source, [*cacheable(), *((key, signature, 0, 0) for key, signature in empty)])
+            if call_counts or (prepare_calls and quarantined):
+                from spend_app.usage_coverage import remember_read
+                remember_read(connection, source, **call_counts, readIssues=quarantined)
 
-        prepare = (lambda connection, rows: reconcile(connection, observations, issues)) if (use_reconcile and observations) else None
+        def prepare(connection, rows):
+            nonlocal duplicates_removed
+            if prepare_calls is not None:
+                merged = prepare_calls(observations, issues, connection, counts=call_counts)
+                duplicates_removed += call_counts["merged"]
+                return merged
+            return reconcile(connection, observations, issues)
+
         results.append(persist_rows(
             database_path=database_path, pricing=pricing, source=source, usage_rows=usage_rows,
-            prepare=prepare, finalize=finalize, issues=issues,
+            prepare=prepare if observations else None, finalize=finalize, issues=issues,
         ))
         for cache_key, signature, count, _unusable in cacheable():
             signatures[cache_key] = signature
@@ -143,7 +156,7 @@ def ingest_jsonl(
     paths_resolved = bool(APPROVED_ROOT.get())
     resolved_parents: dict[Path, Path] = {}
     unreadable: list[str] = []
-    file_names = sorted(adapter_files(session_glob, unreadable=unreadable))
+    file_names = sorted(adapter_files(session_glob, unreadable=unreadable, codex_archives=codex_archives))
     # A folder the scan had to skip makes the pass partial, in every batch it saves.
     issues.extend(f"{issue_prefix}_folder_{kind}" for kind in unreadable)
     for file_name in file_names:
@@ -175,10 +188,13 @@ def ingest_jsonl(
             continue
         try:
             session, events, health = parse_file(path)
-        except OSError:
-            issues.append(f"{issue_prefix}_file_unavailable")
+        except OSError as exc:
+            from spend_app.adapters.codex_archives import ArchiveError
+
+            issues.append(str(exc) if isinstance(exc, ArchiveError) else f"{issue_prefix}_file_unavailable")
             continue
         raw_usage_lines = health.parsed
+        issues.extend(health.issues)
         quarantined += health.quarantined + health.skipped
         if health.partial:
             issues.append(f"{issue_prefix}_partial_source_metadata")
@@ -194,7 +210,7 @@ def ingest_jsonl(
         parsed_events += len(events)
         latest_time = latest_model = None
         for item in events:
-            if use_reconcile:
+            if use_reconcile or prepare_calls is not None:
                 batch["observations"].append(item)
                 row = item.row
             else:

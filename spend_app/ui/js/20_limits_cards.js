@@ -250,6 +250,12 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
   const urgencyLabel = LIMIT_TAGS[level] || "";
 
   const creditMetered = !!burn.creditMetered;
+  const measuredCredits = n => Number(n).toLocaleString("en-US", {maximumFractionDigits: 6});
+  const creditDetail = prov.creditEvents
+    ? [measuredCredits(prov.credits) + " list credits",
+       prov.billedCredits == null ? "Billed amount unknown" : measuredCredits(prov.billedCredits) + " billed credits",
+       prov.tokens > 0 ? fmtTokens(prov.tokens) + " tokens" : ""].filter(Boolean).join(" · ")
+    : "";
   const dayValue = creditMetered ? burn.dayCredits : burn.dayTokens;
   const weekValue = creditMetered ? burn.weekCredits : burn.weekTokens;
   const hoverSummary = dayValue === null || dayValue === undefined
@@ -305,7 +311,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
       <span class="model-name" title="${esc(m.name || m.key || "Model")}">${esc(m.name || m.key || "Model")}</span>
       <span class="model-metrics">
         ${m.credits !== null && m.credits !== undefined
-          ? `<span class="model-tok">${fmtCredits(m.credits)} credits</span><span class="model-val">≈ ${esc(fmtMoney(m.valueUsd))}</span>`
+          ? `<span class="model-tok">${fmtCredits(m.credits)} credits${m.tokens > 0 ? " · " + fmtTokens(m.tokens) + " tokens" : ""}</span><span class="model-val">≈ ${esc(fmtMoney(m.valueUsd))}</span>`
           : `<span class="model-tok">${fmtTokens(m.tokens || 0)}</span><span class="model-val">${esc(fmtMoney(m.valueUsd))}</span>`}
       </span>
     </div>`;
@@ -367,6 +373,7 @@ function renderLimitGroup(prov, idx, doStagger, allowCalm = false) {
                 `).join("")}
               </div>
               ${burnNote ? `<div class="burn-note">&#8212; ${esc(burnNote)}</div>` : ""}
+              ${creditDetail ? `<div class="diag-note">${esc(periodLabel)} · ${esc(creditDetail)}</div>` : ""}
               ${(chips.length || hasApiValue) ? `
                 <div class="burn-section-label">${esc(periodLabel)} breakdown</div>
                 <div class="breakdown-box">
