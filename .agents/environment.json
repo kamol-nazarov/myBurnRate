@@ -1,0 +1,3 @@
+{
+  "install": "uv sync --frozen --extra dev && (sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true) && VENV_BIN=\"$PWD/.venv/bin\" && (grep -qxF \"export PATH=\\\"$VENV_BIN:\\$PATH\\\"\" ~/.bashrc || echo \"export PATH=\\\"$VENV_BIN:\\$PATH\\\"\" >> ~/.bashrc)"
+}
